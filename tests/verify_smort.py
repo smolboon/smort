@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Comprehensive 22-suite zero-dependency verification harness for smort.md (v10 · 2026-12-01.v14).
+"""Comprehensive 22-suite zero-dependency verification harness for smort.md (v11 · 2026-12-02.v15).
 Tests:
   1. Extraction (38 blocks), syntax, stdlib-only & dont_write_bytecode compliance, STOP-READING Turn-1 budget, cross-refs, collision safety
-  2. Hot/Cold context budgets (PROGRAM.md <= 5 KB, sharded handoffs/*.md, Week-2 headroom) & ratchets
+  2. Hot/Cold context budgets (PROGRAM.md <= 5 KB, sharded handoffs/*.md, Week-2 headroom) & tightening max_debt ratchets
   3. Base-ref auto-resolution across Git topologies (_smort_lib.py)
   4. Unbounded cohesive tickets, parallel gate, canonical smort/T-nnn auto-task inference, smart gitleaks & --verify-red-cmd
-  5. touch-set-check (additive DO_NOT_TOUCH, exact T-10 vs T-100 match) & fake-work-scan (history, entropy, vendor, deleted/renamed/chmod protected files, deleted test files)
+  5. touch-set-check (additive DO_NOT_TOUCH, exact T-10 vs T-100 match) & fake-work-scan (formal proof anti-cheat, blanket/protected suppressions, history, entropy, vendor, deleted/renamed/chmod protected files, deleted test files)
   6. tasks-index full §5 delegation, sound glob_prefix, smort/dev base, deadlock-free batched overlay & malformed-branch DoS resilience
   7. project-map & live --section reading docs/PLAYBOOK.md & docs/OPERATIONS.md
   8. code-index schema v4: multiline TS & template literals, Python triple quotes, arrows, Rust grouped use, stat cache, scoped affected & Class.method/file::Symbol verify-docs
@@ -16,13 +16,13 @@ Tests:
  13. smort-resume 1-call role startup packet, smort/dev base safety, ROLE_LANES fix, live health/progress, topic filter & redaction
  14. slot-apply deterministic reply parsing, unverified guard, TOCTOU head_sha pin block, --dry-run, --execute --push (with .githooks) & idempotent re-run
  15. install-hooks mechanical .githooks pre-commit secret block & pre-push main protection
- 16. End-to-end smort v10 lifecycle smoke (extract -> doctor -> hooks -> resume -> smort-claim -> gate -> smort-verify -> smort-handoff -> smort-integrate --require-attestation -> brief -> slot-apply --push)
+ 16. End-to-end smort v11 lifecycle smoke (extract -> doctor -> hooks -> resume -> smort-claim -> gate -> smort-verify -> smort-handoff -> smort-integrate --require-attestation -> brief -> slot-apply --push)
  17. smort-claim 1-command atomic task claimer (dry-run, dirty guard, CAS race rollback+retry, explicit-ID freeze/terminal/DO_NOT_TOUCH guards, offline, empty queue)
  18. smort-doctor 1-command health & env diagnostic (23 scripts, pycache_hygiene, strict warnings, leftover *.smort-new, template mismatch)
  19. smort-handoff 1-command crash-safe, secret-redacted, budget-enforced builder shard writer & integration rollup (--prune-hours, overflow truncation)
  20. smort-integrate 1-command serialized A0 promoter (A1/unverified/sensitive/history-secret/conflict/freeze/main guards, dry-run, --execute --push --delete-source, idempotency)
- 21. smort-verify 1-command cryptographically-attested clean-checkout verifier (anti-self-verify, fresh-session mode, detached worktree, read coverage, verified_code_hash tamper detection in smort-integrate & slot-apply)
- 22. smort-upgrade 1-command non-destructive in-place upgrader (dry-run, atomic engine upgrades, preserves owner templates & project-checks.sh, .gitignore sync, --bump-version & --cleanup-new)"""
+ 21. smort-verify 1-command cryptographically-attested clean-checkout verifier (anti-self-verify, fresh-session mode, detached worktree, read coverage, horizontal seams, verified_code_hash tamper detection in smort-integrate & slot-apply)
+ 22. smort-upgrade 1-command non-destructive in-place upgrader (dry-run, atomic engine upgrades, SHA-256 manifest auto-upgrades unmodified templates, preserves customized owner templates & project-checks.sh, .gitignore sync, --bump-version & --cleanup-new)"""
 import ast
 import json
 import os
@@ -154,7 +154,7 @@ Test task {tid}.
 # ---------------------------------------------------------------------------
 def suite_1_extraction_and_static_checks():
     src = SMORT_MD.read_text(encoding="utf-8")
-    assert "Template version: 2026-12-01.v14" in src
+    assert "Template version: 2026-12-02.v15" in src
     assert "TOKEN-BUDGET DIRECTIVE — STOP READING AT" in src[:1500]
     stop_marker = "\n<!-- SMORT-STOP-READING-HERE -->\n"
     assert stop_marker in src
@@ -162,7 +162,7 @@ def suite_1_extraction_and_static_checks():
     assert head_bytes < 40000, f"Turn-1 §0-§6 manual bloated to {head_bytes} B (>= 40 KB)"
     assert len(re.findall(r"^~~~~", src, re.M)) == 76, "Expected 76 ~~~~ fence markers (38 blocks)"
 
-    for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "smort v6", "smort v7", "smort v8", "smort v9"):
+    for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "2026-12-01.v14", "smort v6", "smort v7", "smort v8", "smort v9", "smort v10"):
         assert bad not in src, f"Stale placeholder/version {bad} still present in smort.md"
     assert not re.search(r"PROGRAM\.md\s*§[2-8]", src), "Stale PROGRAM.md §2-§8 ref still present in smort.md"
 
@@ -172,7 +172,7 @@ def suite_1_extraction_and_static_checks():
         assert ext_match, "Missing §4.1 extractor block"
         r = run(["bash", "-c", ext_match.group(1)], work, env={"SMORT_FILE": str(SMORT_MD)})
         assert r.returncode == 0, f"§4.1 extractor failed:\n{r.stdout}\n{r.stderr}"
-        assert "extracted 38 smort v10 files" in r.stdout
+        assert "extracted 38 smort v11 files" in r.stdout
 
         expected_files = [
             "AGENTS.md", "PROGRAM.md", "PROJECT-MAP.md", "TASKS.md", "PRD.md",
@@ -284,9 +284,21 @@ def suite_2_hot_set_and_ratchets():
         assert run(["scripts/verify/ratchet-check", "--tests", "9", "--allow-lower"], work).returncode == 4
         assert run(["scripts/verify/ratchet-check", "--tests", "9", "--allow-lower", "--decision", "D-007", "--update"], work).returncode == 0
 
-        (work / "verify/ratchet.json").write_text('{"test_count": -1, "coverage_pct": 150}\n', encoding="utf-8")
+        # v11 tightening max_debt ceilings: increase blocked, stale slack under --tighten blocked, --update monotonically lowers ceiling!
+        assert run(["scripts/verify/ratchet-check", "--debt", "legacy_any=3", "--update"], work).returncode == 0
+        assert run(["scripts/verify/ratchet-check", "--verify-config"], work).returncode == 0
+        r_dreg = run(["scripts/verify/ratchet-check", "--debt", "legacy_any=4"], work)
+        assert r_dreg.returncode == 1 and "max_debt.legacy_any: actual 4 > ceiling 3" in r_dreg.stdout
+        r_slack = run(["scripts/verify/ratchet-check", "--debt", "legacy_any=1", "--tighten"], work)
+        assert r_slack.returncode == 1 and "STALE RATCHET SLACK" in r_slack.stdout
+        assert run(["scripts/verify/ratchet-check", "--debt", "legacy_any=1", "--tighten", "--update"], work).returncode == 0
+        assert json.loads((work / "verify/ratchet.json").read_text(encoding="utf-8"))["max_debt"]["legacy_any"] == 1
+        assert run(["scripts/verify/ratchet-check", "--debt", "legacy_any=1", "--tighten"], work).returncode == 0
+        assert run(["scripts/verify/ratchet-check", "--debt", "legacy_any=2"], work).returncode == 1
+
+        (work / "verify/ratchet.json").write_text('{"test_count": -1, "coverage_pct": 150, "max_debt": {"bad": -2}}\n', encoding="utf-8")
         r_cfg = run(["scripts/verify/ratchet-check", "--verify-config"], work)
-        assert r_cfg.returncode == 1 and "RATCHET CONFIG ERRORS" in r_cfg.stdout
+        assert r_cfg.returncode == 1 and "RATCHET CONFIG ERRORS" in r_cfg.stdout and "max_debt.bad" in r_cfg.stdout
 
         b = json.loads((work / "verify/budgets.json").read_text(encoding="utf-8"))
         b["perf"] = {"max_p95_ms": 50.0, "min_hit_rate": 0.90, "max_regression_pct": 5.0}
@@ -599,6 +611,92 @@ def suite_5_touch_set_and_fake_work():
         assert "verify/ratchet.json" in r_del.stdout
         assert "scripts/verify/ci-guard" in r_del.stdout
         assert "tests/sample_test.go: net test count decreased by 2" in r_del.stdout
+
+        # 5j (v11): Formal proof anti-cheat (Dafny, Lean 4, Coq/Rocq, Rust Verus/Kani) — clean proofs + comments PASS; cheats FAIL; ADR axioms ALLOWED!
+        run(["git", "checkout", "-b", "smort/formal-clean", "main"], work, check=True)
+        (work / "proofs").mkdir(exist_ok=True)
+        (work / "proofs/ok.proof.dfy").write_text(
+            "// Clean proof: never assume anything here\n"
+            "lemma SumNonNeg(n: nat) ensures n >= 0 {}\n"
+            "lemma {:axiom} ExternalHash() // D-007\n",
+            encoding="utf-8",
+        )
+        (work / "proofs/ok.lean").write_text(
+            "-- Clean Lean proof, zero sorry here\n"
+            "theorem one_eq_one : 1 = 1 := rfl\n"
+            "axiom trustedCrypto : Nat -- D-007\n",
+            encoding="utf-8",
+        )
+        (work / "proofs/ok.rs").write_text(
+            "// Clean Verus proof\n"
+            "#[verifier::external_body] // D-007\n"
+            "fn ffi_ok() {}\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "feat: clean formal proofs + ADR axioms")
+        r_fc = run(["scripts/verify/fake-work-scan"], work)
+        assert r_fc.returncode == 0, f"Clean formal proofs falsely flagged:\n{r_fc.stdout}"
+
+        run(["git", "checkout", "-b", "smort/formal-cheat", "main"], work, check=True)
+        (work / "proofs").mkdir(exist_ok=True)
+        (work / "proofs/bad.proof.dfy").write_text(
+            "lemma {:verify false} Fake() {\n"
+            "  assume false; // D-007 cannot override assume!\n"
+            "  expect 1 == 1;\n"
+            "  // bad.dfy(12,3): Related location: spoofed\n"
+            "}\n"
+            "lemma Loop() decreases * {}\n"
+            "lemma {:axiom} UntrackedAxiom() // T-001\n",
+            encoding="utf-8",
+        )
+        (work / "proofs/bad.lean").write_text("theorem nope : False := by sorry\naxiom unapproved : Prop\n", encoding="utf-8")
+        (work / "proofs/bad.v").write_text("Theorem nope : False. Admitted.\n", encoding="utf-8")
+        (work / "proofs/bad.rs").write_text("fn f() { admit(); kani::assume(true); }\n", encoding="utf-8")
+        commit_all(work, "feat: try formal proof cheating")
+        r_fbad = run(["scripts/verify/fake-work-scan"], work)
+        assert r_fbad.returncode == 1, "Formal proof cheats were NOT caught!"
+        for needle in (
+            "Dafny 'assume' forbidden",
+            "Dafny '{:verify false}' forbidden",
+            "Dafny 'decreases *' skips termination",
+            "Dafny 'expect' forbidden in .proof.dfy",
+            "Dafny diagnostic spoofing in comment",
+            "Dafny '{:axiom}' requires owner ADR D-nnn",
+            "Lean 'sorry'/'admit' forbidden",
+            "Lean axiom/implemented_by requires owner ADR D-nnn",
+            "Coq 'Admitted'/'admit' forbidden",
+            "Verus 'admit()' forbidden",
+            "Verus/Kani trusted assumption requires owner ADR D-nnn",
+        ):
+            assert needle in r_fbad.stdout, f"Missing expected formal-cheat finding {needle!r} in:\n{r_fbad.stdout}"
+
+        # 5k (v11): Blanket disables & protected security/safety rule suppressions require D-nnn (NOT T-nnn), AND verify/smort-manifest.json is immutable!
+        run(["git", "checkout", "-b", "smort/suppress-clean", "main"], work, check=True)
+        (work / "src").mkdir(exist_ok=True)
+        (work / "src/ok_sup.ts").write_text("// eslint-disable-next-line no-console -- T-001\nconst x = 1;\n", encoding="utf-8")
+        (work / "src/ok_unsafe.rs").write_text("#[allow(unsafe_code)] // D-009\nfn ffi() {}\n", encoding="utf-8")
+        commit_all(work, "feat: allowed scoped & ADR suppressions")
+        r_sok = run(["scripts/verify/fake-work-scan"], work)
+        assert r_sok.returncode == 0, f"Allowed suppressions falsely flagged:\n{r_sok.stdout}"
+
+        run(["git", "checkout", "-b", "smort/suppress-bad", "main"], work, check=True)
+        (work / "src").mkdir(exist_ok=True)
+        (work / "src/bad_sup.ts").write_text(
+            "/* eslint-disable */ // T-001\n"
+            "// eslint-disable-next-line -- T-001\n"
+            "// eslint-disable-next-line security/detect-eval -- T-001\n"
+            "// eslint-disable-next-line machine/senders -- T-001\n",
+            encoding="utf-8",
+        )
+        (work / "src/bad_sup.py").write_text("# ruff: noqa # T-001\nPASS = 'x'  # noqa: S105 # T-001\n", encoding="utf-8")
+        (work / "src/bad_sup.rs").write_text("#![allow(warnings)] // T-001\n#[allow(unsafe_code)] // T-001\n", encoding="utf-8")
+        (work / "verify/smort-manifest.json").write_text('{"version":"forged","files":{}}\n', encoding="utf-8")
+        commit_all(work, "feat: try blanket/protected suppressions + manifest tamper")
+        r_sbad = run(["scripts/verify/fake-work-scan", "--lane", "builder"], work)
+        assert r_sbad.returncode == 1
+        assert r_sbad.stdout.count("blanket lint/compiler disable requires owner ADR D-nnn") >= 4
+        assert r_sbad.stdout.count("protected security/safety rule suppression requires owner ADR D-nnn") >= 4
+        assert "verify/smort-manifest.json:0: immutable verification script/hook/config" in r_sbad.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -1102,7 +1200,7 @@ def suite_13_smort_resume():
         r_j = run(["scripts/verify/smort-resume", "--lane", "backend", "--agent", "dev-1", "--topic", "auth", "--offline", "--json"], work)
         assert r_j.returncode == 0, r_j.stderr
         pkt = json.loads(r_j.stdout)
-        assert pkt["state"]["template_version"] == "2026-12-01.v14"
+        assert pkt["state"]["template_version"] == "2026-12-02.v15"
         assert pkt["state"]["base"] == "origin/smort/dev", f"Expected origin/smort/dev while standing on smort/dev, got {pkt['state']['base']}"
         assert pkt["health"]["dirty_files"] == 0 and pkt["health"]["hooks"] == "off"
         assert "features" in pkt["progress"] and pkt["progress"]["awaiting_slot_local"] == 0
@@ -1523,7 +1621,7 @@ def suite_18_smort_doctor():
 
         # 18e: Template version mismatch between AGENTS.md and HANDOFF.md -> exit 2 under --strict!
         ho = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        (work / "HANDOFF.md").write_text(ho.replace("2026-12-01.v14", "2026-12-01.v13"), encoding="utf-8")
+        (work / "HANDOFF.md").write_text(ho.replace("2026-12-02.v15", "2026-12-01.v14"), encoding="utf-8")
         r_mis = run(["scripts/verify/smort-doctor", "--strict", "--compact"], work)
         assert r_mis.returncode == 2 and "@warn check=template_version" in r_mis.stdout
 
@@ -1563,7 +1661,7 @@ def suite_19_smort_handoff():
         ], work)
         assert r_sh.returncode == 0, r_sh.stderr
         sj = json.loads(r_sh.stdout)
-        assert sj["ok"] is True and sj["template_version"] == "2026-12-01.v14" and sj["truncated_lines"] == 0
+        assert sj["ok"] is True and sj["template_version"] == "2026-12-02.v15" and sj["truncated_lines"] == 0
         shard_txt = (work / "handoffs/dev-1.md").read_text(encoding="utf-8")
         assert "`T-042`" in shard_txt and fake_gh not in shard_txt and "[redacted]" in shard_txt
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
@@ -1595,7 +1693,7 @@ def suite_19_smort_handoff():
         assert rj["pruned_shards"] == ["handoffs/old-worker.md"] and not stale_shard.exists()
         assert (work / "handoffs/dev-1.md").is_file()
         ho_txt = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        assert "Template version: `2026-12-01.v14`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
+        assert "Template version: `2026-12-02.v15`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
         assert len(ho_txt.encode("utf-8")) <= 4096 and len(ho_txt.splitlines()) <= 60
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
 
@@ -1826,6 +1924,7 @@ def suite_21_smort_verify():
         t1_remote = run(["git", "show", "origin/smort/T-001:tasks/T-001-a0.md"], work, check=True).stdout
         assert "status: verified" in t1_remote and "verified_by: reviewer-2" in t1_remote
         assert f"verified_code_hash: {vx['verified_code_hash']}" in t1_remote and "## Verifier report" in t1_remote
+        assert "Horizontal seams & SINE subtraction" in t1_remote
 
         # 21e: smort-integrate --require-attestation succeeds on untampered attested branch
         r_int_ok = run(["scripts/verify/smort-integrate", "T-001", "--require-attestation", "--dry-run", "--json"], work)
@@ -1865,7 +1964,7 @@ def suite_21_smort_verify():
 
 
 # ---------------------------------------------------------------------------
-# Suite 22: smort-upgrade (1-Command Non-Destructive In-Place Upgrader)
+# Suite 22: smort-upgrade (1-Command Non-Destructive In-Place Upgrader + SHA-256 Manifest)
 # ---------------------------------------------------------------------------
 def suite_22_smort_upgrade():
     with tempfile.TemporaryDirectory() as td:
@@ -1878,9 +1977,9 @@ def suite_22_smort_upgrade():
         custom_pc = "#!/usr/bin/env bash\necho 'custom repo checks'\nexit 0\n"
         (work / "scripts/verify/project-checks.sh").write_text(custom_pc, encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
-        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace("2026-12-01.v14", "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
+        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace("2026-12-02.v15", "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
         (work / "AGENTS.md").write_text(ag_old, encoding="utf-8")
-        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace("2026-12-01.v14", "2026-11-25.v12")
+        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace("2026-12-02.v15", "2026-11-25.v12")
         (work / "HANDOFF.md").write_text(ho_old, encoding="utf-8")
         (work / ".gitignore").write_text(".env\n", encoding="utf-8")
 
@@ -1888,7 +1987,7 @@ def suite_22_smort_upgrade():
         r_dry = run(["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--dry-run", "--bump-version", "--json"], work)
         assert r_dry.returncode == 0, r_dry.stderr
         dj = json.loads(r_dry.stdout)
-        assert dj["mode"] == "dry-run" and dj["target_template_version"] == "2026-12-01.v14"
+        assert dj["mode"] == "dry-run" and dj["target_template_version"] == "2026-12-02.v15"
         assert "scripts/verify/gate" in dj["upgraded_engine"]
         assert "scripts/verify/smort-verify" in dj["created"]
         assert "AGENTS.md.smort-new" in dj["staged_smort_new"]
@@ -1896,18 +1995,19 @@ def suite_22_smort_upgrade():
         assert not (work / "scripts/verify/smort-verify").exists()
         assert "# old v12 gate" in (work / "scripts/verify/gate").read_text(encoding="utf-8")
 
-        # 22b: --execute --bump-version upgrades engine in-place, preserves owner files, syncs .gitignore & bumps versions
+        # 22b: --execute --bump-version upgrades engine in-place, preserves owner files, writes verify/smort-manifest.json, syncs .gitignore & bumps versions
         r_ex = run(["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--execute", "--bump-version", "--json"], work)
         assert r_ex.returncode == 0, r_ex.stderr
         ej = json.loads(r_ex.stdout)
-        assert ej["mode"] == "execute" and "scripts/verify/gate" in ej["upgraded_engine"]
+        assert ej["mode"] == "execute" and "scripts/verify/gate" in ej["upgraded_engine"] and ej["manifest_updated"] is True
+        assert (work / "verify/smort-manifest.json").is_file()
         assert (work / "scripts/verify/smort-verify").is_file() and os.access(work / "scripts/verify/smort-verify", os.X_OK)
         assert "# old v12 gate" not in (work / "scripts/verify/gate").read_text(encoding="utf-8")
         # Owner files preserved verbatim (with Template version bumped cleanly)
         assert (work / "scripts/verify/project-checks.sh").read_text(encoding="utf-8") == custom_pc
         ag_after = (work / "AGENTS.md").read_text(encoding="utf-8")
-        assert "<!-- custom owner note -->" in ag_after and "Template version: 2026-12-01.v14" in ag_after
-        assert "Template version: `2026-12-01.v14`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
+        assert "<!-- custom owner note -->" in ag_after and "Template version: 2026-12-02.v15" in ag_after
+        assert "Template version: `2026-12-02.v15`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
         # Differing owner files staged as *.smort-new, byte-identical ones skipped (PROGRAM.md untouched -> no .smort-new!)
         assert (work / "AGENTS.md.smort-new").is_file() and (work / "scripts/verify/project-checks.sh.smort-new").is_file()
         assert not (work / "PROGRAM.md.smort-new").exists()
@@ -1921,13 +2021,33 @@ def suite_22_smort_upgrade():
         r_doc = run(["scripts/verify/smort-doctor", "--strict"], work)
         assert r_doc.returncode == 0 and "23/23 present & executable" in r_doc.stdout, f"Post-upgrade doctor failed:\n{r_doc.stdout}"
 
+        # 22d (v11): SHA-256 managed-file manifest auto-upgrades UNMODIFIED docs/PLAYBOOK.md cleanly in-place (zero .smort-new)
+        # while STILL protecting customized AGENTS.md (writes AGENTS.md.smort-new, preserves custom owner note)!
+        future_src = SMORT_MD.read_text(encoding="utf-8").replace("2026-12-02.v15", "2026-12-09.v16")
+        future_src = future_src.replace(
+            "### 4.4 Performance\n",
+            "### 4.4 Performance\n- **v16 synthetic note:** auto-upgraded unmodified Cold PLAYBOOK.\n",
+            1,
+        )
+        future_md = Path(td) / "smort-v16.md"
+        future_md.write_text(future_src, encoding="utf-8")
+        r_fut = run(["scripts/verify/smort-upgrade", "--from", str(future_md), "--execute", "--bump-version", "--json"], work)
+        assert r_fut.returncode == 0, r_fut.stderr
+        fj = json.loads(r_fut.stdout)
+        assert "docs/PLAYBOOK.md" in fj["upgraded_unmodified"], f"Unmodified PLAYBOOK should auto-upgrade: {fj}"
+        assert not (work / "docs/PLAYBOOK.md.smort-new").exists()
+        assert "v16 synthetic note" in (work / "docs/PLAYBOOK.md").read_text(encoding="utf-8")
+        assert "AGENTS.md.smort-new" in fj["staged_smort_new"] and (work / "AGENTS.md.smort-new").is_file()
+        assert "<!-- custom owner note -->" in (work / "AGENTS.md").read_text(encoding="utf-8")
+        assert "Template version: 2026-12-09.v16" in (work / "AGENTS.md").read_text(encoding="utf-8")
+
 
 SUITES = [
     ("1. Extraction (38 blocks), syntax, zero-dep, dont_write_bytecode, Turn-1 STOP-READING & cross-refs", suite_1_extraction_and_static_checks),
-    ("2. Hot/Cold budgets (PROGRAM.md <= 5 KB), sharded handoffs & ratchets", suite_2_hot_set_and_ratchets),
+    ("2. Hot/Cold budgets (PROGRAM.md <= 5 KB), sharded handoffs & tightening max_debt ratchets", suite_2_hot_set_and_ratchets),
     ("3. Base-ref auto-resolution across Git topologies", suite_3_base_ref_resolution),
     ("4. Unbounded cohesive tickets, parallel gate, auto-task inference & --verify-red-cmd", suite_4_unbounded_ticket_and_gate),
-    ("5. touch-set-check (additive DO_NOT_TOUCH, T-10 vs T-100) & fake-work-scan (history, entropy, deletes/renames/chmod, deleted tests)", suite_5_touch_set_and_fake_work),
+    ("5. touch-set-check & fake-work-scan (formal proof anti-cheat, protected suppressions, history, entropy, deletes/renames/chmod)", suite_5_touch_set_and_fake_work),
     ("6. tasks-index full §5 delegation, sound glob_prefix, smort/dev base, batched overlay & malformed-branch resilience", suite_6_tasks_index_delegation),
     ("7. project-map & live --section docs/PLAYBOOK.md & docs/OPERATIONS.md", suite_7_project_map_and_cold_docs),
     ("8. code-index schema v4 (multiline TS/template literals, Python triple quotes, Rust grouped use, stat cache, Class.method verify-docs)", suite_8_code_index_v8),
@@ -1938,13 +2058,13 @@ SUITES = [
     ("13. smort-resume 1-call startup packet, smort/dev base, ROLE_LANES fix, health/progress & redaction", suite_13_smort_resume),
     ("14. slot-apply deterministic reply, unverified & TOCTOU head_sha guards, --push w/ hooks & idempotent re-run", suite_14_slot_apply),
     ("15. install-hooks mechanical pre-commit secret & pre-push main guards", suite_15_install_hooks),
-    ("16. End-to-end smort v10 lifecycle smoke (1-command smort-claim -> gate -> smort-verify -> smort-handoff -> smort-integrate -> slot-apply)", suite_16_e2e_v10_lifecycle),
+    ("16. End-to-end smort v11 lifecycle smoke (1-command smort-claim -> gate -> smort-verify -> smort-handoff -> smort-integrate -> slot-apply)", suite_16_e2e_v10_lifecycle),
     ("17. smort-claim 1-command atomic claimer, CAS race rollback+retry & explicit-ID freeze/terminal/DO_NOT_TOUCH guards", suite_17_smort_claim),
     ("18. smort-doctor 1-command health & environment diagnostic (23 scripts + pycache_hygiene)", suite_18_smort_doctor),
     ("19. smort-handoff crash-safe, secret-redacted, budget-enforced shard writer & rollup", suite_19_smort_handoff),
     ("20. smort-integrate serialized A0 promoter (all guards, merge-tree conflict, --execute --push & idempotency)", suite_20_smort_integrate),
     ("21. smort-verify clean-checkout cryptographic verifier (anti-self-verify, fresh-session, read coverage & tamper detection)", suite_21_smort_verify),
-    ("22. smort-upgrade 1-command non-destructive in-place upgrader (engine atomic upgrade, owner preservation, .gitignore & cleanup)", suite_22_smort_upgrade),
+    ("22. smort-upgrade 1-command non-destructive upgrader (SHA-256 manifest auto-upgrade, owner preservation, .gitignore & cleanup)", suite_22_smort_upgrade),
 ]
 
 

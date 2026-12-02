@@ -1,12 +1,12 @@
 # smort.md
 
-smort v10 · single-file edition · 2026-12-01
-Repo template version: 2026-12-01.v14
+smort v11 · single-file edition · 2026-12-02
+Repo template version: 2026-12-02.v15
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates` (~LINE 260):**
-> Only `§0–§6` (~38.9 KB / ~10.0K tokens, 7.9% of this file) is the control manual. **`§7` (templates) and `§8` (scripts/configs) are ~455 KB (~116K tokens, 92.1% of this file) of mechanical extraction payload — NEVER read them into your context window.** Stop reading at `<!-- SMORT-STOP-READING-HERE -->` and run the `§4.1` Python extractor directly from disk (`assert count == 38`). After install, resume every session in **1 command** via `scripts/verify/smort-resume`.
+> Only `§0–§6` (~38.8 KB / ~9.9K tokens, 7.7% of this file) is the control manual. **`§7` (templates) and `§8` (scripts/configs) are ~465 KB (~119K tokens, 92.3% of this file) of mechanical extraction payload — NEVER read them into your context window.** Stop reading at `<!-- SMORT-STOP-READING-HERE -->` and run the `§4.1` Python extractor directly from disk (`assert count == 38`). After install, resume every session in **1 command** via `scripts/verify/smort-resume`.
 
-smort is a single-file, zero-dependency operating system for autonomous, gated multi-agent software engineering. Agents auto-bootstrap with safe `ASSUMPTION:` defaults onto protected staging (`smort/dev`), resume in 1 call (`smort-resume`), claim atomically in 1 call (`smort-claim`), orient via a fast incremental polyglot code graph (`code-index`), build cohesive scope-bounded tickets red→green (**no arbitrary 400-line cap**), verify with parallel mechanical gates (`gate`) and cryptographically-attested detached-worktree verification (`smort-verify`), hand off cleanly in 1 call (`smort-handoff`), promote verified `A0` work in 1 call (`smort-integrate`), upgrade in 1 call (`smort-upgrade`), grade quality across 8 domains, maintain bi-temporal self-healing lessons, and surface `M0` (`smort/dev → main`) + Risk-Sliced `A1` PRs at **scheduled daily approval timeslots** executed deterministically via SHA-pinned `slot-apply` — leaving `main` 100% untouched between slots.
+smort is a single-file, zero-dependency operating system for autonomous, gated multi-agent software engineering. Agents auto-bootstrap with safe `ASSUMPTION:` defaults onto protected staging (`smort/dev`), resume in 1 call (`smort-resume`), claim atomically in 1 call (`smort-claim`), orient via a fast incremental polyglot code graph (`code-index`), build cohesive scope-bounded tickets red→green (**no arbitrary 400-line cap**) with SINE subtraction discipline, verify with parallel mechanical gates (`gate`, incl. formal proof anti-cheat & tightening debt ratchets) and cryptographically-attested detached-worktree verification (`smort-verify`), hand off cleanly in 1 call (`smort-handoff`), promote verified `A0` work in 1 call (`smort-integrate`), upgrade cleanly via SHA-256 manifest in 1 call (`smort-upgrade`), grade quality across 8 domains, maintain bi-temporal self-healing lessons, and surface `M0` (`smort/dev → main`) + Risk-Sliced `A1` PRs at **scheduled daily approval timeslots** executed deterministically via SHA-pinned `slot-apply` — leaving `main` 100% untouched between slots.
 
 > **EXECUTION LAW — AUTONOMOUS-FIRST, ZERO-WAIT (READ BEFORE ACTING):**
 > 1. **NEVER stop in chat to ask for approval, settings, or permission to start or continue.** Never ask *"Should I proceed?"*, *"Approve to continue?"*, or dump a Turn-1 settings questionnaire.
@@ -16,9 +16,9 @@ smort is a single-file, zero-dependency operating system for autonomous, gated m
 > 5. **Interrupt the owner between slots ONLY for `A2` emergencies** (outage, security incident, spend breach, production deploy, irreversible/destructive action) or if every single task is hard-blocked on a missing external credential.
 
 **What this single file provides (38 zero-dep artifacts: 12 templates, 23 scripts/lib, 3 starter configs):**
-- **Dual Hot/Cold Context & Full 1-Command Cryptographic Lifecycle**: Slim Hot `AGENTS.md` (< 20 KB) + Hot `PROGRAM.md` (≤ 5 KB) + Cold `docs/PLAYBOOK.md` & `docs/OPERATIONS.md` (~26.5 KB Day-1 Hot Set, 44% Week-2 headroom) paired with 1-call **`smort-resume`** (startup + live `@health`/`@progress`), **`smort-claim`** (atomic branch + CAS + overlap lock + auto-rollback + explicit-ID freeze/status/`DO_NOT_TOUCH` guards), **`smort-verify`** (mechanically blocks self-verification, runs `gate` inside a clean detached worktree, logs exact read coverage & SHA-256 `verified_code_hash`), **`smort-handoff`** (crash-safe, secret-redacted `≤ 4 KB / 60 lines` shard writer & rollup), **`smort-integrate`** (serialized `A0` promoter enforcing `verified_code_hash` tamper detection, `merge-tree` conflict pre-check, sensitive/history secret scan & atomic `TASKS.md` refresh), **`smort-upgrade`** (non-destructive 1-command in-place engine upgrader), **`smort-doctor`** (23-script diagnostics), and **`slot-apply`** (TOCTOU `head_sha`-pinned, tamper-checked 1-line slot executor with idempotent merges & `--push`).
-- **Unified Project Map & Incremental Polyglot Code Graph (`PROJECT-MAP.md` + `code-index` v4)**: Features (`F-nnn`) ↔ Constituents (`S*.C*`) ↔ auto-TOC + Epistemic Edges + native zero-dep graph across Python AST, TS/JS (multiline `import`/`export`, `tsconfig.json` `paths`, barrels, arrow fns), Rust (grouped `use::{a,b}`), Go, Java/Kotlin, C/C++, C#, Terraform/HCL, SQL, and depth-3 workspace manifests; comment- & multiline-string-stripped parsing, `(mtime_ns, size)` no-op cache skip, atomic writes, scoped `affected` (`direct_import_callers` vs stopword-filtered `name_only_callers`), `query`/`--vocab`, `hubs`, `--check-map --cycles`, comment-aware Hub `bypass`, `verify-docs` (incl. `Class.method` & `file::Symbol`), `--worktree shared|isolated`.
-- **Unbounded Cohesive Flow, Hardened Anti-Bypass Gates & Fleet Resilience (`gate`, `fake-work-scan`, `tasks-index`, `conflict-matrix`, `install-hooks`)**: No 400-line cap; exact task-ID matching (`T-10` ≠ `T-100`); Bash 3.2-safe parallel static `gate` (`--fail-fast`, `--verify-red-cmd`, smart `gitleaks`, final-line `smort-done`); `fake-work-scan` catches deleted/renamed/`chmod -x` immutable verifier & `.githooks/` files, deleted whole test files, `BASE..HEAD` history + vendor/Shannon entropy secrets & monorepo configs; additive Owner `DO_NOT_TOUCH` (non-bypassable via CLI); deadlock-free `git cat-file --batch`; fault-tolerant `tasks-index --live` (one malformed branch never DoS-crashes `--next`); `core.quotepath=false` everywhere; 100% atomic writes & zero-`__pycache__`; `claim-check`, `ci-guard`, `ratchet-check`, opt-in `.githooks`.
+- **Dual Hot/Cold Context & Full 1-Command Cryptographic Lifecycle**: Slim Hot `AGENTS.md` (< 20 KB) + Hot `PROGRAM.md` (≤ 5 KB) + Cold `docs/PLAYBOOK.md` & `docs/OPERATIONS.md` (~26.4 KB Day-1 Hot Set, 44.8% Week-2 headroom) paired with 1-call **`smort-resume`** (startup + live `@health`/`@progress`), **`smort-claim`** (atomic branch + CAS + overlap lock + auto-rollback + explicit-ID freeze/status/`DO_NOT_TOUCH` guards), **`smort-verify`** (blocks self-verify, detached worktree `gate`, exact read coverage & SHA-256 `verified_code_hash`), **`smort-handoff`** (crash-safe, secret-redacted `≤ 4 KB / 60 lines` shard writer & rollup), **`smort-integrate`** (serialized `A0` promoter w/ tamper detection & `merge-tree` conflict pre-check), **`smort-upgrade`** (SHA-256 manifest auto-upgrades engine + unmodified templates while preserving customized owner files), **`smort-doctor`** (23-script diagnostics), and **`slot-apply`** (TOCTOU `head_sha`-pinned, tamper-checked 1-line slot executor w/ `--push`).
+- **Unified Project Map & Incremental Polyglot Code Graph (`PROJECT-MAP.md` + `code-index` v4)**: Features (`F-nnn`) ↔ Constituents (`S*.C*`) ↔ auto-TOC + Epistemic Edges + native zero-dep graph across Python AST, TS/JS (multiline `import`/`export`, `tsconfig.json` `paths`, barrels, arrow fns), Rust (grouped `use::{a,b}`), Go, Java/Kotlin, C/C++, C#, Terraform/HCL, SQL, and depth-3 workspace manifests; comment- & multiline-string-stripped parsing, `(mtime_ns, size)` no-op cache skip, atomic writes, scoped `affected`, `query`/`--vocab`, `hubs`, `--check-map --cycles`, comment-aware Hub `bypass`, `verify-docs` (incl. `Class.method` & `file::Symbol`), `--worktree shared|isolated`.
+- **Unbounded Cohesive Flow, Hardened Anti-Bypass Gates & Fleet Resilience (`gate`, `fake-work-scan`, `ratchet-check`, `tasks-index`, `conflict-matrix`, `install-hooks`)**: No 400-line cap; exact task-ID matching (`T-10` ≠ `T-100`); Bash 3.2-safe parallel static `gate` (`--fail-fast`, `--verify-red-cmd`, smart `gitleaks`, final-line `smort-done`); `fake-work-scan` blocks formal proof cheats (Dafny/Lean/Coq/Verus/Kani), blanket & protected security/safety suppressions without `D-nnn`, deleted/renamed/`chmod -x` immutable verifier/manifest/hook files, deleted test files, `BASE..HEAD` history + vendor/Shannon entropy secrets & monorepo configs; tightening `max_debt` ratchets (`ratchet-check --debt k=n --tighten`); additive Owner `DO_NOT_TOUCH`; deadlock-free batched Git I/O; fault-tolerant `tasks-index --live`; `core.quotepath=false`; 100% atomic writes & zero-`__pycache__`.
 - **Bi-Temporal Work Memory & 8-Domain Grading (`verify/LESSONS.md`, `AUDIT.md`)**: Sharded `lessons-reflect` (SHA-256 dedup, source-fingerprint-aware `--if-stale`, 30d decay, `≥ 2` corroboration, `--human` 3× overrides, batched `--as-of` Git history, `O(log K)` `8 KB` compaction) + 8 quality domains (`T0–T3` + `k/n` ratios) × 3 completion/autonomy metrics.
 
 **How to use:** Prompt any agent with `"Follow smort.md for <repo>."` Agents read only `§0–§6`, run `§4.1` to extract all 38 files, and use `smort-resume` + `smort-claim` + `smort-verify` + `smort-handoff` + `smort-integrate` + `smort-upgrade` thereafter. Not for throwaway scripts or isolated one-off fixes (use a non-mergeable `spike/<slug>` branch for high-uncertainty discovery inside a smort repo, §4.3).
@@ -41,8 +41,8 @@ Run at every session start—**including immediately after context compaction, c
 1. Run `git fetch --all --prune` (if a remote exists) and check for smort files (`AGENTS.md` with `Template version:`, `PROGRAM.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT.md`, `HANDOFF.md`, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`) on `main`, `smort/dev`, and open PR branches.
 2. Pick the mode and **act immediately without asking**:
    - Missing smort files: **install** (§3 auto-detect + `ASSUMPTION:` defaults → §4 zero-wait execution on `smort/dev`).
-   - Present, `Template version:` older than `2026-12-01.v14` or scripts missing: **upgrade** (§4.2 via `smort-upgrade`), then resume immediately.
-   - Current (`2026-12-01.v14`): **resume** (§1.2).
+   - Present, `Template version:` older than `2026-12-02.v15` or scripts missing: **upgrade** (§4.2 via `smort-upgrade`), then resume immediately.
+   - Current (`2026-12-02.v15`): **resume** (§1.2).
 3. If remote/PR host is unreachable (or local-only repo), state it once, operate from local Git state (`_smort_lib.py` auto-resolves local branches), and mark unreachable facts `unknown`.
 
 ### 1.2 Read the state (1-call role-tailored Hot Set)
@@ -149,7 +149,7 @@ for m in pat.finditer(src):
     count += 1
     print(f"wrote {out}")
 assert count == 38, f"expected 38 blocks, wrote {count}"
-print(f"OK: extracted {count} smort v10 files.")
+print(f"OK: extracted {count} smort v11 files.")
 PY
 ```
 
@@ -179,15 +179,15 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally act
 | `AGENTS.md` / `PROGRAM.md` | **Hot** · Owner | Slim Hot Ruleset (`< 20 KB`) · Slim Hot Settings Sheet (`≤ 5 KB`) |
 | `HANDOFF.md` + `handoffs/` | **Hot** · Integration / per-agent | Crash-safe sharded handoffs written via `smort-handoff` (`≤ 4 KB / 60 lines` each) |
 | `verify/lessons/` & `LESSONS.md` | **Hot** · Builders / Integration | Bi-temporal (`--as-of`), `human: true`-weighted, `O(log K)` `≤ 8 KB` memory |
-| `docs/PLAYBOOK.md` & `OPERATIONS.md` | **Cold (on-demand)** · Owner | Stack presets, verifiability, QA bar, loop rhythm, slot brief & `slot-apply` (`project-map --section`) |
+| `docs/PLAYBOOK.md` & `OPERATIONS.md` | **Cold (on-demand)** · Owner | Stack presets, SINE discipline, verifiability, QA bar, loop rhythm, slot brief & `slot-apply` (`project-map --section`) |
 | `DEVELOPMENT-WORKFLOW.md`, `PRD.md` | Cold · Owner (`PRD.md` owner-only) | Workflow map · product requirements (competitors in `docs/COMPETITORS.md`) |
 | `PROJECT-MAP.md`, `ARCHITECTURE-TDD.md`, `TASKS.md` | Cold · Integration / Agents | Features, constituents, TOC, epistemic edges, contracts, DAG & shrink-guarded index |
 | `AUDIT.md` & `AUDIT-LOG.md` | Cold (`§1` hot) · Integration | 8-domain `T0–T3` + `k/n` scorecard & append-only nightly audit history |
-| `verify/*.json` & `scripts/verify/*` | Config/Tooling · Integration (immutable) | `ratchet.json`, `claims.json`, `budgets.json` + `_smort_lib.py` & 22 zero-dep tools (incl. `smort-resume`, `smort-claim`, `smort-verify`, `smort-handoff`, `smort-integrate`, `smort-upgrade`, `smort-doctor`, `slot-apply`, `install-hooks`) |
+| `verify/*.json` & `scripts/verify/*` | Config/Tooling · Integration (immutable) | `ratchet.json`, `claims.json`, `budgets.json`, `smort-manifest.json` + `_smort_lib.py` & 22 zero-dep tools (incl. `smort-resume`, `smort-claim`, `smort-verify`, `smort-handoff`, `smort-integrate`, `smort-upgrade`, `smort-doctor`, `slot-apply`, `install-hooks`) |
 
-### 4.2 Upgrade (`v3`–`v13` → `v14`, 1-command via `smort-upgrade`)
-1. **If `smort-upgrade` is already installed (`v14+`):** run `scripts/verify/smort-upgrade --from <path-to-smort.md> --dry-run`, then `--execute --bump-version` — atomically upgrades all smort engine scripts in-place (preserving project-owned `project-checks.sh`), stages `*.smort-new` ONLY for differing owner templates/configs, syncs `.gitignore`, and bumps `Template version` in `AGENTS.md` & `HANDOFF.md`. Review/merge any `*.smort-new`, then clean them via `scripts/verify/smort-upgrade --cleanup-new --execute`.
-2. **From older repos (`v3`–`v13`):** run the §4.1 extractor once (writes `*.smort-new` on collision), run `scripts/verify/smort-upgrade --from <path-to-smort.md> --execute --bump-version` to upgrade all 22 engine scripts cleanly while preserving `AUDIT-LOG.md`, `tasks/`, `verify/lessons/*.jsonl`, `AGENTS.md §1.0`, `PROGRAM.md §0`, `project-checks.sh`, and ADRs; review/merge remaining `*.smort-new`, run `smort-upgrade --cleanup-new --execute`, verify `scripts/verify/ci-guard --self-test && scripts/verify/claim-check --self-test && scripts/verify/smort-doctor`, open `chore(smort): upgrade to 2026-12-01.v14`, and **resume immediately via `smort-resume`**.
+### 4.2 Upgrade (`v3`–`v14` → `v15`, 1-command via `smort-upgrade`)
+1. **If `smort-upgrade` is already installed (`v14+`):** run `scripts/verify/smort-upgrade --from <path-to-smort.md> --dry-run`, then `--execute --bump-version` — atomically upgrades all 22 engine scripts AND unmodified templates (via SHA-256 `verify/smort-manifest.json`) in-place (preserving `project-checks.sh`), stages `*.smort-new` ONLY for customized owner files, syncs `.gitignore`, and bumps `Template version` in `AGENTS.md` & `HANDOFF.md`. Clean merged files via `scripts/verify/smort-upgrade --cleanup-new --execute`.
+2. **From older repos (`v3`–`v13`):** run the §4.1 extractor once, then `scripts/verify/smort-upgrade --from <path-to-smort.md> --execute --bump-version` to upgrade engine scripts while preserving `AUDIT-LOG.md`, `tasks/`, `verify/lessons/*.jsonl`, `AGENTS.md §1.0`, `PROGRAM.md §0`, `project-checks.sh`, and ADRs; review/merge remaining `*.smort-new`, run `--cleanup-new --execute`, verify `ci-guard --self-test && claim-check --self-test && smort-doctor`, open `chore(smort): upgrade to 2026-12-02.v15`, and **resume via `smort-resume`**.
 
 ### 4.3 Path A: new project (zero-wait + Spike escape hatch)
 *Spike Escape Hatch:* For high-uncertainty discovery, open a timeboxed **non-mergeable** `spike/<slug>` branch, prove/falsify the risk, log lessons via `lessons-reflect log`, delete the branch, and start Step 1.
@@ -272,7 +272,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. Template version: 2026-12-01.v14.
+All times are local {{OWNER_TZ}} time. Template version: 2026-12-02.v15.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -940,10 +940,10 @@ Identity provider, session model, authorization enforcement points (authz-before
 |---|---|---|---|
 | {{role}} | {{actions}} | {{denied actions}} | {{middleware + domain check}} |
 
-## 9. Security (STRIDE)
-| Threat | Asset | Mitigation | Proving test | Status |
+## 9. Security (STRIDE & Phase-A Economic/Abuse Modeling)
+| Threat / abuse vector | Asset / cost surface | Mitigation (invariant / cap) | Proving test | Status |
 |---|---|---|---|---|
-| {{Spoofing / Tampering / Injection / Privilege escalation}} | {{asset}} | {{control}} | {{test path}} | {{planned / done}} |
+| {{Spoofing / Tampering / Injection / Privilege escalation / Cost amplification / Quota evasion / Replay / Griefing}} | {{asset or spend surface}} | {{control}} | {{test path}} | {{planned / done}} |
 
 ## 10. Infra and release (Zero-Trust Release Verification)
 | Environment | URL / channel | Built from | Data | Who deploys |
@@ -1232,7 +1232,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-01.v14`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-02.v15`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1293,6 +1293,11 @@ Unpinned dependencies (`^`, `~`, `latest`, floating git refs); heavy runtimes wh
 2.7 UI/copy: zero generic AI-template slop (`§4.8`), and plain prose for human briefs/PRs (`§4.7`).
 2.8 **Hybrid human collaborators:** Human engineers may open normal PRs without authoring smort files; PRs still pass CI/`project-checks.sh` + secret scan, and the **integration lane** handles task files, `changes/T-nnn.md`, `PROJECT-MAP.md` updates, and `HANDOFF.md` bookkeeping on their behalf.
 2.9 **Reference-Coding & License Wall:** Before implementing non-trivial algorithms, parsers, or protocol integrations, inspect pinned peer/reference implementations with exact `file:line` citations as **evidence, not authority**. Enforce a strict **License Wall** (`PROJECT-MAP.md §2.2`): copyleft or incompatible licenses (e.g., GPL/AGPL/SSPL into a permissive repo) are **approach-only—never copy code**. Reject reference indexes older than 30 days, and **never index the working repository into a shared reference corpus** (mixing your own buggy code in returns your own mistakes as precedent).
+2.10 **SINE Discipline (DRY · YAGNI · KISS · Simple Is Not Easy):**
+- **Rule of 1 for truth; Rule of 3 for utilities (DRY):** Deduplicate *invariants, schemas, auth/capability boundaries, and runtime shells* on occurrence #1 (never maintain a second diverging deploy shell); wait for **3 concrete callers** before extracting utility abstractions so agents don't invent premature wrapper slop.
+- **Right-sized YAGNI (incl. formal verification):** Zero speculative config flags, dead exports, or unused files. When a repo uses formal verification, verify only the high-consequence core (~5–15%: state machines, auth, money, parsers, concurrency) directly in a native prover (Direct Dafny, Rust+Verus/Kani, Lean 4) — no multi-language translation hoppers.
+- **Attack-the-Premise Stop Rule (KISS):** When **2 failed fixes share the same premise**, STOP patching, write the premise down, and test/falsify it directly before editing again.
+- **Mandatory SINE Subtraction Pass (before `in-review`):** Once checks are green, do a dedicated simplification pass: delete dead branches/flags, collapse single-caller wrappers, tighten `verify/ratchet.json` `max_debt` ceilings (`ratchet-check --debt <k>=<n> --tighten --update`), and treat negative-LOC simplifications that preserve all invariants as first-class wins.
 
 ## 3. Work verifiability
 
@@ -1330,7 +1335,7 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 - A flaky check (fails any of 5 reruns in deep verification) is `unverifiable` until stabilized.
 
 ### 3.4 Independent verifier & read-coverage check
-- Checks every PR from a **clean checkout at PR head** against current upstream base (`base...HEAD`, not only tip commit): runs `scripts/verify/gate --fast --task T-nnn --red-sha <sha>`, verifies acceptance checks, negative-control/mutation proof, diff-vs-claim, `fake-work-scan`, `claim-check`, `ratchet-check`, approval class accuracy (`A0` vs `A1`), Hub Bypass Check (when touching security/auth/validation paths), and touched domain criteria.
+- Checks every PR from a **clean checkout at PR head** against current upstream base (`base...HEAD`, not only tip commit): runs `scripts/verify/gate --fast --task T-nnn --red-sha <sha>`, verifies acceptance checks, negative-control/mutation proof, diff-vs-claim, `fake-work-scan`, `claim-check`, `ratchet-check`, approval class accuracy (`A0` vs `A1`), Hub Bypass Check (when touching security/auth/validation paths), **horizontal cross-cutting seams** (shared caches/state, auth/capability boundaries, cross-package contracts, dev↔deploy recovery parity, absence of speculative bloat), and touched domain criteria.
 - **Read-coverage rule (anti-truncation):** Inspect every touched file/hunk in full—chunking reads for files `> 2,000` lines so silent Read-tool truncation never occurs. Log `Read coverage: <file> (<lines_read>/<total_lines>)` in the Verifier Report (`TASKS.md §3`). Incomplete read coverage on any touched file is strictly `unverifiable (partial read)`, never `verified`.
 - **Independence rule:** Prefer a different model from the builder. Single-model setups may use a **fresh clean-context session** (zero builder chat history), explicitly labelled `verified (fresh-session, same-model)`. Same-session self-verification is strictly `unverifiable`.
 - **Verdict:** `verified` (or `verified (fresh-session, same-model)`), `failed (reason)`, or `unverifiable (reason)`. Only `verified` may integrate or merge.
@@ -1348,11 +1353,11 @@ Applicable items follow `{{PROFILE}}` and `{{MATURITY_TARGET}}` (`T1`=`mvp`, `T2
 | Item | Threshold | Min Tier | Check |
 |---|---|---|---|
 | Lint & format | 0 warnings; format clean; strict types | T1 | Repo linter/formatter/typechecker |
-| Suppressions, debug & config tamper | No untracked `@ts-ignore`/`eslint-disable`/`#[allow]`/`TODO`/`FIXME`, empty `catch` or `except: pass`, leftover debug prints, `: any`, or unauthorized `scripts/verify/*` / CI / linter config weakening | T1 | `scripts/verify/fake-work-scan` |
+| Suppressions, proofs & config tamper | No untracked `@ts-ignore`/`eslint-disable`/`#[allow]`/`TODO`/`FIXME`, blanket disables or security/safety suppressions without `D-nnn`, formal proof cheats (`assume`/`sorry`/`admit`/`{:verify false}`/`decreases *`/diagnostic spoofing), empty `catch` or `except: pass`, leftover debug prints, `: any`, or unauthorized `scripts/verify/*` / CI / manifest / linter weakening | T1 | `scripts/verify/fake-work-scan` |
 | Durable vs. invocation state & ties | Zero-work reruns preserve all sibling durable fields; equal-best matches use explicit deterministic tie-breaks (never map iteration order); telemetry counters tested (deleting an increment fails a test) | T1 | Integration tests + verifier |
 | Fail-closed & `NEVER_MOCK` | Unimplemented features refuse loudly (never `200`/`201` no-op stubs); real data views never silently fall back to mock/sample data on error | T1 | Negative-control tests + verifier |
-| Dead code & clones | 0 unused exports/deps; 0 new clones ≥ `{{30}}` tokens | T2 | `knip` / `cargo machete` / `jscpd` |
-| Boundaries | Routes/webhooks/handlers validate input and return typed errors; operational errors never masquerade as factual empty/`UNKNOWN` | T1 | Review + tests |
+| Dead code, clones & debt ratchets | 0 unused exports/deps; 0 new clones ≥ `{{30}}` tokens; tightening `max_debt` ratchets hold with 0 stale slack | T2 | `knip` / `cargo machete` / `jscpd` + `ratchet-check --tighten` |
+| Boundaries | Routes/webhooks/handlers validate input once at the edge into typed capabilities and return typed errors; operational errors never masquerade as factual empty/`UNKNOWN` | T1 | Review + tests |
 
 ### 4.2 Tests
 | Item | Threshold | Min Tier | Check |
@@ -1370,6 +1375,7 @@ Applicable items follow `{{PROFILE}}` and `{{MATURITY_TARGET}}` (`T1`=`mvp`, `T2
 ### 4.4 Performance
 - **T1:** No obvious O(n²)/blocking regressions; critical metrics measured on `release` (never `quick`) with `"Measured on:"` + paired correctness sanity floor.
 - **T2+:** `verify/budgets.json` & `AGENTS.md §2.2` budgets hold (incl. hot-set context-tax budget); ≤ `{{5%}}` regression vs. baseline; `web` Lighthouse perf ≥ `{{90}}`, a11y ≥ `{{95}}`, LCP ≤ 2.5 s, INP ≤ 200 ms, CLS ≤ 0.1.
+- **7-Question Benchmark Sanity Check (before claiming any perf win):** *(1) Why not 2× faster? (2) Was the baseline fairly configured/warmed? (3) Did it violate memory/safety/accuracy limits? (4) Did all error paths stay clean? (5) Does alternating A/B ≥ 5× reproduce? (6) Does it matter end-to-end? (7) Did the measured work actually execute (not dead-code eliminated or cache-only)?*
 
 ### 4.5 Security
 | Item | Threshold | Min Tier | Check |
@@ -2605,7 +2611,7 @@ if __name__ == "__main__":
 
 ~~~~python
 #!/usr/bin/env python3
-"""Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, suppressions, empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks tampering, monorepo config/manifest edits, and deleted tests. Also supports --redact."""
+"""Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof cheats (Dafny/Lean/Coq/Verus/Kani), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits, and deleted tests. Also supports --redact."""
 import argparse, re, subprocess, sys
 from pathlib import Path
 
@@ -2616,7 +2622,8 @@ import _smort_lib as S
 SKIP_CODE_SCAN = {"smort.md", "scripts/verify/fake-work-scan", "scripts/verify/_smort_lib.py"}
 SKIP_EXTS = (".md", ".txt")
 IMMUTABLE_VERIFY = (
-    "scripts/verify/", ".githooks/", "verify/ratchet.json", "verify/claims.json", "verify/budgets.json",
+    "scripts/verify/", ".githooks/", "verify/ratchet.json", "verify/claims.json",
+    "verify/budgets.json", "verify/smort-manifest.json",
 )
 SENSITIVE_PREFIXES = (".github/workflows/",)
 SENSITIVE_BASENAMES = (
@@ -2632,8 +2639,16 @@ RULES = [
     ("AI-slop copy", re.compile(r"(in today'?s fast-paced world|lorem ipsum|\bgame-changer\b|\bsupercharge\b|\brevolutionize\b)", re.I)),
 ]
 TS_ANY_RE = re.compile(r"(:\s*any\b|\bas\s+any\b)")
-SUPPRESS_RE = re.compile(r"(@ts-ignore|@ts-expect-error|eslint-disable|#\[allow\(|#\s*type:\s*ignore|#\s*noqa|\b(TODO|FIXME)\b)")
+SUPPRESS_RE = re.compile(r"(@ts-ignore|@ts-expect-error|eslint-disable|#!?\[allow\(|#\s*type:\s*ignore|#\s*noqa|\b(TODO|FIXME)\b)")
 TRACKED_RE = re.compile(r"\b(T-\d+|D-\d+)\b")
+ADR_RE = re.compile(r"\bD-\d+\b")
+BLANKET_DISABLE_RE = re.compile(
+    r"(/\*\s*eslint-disable\s*\*/|//\s*eslint-disable(?:-next-line|-line)?\s*(?:--[^\n]*)?$|#\s*(?:flake8|ruff):\s*noqa\s*(?:#[^\n]*)?$|#!\[allow\()",
+    re.I,
+)
+PROTECTED_SUPPRESS_RE = re.compile(r"(eslint-disable[^\n]*|noqa[^\n]*|#!?\[allow\([^\)]*\))", re.I)
+PROTECTED_RULE_TOKEN_RE = re.compile(r"(?:\b(?:unsafe_code|no-eval|no-implied-eval|S105|S106|S307|S602|S608)\b|\b(?:security|machine)/)", re.I)
+DAFNY_SPOOF_RE = re.compile(r"(\.dfy\(\d+,\d+\):|Dafny program verifier finished)")
 PY_EXCEPT_INLINE_RE = re.compile(r"^\s*except(?:\s+[^:]+)?\s*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 PY_EXCEPT_HDR_RE = re.compile(r"^\s*except(?:\s+[^:]+)?\s*:\s*(?:#.*)?$")
 PY_PASS_ONLY_RE = re.compile(r"^\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
@@ -2656,6 +2671,44 @@ def is_sensitive_config(path: str) -> bool:
         return True
     name = Path(path).name
     return (name in SENSITIVE_BASENAMES) or any(name.startswith(p) for p in SENSITIVE_BASENAME_PREFIXES)
+
+def scan_formal_proof_line(path: str, line_no: int, code: str) -> list[str]:
+    """Zero-trust anti-cheat scan for formal proof/spec files (Dafny, Lean 4, Coq/Rocq, Rust Verus/Kani)."""
+    low = path.lower()
+    out: list[str] = []
+    if low.endswith(".dfy"):
+        if DAFNY_SPOOF_RE.search(code):
+            out.append(f"{path}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
+        stripped = re.sub(r"//.*", "", re.sub(r"/\*.*?\*/", "", code))
+        if re.search(r"\bassume\b", stripped):
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'assume' forbidden): {code.strip()[:100]}")
+        if re.search(r"\{:\s*verify\s+false\s*\}", stripped):
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {code.strip()[:100]}")
+        if re.search(r"\bdecreases\s+\*", stripped):
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
+        if low.endswith(".proof.dfy") and re.search(r"\bexpect\b", stripped):
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'expect' forbidden in .proof.dfy): {code.strip()[:100]}")
+        if re.search(r"\{:\s*axiom\s*\}", stripped) and not ADR_RE.search(code):
+            out.append(f"{path}:{line_no}: Dafny '{{:axiom}}' requires owner ADR D-nnn: {code.strip()[:100]}")
+    elif low.endswith(".lean"):
+        stripped = re.sub(r"--.*", "", code)
+        if re.search(r"\b(sorry|admit)\b", stripped):
+            out.append(f"{path}:{line_no}: formal proof cheat (Lean 'sorry'/'admit' forbidden): {code.strip()[:100]}")
+        if re.search(r"(^\s*axiom\b|@\[[^\]]*\bimplemented_by\b)", stripped) and not ADR_RE.search(code):
+            out.append(f"{path}:{line_no}: Lean axiom/implemented_by requires owner ADR D-nnn: {code.strip()[:100]}")
+    elif low.endswith(".v"):
+        stripped = re.sub(r"\(\*.*?\*\)", "", code)
+        if re.search(r"\b(Admitted|admit)\s*\.", stripped):
+            out.append(f"{path}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit' forbidden): {code.strip()[:100]}")
+        if re.search(r"^\s*Axiom\b", stripped) and not ADR_RE.search(code):
+            out.append(f"{path}:{line_no}: Coq 'Axiom' requires owner ADR D-nnn: {code.strip()[:100]}")
+    elif low.endswith(".rs"):
+        stripped = re.sub(r"//.*", "", re.sub(r"/\*.*?\*/", "", code))
+        if re.search(r"\badmit\s*\(\s*\)", stripped):
+            out.append(f"{path}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+        if re.search(r"(#\[verifier::(?:external_body|assume_specification)\b|\bkani::assume\s*\()", stripped) and not ADR_RE.search(code):
+            out.append(f"{path}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+    return out
 
 def load_task_auth(task_ref: str) -> tuple[str, list[str]]:
     if not task_ref:
@@ -2797,6 +2850,7 @@ def main():
                 hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
             if cur_file.endswith(SKIP_EXTS):
                 continue
+            hits.extend(scan_formal_proof_line(cur_file, line_no, code))
             for label, rx in RULES:
                 if label == "leftover debug call" and is_test_file(cur_file):
                     continue
@@ -2817,7 +2871,13 @@ def main():
                     prev_py_except_ln = 0
             if cur_file.endswith((".ts", ".tsx")) and TS_ANY_RE.search(code) and not TRACKED_RE.search(code):
                 hits.append(f"{cur_file}:{line_no}: untyped 'any' (fix type or cite T-nnn/D-nnn): {code.strip()[:100]}")
-            if SUPPRESS_RE.search(code) and not TRACKED_RE.search(code):
+            if BLANKET_DISABLE_RE.search(code):
+                if not ADR_RE.search(code):
+                    hits.append(f"{cur_file}:{line_no}: blanket lint/compiler disable requires owner ADR D-nnn: {code.strip()[:100]}")
+            elif (pm := PROTECTED_SUPPRESS_RE.search(code)) and PROTECTED_RULE_TOKEN_RE.search(pm.group(0)):
+                if not ADR_RE.search(code):
+                    hits.append(f"{cur_file}:{line_no}: protected security/safety rule suppression requires owner ADR D-nnn: {code.strip()[:100]}")
+            elif SUPPRESS_RE.search(code) and not TRACKED_RE.search(code):
                 hits.append(f"{cur_file}:{line_no}: untracked suppression/TODO (cite T-nnn or D-nnn): {code.strip()[:100]}")
             if TEST_DEF_RE.search(code):
                 test_delta[cur_file] = test_delta.get(cur_file, 0) + 1
@@ -2845,8 +2905,8 @@ if __name__ == "__main__":
 
 ~~~~python
 #!/usr/bin/env python3
-"""Verify monotonic quality ratchets (verify/ratchet.json), config schema integrity (--verify-config), hot-set context-tax budgets (incl. sharded handoffs/*.md), and perf ceilings/sanity floors (verify/budgets.json).
-Exit codes: 0 ok, 1 regression/over-budget/invalid-config, 2 unverifiable/usage, 4 NEEDS_DECISION (--allow-lower without owner ADR --decision D-nnn)."""
+"""Verify monotonic quality ratchets (verify/ratchet.json: rising floors + tightening max_debt ceilings), config schema integrity (--verify-config), hot-set context-tax budgets (incl. sharded handoffs/*.md), and perf ceilings/sanity floors (verify/budgets.json).
+Exit codes: 0 ok, 1 regression/stale-debt-slack/over-budget/invalid-config, 2 unverifiable/usage, 4 NEEDS_DECISION (--allow-lower without owner ADR --decision D-nnn)."""
 import argparse, json, math, re, sys
 from pathlib import Path
 
@@ -2871,6 +2931,14 @@ def verify_ratchet_config(path: Path) -> list[str]:
         v = data.get(key, 0.0)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not (0.0 <= float(v) <= 100.0):
             errs.append(f"{path}: {key} must be a finite number in [0, 100], got {v!r}")
+    if "max_debt" in data:
+        md = data["max_debt"]
+        if not isinstance(md, dict):
+            errs.append(f"{path}: max_debt must be a JSON object")
+        else:
+            for dk, dv in md.items():
+                if isinstance(dv, bool) or not isinstance(dv, int) or dv < 0:
+                    errs.append(f"{path}: max_debt.{dk} must be a non-negative integer, got {dv!r}")
     return errs
 
 def verify_budgets_config(path: Path, cfg: dict) -> list[str]:
@@ -3049,7 +3117,9 @@ def main():
     ap.add_argument("--tests", type=int, default=None)
     ap.add_argument("--coverage", type=float, default=None)
     ap.add_argument("--mutation", type=float, default=None)
-    ap.add_argument("--update", action="store_true", help="Integration lane: raise floors")
+    ap.add_argument("--debt", action="append", default=[], help="Check tightening debt ceiling key=int against ratchet.json max_debt (repeatable)")
+    ap.add_argument("--tighten", action="store_true", help="Fail if any --debt actual is strictly below its max_debt ceiling (eliminates stale slack)")
+    ap.add_argument("--update", action="store_true", help="Integration lane: raise floors and tighten max_debt ceilings downward")
     ap.add_argument("--allow-lower", action="store_true")
     ap.add_argument("--decision", default="")
     ap.add_argument("--json", action="store_true")
@@ -3061,6 +3131,8 @@ def main():
         if r_errs:
             print("RATCHET CONFIG ERRORS:\n  " + "\n  ".join(r_errs))
             rc = 1
+
+    has_ratchet_ops = any(v is not None for v in (args.tests, args.coverage, args.mutation)) or bool(args.debt) or bool(args.update)
 
     if args.budgets or args.check_hot_set or args.measure:
         bpath = Path(args.budgets or "verify/budgets.json")
@@ -3083,18 +3155,34 @@ def main():
             rc = max(rc, check_perf_budgets(cfg, args.measure, args.baseline, args.json))
         if rc:
             sys.exit(rc)
-        if args.tests is None and args.coverage is None and args.mutation is None and not args.update:
+        if not has_ratchet_ops:
             return
     elif args.verify_config:
         if rc:
             sys.exit(rc)
-        if args.tests is None and args.coverage is None and args.mutation is None and not args.update:
+        if not has_ratchet_ops:
             print(f"OK: ratchet config valid ({args.ratchet}).")
             return
 
     if args.allow_lower and not re.match(r"^D-\d+$", args.decision.strip()):
         print("NEEDS_DECISION: --allow-lower requires an approved owner ADR (--decision D-nnn).", file=sys.stderr)
         sys.exit(4)
+
+    debt_measured: dict[str, int] = {}
+    for item in args.debt:
+        if "=" not in item:
+            print(f"USAGE: --debt expects key=int, got '{item}'", file=sys.stderr)
+            sys.exit(2)
+        dk, dv = item.split("=", 1)
+        dk = dk.strip()
+        try:
+            iv = int(dv.strip())
+            if iv < 0:
+                raise ValueError("negative")
+            debt_measured[dk] = iv
+        except ValueError:
+            print(f"USAGE: --debt expects non-negative integer in '{item}'", file=sys.stderr)
+            sys.exit(2)
 
     path = Path(args.ratchet)
     if not path.exists():
@@ -3107,7 +3195,7 @@ def main():
         data = json.loads(path.read_text(encoding="utf-8"))
 
     measured = {"test_count": args.tests, "coverage_pct": args.coverage, "mutation_pct": args.mutation}
-    regressions = []
+    regressions, stale_slack = [], []
     for key, val in measured.items():
         if val is None:
             continue
@@ -3115,14 +3203,32 @@ def main():
         if val < floor:
             regressions.append(f"{key}: measured {val} < floor {floor}")
 
+    max_debt = data.get("max_debt") if isinstance(data.get("max_debt"), dict) else {}
+    for dk, dv in sorted(debt_measured.items()):
+        if dk in max_debt:
+            cap = int(max_debt[dk])
+            if dv > cap:
+                regressions.append(f"max_debt.{dk}: actual {dv} > ceiling {cap}")
+            elif args.tighten and not args.update and dv < cap:
+                stale_slack.append(f"max_debt.{dk}: actual {dv} < ceiling {cap} (tighten ceiling with --update so debt only shrinks)")
+
     if regressions and not (args.allow_lower and args.decision):
         print("Ratchet regression:\n  " + "\n  ".join(regressions))
+        sys.exit(1)
+
+    if stale_slack:
+        print("STALE RATCHET SLACK:\n  " + "\n  ".join(stale_slack))
         sys.exit(1)
 
     if args.update:
         for key, val in measured.items():
             if val is not None:
                 data[key] = val if args.allow_lower else max(data.get(key, 0), val)
+        if debt_measured:
+            md_out = dict(max_debt)
+            for dk, dv in sorted(debt_measured.items()):
+                md_out[dk] = dv if (args.allow_lower or dk not in md_out) else min(int(md_out[dk]), dv)
+            data["max_debt"] = md_out
         if args.decision:
             data["last_decision"] = args.decision
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -7780,7 +7886,7 @@ def detect_tpl_version() -> str:
         m = re.search(r"Template version:\s*`?([0-9A-Za-z._-]+)`?", ag.read_text(encoding="utf-8", errors="replace"))
         if m:
             return m.group(1).rstrip(".")
-    return "2026-12-01.v14"
+    return "2026-12-02.v15"
 
 def git_meta() -> tuple[str, str, int]:
     branch = S.current_branch() or "unknown"
@@ -8539,6 +8645,7 @@ def main():
         f"- **Verified commit:** `{source_sha[:12]}` · **Code tree hash:** `{code_hash}`",
         f"- **Clean-checkout gate:** `{gate_done or f'exit={gate_rc}'}` (`{' '.join(gate_cmd)}`)",
         "- **Anti-circularity:** Executed inside fresh detached worktree on live tree; no index/handoff relied on as proof.",
+        "- **Horizontal seams & SINE subtraction:** Verify auth/capability boundaries, shared caches/state, dev↔deploy parity, and absence of speculative bloat (`docs/PLAYBOOK.md §2.10, §3.4`).",
         "- **Read coverage:**",
         *cov_lines,
     ])
@@ -8640,11 +8747,12 @@ if __name__ == "__main__":
 #!/usr/bin/env python3
 """1-command non-destructive smort in-place upgrader.
 Extracts all §7/§8 blocks from a newer smort.md: atomically upgrades smort engine scripts (scripts/verify/* EXCEPT
-project-owned project-checks.sh) in-place with chmod +x; NEVER overwrites owner templates/configs (creates missing
-files, skips byte-identical files, writes <file>.smort-new ONLY when differing); optionally syncs .gitignore caches,
+project-owned project-checks.sh) in-place with chmod +x; tracks SHA-256 hashes of extracted templates in
+verify/smort-manifest.json so unmodified owner templates auto-upgrade cleanly in-place while customized owner files
+are NEVER overwritten (writing <file>.smort-new ONLY when locally modified); optionally syncs .gitignore caches,
 bumps Template version in AGENTS.md & HANDOFF.md (--bump-version), and removes merged *.smort-new (--cleanup-new).
 Exit codes: 0 ok, 1 missing/invalid source or error, 2 usage."""
-import argparse, json, os, re, stat, sys
+import argparse, hashlib, json, os, re, stat, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -8656,8 +8764,22 @@ STANDARD_DIRS = (
     "verify/conflicts", "verify/logs", "verify/lessons", "scripts/verify",
 )
 OWNER_SCRIPT_EXCEPTIONS = {"scripts/verify/project-checks.sh"}
+MANIFEST_PATH = Path("verify/smort-manifest.json")
 GITIGNORE_ENTRIES = ("verify/logs/", "verify/code-index*.json")
 SKIP_WALK = {".git", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__"}
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+def load_manifest() -> dict[str, str]:
+    if not MANIFEST_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        files = data.get("files") if isinstance(data, dict) else {}
+        return {str(k): str(v) for k, v in files.items()} if isinstance(files, dict) else {}
+    except Exception:
+        return {}
 
 def parse_smort_blocks(src_text: str) -> tuple[str, list[tuple[str, str]]]:
     ver_m = re.search(r"Repo template version:\s*`?([0-9A-Za-z._-]+)`?", src_text)
@@ -8711,7 +8833,7 @@ def main():
     ap = argparse.ArgumentParser(description="1-command non-destructive smort in-place upgrader")
     ap.add_argument("--from", dest="source", default="", help="Path to newer smort.md (defaults to ./smort.md unless --cleanup-new only)")
     ap.add_argument("--dry-run", action="store_true", help="Plan upgrade without mutating files (default unless --execute)")
-    ap.add_argument("--execute", action="store_true", help="Apply engine upgrades, stage differing owner *.smort-new, and sync .gitignore")
+    ap.add_argument("--execute", action="store_true", help="Apply engine & unmodified-template upgrades, stage customized owner *.smort-new, update verify/smort-manifest.json, and sync .gitignore")
     ap.add_argument("--bump-version", action="store_true", help="Update Template version in AGENTS.md & HANDOFF.md to match source smort.md")
     ap.add_argument("--cleanup-new", action="store_true", help="Remove existing *.smort-new files (after owner review/merge)")
     ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
@@ -8730,12 +8852,14 @@ def main():
 
     tpl_ver = ""
     upgraded_engine: list[str] = []
+    upgraded_unmodified: list[str] = []
     created_files: list[str] = []
     staged_new: list[str] = []
     unchanged: list[str] = []
     gi_added: list[str] = []
     bumped: list[str] = []
     cleaned: list[str] = []
+    manifest_updated = False
 
     if src_path and (not args.cleanup_new or args.source):
         src_text = src_path.read_text(encoding="utf-8")
@@ -8743,21 +8867,29 @@ def main():
         if not blocks:
             print(f"ERROR: no §7/§8 extraction blocks found in {src_path}", file=sys.stderr)
             sys.exit(1)
+        prev_manifest = load_manifest()
+        next_manifest = dict(prev_manifest)
         if do_exec:
             for d in STANDARD_DIRS:
                 Path(d).mkdir(parents=True, exist_ok=True)
         for rel, content in blocks:
             target = Path(rel)
             is_engine = rel.startswith("scripts/verify/") and rel not in OWNER_SCRIPT_EXCEPTIONS
+            new_sha = sha256_text(content)
             exists = target.is_file()
-            same = exists and target.read_text(encoding="utf-8", errors="replace") == content
+            cur_txt = target.read_text(encoding="utf-8", errors="replace") if exists else ""
+            same = exists and cur_txt == content
             if same:
                 if is_engine and do_exec:
                     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                if not is_engine:
+                    next_manifest[rel] = new_sha
                 unchanged.append(rel)
                 continue
             if not exists:
                 created_files.append(rel)
+                if not is_engine:
+                    next_manifest[rel] = new_sha
                 if do_exec:
                     S.atomic_write_text(target, content)
                     if rel.startswith("scripts/verify/"):
@@ -8767,12 +8899,26 @@ def main():
                 if do_exec:
                     S.atomic_write_text(target, content)
                     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            elif prev_manifest.get(rel) and sha256_text(cur_txt) == prev_manifest.get(rel):
+                # Template is byte-identical to last extracted upstream version (zero owner edits) -> clean in-place upgrade
+                upgraded_unmodified.append(rel)
+                next_manifest[rel] = new_sha
+                if do_exec:
+                    S.atomic_write_text(target, content)
+                    if rel.startswith("scripts/verify/"):
+                        target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             else:
                 new_p = Path(f"{rel}.smort-new")
                 staged_new.append(new_p.as_posix())
                 if do_exec:
                     if not (new_p.is_file() and new_p.read_text(encoding="utf-8", errors="replace") == content):
                         S.atomic_write_text(new_p, content)
+        if do_exec and next_manifest:
+            S.atomic_write_text(
+                MANIFEST_PATH,
+                json.dumps({"version": tpl_ver, "files": dict(sorted(next_manifest.items()))}, indent=2) + "\n",
+            )
+            manifest_updated = True
         gi_added = sync_gitignore(do_exec)
         if args.bump_version:
             bumped = bump_template_versions(tpl_ver, do_exec)
@@ -8790,9 +8936,11 @@ def main():
         "source": src_path.as_posix() if src_path and (not args.cleanup_new or args.source) else None,
         "target_template_version": tpl_ver or None,
         "upgraded_engine": upgraded_engine,
+        "upgraded_unmodified": upgraded_unmodified,
         "created": created_files,
         "staged_smort_new": staged_new,
         "unchanged": len(unchanged),
+        "manifest_updated": manifest_updated,
         "gitignore_added": gi_added,
         "bumped_version_files": bumped,
         "cleaned_smort_new": cleaned,
@@ -8802,26 +8950,28 @@ def main():
     elif args.compact:
         print(
             f"@ok mode={payload['mode']} ver={tpl_ver or 'none'} engine={len(upgraded_engine)} "
-            f"created={len(created_files)} staged_new={len(staged_new)} unchanged={len(unchanged)} "
-            f"gi={len(gi_added)} bumped={len(bumped)} cleaned={len(cleaned)}"
+            f"unmod={len(upgraded_unmodified)} created={len(created_files)} staged_new={len(staged_new)} "
+            f"unchanged={len(unchanged)} gi={len(gi_added)} bumped={len(bumped)} cleaned={len(cleaned)}"
         )
     else:
         print(
             f"smort-upgrade ({payload['mode']}, version={tpl_ver or 'n/a'}): "
-            f"engine={len(upgraded_engine)}, created={len(created_files)}, "
+            f"engine={len(upgraded_engine)}, unmodified={len(upgraded_unmodified)}, created={len(created_files)}, "
             f"staged_new={len(staged_new)}, unchanged={len(unchanged)}, "
             f"gitignore_added={len(gi_added)}, bumped={len(bumped)}, cleaned={len(cleaned)}"
         )
         if upgraded_engine:
-            print("  Engine scripts: " + ", ".join(upgraded_engine))
+            print("  Engine scripts:       " + ", ".join(upgraded_engine))
+        if upgraded_unmodified:
+            print("  Unmodified templates: " + ", ".join(upgraded_unmodified))
         if created_files:
-            print("  Created:        " + ", ".join(created_files))
+            print("  Created:              " + ", ".join(created_files))
         if staged_new:
-            print("  Review & merge: " + ", ".join(staged_new) + " (then run smort-upgrade --cleanup-new --execute)")
+            print("  Review & merge:       " + ", ".join(staged_new) + " (then run smort-upgrade --cleanup-new --execute)")
         if bumped:
-            print("  Bumped version: " + ", ".join(bumped))
+            print("  Bumped version:       " + ", ".join(bumped))
         if cleaned:
-            print("  Cleaned:        " + ", ".join(cleaned))
+            print("  Cleaned:              " + ", ".join(cleaned))
 
 if __name__ == "__main__":
     main()
