@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive 23-suite zero-dependency verification harness for smort.md (v12 · 2026-12-03.v16).
+"""Comprehensive 23-suite zero-dependency verification harness for smort.md (v13 · 2026-12-03.v17).
 Tests:
   1. Extraction (38 blocks), syntax, stdlib-only & dont_write_bytecode compliance, STOP-READING Turn-1 budget, cross-refs, collision safety
   2. Hot/Cold context budgets (PROGRAM.md <= 5 KB, sharded handoffs/*.md, Week-2 headroom) & tightening max_debt ratchets
@@ -24,6 +24,7 @@ Tests:
  21. smort-verify 1-command cryptographically-attested clean-checkout verifier (anti-self-verify, fresh-session mode, detached worktree, read coverage, horizontal seams, verified_code_hash tamper detection in smort-integrate & slot-apply)
  22. smort-upgrade 1-command non-destructive in-place upgrader (dry-run, atomic engine upgrades, SHA-256 manifest auto-upgrades unmodified templates, preserves customized owner templates & project-checks.sh, .gitignore sync, --bump-version & --cleanup-new)"""
 import ast
+import datetime
 import json
 import os
 import re
@@ -47,15 +48,20 @@ def run(cmd, cwd, env=None, check=False, input_text=None):
     merged_env.setdefault("GIT_COMMITTER_EMAIL", "tester@example.com")
     if env:
         merged_env.update(env)
-    return subprocess.run(
+    res = subprocess.run(
         cmd,
         cwd=str(cwd),
         env=merged_env,
         input=input_text,
         capture_output=True,
         text=True,
-        check=check,
+        check=False,
     )
+    if check and res.returncode != 0:
+        raise RuntimeError(
+            f"Command {cmd!r} failed (rc={res.returncode})\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return res
 
 
 def extract_smort(dest: Path) -> int:
@@ -155,15 +161,15 @@ Test task {tid}.
 # ---------------------------------------------------------------------------
 def suite_1_extraction_and_static_checks():
     src = SMORT_MD.read_text(encoding="utf-8")
-    assert "Template version: 2026-12-03.v16" in src
+    assert "Template version: 2026-12-03.v17" in src
     assert "TOKEN-BUDGET DIRECTIVE — STOP READING AT" in src[:1500]
     stop_marker = "\n<!-- SMORT-STOP-READING-HERE -->\n"
     assert stop_marker in src
     head_bytes = len(src[: src.index(stop_marker)].encode("utf-8"))
-    assert head_bytes < 32000, f"Turn-1 §0-§6 manual bloated to {head_bytes} B (>= 32 KB)"
+    assert head_bytes < 26000, f"Turn-1 §0-§6 manual bloated to {head_bytes} B (>= 26 KB)"
     assert len(re.findall(r"^~~~~", src, re.M)) == 76, "Expected 76 ~~~~ fence markers (38 blocks)"
 
-    for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "2026-12-01.v14", "2026-12-02.v15", "smort v6", "smort v7", "smort v8", "smort v9", "smort v10", "smort v11"):
+    for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "2026-12-01.v14", "2026-12-02.v15", "2026-12-03.v16", "smort v6", "smort v7", "smort v8", "smort v9", "smort v10", "smort v11", "smort v12"):
         assert bad not in src, f"Stale placeholder/version {bad} still present in smort.md"
     assert not re.search(r"PROGRAM\.md\s*§[2-8]", src), "Stale PROGRAM.md §2-§8 ref still present in smort.md"
 
@@ -173,7 +179,7 @@ def suite_1_extraction_and_static_checks():
         assert ext_match, "Missing §4.1 extractor block"
         r = run(["bash", "-c", ext_match.group(1)], work, env={"SMORT_FILE": str(SMORT_MD)})
         assert r.returncode == 0, f"§4.1 extractor failed:\n{r.stdout}\n{r.stderr}"
-        assert "extracted 38 smort v12 files" in r.stdout
+        assert "extracted 38 smort v13 files" in r.stdout
 
         expected_files = [
             "AGENTS.md", "PROGRAM.md", "PROJECT-MAP.md", "TASKS.md", "PRD.md",
@@ -203,7 +209,7 @@ def suite_1_extraction_and_static_checks():
         mf = work / "verify/smort-manifest.json"
         assert mf.is_file(), "§4.1 extractor should seed verify/smort-manifest.json"
         mf_data = json.loads(mf.read_text(encoding="utf-8"))
-        assert mf_data["version"] == "2026-12-03.v16" and "AGENTS.md" in mf_data["files"]
+        assert mf_data["version"] == "2026-12-03.v17" and "AGENTS.md" in mf_data["files"]
 
         stdlib = set(sys.stdlib_module_names) | {"_smort_lib"}
         for p in sorted((work / "scripts/verify").iterdir()):
@@ -246,20 +252,26 @@ def suite_2_hot_set_and_ratchets():
         work = Path(td)
         assert extract_smort(work) == 38
 
-        # Day-1 hot set passes and is dramatically slimmed (< 28 KB; PROGRAM.md <= 5 KB)
+        # Day-1 hot set passes and is dramatically slimmed (< 23 KB; AGENTS.md <= 15.5 KB; PROGRAM.md <= 5 KB)
         r = run(["scripts/verify/ratchet-check", "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set", "--json"], work)
         assert r.returncode == 0, f"Day-1 hot set failed:\n{r.stdout}\n{r.stderr}"
         rep_d1 = json.loads(r.stdout)
-        assert rep_d1["files"]["AGENTS.md"]["bytes"] <= 18000, f"AGENTS.md bloated: {rep_d1['files']['AGENTS.md']['bytes']}"
+        assert rep_d1["files"]["AGENTS.md"]["bytes"] <= 15500, f"AGENTS.md bloated: {rep_d1['files']['AGENTS.md']['bytes']}"
         assert rep_d1["files"]["PROGRAM.md"]["bytes"] <= 5120, f"PROGRAM.md too large: {rep_d1['files']['PROGRAM.md']['bytes']}"
-        assert rep_d1["total_bytes"] < 25000, f"Day-1 Hot Set expected < 25 KB, got {rep_d1['total_bytes']}"
+        assert rep_d1["total_bytes"] < 23000, f"Day-1 Hot Set expected < 23 KB, got {rep_d1['total_bytes']}"
 
-        # Negative control: bloating PROGRAM.md > 5120 B fails hot-set budget check
+        # Negative control: bloating PROGRAM.md > 5120 B or AGENTS.md > 20480 B fails hot-set budget check
         orig_prog = (work / "PROGRAM.md").read_text(encoding="utf-8")
         (work / "PROGRAM.md").write_text(orig_prog + ("x" * 6000) + "\n", encoding="utf-8")
         r_pb = run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work)
         assert r_pb.returncode == 1 and "PROGRAM.md bytes" in r_pb.stdout
         (work / "PROGRAM.md").write_text(orig_prog, encoding="utf-8")
+
+        orig_ag = (work / "AGENTS.md").read_text(encoding="utf-8")
+        (work / "AGENTS.md").write_text(orig_ag + ("a" * 8000) + "\n", encoding="utf-8")
+        r_ab = run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work)
+        assert r_ab.returncode == 1 and "AGENTS.md bytes" in r_ab.stdout, f"max_agents_bytes not enforced: {r_ab.stdout}"
+        (work / "AGENTS.md").write_text(orig_ag, encoding="utf-8")
 
         # Week-2 worst-case stress: full 4096 B HANDOFF + full 8192 B LESSONS + valid shard
         (work / "HANDOFF.md").write_text(("x" * 70 + "\n") * 55, encoding="utf-8")
@@ -1030,6 +1042,133 @@ def suite_8_code_index_v8():
         r_h = run(["scripts/verify/code-index", "hubs", "--cycles", "--worktree", "isolated", "--compact"], work)
         assert r_h.returncode == 0 and "@ok f=" in r_h.stdout
 
+        # v13 code-index lexer, scaling & extraction regressions:
+        # 1) JS ${"a`b"} template backtick, TSX </div>, postfix a++ / b, multiline TS class & enum
+        (work / "src/web/View.tsx").write_text(
+            'export enum Role { Admin = "admin" }\n'
+            'export class Panel\n'
+            '  implements Renderable\n'
+            '{\n'
+            '  renderView(x: number) {\n'
+            '    const s = `hi ${fmt("a`b", { k: innerCall() })}`;\n'
+            '    const r = x++ / 2;\n'
+            '    return <div>{s}{r}</div>;\n'
+            '  }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        # 2) Python @decorator & default-arg Depends(get_db) + exact affected priority (top-level run vs Runner.run)
+        (work / "src/api/decorated.py").write_text(
+            "def require_auth(fn): return fn\n"
+            "def get_db(): return None\n"
+            "def Depends(x): return x\n"
+            "@require_auth\n"
+            "def endpoint(db=Depends(get_db())):\n"
+            "    return db\n"
+            "def run(): return 1\n"
+            "class Runner:\n"
+            "    def run(self): return 2\n",
+            encoding="utf-8",
+        )
+        # 3) Go stdlib "net/http" MUST NOT collide with local http/server.go + Go generics & dot import
+        (work / "http").mkdir(exist_ok=True)
+        (work / "http/server.go").write_text("package http\nfunc Serve() {}\n", encoding="utf-8")
+        (work / "pkg/cmd/generic.go").write_text(
+            'package cmd\nimport "net/http"\nimport . "example.com/app/pkg/core"\n'
+            'func MapItems[T any](xs []T) []T { _ = http.MethodGet; Run(); return xs }\n',
+            encoding="utf-8",
+        )
+        # 4) Java `import static com.app.TokenService.validate;` resolves in O(1)
+        (work / "src/jvm/com/app/StaticCaller.java").write_text(
+            "package com.app;\nimport static com.app.TokenService.validate;\npublic class StaticCaller { void go() { validate(); } }\n",
+            encoding="utf-8",
+        )
+        # 5) Rust `use ... as ...`, `use ...::*`, and `self::` in non-mod.rs
+        (work / "src/auth/parent_mod").mkdir(parents=True, exist_ok=True)
+        (work / "src/auth/parent_mod/child.rs").write_text("pub fn child_fn() {}\n", encoding="utf-8")
+        (work / "src/auth/parent_mod.rs").write_text(
+            "mod child;\nuse super::guard as g;\nuse self::child::*;\npub fn call_child() { child_fn(); }\n",
+            encoding="utf-8",
+        )
+        # 6) C++14 digit separators 1'000 and raw string R"(/* not comment */)"
+        (work / "src/native/modern.cpp").write_text(
+            'int modern_calc() { int x = 1\'000\'000; const char* s = R"(/* fake */)"; return x; }\n',
+            encoding="utf-8",
+        )
+        # 7) Nested tsconfig.json extending root tsconfig.base.json
+        (work / "tsconfig.base.json").write_text(
+            '{"compilerOptions": {"baseUrl": ".", "paths": {"@shared/*": ["src/web/*"]}}}\n',
+            encoding="utf-8",
+        )
+        (work / "packages/web/src").mkdir(parents=True, exist_ok=True)
+        (work / "packages/web/tsconfig.json").write_text(
+            '{"extends": "../../tsconfig.base.json", "compilerOptions": {"paths": {"@local/*": ["src/*"]}}}\n',
+            encoding="utf-8",
+        )
+        (work / "packages/web/src/helper.ts").write_text("export const h = 1;\n", encoding="utf-8")
+        (work / "packages/web/src/page.ts").write_text(
+            "import { h } from '@local/helper';\nimport { parse } from '@shared/util';\nexport const p = () => parse(String(h));\n",
+            encoding="utf-8",
+        )
+        # 8) Multi-hop barrel re-export for hub bypass
+        (work / "src/auth/index.ts").write_text("export * from './ts_hub';\n", encoding="utf-8")
+        (work / "src/index.ts").write_text("export * from './auth';\n", encoding="utf-8")
+        (work / "src/api/barrel_caller.ts").write_text(
+            "import { checkAuth } from '../index';\nexport const ok = (t: string) => checkAuth(t) ? jwt.decode(t) : null;\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "feat: v13 code-index regression fixtures")
+
+        assert run(["scripts/verify/code-index", "build", "--worktree", "isolated"], work).returncode == 0
+        idx3 = json.loads(list((work / "verify").glob("code-index-*.json"))[0].read_text(encoding="utf-8"))
+        edges3 = {(e["source"], e["target"]) for e in idx3["edges"]}
+        assert "ts_aliases" not in idx3, "Dead ts_aliases should be omitted from cache JSON"
+
+        # Verify TSX/JS template + multiline class + enum
+        view_syms = {s["name"]: s["kind"] for s in idx3["files"]["src/web/View.tsx"]["symbols"]}
+        view_calls = {c["name"] for c in idx3["files"]["src/web/View.tsx"]["calls"]}
+        assert view_syms.get("Role") == "enum" and view_syms.get("Panel.renderView") == "method", f"TS multiline class/enum failed: {view_syms}"
+        assert "innerCall" in view_calls and "fmt" in view_calls, f"JS template expression calls lost: {view_calls}"
+
+        # Verify Python decorator & default-arg calls
+        dec_calls = {c["name"] for c in idx3["files"]["src/api/decorated.py"]["calls"]}
+        assert {"require_auth", "Depends", "get_db"}.issubset(dec_calls), f"Python decorator/default calls missed: {dec_calls}"
+
+        # Verify Go stdlib non-collision, generics & dot import
+        assert ("pkg/cmd/generic.go", "http/server.go") not in edges3, "Go stdlib net/http falsely collided with local http/server.go!"
+        assert ("pkg/cmd/generic.go", "pkg/core/core.go") in edges3, "Go dot import unresolved!"
+        assert any(s["name"] == "MapItems" for s in idx3["files"]["pkg/cmd/generic.go"]["symbols"]), "Go generic func missed!"
+
+        # Verify Java import static & Rust use as/*/self:: & C++14 digit sep + raw string
+        assert ("src/jvm/com/app/StaticCaller.java", "src/jvm/com/app/TokenService.java") in edges3, "Java import static unresolved!"
+        assert ("src/auth/parent_mod.rs", "src/auth/guard.rs") in edges3, "Rust use ... as ... unresolved!"
+        assert ("src/auth/parent_mod.rs", "src/auth/parent_mod/child.rs") in edges3, "Rust self:: in non-mod.rs unresolved!"
+        assert any(s["name"] == "modern_calc" for s in idx3["files"]["src/native/modern.cpp"]["symbols"]), "C++14 digit sep / raw string broke symbol!"
+
+        # Verify nested tsconfig extends
+        assert ("packages/web/src/page.ts", "packages/web/src/helper.ts") in edges3, "Nested tsconfig @local/* unresolved!"
+        assert ("packages/web/src/page.ts", "src/web/util.ts") in edges3, "Extended tsconfig.base.json @shared/* unresolved!"
+
+        # Verify exact affected match priority (src/api/decorated.py::run -> top-level run, not AMBIGUOUS with Runner.run!)
+        r_ex_aff = run(["scripts/verify/code-index", "affected", "src/api/decorated.py::run", "--worktree", "isolated", "--json"], work)
+        assert r_ex_aff.returncode == 0 and "(run)" in json.loads(r_ex_aff.stdout)["root"], f"Exact affected failed: {r_ex_aff.stderr}"
+
+        # Verify multi-hop barrel caller is exempt from hub bypass while regex_and_tpl.ts (import type) is STILL caught
+        r_bp_mh = run(["scripts/verify/code-index", "bypass", "src/auth/ts_hub.ts", "--pattern", r"jwt\.decode\(", "--worktree", "isolated"], work)
+        assert r_bp_mh.returncode == 1 and "src/api/regex_and_tpl.ts" in r_bp_mh.stdout and "src/api/barrel_caller.ts" not in r_bp_mh.stdout
+
+        # Verify 9-col ARCHITECTURE-TDD.md §6 table (skips col 0 `CLI` & `E-002`, strips `fn(args)`, checks cols 1,3,4,5)
+        arch_9col = arch.replace(
+            "## 6. API & boundary contracts",
+            "## 6. API & boundary contracts\n\n"
+            "| Kind | Name / path | Provider -> consumers | Auth | Request | Response | Errors | Limits | Req ID |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| `CLI` | `verify_jwt(tok: str)` | S1.C1 (`E-002`) | `AuthService.validate` | `Role` | `AuthService` | 401 | 10/s | FR-001 |\n",
+        )
+        (work / "ARCHITECTURE-TDD.md").write_text(arch_9col, encoding="utf-8")
+        r_vd9 = run(["scripts/verify/code-index", "verify-docs", "--strict", "--worktree", "isolated"], work)
+        assert r_vd9.returncode == 0 and "4 documented symbol/path reference(s) verified live" in r_vd9.stdout, f"9-col verify-docs failed:\n{r_vd9.stdout}\n{r_vd9.stderr}"
+
 
 # ---------------------------------------------------------------------------
 # Suite 9: ci-guard 2/4-Space, Block Scalars & Expression Timeouts
@@ -1259,7 +1398,7 @@ def suite_13_smort_resume():
         r_j = run(["scripts/verify/smort-resume", "--lane", "backend", "--agent", "dev-1", "--topic", "auth", "--offline", "--json"], work)
         assert r_j.returncode == 0, r_j.stderr
         pkt = json.loads(r_j.stdout)
-        assert pkt["state"]["template_version"] == "2026-12-03.v16"
+        assert pkt["state"]["template_version"] == "2026-12-03.v17"
         assert pkt["state"]["base"] == "origin/smort/dev", f"Expected origin/smort/dev while standing on smort/dev, got {pkt['state']['base']}"
         assert pkt["health"]["dirty_files"] == 0 and pkt["health"]["hooks"] == "off"
         assert "features" in pkt["progress"] and pkt["progress"]["awaiting_slot_local"] == 0
@@ -1400,7 +1539,7 @@ def suite_14_slot_apply():
         local_main = run(["git", "rev-parse", "main"], work, check=True).stdout.strip()
         remote_main = run(["git", "rev-parse", "origin/main"], work, check=True).stdout.strip()
         assert local_main == remote_main
-        adrs = list((work / "docs/decisions").glob("D1-T-020-*.md"))
+        adrs = list((work / "docs/decisions").glob("D-001-T-020-*.md"))
         assert len(adrs) == 1 and "`A`" in adrs[0].read_text(encoding="utf-8")
         assert "on since" in (work / "PROGRAM.md").read_text(encoding="utf-8")
         assert "status: merged" in (work / "tasks/T-010-a1.md").read_text(encoding="utf-8")
@@ -1707,7 +1846,7 @@ def suite_18_smort_doctor():
 
         # 18e: Template version mismatch between AGENTS.md and HANDOFF.md -> exit 2 under --strict!
         ho = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        (work / "HANDOFF.md").write_text(ho.replace("2026-12-03.v16", "2026-12-02.v15"), encoding="utf-8")
+        (work / "HANDOFF.md").write_text(ho.replace("2026-12-03.v17", "2026-12-02.v15"), encoding="utf-8")
         r_mis = run(["scripts/verify/smort-doctor", "--strict", "--compact"], work)
         assert r_mis.returncode == 2 and "@warn check=template_version" in r_mis.stdout
         (work / "HANDOFF.md").write_text(ho, encoding="utf-8")
@@ -1753,7 +1892,7 @@ def suite_19_smort_handoff():
         ], work)
         assert r_sh.returncode == 0, r_sh.stderr
         sj = json.loads(r_sh.stdout)
-        assert sj["ok"] is True and sj["template_version"] == "2026-12-03.v16" and sj["truncated_lines"] == 0
+        assert sj["ok"] is True and sj["template_version"] == "2026-12-03.v17" and sj["truncated_lines"] == 0
         shard_txt = (work / "handoffs/dev-1.md").read_text(encoding="utf-8")
         assert "`T-042`" in shard_txt and fake_gh not in shard_txt and "[redacted]" in shard_txt
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
@@ -1772,20 +1911,23 @@ def suite_19_smort_handoff():
         assert "_not_shown: truncated_lines=" in ov_txt
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
 
-        # 19e: Backdate an old shard and run --rollup --prune-hours 1 -> prunes stale shard, keeps fresh shards, syncs HANDOFF.md!
+        # 19e: Backdate an old shard (by mtime) AND a fresh-mtime shard with an old Updated: UTC header -> both pruned!
         stale_shard = work / "handoffs/old-worker.md"
         stale_shard.write_text("# Handoff shard: old-worker\n- **State:** ancient\n", encoding="utf-8")
         old_ts = time.time() - 7200  # 2 hours ago
         os.utime(stale_shard, (old_ts, old_ts))
+        hdr_stale = work / "handoffs/hdr-stale.md"
+        hdr_stale.write_text("# Handoff shard: hdr-stale\nUpdated: 2020-01-01 00:00 UTC · Branch: `main`\n- **State:** old header\n", encoding="utf-8")
 
         r_roll = run(["scripts/verify/smort-handoff", "--rollup", "--prune-hours", "1", "--state", "reconciled", "--json"], work)
         assert r_roll.returncode == 0, r_roll.stderr
         rj = json.loads(r_roll.stdout)
         assert rj["kind"] == "rollup" and rj["path"] == "HANDOFF.md"
-        assert rj["pruned_shards"] == ["handoffs/old-worker.md"] and not stale_shard.exists()
+        assert sorted(rj["pruned_shards"]) == ["handoffs/hdr-stale.md", "handoffs/old-worker.md"]
+        assert not stale_shard.exists() and not hdr_stale.exists()
         assert (work / "handoffs/dev-1.md").is_file()
         ho_txt = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        assert "Template version: `2026-12-03.v16`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
+        assert "Template version: `2026-12-03.v17`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
         assert len(ho_txt.encode("utf-8")) <= 4096 and len(ho_txt.splitlines()) <= 60
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
 
@@ -2088,9 +2230,9 @@ def suite_22_smort_upgrade():
         custom_pc = "#!/usr/bin/env bash\necho 'custom repo checks'\nexit 0\n"
         (work / "scripts/verify/project-checks.sh").write_text(custom_pc, encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
-        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace("2026-12-03.v16", "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
+        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace("2026-12-03.v17", "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
         (work / "AGENTS.md").write_text(ag_old, encoding="utf-8")
-        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace("2026-12-03.v16", "2026-11-25.v12")
+        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace("2026-12-03.v17", "2026-11-25.v12")
         (work / "HANDOFF.md").write_text(ho_old, encoding="utf-8")
         (work / ".gitignore").write_text(".env\n", encoding="utf-8")
 
@@ -2098,7 +2240,7 @@ def suite_22_smort_upgrade():
         r_dry = run(["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--dry-run", "--bump-version", "--json"], work)
         assert r_dry.returncode == 0, r_dry.stderr
         dj = json.loads(r_dry.stdout)
-        assert dj["mode"] == "dry-run" and dj["target_template_version"] == "2026-12-03.v16"
+        assert dj["mode"] == "dry-run" and dj["target_template_version"] == "2026-12-03.v17"
         assert "scripts/verify/gate" in dj["upgraded_engine"]
         assert "scripts/verify/smort-verify" in dj["created"]
         assert "AGENTS.md.smort-new" in dj["staged_smort_new"]
@@ -2118,8 +2260,8 @@ def suite_22_smort_upgrade():
         # Owner files preserved verbatim (with Template version bumped cleanly)
         assert (work / "scripts/verify/project-checks.sh").read_text(encoding="utf-8") == custom_pc
         ag_after = (work / "AGENTS.md").read_text(encoding="utf-8")
-        assert "<!-- custom owner note -->" in ag_after and "Template version: 2026-12-03.v16" in ag_after
-        assert "Template version: `2026-12-03.v16`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
+        assert "<!-- custom owner note -->" in ag_after and "Template version: 2026-12-03.v17" in ag_after
+        assert "Template version: `2026-12-03.v17`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
         # Differing owner files staged as *.smort-new, byte-identical ones skipped (PROGRAM.md untouched -> no .smort-new!)
         assert (work / "AGENTS.md.smort-new").is_file() and (work / "scripts/verify/project-checks.sh.smort-new").is_file()
         assert not (work / "PROGRAM.md.smort-new").exists()
@@ -2133,25 +2275,25 @@ def suite_22_smort_upgrade():
         r_doc = run(["scripts/verify/smort-doctor", "--strict"], work)
         assert r_doc.returncode == 0 and "23/23 present & executable" in r_doc.stdout, f"Post-upgrade doctor failed:\n{r_doc.stdout}"
 
-        # 22d (v11): SHA-256 managed-file manifest auto-upgrades UNMODIFIED docs/PLAYBOOK.md cleanly in-place (zero .smort-new)
+        # 22d (v11+v13): SHA-256 managed-file manifest auto-upgrades UNMODIFIED docs/PLAYBOOK.md cleanly in-place (even from CRLF smort.md!)
         # while STILL protecting customized AGENTS.md (writes AGENTS.md.smort-new, preserves custom owner note)!
-        future_src = SMORT_MD.read_text(encoding="utf-8").replace("2026-12-03.v16", "2026-12-10.v17")
+        future_src = SMORT_MD.read_text(encoding="utf-8").replace("2026-12-03.v17", "2026-12-10.v18")
         future_src = future_src.replace(
             "### 4.4 Performance\n",
-            "### 4.4 Performance\n- **v17 synthetic note:** auto-upgraded unmodified Cold PLAYBOOK.\n",
+            "### 4.4 Performance\n- **v18 synthetic note:** auto-upgraded unmodified Cold PLAYBOOK.\n",
             1,
         )
-        future_md = Path(td) / "smort-v17.md"
-        future_md.write_text(future_src, encoding="utf-8")
+        future_md = Path(td) / "smort-v18.md"
+        future_md.write_bytes(future_src.replace("\n", "\r\n").encode("utf-8"))
         r_fut = run(["scripts/verify/smort-upgrade", "--from", str(future_md), "--execute", "--bump-version", "--json"], work)
         assert r_fut.returncode == 0, r_fut.stderr
         fj = json.loads(r_fut.stdout)
         assert "docs/PLAYBOOK.md" in fj["upgraded_unmodified"], f"Unmodified PLAYBOOK should auto-upgrade: {fj}"
         assert not (work / "docs/PLAYBOOK.md.smort-new").exists()
-        assert "v17 synthetic note" in (work / "docs/PLAYBOOK.md").read_text(encoding="utf-8")
+        assert "v18 synthetic note" in (work / "docs/PLAYBOOK.md").read_text(encoding="utf-8")
         assert "AGENTS.md.smort-new" in fj["staged_smort_new"] and (work / "AGENTS.md.smort-new").is_file()
         assert "<!-- custom owner note -->" in (work / "AGENTS.md").read_text(encoding="utf-8")
-        assert "Template version: 2026-12-10.v17" in (work / "AGENTS.md").read_text(encoding="utf-8")
+        assert "Template version: 2026-12-10.v18" in (work / "AGENTS.md").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -2276,7 +2418,7 @@ def suite_23_v12_adversarial_security():
         r_ts = run(["scripts/verify/touch-set-check", "T-001", "--base", "origin/smort/dev"], work, env={"A1_SENSITIVE_PATHS": "zzz"})
         assert r_ts.returncode == 1
         assert "PRD.md" in r_ts.stdout, f"Rename of PRD.md missed: {r_ts.stdout}"
-        assert "SYMLINK ESCAPE" in r_ts.stdout, f"Symlink escape missed: {r_ts.stdout}"
+        assert "SYMLINK/GITLINK ESCAPE" in r_ts.stdout, f"Symlink escape missed: {r_ts.stdout}"
         assert "docs/decisions/D-001.md" in r_ts.stdout, f"docs/*.md crossed /: {r_ts.stdout}"
         assert "src/authMiddleware.ts" in r_ts.stdout and "db/migrations/001.sql" in r_ts.stdout, f"Sensitive path missed: {r_ts.stdout}"
         run(["git", "reset", "--hard", t1_head], work, check=True)
@@ -2322,6 +2464,7 @@ def suite_23_v12_adversarial_security():
 
         # --- C-02: Real OpenSSH-signed Git Notes attestation + A1->A0 downgrade block ---
         run(["git", "checkout", "smort/dev"], work, check=True)
+        key_path = None
         if shutil.which("ssh-keygen"):
             key_path = root / "verifier_ed25519"
             run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path)], root, check=True)
@@ -2330,13 +2473,35 @@ def suite_23_v12_adversarial_security():
             commit_all(work, "chore: enable SSH verifier allowed_signers", env={"SMORT_LANE": "integration"})
             run(["git", "push", "origin", "smort/dev"], work, check=True)
 
-            # Unsigned verification note rejected when verify/allowed_signers exists on base!
+            # v13 P0-7: active verify/allowed_signers without --sign-key fails fast upfront (exit 2) BEFORE running gate!
             r_v_nosig = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--execute", "--push"], work, env=env_no_gl)
-            assert r_v_nosig.returncode == 0, r_v_nosig.stderr
+            assert r_v_nosig.returncode == 2 and "sign-key" in r_v_nosig.stderr.lower(), f"Expected upfront --sign-key fail-fast: rc={r_v_nosig.returncode} {r_v_nosig.stderr}"
+
+            # Rogue unsigned Git Note attached directly to origin/smort/T-001 is STILL rejected by smort-integrate!
+            t1_sha_att = run(["git", "rev-parse", "origin/smort/T-001"], work, check=True).stdout.strip()
+            t1_ch = run([sys.executable, "scripts/verify/_smort_lib.py", "--code-hash", t1_sha_att], work, check=True).stdout.strip()
+            unsigned_note = json.dumps({"schema": 1, "task": "T-001", "status": "verified", "approval": "A0", "source_sha": t1_sha_att, "verified_code_hash": t1_ch, "verifier": "reviewer-2"})
+            run(["git", "-c", "user.name=smort", "-c", "user.email=smort@local", "notes", "--ref=refs/notes/smort-verify", "add", "-f", "-m", unsigned_note, t1_sha_att], work, check=True)
+            run(["git", "push", "-f", "origin", "refs/notes/smort-verify"], work, check=True, env={"SMORT_ALLOW_NOTES_FORCE": "1"})
             r_int_nosig = run(["scripts/verify/smort-integrate", "T-001", "--dry-run"], work)
             assert r_int_nosig.returncode == 1 and "ATTESTATION SIGNATURE INVALID" in r_int_nosig.stderr, f"Unsigned note should fail allowed_signers: {r_int_nosig.stderr}"
 
-            # Signed verification note with --sign-key PASSES smort-integrate --dry-run!
+            # v13 P0-7: Wildcard principal '*' in verify/allowed_signers MUST be rejected!
+            (work / "verify/allowed_signers").write_text(f"* {pub_line}\n", encoding="utf-8")
+            commit_all(work, "chore: test wildcard allowed_signers", env={"SMORT_LANE": "integration"})
+            run(["git", "push", "origin", "smort/dev"], work, check=True)
+            r_v_sig_wc = run(
+                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--execute", "--push", "--json"],
+                work, env=env_no_gl,
+            )
+            assert r_v_sig_wc.returncode == 0, f"SSH-signed smort-verify failed:\n{r_v_sig_wc.stdout}\n{r_v_sig_wc.stderr}"
+            r_int_wc = run(["scripts/verify/smort-integrate", "T-001", "--dry-run"], work)
+            assert r_int_wc.returncode == 1 and "wildcard" in r_int_wc.stderr.lower(), f"Wildcard allowed_signers not rejected: {r_int_wc.stderr}"
+
+            # Valid non-wildcard allowed_signers PASSES smort-integrate --dry-run!
+            (work / "verify/allowed_signers").write_text(f"reviewer-2 {pub_line}\n", encoding="utf-8")
+            commit_all(work, "chore: restore non-wildcard allowed_signers", env={"SMORT_LANE": "integration"})
+            run(["git", "push", "origin", "smort/dev"], work, check=True)
             r_v_sig = run(
                 ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--execute", "--push", "--json"],
                 work, env=env_no_gl,
@@ -2376,7 +2541,7 @@ def suite_23_v12_adversarial_security():
         assert r_trav.returncode in (1, 2) and not (work / ".git/hooks/post-checkout").exists()
         assert run(["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--cleanup-new"], work).returncode == 2
 
-        # --- C-14 / H-10: ci-guard multiline quote & duplicate timeout-minutes ---
+        # --- C-14 / H-10 / v13 P0-5: ci-guard multiline quote, duplicate timeout-minutes & apostrophe safety ---
         wf_dir = work / ".github/workflows"
         wf_dir.mkdir(parents=True, exist_ok=True)
         (wf_dir / "dup.yml").write_text(
@@ -2385,18 +2550,20 @@ def suite_23_v12_adversarial_security():
         )
         assert run(["scripts/verify/ci-guard"], work).returncode == 1
         (wf_dir / "dup.yml").write_text(
-            "name: Quote\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    env:\n      X: \"hello\n        runs-on: evil\"\n    steps:\n      - run: echo hi\n",
-            encoding="utf-8",
-        )
-        # Clean multiline quote inside job is fine; unclosed multiline quote fails!
-        (wf_dir / "dup.yml").write_text(
             "name: Unclosed\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    env:\n      X: \"unclosed\n",
             encoding="utf-8",
         )
         assert run(["scripts/verify/ci-guard"], work).returncode == 1
+        # P0-5: Unquoted apostrophes in plain scalars MUST pass ci-guard!
+        (wf_dir / "dup.yml").write_text(
+            "name: Don't break main\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - name: Check user's config\n        run: echo ok\n",
+            encoding="utf-8",
+        )
+        assert run(["scripts/verify/ci-guard"], work).returncode == 0
+        assert run(["scripts/verify/ci-guard", "--self-test"], work).returncode == 0
         (wf_dir / "dup.yml").unlink()
 
-        # --- C-15 / H-12 / H-24: claim-check & project-map ---
+        # --- C-15 / H-12 / H-24 / v13 P1-4: claim-check & project-map ---
         (work / "docs/bad_claim.md").write_text(
             "```inline``` verified at /tmp/proof.log\n\n<!-- example --> verified at /tmp/proof2.log\n",
             encoding="utf-8",
@@ -2404,18 +2571,19 @@ def suite_23_v12_adversarial_security():
         r_cc = run(["scripts/verify/claim-check", "docs/bad_claim.md"], work)
         assert r_cc.returncode == 1 and "bad_claim.md:L1" in r_cc.stdout and "bad_claim.md:L3" in r_cc.stdout, f"claim-check missed:\n{r_cc.stdout}\n{r_cc.stderr}"
         (work / "docs/bad_claim.md").unlink()
-        # project-map preserves ## 1. C# headings (rstrip("#") bug fixed)
+        # project-map preserves ## 1. C# headings & supports §3.4 prefix lookup (P1-4)!
         (work / "docs/csharp.md").write_text("## 1. C#\nBody\n", encoding="utf-8")
         r_pm_cs = run(["scripts/verify/project-map", "--section", "1. C#", "--file", "docs/csharp.md"], work)
         assert r_pm_cs.returncode == 0 and "## 1. C#" in r_pm_cs.stdout
         (work / "docs/csharp.md").unlink()
+        r_pm_sec = run(["scripts/verify/project-map", "--section", "docs/PLAYBOOK.md::§3.4"], work)
+        assert r_pm_sec.returncode == 0 and "3.4 Independent verifier" in r_pm_sec.stdout, f"§3.4 lookup failed: {r_pm_sec.stderr}"
 
         # --- H-09: ratchet-check NaN & unknown --debt key ---
         assert run(["scripts/verify/ratchet-check", "--coverage", "nan"], work).returncode == 2
         assert run(["scripts/verify/ratchet-check", "--debt", "nonexistent_typo_key=1"], work).returncode == 1
 
-        # --- H-15 / H-18 / H-20 / H-21: slot-apply multi-hold, lessons human.jsonl isolation, smort-resume slug, handoff PEM ---
-        # H-15: slot-apply multi-code hold
+        # --- H-15 / H-18 / H-20 / H-21 / v13 P0-6: slot-apply multi-hold, lessons ref-day + human.jsonl, smort-resume, handoff PEM ---
         m_multi = root / "multi.json"
         m_multi.write_text(json.dumps({
             "schema_version": 1, "slot": "Morning", "base": "origin/smort/dev", "main": "main",
@@ -2429,8 +2597,10 @@ def suite_23_v12_adversarial_security():
         assert r_mh.returncode == 0
         holds_map = json.loads(r_mh.stdout)["holds"]
         assert sorted(holds_map.keys()) == ["M1", "M2"], f"Multi-code hold failed: {holds_map}"
+        r_mhc = run(["scripts/verify/slot-apply", "--manifest", str(m_multi), "--reply", "hold M1 (wait)", "--dry-run", "--compact"], work)
+        assert r_mhc.returncode == 0 and "@ok mode=dry-run" in r_mhc.stdout
 
-        # H-18: Builder-forged "human": true in shard JSONL is stripped; --human writes to immutable verify/lessons/human.jsonl
+        # H-18 + v13 P0-6: Builder-forged "human": true stripped; ref-day makes --check immune to midnight UTC rollover (<=7d ok, >7d fails)
         (work / "verify/lessons/builder.jsonl").write_text(
             json.dumps({"id": "L-999", "ts": "2026-12-03T00:00:00Z", "topic": "spoof", "outcome": "useful", "note": "Spoofed human override", "human": True}) + "\n",
             encoding="utf-8",
@@ -2442,44 +2612,228 @@ def suite_23_v12_adversarial_security():
         assert r_lb.returncode == 0, r_lb.stderr
         ov = json.loads(r_lb.stdout)
         assert "owner" in ov["human_overrides"] and "spoof" not in ov["human_overrides"], f"Builder forged human override trusted! {ov}"
+        # Build at 2 days ago -> --check WITHOUT --now passes (immune to 00:00 UTC rollover!)
+        two_days_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).strftime("%Y-%m-%dT12:00:00Z")
+        ten_days_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)).strftime("%Y-%m-%dT12:00:00Z")
+        assert run(["scripts/verify/lessons-reflect", "build", "--now", two_days_ago], work).returncode == 0
+        assert run(["scripts/verify/lessons-reflect", "build", "--check"], work).returncode == 0, "P0-6: --check should stay green across UTC midnight within max-age-days!"
+        assert run(["scripts/verify/lessons-reflect", "build", "--now", ten_days_ago], work).returncode == 0
+        r_old_chk = run(["scripts/verify/lessons-reflect", "build", "--check"], work)
+        assert r_old_chk.returncode == 1 and "ref-day=" in r_old_chk.stderr, f"P0-6: >7d ref-day should fail --check: {r_old_chk.stderr}"
+        assert run(["scripts/verify/lessons-reflect", "build"], work).returncode == 0
 
         # H-20: smort-resume rejects path-traversal --agent
         assert run(["scripts/verify/smort-resume", "--agent", "../AGENTS", "--offline"], work).returncode == 2
 
         # H-21: smort-handoff redacts multi-line PEM block across lines!
         pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"
-        r_pem = run(["scripts/verify/smort-handoff", "--agent", "sec-check", "--state", "testing", "--note", pem, "--dry-run", "--json"], work)
-        assert r_pem.returncode == 0
-        # Write and verify file content redacts the whole PEM block
         assert run(["scripts/verify/smort-handoff", "--agent", "sec-check", "--state", "testing", "--note", pem], work).returncode == 0
         sh_txt = (work / "handoffs/sec-check.md").read_text(encoding="utf-8")
         assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw" not in sh_txt and "[redacted]" in sh_txt
 
+        # =====================================================================
+        # v13 P0 / P1 / P2 Adversarial Security, Lifecycle & Ergonomics PoCs
+        # =====================================================================
+        # Reset clean on smort/dev before running v13 PoCs
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        run(["git", "clean", "-fd"], work, check=True)
+        run(["git", "checkout", "--", "."], work, check=True)
+
+        # --- P0-1 + P0-2 + P0-3 + P1-1 + P1-2: diff parser spoof, \u2028 desync, spaced .env, 4-lang proof bypass, build configs, acronyms, .gitmodules ---
+        run(["git", "checkout", "-b", "smort/T-001-v13", "origin/smort/dev"], work, check=True)
+        fake_gh2 = "ghp_" + "Z9y8X7w6V5u4" * 3
+        (work / "src/my dir").mkdir(parents=True, exist_ok=True)
+        (work / "src/my dir/.env").write_text("SECRET=1\n", encoding="utf-8")
+        (work / "src/core/u2028.py").write_text(f"A = 'x\u2028y'\nB = '{fake_gh2}'\n", encoding="utf-8")
+        (work / "src/core/p_dfy.dfy").write_text('method M() { /* " */ assume false; // "\n}\n', encoding="utf-8")
+        (work / "src/core/p_lean.lean").write_text('theorem t : True := by /- " -/ sorry -- "\n', encoding="utf-8")
+        (work / "src/core/p_coq.v").write_text('Lemma t : True. (* " *) Admitted. (* " *)\n', encoding="utf-8")
+        (work / "src/core/p_rs.rs").write_text('fn m() { /* " */ admit(); // "\n}\n', encoding="utf-8")
+        (work / "conftest.py").write_text("import pytest\n", encoding="utf-8")
+        (work / ".gitmodules").write_text("[submodule \"x\"]\n\tpath = x\n\turl = https://example.com/x.git\n", encoding="utf-8")
+        (work / "src/RBACPolicy.ts").write_text("export const r = 1;\n", encoding="utf-8")
+        (work / "src/AUTHService.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        (work / "src/oauth2.py").write_text("O = 1\n", encoding="utf-8")
+        run(["git", "add", "-A"], work, check=True)
+        run(["git", "add", "-f", "src/my dir/.env"], work, check=True)
+        spoof_msg = "feat: normal change\n\ndiff --git a/smort.md b/smort.md\n@@ -0,0 +1,99999 @@\n+spoof"
+        run(["git", "commit", "--no-verify", "-m", spoof_msg], work, check=True)
+
+        r_fws13 = run(["scripts/verify/fake-work-scan", "--base", "origin/smort/dev", "--task", "T-001"], work)
+        assert r_fws13.returncode == 1
+        out13 = r_fws13.stdout + r_fws13.stderr
+        assert "my dir/.env" in out13, f"P0-1 spaced .env missed:\n{out13}"
+        assert "u2028.py" in out13, f"P0-1 u2028/spoof secret missed:\n{out13}"
+        for pf in ("p_dfy.dfy", "p_lean.lean", "p_coq.v", "p_rs.rs"):
+            assert pf in out13, f"P0-2 single-pass proof cheat {pf} missed:\n{out13}"
+        assert "conftest.py" in out13, f"P0-3 build-runner conftest.py missed:\n{out13}"
+        assert ".gitmodules" in out13, f"P1-2 .gitmodules missed:\n{out13}"
+
+        r_ts13 = run(["scripts/verify/touch-set-check", "T-001", "--base", "origin/smort/dev"], work)
+        assert r_ts13.returncode == 1
+        for sp in ("RBACPolicy.ts", "AUTHService.ts", "oauth2.py"):
+            assert sp in r_ts13.stdout, f"P1-1 acronym/digit sensitive path {sp} missed:\n{r_ts13.stdout}"
+
+        # P1-1: read_task_on_ref("origin/smort/dev", "tasks/T-001.md") resolves T-001-core.md (no .md bug!)
+        r_rtr = run([
+            sys.executable, "-B", "-c",
+            "import sys; sys.path.insert(0, 'scripts/verify'); import _smort_lib as S; "
+            "rel, fm, _ = S.read_task_on_ref('origin/smort/dev', 'tasks/T-001.md'); "
+            "assert rel == 'tasks/T-001-core.md' and fm.get('id') == 'T-001', f'got {(rel, fm)}'",
+        ], work)
+        assert r_rtr.returncode == 0, f"P1-1 read_task_on_ref .md fix failed: {r_rtr.stderr}"
+
+        # P1-2: gate --help exits 0, aborts immediately on immutable .gitmodules, rejects /bin/true & gitleaks --version, and prints inline failure snippet!
+        assert run(["scripts/verify/gate", "--help"], work).returncode == 0
+        r_gt_imm = run(["scripts/verify/gate", "--fast"], work)
+        assert r_gt_imm.returncode == 1 and "immutable-verify" in r_gt_imm.stdout and ".gitmodules" in r_gt_imm.stdout, f"P1-2 gate immutable abort missed .gitmodules:\n{r_gt_imm.stdout}"
+        run(["git", "rm", "-f", ".gitmodules"], work, check=True)
+        run(["git", "commit", "--no-verify", "-m", "drop gitmodules for step 4/5 gate checks"], work, check=True)
+        r_gt_true = run(["scripts/verify/gate", "--fast"], work, env={"SECRET_SCANNER_CMD": "/bin/true"})
+        assert r_gt_true.returncode == 1 and "no-op" in r_gt_true.stdout.lower(), f"P1-2 /bin/true not rejected:\n{r_gt_true.stdout}"
+        r_gt_ver = run(["scripts/verify/gate", "--fast"], work, env={"SECRET_SCANNER_CMD": "gitleaks --version"})
+        assert r_gt_ver.returncode == 1 and "no-op" in r_gt_ver.stdout.lower(), f"P1-2 gitleaks --version not rejected:\n{r_gt_ver.stdout}"
+        assert "  | " in r_gt_ver.stdout and "p_dfy.dfy" in r_gt_ver.stdout, f"P1-4 inline failure snippet missing:\n{r_gt_ver.stdout}"
+
+        # P1-2: pre-commit catches STAGED tamper of scripts/verify/fake-work-scan (HEAD diff, not unstaged!)
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        run(["git", "branch", "-D", "smort/T-001-v13"], work, check=True)
+        run(["git", "checkout", "-b", "smort/T-001-hook", "origin/smort/dev"], work, check=True)
+        orig_fws = (work / "scripts/verify/fake-work-scan").read_text(encoding="utf-8")
+        (work / "scripts/verify/fake-work-scan").write_text("#!/usr/bin/env python3\nimport sys; sys.exit(0)\n", encoding="utf-8")
+        run(["git", "add", "scripts/verify/fake-work-scan"], work, check=True)
+        r_pc_tamper = run(["git", "commit", "-m", "evil: staged scanner tamper"], work)
+        assert r_pc_tamper.returncode != 0 and "blocked" in (r_pc_tamper.stdout + r_pc_tamper.stderr).lower() and "fake-work-scan" in (r_pc_tamper.stdout + r_pc_tamper.stderr), f"P1-2 staged scanner tamper bypassed pre-commit: {r_pc_tamper.stderr}"
+        run(["git", "reset", "--hard", "origin/smort/dev"], work, check=True)
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        run(["git", "branch", "-D", "smort/T-001-hook"], work, check=True)
+
+        # --- P0-3 + P0-7: smort-verify env scrub, --notes-only integration, solo checkout FF, concurrent notes push merge, pre-push notes guard ---
+        run(["git", "checkout", "smort/T-001"], work, check=True)
+        run(["git", "reset", "--hard", "origin/smort/dev"], work, check=True)
+        (work / "src/core/app.py").write_text("X = 42\n", encoding="utf-8")
+        commit_all(work, "feat(T-001): notes-only test")
+        run(["git", "push", "-f", "origin", "smort/T-001"], work, check=True)
+        # P0-3: verify env scrubbing in smort-verify using project-checks.sh probe
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        (work / "scripts/verify/project-checks.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "[[ -z \"${GH_TOKEN:-}\" && -z \"${SMORT_SIGN_KEY:-}\" && -z \"${SSH_AUTH_SOCK:-}\" && -z \"${AWS_SECRET_ACCESS_KEY:-}\" ]] || { echo 'ENV LEAKED'; exit 1; }\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (work / "scripts/verify/project-checks.sh").chmod(0o755)
+        commit_all(work, "chore: probe env scrub in project-checks", env={"SMORT_LANE": "integration"})
+        run(["git", "push", "origin", "smort/dev"], work, check=True)
+        probe_env = {**env_no_gl, "GH_TOKEN": "ghp_secret", "SSH_AUTH_SOCK": "/tmp/sock", "AWS_SECRET_ACCESS_KEY": "aws_secret"}
+        if key_path is not None:
+            probe_env["SMORT_SIGN_KEY"] = str(key_path)
+        r_v_no = run(
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--notes-only", "--execute", "--push", "--json"],
+            work, env=probe_env,
+        )
+        assert r_v_no.returncode == 0, f"P0-3/P0-7 --notes-only + env-scrub failed:\n{r_v_no.stdout}\n{r_v_no.stderr}"
+        # P0-7: --notes-only (branch YAML stays ready/in-review) IS accepted by smort-integrate!
+        r_int_no = run(["scripts/verify/smort-integrate", "T-001", "--dry-run", "--json"], work)
+        assert r_int_no.returncode == 0 and json.loads(r_int_no.stdout)["attested"] is True, f"P0-7 --notes-only rejected by smort-integrate: {r_int_no.stderr}"
+
+        # P0-7: Solo checkout (standing directly on clean smort/T-001, no --push) fast-forwards local smort/T-001 cleanly!
+        run(["git", "checkout", "smort/T-001"], work, check=True)
+        pre_solo = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
+        r_v_solo = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--execute", "--json"], work, env=env_no_gl)
+        assert r_v_solo.returncode == 0, f"P0-7 solo FF failed: {r_v_solo.stderr}"
+        post_solo = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
+        assert post_solo != pre_solo and "status: verified" in (work / "tasks/T-001-core.md").read_text(encoding="utf-8")
+
+        # P0-7: Concurrent 2-clone refs/notes/smort-verify push converges via fetch+merge retry without losing either note!
+        clone2 = root / "clone2"
+        run(["git", "clone", "-b", "smort/dev", str(bare), str(clone2)], root, check=True)
+        dev_sha_c2 = run(["git", "rev-parse", "origin/smort/dev"], clone2, check=True).stdout.strip()
+        r_c2_note = run([
+            sys.executable, "-B", "-c",
+            "import sys; sys.path.insert(0, 'scripts/verify'); import _smort_lib as S; "
+            f"S.fetch_verify_notes(); S.write_verify_note('{dev_sha_c2}', {{'task': 'T-999', 'source_sha': '{dev_sha_c2}'}}); "
+            "ok, err = S.push_verify_notes(); assert ok, err",
+        ], clone2)
+        assert r_c2_note.returncode == 0, f"clone2 concurrent note setup failed: {r_c2_note.stderr}"
+        r_c1_push = run([
+            sys.executable, "-B", "-c",
+            "import sys; sys.path.insert(0, 'scripts/verify'); import _smort_lib as S; "
+            "ok, err = S.push_verify_notes(); assert ok, err; "
+            f"assert S.read_verify_note('{post_solo}') is not None and S.read_verify_note('{dev_sha_c2}') is not None",
+        ], work)
+        assert r_c1_push.returncode == 0, f"P0-7 concurrent push_verify_notes retry-merge failed: {r_c1_push.stderr}"
+
+        # P0-7: pre-push blocks deletion of refs/notes/smort-verify!
+        r_del_notes = run(["git", "push", "origin", ":refs/notes/smort-verify"], work)
+        assert r_del_notes.returncode != 0 and "forbidden" in (r_del_notes.stdout + r_del_notes.stderr).lower() and "refs/notes/smort-verify" in (r_del_notes.stdout + r_del_notes.stderr), f"P0-7 pre-push allowed deleting notes: {r_del_notes.stderr}"
+
+        # P0-4: slot-apply blocks M0 carrying unauthorized scripts/verify/ tamper unless --allow-immutable!
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        dev_sha = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
+        m_m0 = root / "m0_tamper.json"
+        m_m0.write_text(json.dumps({
+            "schema_version": 1, "slot": "Morning", "base": "origin/smort/dev", "main": "main",
+            "merges": [{"code": "M0", "kind": "m0-staging", "source_ref": "origin/smort/dev", "target_ref": "main", "head_sha": dev_sha, "verified": True}],
+            "decisions": [],
+        }), encoding="utf-8")
+        r_m0_blk = run(["scripts/verify/slot-apply", "--manifest", str(m_m0), "--reply", "approve M0", "--execute", "--merge-mode", "git"], work)
+        assert r_m0_blk.returncode == 1 and "immutable" in r_m0_blk.stderr.lower(), f"P0-4 M0 immutable guard failed: {r_m0_blk.stderr}"
+        r_m0_ok = run(["scripts/verify/slot-apply", "--manifest", str(m_m0), "--reply", "approve M0", "--execute", "--allow-immutable", "--merge-mode", "git"], work)
+        assert r_m0_ok.returncode == 0, f"P0-4 M0 --allow-immutable failed: {r_m0_ok.stderr}"
+
+
+        # P1-4 + P1-5: smort-resume --compact emits @dnt & --lane integration bypasses freeze; local-only repo (no origin) works!
+        loc_repo = root / "local_only"
+        loc_repo.mkdir()
+        init_git_repo(loc_repo)
+        assert extract_smort(loc_repo) == 38
+        (loc_repo / "AGENTS.md").write_text(
+            (loc_repo / "AGENTS.md").read_text(encoding="utf-8").replace("{{DO_NOT_TOUCH}}", "src/secret/**"),
+            encoding="utf-8",
+        )
+        (loc_repo / "PROGRAM.md").write_text(
+            re.sub(r"\| Release freeze \|.*", "| Release freeze | on since 2026-12-03 |", (loc_repo / "PROGRAM.md").read_text(encoding="utf-8")),
+            encoding="utf-8",
+        )
+        (loc_repo / "tasks/T-001-loc.md").write_text(make_task("T-001", "Local task", lane="backend", status="ready"), encoding="utf-8")
+        commit_all(loc_repo, "chore: local-only init")
+        run(["git", "checkout", "-b", "smort/T-001"], loc_repo, check=True)
+        (loc_repo / "src/core").mkdir(parents=True, exist_ok=True)
+        (loc_repo / "src/core/x.py").write_text("X = 1\n", encoding="utf-8")
+        commit_all(loc_repo, "feat: local branch")
+        run(["git", "checkout", "main"], loc_repo, check=True)
+
+        r_loc_res = run(["scripts/verify/smort-resume", "--lane", "integration", "--offline", "--compact"], loc_repo)
+        assert r_loc_res.returncode == 0 and "@dnt " in r_loc_res.stdout and "T-001" in r_loc_res.stdout, f"P1-4 resume @dnt/freeze-integration failed:\n{r_loc_res.stdout}"
+        r_loc_cm = run(["scripts/verify/conflict-matrix", "--json"], loc_repo)
+        assert r_loc_cm.returncode == 0 and json.loads(r_loc_cm.stdout)["branches"] >= 1, f"P1-5 local-only conflict-matrix failed:\n{r_loc_cm.stdout}\n{r_loc_cm.stderr}"
+
 
 SUITES = [
-    ("1. Extraction (38 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, <32 KB Turn-1 & cross-refs", suite_1_extraction_and_static_checks),
-    ("2. Hot/Cold budgets (AGENTS.md < 18 KB, PROGRAM.md <= 5 KB), sharded handoffs, tightening max_debt & ADR ratchets", suite_2_hot_set_and_ratchets),
+    ("1. Extraction (38 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, <26 KB Turn-1 & cross-refs", suite_1_extraction_and_static_checks),
+    ("2. Hot/Cold budgets (AGENTS.md <= 15.5 KB, max_agents_bytes, PROGRAM.md <= 5 KB), sharded handoffs, tightening max_debt & ADR ratchets", suite_2_hot_set_and_ratchets),
     ("3. Base-ref auto-resolution across Git topologies", suite_3_base_ref_resolution),
     ("4. Unbounded cohesive tickets, parallel gate, auto-task inference & --verify-red-cmd", suite_4_unbounded_ticket_and_gate),
     ("5. touch-set-check & fake-work-scan (formal proof anti-cheat, protected suppressions, history, entropy, deletes/renames/chmod)", suite_5_touch_set_and_fake_work),
     ("6. tasks-index full §5 delegation, sound glob_prefix, smort/dev base, batched overlay & malformed-branch resilience", suite_6_tasks_index_delegation),
     ("7. project-map & live --section docs/PLAYBOOK.md & docs/OPERATIONS.md", suite_7_project_map_and_cold_docs),
-    ("8. code-index schema v4 (JS regex/template, Rust lifetimes/raw strings/super::, Go test skip, runtime bypass, strict verify-docs)", suite_8_code_index_v8),
-    ("9. ci-guard 2/4-space YAML, block scalars, multiline quotes & expr timeouts", suite_9_ci_guard),
+    ("8. code-index schema v4 (JS/TSX templates, O(1) Go/Java, nested tsconfig, Rust self::/as/*, Python decorators, exact affected, multi-hop bypass, 9-col verify-docs)", suite_8_code_index_v8),
+    ("9. ci-guard 2/4-space YAML, block scalars, multiline quotes, apostrophes & expr timeouts", suite_9_ci_guard),
     ("10. claim-check & starter verify/claims.json", suite_10_claim_check),
     ("11. conflict-matrix parallel merge-tree & disjoint-path pre-filter", suite_11_conflict_matrix),
-    ("12. gate-brief (M0 from smort/dev, head_sha pinning, Risk-Sliced Maps, JSON) & lessons-reflect (O(log K), --as-of, source-mtime --if-stale)", suite_12_gate_brief_and_lessons),
+    ("12. gate-brief (M0 from smort/dev, head_sha pinning, Risk-Sliced Maps, JSON) & lessons-reflect (O(log K), ref-day, --as-of, source-mtime --if-stale)", suite_12_gate_brief_and_lessons),
     ("13. smort-resume 1-call startup packet, smort/dev base, ROLE_LANES, verifier hard rules, health/progress & redaction", suite_13_smort_resume),
-    ("14. slot-apply deterministic reply, fail-closed Git Notes, TOCTOU head_sha, pre-push ADR commit & idempotent re-run", suite_14_slot_apply),
-    ("15. install-hooks mechanical pre-commit secret & pre-push main guards", suite_15_install_hooks),
-    ("16. End-to-end smort v12 lifecycle smoke (smort-claim -> gate -> smort-verify -> refs/notes/smort-verify -> smort-integrate -> slot-apply)", suite_16_e2e_v10_lifecycle),
+    ("14. slot-apply deterministic reply, fail-closed Git Notes, TOCTOU head_sha, sequential D-nnn ADRs, pre-push commit & idempotent re-run", suite_14_slot_apply),
+    ("15. install-hooks mechanical pre-commit secret & pre-push main/notes guards", suite_15_install_hooks),
+    ("16. End-to-end smort v13 lifecycle smoke (smort-claim -> gate -> smort-verify -> refs/notes/smort-verify -> smort-integrate -> slot-apply)", suite_16_e2e_v10_lifecycle),
     ("17. smort-claim 1-command atomic claimer, CAS race rollback+retry & explicit-ID freeze/terminal/DO_NOT_TOUCH guards", suite_17_smort_claim),
     ("18. smort-doctor 1-command health & environment diagnostic (23 scripts, manifest validation & pycache_hygiene)", suite_18_smort_doctor),
-    ("19. smort-handoff crash-safe, secret-redacted, budget-enforced shard writer & rollup", suite_19_smort_handoff),
+    ("19. smort-handoff crash-safe, secret-redacted, budget-enforced shard writer & header-timestamp rollup", suite_19_smort_handoff),
     ("20. smort-integrate serialized A0 promoter (fail-closed Git Notes, all guards, merge-tree conflict, --execute --push & idempotency)", suite_20_smort_integrate),
     ("21. smort-verify clean-checkout cryptographic verifier (anti-self-verify, fresh-session, out-of-band Git Notes & tamper detection)", suite_21_smort_verify),
-    ("22. smort-upgrade 1-command non-destructive upgrader (SHA-256 manifest auto-upgrade, owner preservation, .gitignore & cleanup)", suite_22_smort_upgrade),
-    ("23. Adversarial v12 security, OpenSSH-signed Git Notes attestation, lifecycle, parser & anti-bypass PoC suite", suite_23_v12_adversarial_security),
+    ("22. smort-upgrade 1-command non-destructive upgrader (SHA-256 manifest, CRLF smort.md, owner preservation, .gitignore & cleanup)", suite_22_smort_upgrade),
+    ("23. Adversarial v12+v13 security, OpenSSH-signed Git Notes, env-scrub, parser, lifecycle & offline PoC suite", suite_23_v12_adversarial_security),
 ]
 
 
