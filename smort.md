@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v19
+Repo template version: 2026-12-10.v20
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -202,6 +202,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 **Upgrade notes** — one bullet per release (`YYYY-MM-DD.vN — what changed`). The tool compares versions generically; do not special-case a number.
 - **2026-12-10.v18** — Mode router; manifest `edition` + `version`; install/resume prints installed vs latest; refuse downgrade; project state is never overwritten.
 - **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0).
+- **2026-12-10.v20** — smort-verify --review-manifest lists files in scope and a coverage rate; a missing file or a skip without a reason is unverifiable (partial review).
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -280,7 +281,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v19.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v20.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -696,7 +697,7 @@ pr: {{URL or "none"}}
 {{Output of `scripts/verify/gate --fast --task T-nnn --red-sha <sha> --emit-pow`, Provenance Split, & negative-control proof}}
 
 ## Verifier report
-{{verifier full ID, independence mode, Read coverage (`file: lines_read/total_lines`), gate log, mutation/negative-control check, per-check results, fake-work & claim scans, Hub Bypass Check (if security-relevant), verdict}}
+{{verifier full ID, independence mode, files in scope (`file: lines_read/total`, coverage rate), gate log, mutation/negative-control check, per-check results, fake-work & claim scans, Hub Bypass Check (if security-relevant), verdict}}
 
 ## Log
 - {{YYYY-MM-DD HH:MM}} {{status change + evidence link}}
@@ -1223,7 +1224,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v19`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v20`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1328,7 +1329,7 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 ### 3.4 Independent verifier & read-coverage check
 - **Canonical command:** Run `scripts/verify/smort-verify T-nnn --verifier <full-id> [--red-sha <sha>] [--sign-key <path>] --execute --push` (add `--notes-only` for zero-commit attestation on `HEAD`). `smort-verify` inspects the PR from an isolated detached worktree at PR head against current upstream base (`base...HEAD`, not only tip commit), pre-blocks control-plane/symlink tampering, runs the verifier's own trusted env-scrubbed `gate --fast --fail-fast`, and writes an out-of-band Git Notes attestation on `refs/notes/smort-verify` pinning `head_sha` and `code_tree_hash` (required fail-closed by `smort-integrate` and `slot-apply`; running `gate --fast` manually does **not** create an attestation). When `verify/allowed_signers` exists on `base` (`<verifier-id> namespaces="smort-verify" <ssh-pubkey>`), `--sign-key` / `SMORT_SIGN_KEY` is mandatory.
 - **Manual review checklist alongside `smort-verify`:** verify acceptance checks, negative-control/mutation proof, diff-vs-claim, approval class accuracy (`A0` vs `A1`), Hub Bypass Check (when touching security/auth/validation paths), **horizontal cross-cutting seams** (shared caches/state, auth/capability boundaries, cross-package contracts, dev↔deploy recovery parity, absence of speculative bloat), and touched domain criteria.
-- **Read-coverage rule (anti-truncation):** Inspect every touched file/hunk in full—chunking reads for files `> 2,000` lines so silent Read-tool truncation never occurs. Log `Read coverage: <file> (<lines_read>/<total_lines>)` in the Verifier Report (`TASKS.md §3`). Incomplete read coverage on any touched file is strictly `unverifiable (partial read)`, never `verified`.
+- **Files in scope:** `smort-verify --review-manifest <json>` takes one entry per changed file outside `tasks/`, `handoffs/`, and `changes/`: `path`, `status` (`reviewed` or `skipped`), `reason` (required when skipped), `lines_read`, `total`. The report lists those files as files in scope and states the coverage rate (reviewed / in scope). A missing file, or a skip without a reason, is `unverifiable (partial review)`, never `verified`. Chunk a file longer than 2,000 lines so a silent truncation cannot stand in for a full review.
 - **Review diff:** Build the diff with `--no-textconv --no-ext-diff --no-color`, so a textconv filter or external driver cannot rewrite the bytes under review. The file list records an exclusion reason: `binary`, `vendored`, `generated`, `too-large`, or `secret-path`. Paths under `.ssh/`, basenames `id_*`, and credential files (`.netrc`, `.npmrc`, `.pypirc`, `.dockercfg`, and the same family) are never opened. This check reimplements ideas from Alibaba open-code-review (`https://github.com/alibaba/open-code-review`, Apache-2.0). The wording and the code are original; their prompts and rule documents are not copied.
 - **Independence rule:** Prefer a different model from the builder. Single-model setups may use a **fresh clean-context session** (zero builder chat history), explicitly labelled `verified (fresh-session, same-model)`. Same-session self-verification is strictly `unverifiable`.
 - **Verdict:** `verified` (or `verified (fresh-session, same-model)`), `failed (reason)`, or `unverifiable (reason)`. Only `verified` with a matching `refs/notes/smort-verify` attestation may integrate or merge.
@@ -2226,6 +2227,75 @@ def git_review_diff(base: str, head: str = "HEAD", three_dot: bool = True) -> tu
     if res.returncode != 0:
         return "", res.stderr.decode("utf-8", errors="replace").strip()
     return res.stdout.decode("utf-8", errors="replace"), ""
+
+def load_review_manifest(path: str) -> tuple[list[dict], str]:
+    """One entry per file: path, status reviewed|skipped, reason, lines_read, total."""
+    p = Path(path)
+    if not p.is_file():
+        return [], f"review manifest not found: {path}"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [], f"review manifest: {exc}"
+    entries = data.get("files") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return [], "review manifest must be a JSON list or an object with files"
+    out: list[dict] = []
+    for i, ent in enumerate(entries):
+        if not isinstance(ent, dict) or not str(ent.get("path") or "").strip():
+            return [], f"review manifest entry {i} is missing path"
+        status = str(ent.get("status") or "").strip().lower()
+        if status not in {"reviewed", "skipped"}:
+            return [], f"review manifest {ent.get('path')}: status must be reviewed or skipped"
+        try:
+            lines_read = int(ent.get("lines_read") or 0)
+            total = int(ent.get("total") or 0)
+        except (TypeError, ValueError):
+            return [], f"review manifest {ent.get('path')}: lines_read and total must be integers"
+        out.append({
+            "path": str(ent["path"]).strip().replace("\\", "/").removeprefix("./").lstrip("/"),
+            "status": status,
+            "reason": str(ent.get("reason") or "").strip(),
+            "lines_read": lines_read,
+            "total": total,
+        })
+    return out, ""
+
+def apply_review_manifest(scope_rows: list[dict], manifest: list[dict]) -> tuple[list[dict], list[str], float]:
+    """Match a manifest to files in scope. A missing file or a skip without a reason is a problem."""
+    by_path = {ent["path"]: ent for ent in manifest}
+    problems: list[str] = []
+    cov: list[dict] = []
+    reviewed = 0
+    for row in scope_rows:
+        path = row["path"]
+        ent = by_path.get(path)
+        if ent is None:
+            problems.append(f"missing file: {path}")
+            cov.append({"path": path, "lines": 0, "lines_read": 0, "total": 0, "status": "missing", "reason": ""})
+            continue
+        reason = ent["reason"]
+        if ent["status"] == "skipped" and not reason:
+            problems.append(f"skip without a reason: {path}")
+        excluded = str(row.get("reason") or "")
+        if excluded and ent["status"] == "reviewed":
+            problems.append(f"{path}: excluded ({excluded}) was marked reviewed")
+        if ent["status"] == "reviewed" and not excluded:
+            reviewed += 1
+            status = f"reviewed {ent['lines_read']}/{ent['total']}"
+        else:
+            status = f"skipped ({reason or 'no reason'})"
+        cov.append({
+            "path": path,
+            "lines": ent["total"],
+            "lines_read": ent["lines_read"],
+            "total": ent["total"],
+            "status": status,
+            "reason": reason,
+        })
+    total_n = len(scope_rows)
+    rate = (reviewed / total_n) if total_n else 1.0
+    return cov, problems, rate
 
 def resolve_source_ref(tid: str, explicit_branch: str = "") -> str:
     if explicit_branch:
@@ -10918,6 +10988,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="Run clean-checkout gate & compute attestation without writing notes/commits (default unless --execute)")
     ap.add_argument("--execute", action="store_true", help="Write out-of-band Git Note attestation (& task metadata unless --notes-only)")
     ap.add_argument("--push", action="store_true", help="With --execute, push refs/notes/smort-verify & attested branch to origin")
+    ap.add_argument("--review-manifest", default="", help="JSON coverage manifest: one entry per file in scope (path, status, reason, lines_read, total)")
     ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
     ap.add_argument("--json", action="store_true", help="Emit structured verification report as JSON")
     args = ap.parse_args()
@@ -10996,6 +11067,29 @@ def main():
         )
         sys.exit(1)
 
+    scope_rows, scope_err = S.review_file_list(base, source_sha)
+    if scope_err:
+        print(f"ERROR: {scope_err}", file=sys.stderr)
+        sys.exit(2)
+    scope_rows = [r for r in scope_rows if not r["path"].startswith(S.CODE_ATTEST_EXCLUDES)]
+    coverage_rate = 0.0
+    if not args.review_manifest:
+        cov_problems = ["review manifest missing"]
+        read_cov = [{"path": r["path"], "lines": 0, "lines_read": 0, "total": 0, "status": "in-scope", "reason": r.get("reason") or ""} for r in scope_rows]
+    else:
+        manifest_entries, man_err = S.load_review_manifest(args.review_manifest)
+        if man_err:
+            cov_problems = [man_err]
+            read_cov = [{"path": r["path"], "lines": 0, "lines_read": 0, "total": 0, "status": "in-scope", "reason": r.get("reason") or ""} for r in scope_rows]
+        else:
+            read_cov, cov_problems, coverage_rate = S.apply_review_manifest(scope_rows, manifest_entries)
+    if cov_problems:
+        verdict = "unverifiable (partial review)"
+        if args.json:
+            print(json.dumps({"ok": False, "verdict": verdict, "coverage_rate": coverage_rate, "problems": cov_problems, "files_in_scope": read_cov}, indent=2))
+        print(f"{verdict}: {'; '.join(cov_problems)}", file=sys.stderr)
+        sys.exit(2)
+
     code_hash = S.compute_code_tree_hash(source_sha)
     new_status = ("verified" if approval == "A0" else "awaiting-slot") if args.status == "auto" else args.status
 
@@ -11041,14 +11135,20 @@ def main():
 
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         label_mode = "verified (fresh-session, same-model)" if args.mode == "fresh-session-same-model" else "verified (different-model)"
-        cov_lines = [f"- `{c['path']}`: {c['status']}" for c in read_cov] or ["- (metadata-only diff)"]
+        cov_lines = [f"- `{c['path']}`: {c['status']}" for c in read_cov] or ["- (no files in scope)"]
+        reviewed_n = sum(1 for c in read_cov if str(c.get("status", "")).startswith("reviewed"))
+        scope_n = len(read_cov)
+        if scope_n:
+            scope_head = f"- **Files in scope ({scope_n}, coverage {reviewed_n}/{scope_n} = {coverage_rate:.2f}):**"
+        else:
+            scope_head = "- **Files in scope (0, coverage n/a):**"
         report_md = "\n".join([
             f"- **Verifier:** `{verifier}` · **Mode:** `{label_mode}` · **Timestamp:** `{now_iso}`",
             f"- **Verified commit:** `{source_sha[:12]}` · **Code tree hash:** `{code_hash}` · **Notes ref:** `{S.ATTEST_NOTES_REF}`",
             f"- **Clean-checkout gate:** `{gate_done or f'exit={gate_rc}'}` (`gate {gate_mode} --task {tid} --base {base}`)",
             "- **Anti-circularity:** Executed trusted verifier gate inside fresh detached worktree on live tree; no index/handoff relied on as proof.",
             "- **Horizontal seams & SINE subtraction:** Verify auth/capability boundaries, shared caches/state, dev↔deploy parity, and absence of speculative bloat (`docs/PLAYBOOK.md §2.10, §3.4`).",
-            "- **Read coverage (tree-measured line ranges; inspect all listed files):**",
+            scope_head,
             *cov_lines,
         ])
 
@@ -11123,6 +11223,7 @@ def main():
                 "status": new_status,
                 "gate_done": gate_done,
                 "verified_at": now_iso,
+                "coverage_rate": coverage_rate,
             }
             try:
                 saved_note = S.write_verify_note(attested_full_sha, note_payload, sign_key=sign_key)
@@ -11170,7 +11271,10 @@ def main():
         "note_written": note_written,
         "signed": signed,
         "gate_done": gate_done,
+        "verdict": label_mode,
+        "files_in_scope": read_cov,
         "read_coverage": read_cov,
+        "coverage_rate": coverage_rate,
         "pushed": pushed,
     }
     if args.json:

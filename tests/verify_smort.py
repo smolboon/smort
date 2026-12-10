@@ -37,7 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TPL_VER = "2026-12-10.v19"
+TPL_VER = "2026-12-10.v20"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -105,6 +105,51 @@ def init_git_repo(work: Path, bare: Path | None = None, default_branch: str = "m
     if bare is not None:
         run(["git", "init", "--bare", str(bare)], bare.parent, check=True)
         run(["git", "remote", "add", "origin", str(bare)], work, check=True)
+
+
+def attach_review_manifest(work: Path, tid: str, base: str = "") -> str:
+    """Write a complete review manifest for tid so smort-verify can record files in scope."""
+    if not base:
+        base = run([sys.executable, "scripts/verify/_smort_lib.py", "--resolve-base"], work, check=True).stdout.strip()
+    head = ""
+    for cand in (f"origin/smort/{tid}", f"smort/{tid}"):
+        if run(["git", "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"], work).returncode == 0:
+            head = cand
+            break
+    if not head:
+        raise AssertionError(f"no branch for {tid}")
+    script = f"""
+import json, subprocess, sys
+import _smort_lib as S
+base, head = {base!r}, {head!r}
+rows, err = S.review_file_list(base, head)
+if err:
+    print(err, file=sys.stderr)
+    sys.exit(2)
+entries = []
+for row in rows:
+    path = row["path"]
+    if path.startswith(("tasks/", "handoffs/", "changes/")):
+        continue
+    if row.get("reason") or row.get("git_status") == "D":
+        entries.append({{"path": path, "status": "skipped", "reason": row.get("reason") or "deleted", "lines_read": 0, "total": 0}})
+        continue
+    show = subprocess.run(["git", "show", f"{{head}}:{{path}}"], capture_output=True)
+    total = len(show.stdout.splitlines()) if show.returncode == 0 else 0
+    entries.append({{"path": path, "status": "reviewed", "reason": "", "lines_read": total, "total": total}})
+print(json.dumps(entries))
+"""
+    built = run(
+        [sys.executable, "-c", script],
+        work,
+        env={"PYTHONPATH": "scripts/verify", "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    if built.returncode != 0:
+        raise AssertionError(f"manifest build failed for {tid}:\n{built.stdout}\n{built.stderr}")
+    dest = work / "verify" / "logs" / f"review-manifest-{tid}.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(built.stdout, encoding="utf-8")
+    return str(dest)
 
 
 def commit_all(work: Path, msg: str, env=None) -> str:
@@ -1627,7 +1672,7 @@ def suite_14_slot_apply():
 
         # Now run genuine clean-checkout smort-verify --execute --push so M1 has a real refs/notes/smort-verify attestation!
         r_ver = run(
-            ["scripts/verify/smort-verify", "T-010", "--verifier", "reviewer-2", "--execute", "--push"],
+            ["scripts/verify/smort-verify", "T-010", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-010"), "--execute", "--push"],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
         )
         assert r_ver.returncode == 0, f"smort-verify T-010 failed:\n{r_ver.stdout}\n{r_ver.stderr}"
@@ -1800,6 +1845,7 @@ def suite_16_e2e_v10_lifecycle():
             [
                 "scripts/verify/smort-verify", "T-001", "--verifier", "verifier-2",
                 "--red-sha", red_sha, "--verify-red-cmd", "PYTHONPATH=. python3 tests/test_calc.py",
+                "--review-manifest", attach_review_manifest(work, "T-001"),
                 "--execute", "--push", "--compact",
             ],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
@@ -2152,7 +2198,7 @@ def suite_20_smort_integrate():
 
         # Now run genuine smort-verify --execute --push on T-001 to write real refs/notes/smort-verify attestation!
         r_ver1 = run(
-            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--execute", "--push"],
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push"],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
         )
         assert r_ver1.returncode == 0, f"smort-verify T-001 failed:\n{r_ver1.stdout}\n{r_ver1.stderr}"
@@ -2212,7 +2258,7 @@ def suite_20_smort_integrate():
         run(["git", "push", "origin", "main"], work, check=True, env={"SMORT_ALLOW_MAIN_PUSH": "1"})
 
         r_ver7 = run(
-            ["scripts/verify/smort-verify", "T-007", "--verifier", "reviewer-2", "--base", "origin/main", "--execute", "--push"],
+            ["scripts/verify/smort-verify", "T-007", "--verifier", "reviewer-2", "--base", "origin/main", "--review-manifest", attach_review_manifest(work, "T-007", base="origin/main"), "--execute", "--push"],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
         )
         assert r_ver7.returncode == 0, f"smort-verify T-007 failed:\n{r_ver7.stdout}\n{r_ver7.stderr}"
@@ -2285,9 +2331,30 @@ def suite_21_smort_verify():
         r_self = run(["scripts/verify/smort-verify", "T-001", "--verifier", "solo-1"], work, env=env_no_gl)
         assert r_self.returncode == 1 and "SELF-VERIFICATION BLOCKED" in r_self.stderr
 
+        # 21b2: no manifest, a missing file, or a skip without a reason is unverifiable (partial review)
+        r_gap = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--dry-run", "--json"], work, env=env_no_gl)
+        assert r_gap.returncode == 2 and "unverifiable (partial review)" in (r_gap.stdout + r_gap.stderr)
+        full_manifest = json.loads(Path(attach_review_manifest(work, "T-001")).read_text(encoding="utf-8"))
+        assert full_manifest, "expected at least one file in scope"
+        missing = work / "verify" / "logs" / "review-missing.json"
+        missing.write_text(json.dumps(full_manifest[1:]), encoding="utf-8")
+        r_miss = run(
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", str(missing), "--dry-run", "--json"],
+            work, env=env_no_gl,
+        )
+        assert r_miss.returncode == 2 and "missing file" in (r_miss.stdout + r_miss.stderr)
+        skipped = [dict(full_manifest[0], status="skipped", reason="")] + full_manifest[1:]
+        bare_skip = work / "verify" / "logs" / "review-skip.json"
+        bare_skip.write_text(json.dumps(skipped), encoding="utf-8")
+        r_skip = run(
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", str(bare_skip), "--dry-run", "--json"],
+            work, env=env_no_gl,
+        )
+        assert r_skip.returncode == 2 and "skip without a reason" in (r_skip.stdout + r_skip.stderr)
+
         # 21c: Fresh clean-context session mode succeeds on --dry-run without mutating branch or leaking worktrees
         r_fs = run(
-            ["scripts/verify/smort-verify", "T-001", "--verifier", "solo-1", "--mode", "fresh-session-same-model", "--dry-run", "--json"],
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "solo-1", "--mode", "fresh-session-same-model", "--review-manifest", attach_review_manifest(work, "T-001"), "--dry-run", "--json"],
             work, env=env_no_gl,
         )
         assert r_fs.returncode == 0, f"fresh-session dry-run failed:\n{r_fs.stdout}\n{r_fs.stderr}"
@@ -2300,6 +2367,7 @@ def suite_21_smort_verify():
             [
                 "scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2",
                 "--red-sha", red_sha, "--verify-red-cmd", "PYTHONPATH=. python3 tests/test_math.py",
+                "--review-manifest", attach_review_manifest(work, "T-001"),
                 "--execute", "--push", "--json",
             ],
             work, env=env_no_gl,
@@ -2307,9 +2375,11 @@ def suite_21_smort_verify():
         assert r_ex.returncode == 0, f"smort-verify --execute failed:\n{r_ex.stdout}\n{r_ex.stderr}"
         vx = json.loads(r_ex.stdout)
         assert vx["ok"] is True and vx["status"] == "verified" and vx["verifier"] == "reviewer-2" and vx["pushed"] is True
-        assert any(c["path"] == "src/core/domain/mul.py" and c["lines"] == 2 for c in vx["read_coverage"])
+        assert any(c["path"] == "src/core/domain/mul.py" and c["lines"] == 2 and str(c["status"]).startswith("reviewed") for c in vx["files_in_scope"])
+        assert vx["coverage_rate"] == 1.0
         assert run(["git", "rev-parse", "--abbrev-ref", "HEAD"], work, check=True).stdout.strip() == "smort/dev"
         t1_remote = run(["git", "show", "origin/smort/T-001:tasks/T-001-a0.md"], work, check=True).stdout
+        assert "Files in scope" in t1_remote and "tree-measured" not in t1_remote
         assert "status: verified" in t1_remote and "verified_by: reviewer-2" in t1_remote
         assert f"verified_code_hash: {vx['verified_code_hash']}" in t1_remote and "## Verifier report" in t1_remote
         assert "Horizontal seams & SINE subtraction" in t1_remote
@@ -2335,7 +2405,7 @@ def suite_21_smort_verify():
         commit_all(work, "feat(T-002): add auth guard")
         run(["git", "push", "origin", "smort/T-002"], work, check=True)
         run(["git", "checkout", "smort/dev"], work, check=True)
-        r_a1v = run(["scripts/verify/smort-verify", "T-002", "--verifier", "reviewer-2", "--execute", "--push", "--json"], work, env=env_no_gl)
+        r_a1v = run(["scripts/verify/smort-verify", "T-002", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-002"), "--execute", "--push", "--json"], work, env=env_no_gl)
         assert r_a1v.returncode == 0, f"A1 smort-verify failed:\n{r_a1v.stdout}\n{r_a1v.stderr}"
         assert json.loads(r_a1v.stdout)["status"] == "awaiting-slot"
 
@@ -2348,7 +2418,7 @@ def suite_21_smort_verify():
         m_a1 = work / "verify/logs/a1-tamper.json"
         assert run(["scripts/verify/gate-brief", "--json-out", str(m_a1)], work).returncode == 0
         r_sa_tamp = run(["scripts/verify/slot-apply", "--manifest", str(m_a1), "--reply", "approve M1", "--execute", "--merge-mode", "git"], work)
-        assert r_sa_tamp.returncode == 1 and "POST-VERIFICATION TAMPERING DETECTED" in r_sa_tamp.stderr
+        assert r_sa_tamp.returncode == 1 and "POST-VERIFICATION TAMPERING DETECTED" in r_sa_tamp.stderr, f"rc={r_sa_tamp.returncode}\n{r_sa_tamp.stderr}"
 
 
 # ---------------------------------------------------------------------------
@@ -2722,7 +2792,7 @@ def suite_23_v12_adversarial_security():
             commit_all(work, "chore: test wildcard allowed_signers", env={"SMORT_LANE": "integration"})
             run(["git", "push", "origin", "smort/dev"], work, check=True)
             r_v_sig_wc = run(
-                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--execute", "--push", "--json"],
+                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push", "--json"],
                 work, env=env_no_gl,
             )
             assert r_v_sig_wc.returncode == 0, f"SSH-signed smort-verify failed:\n{r_v_sig_wc.stdout}\n{r_v_sig_wc.stderr}"
@@ -2734,7 +2804,7 @@ def suite_23_v12_adversarial_security():
             commit_all(work, "chore: restore non-wildcard allowed_signers", env={"SMORT_LANE": "integration"})
             run(["git", "push", "origin", "smort/dev"], work, check=True)
             r_v_sig = run(
-                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--execute", "--push", "--json"],
+                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push", "--json"],
                 work, env=env_no_gl,
             )
             assert r_v_sig.returncode == 0, f"SSH-signed smort-verify failed:\n{r_v_sig.stdout}\n{r_v_sig.stderr}"
@@ -2961,7 +3031,7 @@ def suite_23_v12_adversarial_security():
         if key_path is not None:
             probe_env["SMORT_SIGN_KEY"] = str(key_path)
         r_v_no = run(
-            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--notes-only", "--execute", "--push", "--json"],
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--notes-only", "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push", "--json"],
             work, env=probe_env,
         )
         assert r_v_no.returncode == 0, f"P0-3/P0-7 --notes-only + env-scrub failed:\n{r_v_no.stdout}\n{r_v_no.stderr}"
@@ -2972,7 +3042,7 @@ def suite_23_v12_adversarial_security():
         # P0-7: Solo checkout (standing directly on clean smort/T-001, no --push) fast-forwards local smort/T-001 cleanly!
         run(["git", "checkout", "smort/T-001"], work, check=True)
         pre_solo = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
-        r_v_solo = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--execute", "--json"], work, env=env_no_gl)
+        r_v_solo = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--json"], work, env=env_no_gl)
         assert r_v_solo.returncode == 0, f"P0-7 solo FF failed: {r_v_solo.stderr}"
         post_solo = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
         assert post_solo != pre_solo and "status: verified" in (work / "tasks/T-001-core.md").read_text(encoding="utf-8")
