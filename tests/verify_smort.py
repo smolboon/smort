@@ -37,7 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TPL_VER = "2026-12-10.v20"
+TPL_VER = "2026-12-10.v21"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -2419,6 +2419,144 @@ def suite_21_smort_verify():
         assert run(["scripts/verify/gate-brief", "--json-out", str(m_a1)], work).returncode == 0
         r_sa_tamp = run(["scripts/verify/slot-apply", "--manifest", str(m_a1), "--reply", "approve M1", "--execute", "--merge-mode", "git"], work)
         assert r_sa_tamp.returncode == 1 and "POST-VERIFICATION TAMPERING DETECTED" in r_sa_tamp.stderr, f"rc={r_sa_tamp.returncode}\n{r_sa_tamp.stderr}"
+
+        # 21h: paraphrased anchors stay, a false dismissal is reopened, open P0/P1 block integrate
+        planted = json.loads((Path(__file__).resolve().parent / "fixtures" / "planted_review_defects.json").read_text(encoding="utf-8"))
+        (work / "tasks/T-003-a0.md").write_text(
+            make_task("T-003", "Add multiply helper again", approval="A0", touch_set=["tests/findings_probe.py"]),
+            encoding="utf-8",
+        )
+        run(["scripts/verify/tasks-index"], work, check=True)
+        commit_all(work, "chore(T-003): add task")
+        run(["git", "push", "origin", "smort/dev"], work, check=True)
+        r_claim3 = run(["scripts/verify/smort-claim", "T-003", "--agent", "solo-1"], work)
+        assert r_claim3.returncode == 0, f"{r_claim3.stdout}\n{r_claim3.stderr}"
+        (work / "tests/findings_probe.py").write_text("def mul(a: int, b: int) -> int:\n    return a * b\n", encoding="utf-8")
+        commit_all(work, "feat(T-003): green mul")
+        run(["git", "push", "origin", "smort/T-003"], work, check=True)
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        cite_line = "    return a * b"
+        findings_rows = [
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": planted["paraphrased_anchor"]["existing_code"],
+                "severity": "P2",
+                "domain": 1,
+                "evidence": planted["paraphrased_anchor"]["note"],
+                "status": "open",
+            },
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": planted["false_dismissal"]["existing_code"],
+                "severity": planted["false_dismissal"]["severity"],
+                "domain": planted["false_dismissal"]["domain"],
+                "evidence": planted["false_dismissal"]["evidence"],
+                "status": "dismissed",
+                "ground": planted["false_dismissal"]["ground"],
+            },
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": planted["paraphrased_anchor"]["existing_code"],
+                "severity": "P3",
+                "domain": 1,
+                "evidence": f"the file says {cite_line}",
+                "status": "dismissed",
+                "ground": "B",
+                "cite": "tests/findings_probe.py:2",
+            },
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": "totally-absent-line",
+                "severity": "P1",
+                "domain": 2,
+                "evidence": "claims a race that is not in the diff",
+                "status": "dismissed",
+                "ground": "A",
+                "category": "concurrency",
+            },
+        ]
+        findings_path = work / "verify" / "logs" / "findings-t003.jsonl"
+        findings_path.parent.mkdir(parents=True, exist_ok=True)
+        findings_path.write_text("\n".join(json.dumps(row) for row in findings_rows) + "\n", encoding="utf-8")
+        r_find = run(
+            [
+                "scripts/verify/smort-verify", "T-003", "--verifier", "reviewer-2",
+                "--review-manifest", attach_review_manifest(work, "T-003"),
+                "--findings", str(findings_path),
+                "--execute", "--push", "--json",
+            ],
+            work, env=env_no_gl,
+        )
+        assert r_find.returncode == 0, f"findings verify failed:\n{r_find.stdout}\n{r_find.stderr}"
+        found = json.loads(r_find.stdout)["findings"]
+        assert any(f["existing_code"] == planted["paraphrased_anchor"]["existing_code"] and f["anchor"] == "unanchored" and f["status"] == "open" for f in found)
+        assert any(f["existing_code"] == "return a * b" and f["anchor"] == "anchored" and f["status"] == "open" and f["dismissal"] == "invalid" for f in found)
+        assert any(f["ground"] == "B" and f["status"] == "dismissed" and f["dismissal"] == "valid" for f in found)
+        assert any(f["category"] == "concurrency" and f["status"] == "open" and f["dismissal"] == "invalid" for f in found)
+        t3 = run(["git", "show", "origin/smort/T-003:tasks/T-003-a0.md"], work, check=True).stdout
+        assert "## Findings" in t3 and planted["paraphrased_anchor"]["existing_code"] in t3
+        r_block = run(["scripts/verify/smort-integrate", "T-003", "--dry-run"], work)
+        assert r_block.returncode == 1 and "open P0/P1" in r_block.stderr, r_block.stderr
+
+        # 21i: the same open P0/P1 block blocks slot-apply on an A1 branch
+        (work / "tasks/T-004-a1.md").write_text(
+            make_task("T-004", "Add auth token", approval="A1", constituents=["S1.C2"], touch_set=["tests/auth_probe.py"], approval_reason="auth"),
+            encoding="utf-8",
+        )
+        run(["scripts/verify/tasks-index"], work, check=True)
+        commit_all(work, "chore(T-004): add task")
+        run(["git", "push", "origin", "smort/dev"], work, check=True)
+        assert run(["scripts/verify/smort-claim", "T-004", "--agent", "solo-1"], work).returncode == 0
+        (work / "tests/auth_probe.py").write_text("def token() -> str:\n    return token\n", encoding="utf-8")
+        commit_all(work, "feat(T-004): token")
+        run(["git", "push", "origin", "smort/T-004"], work, check=True)
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        a1_findings = work / "verify" / "logs" / "findings-t004.jsonl"
+        a1_findings.write_text(json.dumps({
+            "path": "tests/auth_probe.py",
+            "existing_code": "return token",
+            "severity": "P0",
+            "domain": 5,
+            "evidence": "claims the return is absent",
+            "status": "dismissed",
+            "ground": "A",
+        }) + "\n", encoding="utf-8")
+        r_a1f = run(
+            [
+                "scripts/verify/smort-verify", "T-004", "--verifier", "reviewer-2",
+                "--review-manifest", attach_review_manifest(work, "T-004"),
+                "--findings", str(a1_findings),
+                "--execute", "--push", "--json",
+            ],
+            work, env=env_no_gl,
+        )
+        assert r_a1f.returncode == 0, f"A1 findings verify failed:\n{r_a1f.stdout}\n{r_a1f.stderr}"
+        a1_found = json.loads(r_a1f.stdout)["findings"]
+        assert any(f["severity"] == "P0" and f["status"] == "open" and f["anchor"] == "anchored" for f in a1_found)
+        t4_sha = run(["git", "rev-parse", "origin/smort/T-004"], work, check=True).stdout.strip()
+        slot_manifest = {
+            "schema_version": 1,
+            "slot": "Slot",
+            "merges": [{
+                "code": "M1",
+                "kind": "a1-pr",
+                "task_id": "T-004",
+                "branch": "origin/smort/T-004",
+                "head_sha": t4_sha,
+                "target_ref": "origin/main",
+                "status": "awaiting-slot",
+                "verified": True,
+                "pr": "none",
+            }],
+            "decisions": [],
+        }
+        slot_path = work / "verify" / "logs" / "t004-slot.json"
+        slot_path.write_text(json.dumps(slot_manifest), encoding="utf-8")
+        r_slot = run(
+            ["scripts/verify/slot-apply", "--manifest", str(slot_path), "--reply", "approve M1", "--dry-run"],
+            work,
+        )
+        assert r_slot.returncode == 1 and "open P0/P1" in r_slot.stderr, r_slot.stderr
 
 
 # ---------------------------------------------------------------------------
