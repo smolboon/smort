@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v18
+Repo template version: 2026-12-10.v19
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -201,6 +201,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 
 **Upgrade notes** — one bullet per release (`YYYY-MM-DD.vN — what changed`). The tool compares versions generically; do not special-case a number.
 - **2026-12-10.v18** — Mode router; manifest `edition` + `version`; install/resume prints installed vs latest; refuse downgrade; project state is never overwritten.
+- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0).
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -279,7 +280,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v18.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v19.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -1222,7 +1223,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v18`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v19`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1328,6 +1329,7 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 - **Canonical command:** Run `scripts/verify/smort-verify T-nnn --verifier <full-id> [--red-sha <sha>] [--sign-key <path>] --execute --push` (add `--notes-only` for zero-commit attestation on `HEAD`). `smort-verify` inspects the PR from an isolated detached worktree at PR head against current upstream base (`base...HEAD`, not only tip commit), pre-blocks control-plane/symlink tampering, runs the verifier's own trusted env-scrubbed `gate --fast --fail-fast`, and writes an out-of-band Git Notes attestation on `refs/notes/smort-verify` pinning `head_sha` and `code_tree_hash` (required fail-closed by `smort-integrate` and `slot-apply`; running `gate --fast` manually does **not** create an attestation). When `verify/allowed_signers` exists on `base` (`<verifier-id> namespaces="smort-verify" <ssh-pubkey>`), `--sign-key` / `SMORT_SIGN_KEY` is mandatory.
 - **Manual review checklist alongside `smort-verify`:** verify acceptance checks, negative-control/mutation proof, diff-vs-claim, approval class accuracy (`A0` vs `A1`), Hub Bypass Check (when touching security/auth/validation paths), **horizontal cross-cutting seams** (shared caches/state, auth/capability boundaries, cross-package contracts, dev↔deploy recovery parity, absence of speculative bloat), and touched domain criteria.
 - **Read-coverage rule (anti-truncation):** Inspect every touched file/hunk in full—chunking reads for files `> 2,000` lines so silent Read-tool truncation never occurs. Log `Read coverage: <file> (<lines_read>/<total_lines>)` in the Verifier Report (`TASKS.md §3`). Incomplete read coverage on any touched file is strictly `unverifiable (partial read)`, never `verified`.
+- **Review diff:** Build the diff with `--no-textconv --no-ext-diff --no-color`, so a textconv filter or external driver cannot rewrite the bytes under review. The file list records an exclusion reason: `binary`, `vendored`, `generated`, `too-large`, or `secret-path`. Paths under `.ssh/`, basenames `id_*`, and credential files (`.netrc`, `.npmrc`, `.pypirc`, `.dockercfg`, and the same family) are never opened. This check reimplements ideas from Alibaba open-code-review (`https://github.com/alibaba/open-code-review`, Apache-2.0). The wording and the code are original; their prompts and rule documents are not copied.
 - **Independence rule:** Prefer a different model from the builder. Single-model setups may use a **fresh clean-context session** (zero builder chat history), explicitly labelled `verified (fresh-session, same-model)`. Same-session self-verification is strictly `unverifiable`.
 - **Verdict:** `verified` (or `verified (fresh-session, same-model)`), `failed (reason)`, or `unverifiable (reason)`. Only `verified` with a matching `refs/notes/smort-verify` attestation may integrate or merge.
 - **Owner spot checks:** Random re-verification at any slot; mismatch opens a P0 Domain 6 task.
@@ -1702,6 +1704,13 @@ LOCKFILE_EXCLUDES = (
     ":(exclude)Gemfile.lock", ":(exclude)composer.lock",
 )
 GIT_SAFE_DIFF_FLAGS = ("-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false")
+REVIEW_DIFF_FLAGS = ("--no-textconv", "--no-ext-diff", "--no-color")
+REVIEW_TOO_LARGE_LINES = 5000
+REVIEW_TOO_LARGE_BYTES = 1_000_000
+_SECRET_REVIEW_NAMES = frozenset({
+    ".netrc", ".npmrc", ".pypirc", ".dockercfg", ".git-credentials",
+    ".pgpass", ".htpasswd", ".htdigest",
+})
 
 SECRET_ASSIGN_RE = re.compile(
     r"""(?i)\b[A-Za-z0-9_-]*(?:api[_-]?key|api[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|access[_-]?key|secret[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|private[_-]?key|master[_-]?key|jwt[_-]?secret|session[_-]?secret|stripe[_-]?secret|webhook[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|db[_-]?password|password|passwd)\b\s*[:=]\s*["']?([^\s"'`#,;]{20,})["']?"""
@@ -2091,6 +2100,132 @@ def git_diff_name_status(base: str = "", head: str = "HEAD", three_dot: bool = T
         out.append((st, p1))
         i += 2
     return out, ""
+
+def _review_path_parts(path: str) -> list[str]:
+    raw = (path or "").strip().replace("\\", "/").removeprefix("./").lstrip("/")
+    return [p for p in raw.split("/") if p and p not in (".", "..")]
+
+def is_secret_review_path(path: str) -> bool:
+    """Credential and private-key paths. Review classifies them by name and does not open them."""
+    parts = _review_path_parts(path)
+    if not parts:
+        return False
+    lowered = [p.lower() for p in parts]
+    if any(p in {".ssh", ".gnupg", ".aws"} for p in lowered):
+        return True
+    name = lowered[-1]
+    if name in _SECRET_REVIEW_NAMES or name.startswith("id_"):
+        return True
+    if ".docker" in lowered and name in {"config.json", ".dockercfg"}:
+        return True
+    return False
+
+def is_vendored_review_path(path: str) -> bool:
+    parts = [p.lower() for p in _review_path_parts(path)]
+    return any(p in {"vendor", "vendored", "third_party", "third-party", "node_modules"} for p in parts)
+
+def is_generated_review_path(path: str) -> bool:
+    parts = _review_path_parts(path)
+    if not parts:
+        return False
+    lowered = [p.lower() for p in parts]
+    if any(p in {"generated", "__generated__", "dist", "build"} for p in lowered[:-1]):
+        return True
+    name = lowered[-1]
+    if name.endswith((".min.js", ".min.css", ".pb.go", ".pb.py", ".pb.cc")):
+        return True
+    return ".generated." in name or "_generated." in name
+
+def review_exclusion_reason(path: str, added: int, deleted: int, binary: bool, blob_bytes: int = 0) -> str:
+    """Exclusion reason for a review read. Empty means the path stays in the review diff.
+    Order is secret-path, then binary, vendored, generated, too-large.
+    """
+    if is_secret_review_path(path):
+        return "secret-path"
+    if binary:
+        return "binary"
+    if is_vendored_review_path(path):
+        return "vendored"
+    if is_generated_review_path(path):
+        return "generated"
+    if (added + deleted) >= REVIEW_TOO_LARGE_LINES or blob_bytes >= REVIEW_TOO_LARGE_BYTES:
+        return "too-large"
+    return ""
+
+def _review_numstat_map(base: str, head: str, three_dot: bool = True) -> tuple[dict[str, tuple[int, int, bool]], str]:
+    spec = f"{base}...{head}" if three_dot else f"{base}..{head}"
+    res = subprocess.run(
+        ["git", *GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--numstat", "-z", *REVIEW_DIFF_FLAGS, spec],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return {}, res.stderr.decode("utf-8", errors="replace").strip()
+    out: dict[str, tuple[int, int, bool]] = {}
+    for rec in res.stdout.split(b"\0"):
+        if not rec:
+            continue
+        parts = rec.decode("utf-8", errors="replace").split("\t", 2)
+        if len(parts) != 3:
+            continue
+        add_s, del_s, path = parts
+        binary = add_s == "-" or del_s == "-"
+        added = int(add_s) if add_s.isdigit() else 0
+        deleted = int(del_s) if del_s.isdigit() else 0
+        out[path] = (added, deleted, binary)
+    return out, ""
+
+def _blob_nbytes(ref: str, path: str) -> int:
+    res = subprocess.run(["git", "cat-file", "-s", f"{ref}:{path}"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return 0
+    try:
+        return int((res.stdout or "").strip() or "0")
+    except ValueError:
+        return 0
+
+def review_file_list(base: str, head: str = "HEAD", three_dot: bool = True) -> tuple[list[dict], str]:
+    """One record per changed path. `reason` is empty when the path is included.
+    Secret paths are named, not opened.
+    """
+    pairs, err = git_diff_name_status(base, head, three_dot=three_dot)
+    if err:
+        return [], err
+    stats, serr = _review_numstat_map(base, head, three_dot=three_dot)
+    if serr:
+        return [], serr
+    rows: list[dict] = []
+    for st, path in pairs:
+        added, deleted, binary = stats.get(path, (0, 0, False))
+        secret = is_secret_review_path(path)
+        nbytes = 0 if (secret or st.startswith("D")) else _blob_nbytes(head, path)
+        rows.append({
+            "path": path,
+            "git_status": st[:1] if st else "",
+            "reason": review_exclusion_reason(path, added, deleted, binary, nbytes),
+            "added": added,
+            "deleted": deleted,
+        })
+    return rows, ""
+
+def review_diff_argv(base: str, head: str, paths: list[str], three_dot: bool = True) -> list[str]:
+    spec = f"{base}...{head}" if three_dot else f"{base}..{head}"
+    cmd = ["git", *GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", *REVIEW_DIFF_FLAGS, spec]
+    if paths:
+        cmd.extend(["--", *paths])
+    return cmd
+
+def git_review_diff(base: str, head: str = "HEAD", three_dot: bool = True) -> tuple[str, str]:
+    """Review diff with textconv and external drivers disabled. Excluded paths are omitted."""
+    rows, err = review_file_list(base, head, three_dot=three_dot)
+    if err:
+        return "", err
+    include = [r["path"] for r in rows if not r["reason"] and not is_secret_review_path(r["path"])]
+    if not include:
+        return "", ""
+    res = subprocess.run(review_diff_argv(base, head, include, three_dot=three_dot), capture_output=True)
+    if res.returncode != 0:
+        return "", res.stderr.decode("utf-8", errors="replace").strip()
+    return res.stdout.decode("utf-8", errors="replace"), ""
 
 def resolve_source_ref(tid: str, explicit_branch: str = "") -> str:
     if explicit_branch:
@@ -2986,7 +3121,23 @@ def main():
     ap.add_argument("--check-immutable", default=None, help="Print immutable control-plane files modified vs <base>")
     ap.add_argument("--gate-meta", nargs="?", const="", default=None, help="Single-pass base/numstat/immutable preflight for gate")
     ap.add_argument("--with-sens", action="store_true", help="Include A1 sensitive file count in --gate-meta")
+    ap.add_argument("--review-files", default=None, help="JSON review file list with exclusion reasons vs <base>")
+    ap.add_argument("--review-diff", default=None, help="Review diff vs <base> (no textconv, excluded paths omitted)")
     args = ap.parse_args()
+    if args.review_files is not None:
+        rows, err = review_file_list(args.review_files, "HEAD")
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(rows, indent=2))
+        return
+    if args.review_diff is not None:
+        text, err = git_review_diff(args.review_diff, "HEAD")
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            sys.exit(2)
+        sys.stdout.write(text if text.endswith("\n") or not text else text + "\n")
+        return
     if args.gate_meta is not None:
         try:
             _gate_meta(args.gate_meta, compute_sens=args.with_sens)
@@ -10686,38 +10837,39 @@ def scrub_gate_env() -> dict[str, str]:
     return out
 
 def inspect_source_diff(base: str, source_sha: str, lane: str) -> tuple[list[str], list[dict]]:
-    """Single --name-status -z pass computing both pre-worktree immutable checks and tree-measured read coverage."""
-    ns_pairs, ns_err = S.git_diff_name_status(base, source_sha)
-    if ns_err:
-        return [f"unable to diff {base}...{source_sha}: {ns_err}"], []
+    """Immutable pre-check plus tree-measured coverage. Excluded paths, including secret paths, are not opened."""
+    rows, err = S.review_file_list(base, source_sha)
+    if err:
+        return [f"unable to diff {base}...{source_sha}: {err}"], []
     immut: list[str] = []
-    paths: list[str] = []
-    deleted: set[str] = set()
-    for st, p in ns_pairs:
+    cov: list[dict] = []
+    readable: list[str] = []
+    for row in rows:
+        p = row["path"]
         if lane != "integration" and (S.is_immutable_verify(p) or Path(p).name.lower() in POLICY_FILES_IMMUTABLE):
             immut.append(p)
-        if not p.startswith(S.CODE_ATTEST_EXCLUDES):
-            paths.append(p)
-            if st.startswith("D"):
-                deleted.add(p)
+        if p.startswith(S.CODE_ATTEST_EXCLUDES):
+            continue
+        if row["reason"]:
+            cov.append({"path": p, "lines": 0, "status": f"excluded:{row['reason']}"})
+            continue
+        if row.get("git_status") == "D":
+            cov.append({"path": p, "lines": 0, "status": "deleted"})
+            continue
+        readable.append(p)
     if lane != "integration":
         for sh in S.check_symlinks_and_gitlinks(base, source_sha):
             immut.append(f"tree-mode: {sh}")
     if immut:
         return sorted(set(immut)), []
-    specs = [f"{source_sha}:{p}" for p in paths if p not in deleted]
-    blobs = S.batch_git_cat_bytes(specs)
-    cov = []
-    for p in paths:
-        if p in deleted:
-            cov.append({"path": p, "lines": 0, "status": "deleted"})
+    blobs = S.batch_git_cat_bytes([f"{source_sha}:{p}" for p in readable])
+    for p in readable:
+        raw = blobs.get(f"{source_sha}:{p}")
+        if raw is None:
+            cov.append({"path": p, "lines": 0, "status": "missing"})
         else:
-            raw = blobs.get(f"{source_sha}:{p}")
-            if raw is None:
-                cov.append({"path": p, "lines": 0, "status": "missing"})
-            else:
-                nlines = len(raw.splitlines())
-                cov.append({"path": p, "lines": nlines, "status": f"1-{nlines}/{nlines} (tree-measured)"})
+            nlines = len(raw.splitlines())
+            cov.append({"path": p, "lines": nlines, "status": f"1-{nlines}/{nlines} (tree-measured)"})
     return [], cov
 
 def format_attested_task(text: str, updates: dict[str, str], report_body: str) -> str:
