@@ -37,7 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TPL_VER = "2026-12-10.v23"
+TPL_VER = "2026-12-10.v24"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -2472,7 +2472,7 @@ def suite_21_smort_verify():
         vx = json.loads(r_ex.stdout)
         assert vx["ok"] is True and vx["status"] == "verified" and vx["verifier"] == "reviewer-2" and vx["pushed"] is True
         assert any(c["path"] == "src/core/domain/mul.py" and c["lines"] == 2 and str(c["status"]).startswith("reviewed") for c in vx["files_in_scope"])
-        assert vx["coverage_rate"] == 1.0 and vx["risk_list"] == []
+        assert vx["coverage_rate"] == 1.0 and vx["risk_list"] == [] and vx["findings_precision"] is None
         assert run(["git", "rev-parse", "--abbrev-ref", "HEAD"], work, check=True).stdout.strip() == "smort/dev"
         t1_remote = run(["git", "show", "origin/smort/T-001:tasks/T-001-a0.md"], work, check=True).stdout
         assert "Files in scope" in t1_remote and "tree-measured" not in t1_remote
@@ -2596,6 +2596,10 @@ def suite_21_smort_verify():
         assert "## Findings" in t3 and planted["paraphrased_anchor"]["existing_code"] in t3
         assert "Risk list (high to low, before review)" in t3 and t3.index("Risk list") < t3.index("Files in scope")
         assert any(r["path"] == "tests/findings_probe.py" and r["lines"] >= 50 for r in json.loads(r_find.stdout)["risk_list"])
+        assert json.loads(r_find.stdout)["findings_precision"] == 0.5
+        audit = (work / "AUDIT.md").read_text(encoding="utf-8")
+        assert "findings precision (confirmed/(confirmed+dismissed))" in audit
+        assert "(4) `AUDIT.md` §1 reports findings precision (confirmed/(confirmed+dismissed)) and the review coverage rate." in audit
         r_block = run(["scripts/verify/smort-integrate", "T-003", "--dry-run"], work)
         assert r_block.returncode == 1 and "open P0/P1" in r_block.stderr, r_block.stderr
 

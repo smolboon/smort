@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v23
+Repo template version: 2026-12-10.v24
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -206,6 +206,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 - **2026-12-10.v21** — Findings must quote the diff; open P0/P1 block integrate and slot-apply; a dismissal needs ground A or B.
 - **2026-12-10.v22** — Change briefs record behaviour and pre-merge decisions; a large diff gets a high-to-low risk list before review.
 - **2026-12-10.v23** — Optional verify/review-rules.json maps a path glob to a checklist; the verifier lane prints the first match.
+- **2026-12-10.v24** — Verification confidence adds findings precision and the coverage rate as a Domain 6 T2 criterion.
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -284,7 +285,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v23.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v24.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -1036,7 +1037,7 @@ Profile: {{PROFILE}} · Maturity target: `{{MATURITY_TARGET}}` (`mvp` / `product
 |---|---|---|---|
 | **Feature completion** | `Must` / `Should` features (`PROJECT-MAP §1.0`) verified | {{0/0 Must (0%) · 0/0 Should}} | 100% `Must` |
 | **Engineering quality** | Lowest domain tier · Domains at `{{MATURITY_TARGET}}` | {{unscored}} · {{0/8}} | 8/8 at target |
-| **Verification confidence** | Independently verified PRs w/ full read coverage + negative control (7d) · Ratchets · Claim/Fake hits | {{100%}} · {{held}} · {{0}} | 100% · held · 0 |
+| **Verification confidence** | Independently verified PRs w/ full read coverage + negative control (7d) · findings precision (confirmed/(confirmed+dismissed)) · coverage rate · Ratchets · Claim/Fake hits | {{100%}} · {{n/a}} · {{n/a}} · {{held}} · {{0}} | 100% · n/a · n/a · held · 0 |
 | **Autonomy health (counted)** | `A0` tasks shipped (0 interrupts) · Gate catches pre-slot · Hot set bytes · Reverts | {{0}} · {{0}} · {{0 B}} · {{0}} | ≥ 70% `A0` · within budget · 0 reverts |
 
 Active merge blocks: {{none / PR #n: objective reason}} · Domains audited tonight: {{list}}
@@ -1098,7 +1099,7 @@ A domain earns tier `Tx` when **100% of criteria up to `Tx` pass with linked evi
 
 ### 4.6 Verifiability & Rigor
 - **T1 (4 checks):** (1) 100% of merged/staged PRs verified from clean checkouts with full read-coverage logged (`docs/PLAYBOOK.md §3.4`); (2) strict `BASE..HEAD` red→green + negative-control/mutation PoW blocks with 3-part Provenance Split & zero machine-local evidence paths; (3) zero fake-work/`claim-check`/`ci-guard` hits & anti-circularity obeyed (`docs/PLAYBOOK.md §3.5`); (4) `verify/ratchet.json` held.
-- **T2 (3 checks):** (1) Evidence table (`claim → diff → negative control`) verified on all PRs & telemetry increments tested; (2) Review Rigor 4 tables completed with tested risk checks; (3) bi-temporal `verify/LESSONS.md` synthesized cleanly (auto-compacted ≤ 8 KB) & recurring mistakes promoted to `AGENTS.md §6`.
+- **T2 (4 checks):** (1) Evidence table (`claim → diff → negative control`) verified on all PRs & telemetry increments tested; (2) Review Rigor 4 tables completed with tested risk checks; (3) bi-temporal `verify/LESSONS.md` synthesized cleanly (auto-compacted ≤ 8 KB) & recurring mistakes promoted to `AGENTS.md §6`; (4) `AUDIT.md` §1 reports findings precision (confirmed/(confirmed+dismissed)) and the review coverage rate.
 - **T3 (3 checks):** (1) Mutation score ≥ `{{80%}}` on `{{CRITICAL_MODULES}}`; (2) cross-model verifier confirmed; (3) owner spot check matched this week.
 
 *Review Rigor tables (completed during nightly audit):*
@@ -1227,7 +1228,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v23`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v24`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -2463,6 +2464,20 @@ def format_findings_jsonl(findings: list[dict]) -> str:
     return "\n".join(
         json.dumps({k: f.get(k, "") for k in _FINDING_KEYS}, ensure_ascii=False) for f in findings
     )
+
+def findings_precision(findings: list[dict]) -> float | None:
+    """confirmed / (confirmed + dismissed). Unanchored quotes stay out of the ratio."""
+    confirmed = dismissed = 0
+    for finding in findings:
+        status = str(finding.get("status") or "")
+        if status in {"open", "fixed"} and str(finding.get("anchor") or "") != "unanchored":
+            confirmed += 1
+        elif status == "dismissed" and finding.get("dismissal") == "valid":
+            dismissed += 1
+    denom = confirmed + dismissed
+    if denom == 0:
+        return None
+    return confirmed / denom
 
 def is_blocking_finding(finding: dict) -> bool:
     if str(finding.get("severity") or "").upper() not in {"P0", "P1"}:
@@ -11665,6 +11680,7 @@ def main():
         "read_coverage": read_cov,
         "coverage_rate": coverage_rate,
         "findings": findings,
+        "findings_precision": S.findings_precision(findings),
         "risk_list": risk_rows,
         "pushed": pushed,
     }
