@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v22
+Repo template version: 2026-12-10.v23
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -205,6 +205,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 - **2026-12-10.v20** — smort-verify --review-manifest lists files in scope and a coverage rate; a missing file or a skip without a reason is unverifiable (partial review).
 - **2026-12-10.v21** — Findings must quote the diff; open P0/P1 block integrate and slot-apply; a dismissal needs ground A or B.
 - **2026-12-10.v22** — Change briefs record behaviour and pre-merge decisions; a large diff gets a high-to-low risk list before review.
+- **2026-12-10.v23** — Optional verify/review-rules.json maps a path glob to a checklist; the verifier lane prints the first match.
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -283,7 +284,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v22.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v23.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -1226,7 +1227,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v22`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v23`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1358,7 +1359,7 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 - **Owner choice:** {{decision only the owner can make, or "none"}}
 ```
 
-`gate-brief` prints one line per `M0` and each `A1` from that file (`git show` of the branch). A missing brief is `none recorded` and does not fail the brief. When one file changes by 50 lines or more, or one directory changes by 100 lines or more, `smort-verify` writes a risk list ordered high to low before the files-in-scope read. Sensitive paths come first, then larger diffs.
+`gate-brief` prints one line per `M0` and each `A1` from that file (`git show` of the branch). A missing brief is `none recorded` and does not fail the brief. When one file changes by 50 lines or more, or one directory changes by 100 lines or more, `smort-verify` writes a risk list ordered high to low before the files-in-scope read. Sensitive paths come first, then larger diffs. Optional `verify/review-rules.json` maps a path glob to checklist text and `merge_default`; the first match wins. The default checklist opens with "favor precision; stay silent when context is unclear" and names the 8 domains. `smort-resume --lane verifier` prints the rule for each changed file.
 
 ## 4. Output acceptance criteria (QA bar)
 
@@ -2579,6 +2580,66 @@ def change_brief_for_ref(ref: str, tid: str = "") -> str:
         if line != "none recorded":
             parts.append(line if tid else f"{path}: {line}")
     return " | ".join(parts) if parts else "none recorded"
+
+DEFAULT_REVIEW_CHECKLIST = (
+    "favor precision; stay silent when context is unclear. "
+    "Domains: 1 Correctness & Soundness; 2 Architecture & Dependencies; "
+    "3 Security & Safety; 4 Performance & Footprint; 5 Code Quality & Anti-Slop; "
+    "6 Verifiability & Rigor; 7 Operational Readiness & UX; 8 Delivery & Coordination."
+)
+DEFAULT_REVIEW_RULE = {"glob": "(default)", "checklist": DEFAULT_REVIEW_CHECKLIST, "merge_default": "review"}
+
+def load_review_rules(path: str = "verify/review-rules.json") -> tuple[list[dict], str]:
+    """Optional path-glob checklist. Missing file means the default rule."""
+    p = Path(path)
+    if not p.is_file():
+        return [], ""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [], f"review rules: {exc}"
+    rules = data.get("rules") if isinstance(data, dict) else data
+    if not isinstance(rules, list):
+        return [], "review rules must be a list or an object with rules"
+    out: list[dict] = []
+    for i, rule in enumerate(rules):
+        if not isinstance(rule, dict) or not str(rule.get("glob") or "").strip():
+            return [], f"review rules entry {i} needs a glob"
+        out.append({
+            "glob": str(rule["glob"]).strip(),
+            "checklist": str(rule.get("checklist") or DEFAULT_REVIEW_CHECKLIST),
+            "merge_default": str(rule.get("merge_default") or "review").strip() or "review",
+        })
+    return out, ""
+
+def rule_for_path(path: str, rules: list[dict]) -> dict:
+    for rule in rules:
+        if matches_glob(path, rule["glob"]):
+            return rule
+    return dict(DEFAULT_REVIEW_RULE)
+
+def verifier_rule_lines(base: str, head: str = "HEAD") -> list[str]:
+    """One line per changed file. First matching glob wins; otherwise the default checklist."""
+    rules, err = load_review_rules()
+    if err:
+        return [err]
+    rows: list[dict] = []
+    if base and base != "unknown" and ref_exists(base):
+        rows, rerr = review_file_list(base, head)
+        if rerr:
+            return [f"review rules: {rerr}"]
+    visible = [r for r in rows if not r["path"].startswith(CODE_ATTEST_EXCLUDES)]
+    if not visible:
+        rule = DEFAULT_REVIEW_RULE
+        return [f"(no changed files) glob={rule['glob']} merge_default={rule['merge_default']} {rule['checklist']}"]
+    lines: list[str] = []
+    for row in visible:
+        if row.get("reason"):
+            lines.append(f"{row['path']}: excluded ({row['reason']})")
+            continue
+        rule = rule_for_path(row["path"], rules)
+        lines.append(f"{row['path']}: glob={rule['glob']} merge_default={rule['merge_default']} {rule['checklist']}")
+    return lines
 
 def resolve_source_ref(tid: str, explicit_branch: str = "") -> str:
     if explicit_branch:
@@ -9290,6 +9351,7 @@ def main():
         "solo": "Run Builder & Integration sequentially (smort-claim -> gate -> smort-verify T-nnn --verifier <id> --mode fresh-session-same-model --execute -> smort-integrate -> smort-handoff --rollup).",
     }
     tip = role_tips.get(args.lane, role_tips["builder"])
+    review_rules = S.verifier_rule_lines(base_ref, "HEAD") if args.lane.lower() == "verifier" else []
 
     clean_prs = [
         {
@@ -9330,6 +9392,7 @@ def main():
         "lessons": S.redact_secrets(lessons_txt),
         "audit_summary": S.redact_secrets(audit_s1),
         "audit_latest": S.redact_secrets(audit_latest),
+        "review_rules": review_rules,
         "not_shown": {
             "cold_manuals": ["docs/PLAYBOOK.md", "docs/OPERATIONS.md", "ARCHITECTURE-TDD.md", "PRD.md", "PROJECT-MAP.md"],
             "lessons_filtered_by_topic": lessons_filtered,
@@ -9367,6 +9430,8 @@ def main():
             l_bullets = [l for l in payload["lessons"].splitlines() if l.startswith("- ")]
             les_clipped = max(0, len(l_bullets) - 8)
             lines.append(f"@lessons count={len(l_bullets)} " + " ; ".join(l_bullets[:8]))
+        for rule_line in review_rules:
+            lines.append("@review_rule " + rule_line)
         body = "\n".join(lines)
         trunc = 0
         if args.max_chars > 0 and len(body) > args.max_chars:
@@ -9416,6 +9481,8 @@ def main():
         sections.append("\n## AUDIT.md §1\n" + payload["audit_summary"])
     if payload["audit_latest"]:
         sections.append("\n## Latest AUDIT-LOG.md entry\n" + payload["audit_latest"])
+    if review_rules:
+        sections.append("\n## Review rules\n" + "\n".join(f"- {rule_line}" for rule_line in review_rules))
 
     body = S.redact_secrets("\n".join(sections))
     trunc = 0
