@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v24
+Repo template version: 2026-12-10.v25
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -12,7 +12,7 @@ Repo template version: 2026-12-10.v24
 > - **BOOTSTRAP** — zero markers. Then §3 → §4.1. The extractor refuses to overwrite an existing install.
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
+> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. Its UTF-8 size is reported, not capped. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
 
 smort is a single-file, zero-dependency operating system (38 artifacts) for gated multi-agent engineering. Resume a matching install, upgrade any older stamp in place, or bootstrap only when no markers exist. `main` stays untouched between approval slots.
 
@@ -207,6 +207,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 - **2026-12-10.v22** — Change briefs record behaviour and pre-merge decisions; a large diff gets a high-to-low risk list before review.
 - **2026-12-10.v23** — Optional verify/review-rules.json maps a path glob to a checklist; the verifier lane prints the first match.
 - **2026-12-10.v24** — Verification confidence adds findings precision and the coverage rate as a Domain 6 T2 criterion.
+- **2026-12-10.v25** — The read-first manual (§0–§6) has no byte ceiling; its size is reported, not enforced.
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -285,7 +286,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v24.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v25.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -1228,7 +1229,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v24`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v25`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1836,6 +1837,20 @@ def version_report(smort_path: Path | None = None) -> dict[str, str]:
         "edition": edition or "unknown",
         "version_mode": mode,
     }
+
+def read_first_bytes(path: str | Path = "smort.md") -> int | None:
+    """UTF-8 bytes of the read-first manual (§0–§6, before the stop marker).
+
+    None only when the file is absent. The size is informational and never a failure.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None
+    text = p.read_text(encoding="utf-8", errors="replace")
+    marker = "\n<!-- SMORT-STOP-READING-HERE -->"
+    at = text.find(marker)
+    head = text if at < 0 else text[:at]
+    return len(head.encode("utf-8"))
 
 def is_immutable_verify(path: str) -> bool:
     p = path.strip().removeprefix("./").lstrip("/").lower()
@@ -10614,6 +10629,14 @@ def main():
     else:
         add("template_version", "warn", "Template version missing in AGENTS.md")
 
+    # Read-first size is informational. A missing file or a large manual is not a failure.
+    smort_src = Path("smort.md")
+    if not smort_src.is_file():
+        add("read_first", "info", "smort.md not in this checkout")
+    else:
+        n = S.read_first_bytes(smort_src)
+        add("read_first", "info", f"{n} B (§0–§6, reported, not capped)")
+
     # 9. Code-index cache status
     ci = Path("verify/code-index.json")
     if not ci.is_file():
@@ -11659,6 +11682,7 @@ def main():
         shutil.rmtree(wt_base, ignore_errors=True)
         subprocess.run(["git", "worktree", "prune"], capture_output=True)
 
+    read_first = S.read_first_bytes()
     payload = {
         "ok": True,
         "mode": "execute" if do_exec else "dry-run",
@@ -11682,6 +11706,7 @@ def main():
         "findings": findings,
         "findings_precision": S.findings_precision(findings),
         "risk_list": risk_rows,
+        "read_first_bytes": read_first,
         "pushed": pushed,
     }
     if args.json:
@@ -11690,17 +11715,19 @@ def main():
         print(
             f"@ok mode={payload['mode']} id={tid} status={new_status} verifier={verifier} "
             f"vmode={args.mode} hash={code_hash[:12]} note={int(note_written)} sig={int(signed)} files={len(read_cov)} pushed={int(pushed)}"
+            + (f" read-first={read_first}B" if read_first is not None else "")
         )
     else:
+        rf_note = f", read-first={read_first}B" if read_first is not None else ""
         if do_exec:
             print(
                 f"OK: attested {tid} ({source_ref} @ {attested_full_sha[:12]}) -> status={new_status} "
-                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, note={note_written}, signed={signed}, files={len(read_cov)}, pushed={pushed}]."
+                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, note={note_written}, signed={signed}, files={len(read_cov)}{rf_note}, pushed={pushed}]."
             )
         else:
             print(
                 f"DRY-RUN smort-verify: would attest {tid} ({source_ref} @ {attested_full_sha[:12]}) -> status={new_status} "
-                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, files={len(read_cov)}]; re-run with --execute to record."
+                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, files={len(read_cov)}{rf_note}]; re-run with --execute to record."
             )
 
 if __name__ == "__main__":
