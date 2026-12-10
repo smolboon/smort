@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive 23-suite zero-dependency verification harness for smort.md (v13 · 2026-12-03.v17).
+"""Comprehensive 23-suite zero-dependency verification harness for smort.md (v13 · 2026-12-10.v18).
 Tests:
   1. Extraction (38 blocks), syntax, stdlib-only & dont_write_bytecode compliance, STOP-READING Turn-1 budget, cross-refs, collision safety
   2. Hot/Cold context budgets (PROGRAM.md <= 5 KB, sharded handoffs/*.md, Week-2 headroom) & tightening max_debt ratchets
@@ -25,6 +25,7 @@ Tests:
  22. smort-upgrade 1-command non-destructive in-place upgrader (dry-run, atomic engine upgrades, SHA-256 manifest auto-upgrades unmodified templates, preserves customized owner templates & project-checks.sh, .gitignore sync, --bump-version & --cleanup-new)"""
 import ast
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+TPL_VER = "2026-12-10.v18"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -161,7 +164,7 @@ Test task {tid}.
 # ---------------------------------------------------------------------------
 def suite_1_extraction_and_static_checks():
     src = SMORT_MD.read_text(encoding="utf-8")
-    assert "Template version: 2026-12-03.v17" in src
+    assert "Template version: 2026-12-10.v18" in src
     assert "TOKEN-BUDGET DIRECTIVE — STOP READING AT" in src[:1500]
     stop_marker = "\n<!-- SMORT-STOP-READING-HERE -->\n"
     assert stop_marker in src
@@ -209,7 +212,8 @@ def suite_1_extraction_and_static_checks():
         mf = work / "verify/smort-manifest.json"
         assert mf.is_file(), "§4.1 extractor should seed verify/smort-manifest.json"
         mf_data = json.loads(mf.read_text(encoding="utf-8"))
-        assert mf_data["version"] == "2026-12-03.v17" and "AGENTS.md" in mf_data["files"]
+        assert mf_data["edition"] == "v13" and mf_data["version"] == TPL_VER and "AGENTS.md" in mf_data["files"]
+        assert f"installed={TPL_VER}" in r.stdout and f"latest={TPL_VER}" in r.stdout
 
         stdlib = set(sys.stdlib_module_names) | {"_smort_lib"}
         for p in sorted((work / "scripts/verify").iterdir()):
@@ -237,11 +241,45 @@ def suite_1_extraction_and_static_checks():
                 hits = stale_rx.findall((work / rel).read_text(encoding="utf-8"))
                 assert not hits, f"Stale cross-ref(s) in {rel}: {hits}"
 
-        (work / "AGENTS.md").write_text("CUSTOM OWNER CONTENT\n", encoding="utf-8")
+        head = src[: src.index(stop_marker)]
+        assert head.find("MODE ROUTER") < head.find("TOKEN-BUDGET DIRECTIVE")
+        assert "never downgrade" in head.lower()
+        assert "Upgrade notes" in head
+        assert "YYYY-MM-DD.vN" in head
+
+        # Re-running install on a live tree resumes and does not touch project state.
+        tasks_p = work / "TASKS.md"
+        tasks_before = tasks_p.read_bytes()
+        tasks_p.write_bytes(tasks_before + b"\nSTATE-KEEP-TASKS\n")
         r2 = run(["bash", "-c", ext_match.group(1)], work, env={"SMORT_FILE": str(SMORT_MD)})
-        assert r2.returncode == 0
-        assert (work / "AGENTS.md").read_text(encoding="utf-8") == "CUSTOM OWNER CONTENT\n"
-        assert (work / "AGENTS.md.smort-new").is_file()
+        assert r2.returncode == 0, r2.stderr
+        assert "RESUME:" in r2.stdout and f"installed={TPL_VER}" in r2.stdout and f"latest={TPL_VER}" in r2.stdout
+        assert tasks_p.read_bytes() == tasks_before + b"\nSTATE-KEEP-TASKS\n"
+        assert not list(work.rglob("*.smort-new"))
+
+        # Non-smort AGENTS.md still collides to *.smort-new instead of being overwritten.
+        with tempfile.TemporaryDirectory() as td_plain:
+            plain = Path(td_plain)
+            (plain / "AGENTS.md").write_text("not smort\n", encoding="utf-8")
+            r_plain = run(["bash", "-c", ext_match.group(1)], plain, env={"SMORT_FILE": str(SMORT_MD)})
+            assert r_plain.returncode == 0, r_plain.stderr
+            assert (plain / "AGENTS.md").read_text(encoding="utf-8") == "not smort\n"
+            assert (plain / "AGENTS.md.smort-new").is_file()
+
+        # Newer-than-file install refuses to downgrade and writes nothing.
+        with tempfile.TemporaryDirectory() as td_new:
+            newer = Path(td_new)
+            (newer / "AGENTS.md").write_text(
+                "smort edition: v13.\nTemplate version: 2099-01-01.v99.\nKEEP-AGENTS\n",
+                encoding="utf-8",
+            )
+            (newer / "PROGRAM.md").write_text("KEEP-PROGRAM\n", encoding="utf-8")
+            r_new = run(["bash", "-c", ext_match.group(1)], newer, env={"SMORT_FILE": str(SMORT_MD)})
+            assert r_new.returncode == 1, r_new.stdout
+            assert "STOP:" in r_new.stdout and "refusing to downgrade" in r_new.stdout
+            assert "installed=2099-01-01.v99" in r_new.stdout and f"latest={TPL_VER}" in r_new.stdout
+            assert (newer / "PROGRAM.md").read_text(encoding="utf-8") == "KEEP-PROGRAM\n"
+            assert not (newer / "TASKS.md").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1398,7 +1436,11 @@ def suite_13_smort_resume():
         r_j = run(["scripts/verify/smort-resume", "--lane", "backend", "--agent", "dev-1", "--topic", "auth", "--offline", "--json"], work)
         assert r_j.returncode == 0, r_j.stderr
         pkt = json.loads(r_j.stdout)
-        assert pkt["state"]["template_version"] == "2026-12-03.v17"
+        assert pkt["state"]["template_version"] == TPL_VER
+        assert pkt["state"]["installed_version"] == TPL_VER
+        assert pkt["state"]["latest_version"] == "unknown"
+        assert pkt["state"]["edition"] == "v13"
+        assert pkt["state"]["version_mode"] == "resume"
         assert pkt["state"]["base"] == "origin/smort/dev", f"Expected origin/smort/dev while standing on smort/dev, got {pkt['state']['base']}"
         assert pkt["health"]["dirty_files"] == 0 and pkt["health"]["hooks"] == "off"
         assert "features" in pkt["progress"] and pkt["progress"]["awaiting_slot_local"] == 0
@@ -1417,6 +1459,7 @@ def suite_13_smort_resume():
         r_c = run(["scripts/verify/smort-resume", "--lane", "verifier", "--agent", "dev-1", "--offline", "--compact"], work)
         assert r_c.returncode == 0
         assert "@state " in r_c.stdout and "@health " in r_c.stdout and "@progress " in r_c.stdout and "@not_shown " in r_c.stdout
+        assert f"installed={TPL_VER}" in r_c.stdout and "latest=unknown" in r_c.stdout
         assert fake_gh not in r_c.stdout
 
         # Bounded --max-chars preserves not_shown footer outside truncation budget
@@ -1846,7 +1889,7 @@ def suite_18_smort_doctor():
 
         # 18e: Template version mismatch between AGENTS.md and HANDOFF.md -> exit 2 under --strict!
         ho = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        (work / "HANDOFF.md").write_text(ho.replace("2026-12-03.v17", "2026-12-02.v15"), encoding="utf-8")
+        (work / "HANDOFF.md").write_text(ho.replace("2026-12-10.v18", "2026-12-02.v15"), encoding="utf-8")
         r_mis = run(["scripts/verify/smort-doctor", "--strict", "--compact"], work)
         assert r_mis.returncode == 2 and "@warn check=template_version" in r_mis.stdout
         (work / "HANDOFF.md").write_text(ho, encoding="utf-8")
@@ -1892,7 +1935,7 @@ def suite_19_smort_handoff():
         ], work)
         assert r_sh.returncode == 0, r_sh.stderr
         sj = json.loads(r_sh.stdout)
-        assert sj["ok"] is True and sj["template_version"] == "2026-12-03.v17" and sj["truncated_lines"] == 0
+        assert sj["ok"] is True and sj["template_version"] == "2026-12-10.v18" and sj["truncated_lines"] == 0
         shard_txt = (work / "handoffs/dev-1.md").read_text(encoding="utf-8")
         assert "`T-042`" in shard_txt and fake_gh not in shard_txt and "[redacted]" in shard_txt
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
@@ -1927,7 +1970,7 @@ def suite_19_smort_handoff():
         assert not stale_shard.exists() and not hdr_stale.exists()
         assert (work / "handoffs/dev-1.md").is_file()
         ho_txt = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        assert "Template version: `2026-12-03.v17`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
+        assert "Template version: `2026-12-10.v18`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
         assert len(ho_txt.encode("utf-8")) <= 4096 and len(ho_txt.splitlines()) <= 60
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
 
@@ -2230,9 +2273,9 @@ def suite_22_smort_upgrade():
         custom_pc = "#!/usr/bin/env bash\necho 'custom repo checks'\nexit 0\n"
         (work / "scripts/verify/project-checks.sh").write_text(custom_pc, encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
-        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace("2026-12-03.v17", "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
+        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace("2026-12-10.v18", "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
         (work / "AGENTS.md").write_text(ag_old, encoding="utf-8")
-        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace("2026-12-03.v17", "2026-11-25.v12")
+        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace("2026-12-10.v18", "2026-11-25.v12")
         (work / "HANDOFF.md").write_text(ho_old, encoding="utf-8")
         (work / ".gitignore").write_text(".env\n", encoding="utf-8")
 
@@ -2240,7 +2283,7 @@ def suite_22_smort_upgrade():
         r_dry = run(["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--dry-run", "--bump-version", "--json"], work)
         assert r_dry.returncode == 0, r_dry.stderr
         dj = json.loads(r_dry.stdout)
-        assert dj["mode"] == "dry-run" and dj["target_template_version"] == "2026-12-03.v17"
+        assert dj["mode"] == "dry-run" and dj["target_template_version"] == "2026-12-10.v18"
         assert "scripts/verify/gate" in dj["upgraded_engine"]
         assert "scripts/verify/smort-verify" in dj["created"]
         assert "AGENTS.md.smort-new" in dj["staged_smort_new"]
@@ -2260,8 +2303,8 @@ def suite_22_smort_upgrade():
         # Owner files preserved verbatim (with Template version bumped cleanly)
         assert (work / "scripts/verify/project-checks.sh").read_text(encoding="utf-8") == custom_pc
         ag_after = (work / "AGENTS.md").read_text(encoding="utf-8")
-        assert "<!-- custom owner note -->" in ag_after and "Template version: 2026-12-03.v17" in ag_after
-        assert "Template version: `2026-12-03.v17`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
+        assert "<!-- custom owner note -->" in ag_after and "Template version: 2026-12-10.v18" in ag_after
+        assert "Template version: `2026-12-10.v18`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
         # Differing owner files staged as *.smort-new, byte-identical ones skipped (PROGRAM.md untouched -> no .smort-new!)
         assert (work / "AGENTS.md.smort-new").is_file() and (work / "scripts/verify/project-checks.sh.smort-new").is_file()
         assert not (work / "PROGRAM.md.smort-new").exists()
@@ -2277,7 +2320,7 @@ def suite_22_smort_upgrade():
 
         # 22d (v11+v13): SHA-256 managed-file manifest auto-upgrades UNMODIFIED docs/PLAYBOOK.md cleanly in-place (even from CRLF smort.md!)
         # while STILL protecting customized AGENTS.md (writes AGENTS.md.smort-new, preserves custom owner note)!
-        future_src = SMORT_MD.read_text(encoding="utf-8").replace("2026-12-03.v17", "2026-12-10.v18")
+        future_src = SMORT_MD.read_text(encoding="utf-8").replace(TPL_VER, "2026-12-11.v19")
         future_src = future_src.replace(
             "### 4.4 Performance\n",
             "### 4.4 Performance\n- **v18 synthetic note:** auto-upgraded unmodified Cold PLAYBOOK.\n",
@@ -2293,7 +2336,103 @@ def suite_22_smort_upgrade():
         assert "v18 synthetic note" in (work / "docs/PLAYBOOK.md").read_text(encoding="utf-8")
         assert "AGENTS.md.smort-new" in fj["staged_smort_new"] and (work / "AGENTS.md.smort-new").is_file()
         assert "<!-- custom owner note -->" in (work / "AGENTS.md").read_text(encoding="utf-8")
-        assert "Template version: 2026-12-10.v18" in (work / "AGENTS.md").read_text(encoding="utf-8")
+        assert "Template version: 2026-12-11.v19" in (work / "AGENTS.md").read_text(encoding="utf-8")
+
+    # 22e: older install with project state upgrades losslessly, re-run is a no-op, newer stamp refuses downgrade.
+    with tempfile.TemporaryDirectory() as td_state:
+        repo = Path(td_state)
+        init_git_repo(repo)
+        assert extract_smort(repo) == 38
+        hashed: dict[str, str] = {}
+        for path in repo.rglob("*"):
+            if not path.is_file() or ".git" in path.parts:
+                continue
+            rel = path.relative_to(repo).as_posix()
+            if rel.startswith("scripts/verify/") and rel != "scripts/verify/project-checks.sh":
+                continue
+            hashed[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        kept: dict[str, str] = {}
+
+        def keep(rel: str, extra: str) -> None:
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = (path.read_text(encoding="utf-8") if path.is_file() else "") + extra
+            path.write_text(text, encoding="utf-8")
+            kept[rel] = text
+
+        keep("TASKS.md", "\nSTATE-TASKS-INDEX\n")
+        keep("AUDIT.md", "\nSTATE-AUDIT-GRADE T2 7/8\n")
+        keep("AUDIT-LOG.md", "\nSTATE-AUDIT-LOG 2026-12-01 grade kept\n")
+        keep("PRD.md", "\nSTATE-PRD filled requirement\n")
+        keep("PROJECT-MAP.md", "\nSTATE-MAP filled constituent\n")
+        keep("ARCHITECTURE-TDD.md", "\nSTATE-ARCH filled contract\n")
+        keep("docs/decisions/D-003.md", "STATE-DECISION keep D-003\n")
+        keep("docs/findings.md", "STATE-FINDING do not drop\n")
+        keep("tasks/T-007-keep.md", "STATE-TASK-T007\n")
+        keep("HANDOFF.md", "\nSTATE-HANDOFF progress kept\n")
+        agents = (repo / "AGENTS.md").read_text(encoding="utf-8").replace(TPL_VER, "2026-11-25.v10")
+        (repo / "AGENTS.md").write_text(agents + "\n<!-- STATE-AGENTS-NOTE -->\n", encoding="utf-8")
+        handoff = (repo / "HANDOFF.md").read_text(encoding="utf-8").replace(TPL_VER, "2026-11-25.v10")
+        (repo / "HANDOFF.md").write_text(handoff, encoding="utf-8")
+        kept["HANDOFF.md"] = (repo / "HANDOFF.md").read_text(encoding="utf-8")
+        (repo / "scripts/verify/gate").write_text("#!/usr/bin/env bash\n# old-engine\nexit 0\n", encoding="utf-8")
+        (repo / "verify").mkdir(exist_ok=True)
+        (repo / "verify/smort-manifest.json").write_text(
+            json.dumps({"edition": "v12", "version": "2026-11-25.v10", "files": dict(sorted(hashed.items()))}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        r_up = run(
+            ["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--execute", "--bump-version", "--json"],
+            repo,
+        )
+        assert r_up.returncode == 0, r_up.stderr
+        up = json.loads(r_up.stdout)
+        assert up["mode"] == "execute" and up["latest_version"] == TPL_VER
+        assert up["installed_version"] == "2026-11-25.v10"
+        for rel, text in kept.items():
+            if rel == "HANDOFF.md":
+                body = (repo / rel).read_text(encoding="utf-8")
+                assert "STATE-HANDOFF progress kept" in body
+                assert f"Template version: `{TPL_VER}`" in body
+                continue
+            assert (repo / rel).read_text(encoding="utf-8") == text, rel
+        agents_after = (repo / "AGENTS.md").read_text(encoding="utf-8")
+        assert "STATE-AGENTS-NOTE" in agents_after and f"Template version: {TPL_VER}" in agents_after
+        assert "old-engine" not in (repo / "scripts/verify/gate").read_text(encoding="utf-8")
+        mf = json.loads((repo / "verify/smort-manifest.json").read_text(encoding="utf-8"))
+        assert mf["edition"] == "v13" and mf["version"] == TPL_VER
+
+        def tree_bytes(root: Path) -> dict[str, bytes]:
+            out: dict[str, bytes] = {}
+            for path in root.rglob("*"):
+                if path.is_file() and ".git" not in path.parts:
+                    out[path.relative_to(root).as_posix()] = path.read_bytes()
+            return out
+
+        snap = tree_bytes(repo)
+        r_again = run(
+            ["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--execute", "--bump-version", "--json"],
+            repo,
+        )
+        assert r_again.returncode == 0, r_again.stderr
+        again = json.loads(r_again.stdout)
+        assert again["mode"] == "noop" and again["installed_version"] == TPL_VER and again["latest_version"] == TPL_VER
+        assert tree_bytes(repo) == snap
+
+        mf["version"] = "2099-01-01.v99"
+        (repo / "verify/smort-manifest.json").write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
+        agents_new = (repo / "AGENTS.md").read_text(encoding="utf-8").replace(TPL_VER, "2099-01-01.v99")
+        (repo / "AGENTS.md").write_text(agents_new, encoding="utf-8")
+        snap_new = tree_bytes(repo)
+        r_down = run(
+            ["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--execute", "--bump-version", "--json"],
+            repo,
+        )
+        assert r_down.returncode == 1 and "refusing to downgrade" in r_down.stderr
+        assert json.loads(r_down.stdout)["mode"] == "stop"
+        assert tree_bytes(repo) == snap_new
+        assert json.loads((repo / "verify/smort-manifest.json").read_text(encoding="utf-8"))["version"] == "2099-01-01.v99"
+        assert "Template version: 2099-01-01.v99" in (repo / "AGENTS.md").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -2613,8 +2752,9 @@ def suite_23_v12_adversarial_security():
         ov = json.loads(r_lb.stdout)
         assert "owner" in ov["human_overrides"] and "spoof" not in ov["human_overrides"], f"Builder forged human override trusted! {ov}"
         # Build at 2 days ago -> --check WITHOUT --now passes (immune to 00:00 UTC rollover!)
-        two_days_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).strftime("%Y-%m-%dT12:00:00Z")
-        ten_days_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)).strftime("%Y-%m-%dT12:00:00Z")
+        # --check re-renders a date-only ref-day at 23:59:59Z. Match that clock or noon vs end-of-day decay drifts.
+        two_days_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).strftime("%Y-%m-%dT23:59:59Z")
+        ten_days_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)).strftime("%Y-%m-%dT23:59:59Z")
         assert run(["scripts/verify/lessons-reflect", "build", "--now", two_days_ago], work).returncode == 0
         assert run(["scripts/verify/lessons-reflect", "build", "--check"], work).returncode == 0, "P0-6: --check should stay green across UTC midnight within max-age-days!"
         assert run(["scripts/verify/lessons-reflect", "build", "--now", ten_days_ago], work).returncode == 0

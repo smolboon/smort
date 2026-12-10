@@ -1,21 +1,29 @@
 # smort.md
 
-smort v13 · single-file edition · 2026-12-03
-Repo template version: 2026-12-03.v17
+smort v13 · single-file edition · 2026-12-10
+Repo edition: v13
+Repo template version: 2026-12-10.v18
 
-> **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates` (~LINE 229):**
-> Only `§0–§6` (~24.5 KB / ~6.3K tokens, ~4.1% of this file) is the control manual. **`§7` (templates) and `§8` (scripts/configs) are ~566 KB (~95.9% of this file) of mechanical extraction payload — NEVER read them into your context window.** Stop at `<!-- SMORT-STOP-READING-HERE -->` and run the `§4.1` Python extractor directly from disk (`assert count == 38`). Thereafter, resume every session in **1 command** via `scripts/verify/smort-resume`.
+> **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
+> Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
+> - **RESUME** — stamps match. Read `HANDOFF.md`, `TASKS.md`, `AUDIT-LOG.md`, and open `smort` PRs; continue the next task. Never regenerate or overwrite loop docs, tasks, grades, decisions, findings, or logs.
+> - **UPGRADE** — installed stamp is older (any `YYYY-MM-DD.vN`). In-place §4.2, then resume. Never bootstrap.
+> - **STOP** — installed stamp is newer. Print both versions. Never downgrade.
+> - **BOOTSTRAP** — zero markers. Then §3 → §4.1. The extractor refuses to overwrite an existing install.
 
-smort is a single-file, zero-dependency operating system (38 artifacts: 12 templates, 23 scripts/lib, 3 starter configs; `~21.0 KB` Day-1 Hot Set) for autonomous, gated multi-agent software engineering. Agents auto-bootstrap with safe `ASSUMPTION:` defaults onto protected staging (`smort/dev`), resume (`smort-resume`), claim atomically (`smort-claim`), orient via an incremental polyglot code graph (`code-index` v4), build cohesive scope-bounded tickets red→green (**no 400-line cap**) with SINE subtraction discipline, verify via trusted env-scrubbed detached-worktree gates (`gate` + `smort-verify` writing out-of-band Git Notes on `refs/notes/smort-verify` with optional SSH signing), hand off (`smort-handoff`), promote attested `A0` work (`smort-integrate`), upgrade cleanly via SHA-256 manifest (`smort-upgrade`), grade across 8 domains, maintain bi-temporal self-healing lessons, and surface `M0` (`smort/dev → main`) + Risk-Sliced `A1` PRs at **scheduled daily approval timeslots** executed deterministically via SHA-pinned `slot-apply` — leaving `main` 100% untouched between slots.
+> **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
+> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
+
+smort is a single-file, zero-dependency operating system (38 artifacts) for gated multi-agent engineering. Resume a matching install, upgrade any older stamp in place, or bootstrap only when no markers exist. `main` stays untouched between approval slots.
 
 > **EXECUTION LAW — AUTONOMOUS-FIRST, ZERO-WAIT (READ BEFORE ACTING):**
 > 1. **NEVER stop in chat to ask for approval, settings, or permission to start or continue.** Never ask *"Should I proceed?"*, *"Approve to continue?"*, or dump a Turn-1 questionnaire.
-> 2. **Zero-Question Install (`§3`):** Auto-detect repo/Git/OS settings, apply safe `ASSUMPTION:` defaults (`stage-smort-dev`), and proceed immediately into `§4` (owner confirms/overrides asynchronously at first slot).
-> 3. **Zero-Wait Execution on `smort/dev` (`§4`):** Never stall waiting for Spec Slot / `D-001`. Open `smort/install`, immediately branch green-only `smort/dev` (`main` untouched!), queue `D-001`, and **immediately execute** initial tasks.
+> 2. **Zero-Question:** Never ask settings. The mode router already chose: RESUME continues work; UPGRADE runs §4.2 in place; BOOTSTRAP auto-detects §3 (`ASSUMPTION:`, `stage-smort-dev`) and only then enters §4. Owner confirms at the first slot.
+> 3. **Zero-Wait:** Never stall for Spec Slot / `D-001`. RESUME continues the next task. BOOTSTRAP opens `smort/install`, branches green-only `smort/dev` (`main` untouched), queues `D-001`, and executes.
 > 4. **`A1` gates MERGING TO `main` ONLY — NEVER coding, testing, verifying, or opening PRs.** Always build, verify, and open `A1` PRs into `awaiting-slot`, then claim the next task.
 > 5. **Interrupt between slots ONLY for `A2` emergencies** (outage, security incident, spend breach, prod deploy, destructive action) or if every task is hard-blocked on a missing external credential.
 
-**How to use:** Prompt any agent with `"Follow smort.md for <repo>."` Agents read only `§0–§6`, run `§4.1` to extract all 38 files, and use the 1-command CLIs thereafter. For high-uncertainty discovery inside a smort repo, use a non-mergeable `spike/<slug>` branch (§4.3).
+**How to use:** `"Follow smort.md"`, `"use smort"`, and `"develop with smort"` all start at the mode router. Read only `§0–§6`, then resume, upgrade, or bootstrap. High-uncertainty discovery uses a non-mergeable `spike/<slug>` branch (§4.3).
 
 ---
 
@@ -24,12 +32,7 @@ smort is a single-file, zero-dependency operating system (38 artifacts: 12 templ
 Run at every session start—**including after context compaction, crash restarts, or timeouts**. Never re-read `smort.md` after install; run **`scripts/verify/smort-resume --lane <lane> --compact`** and pull cold docs/code on demand. **Never pause to ask permission to start or continue.**
 
 ### 1.1 Detect the state
-1. Run `git fetch --all --prune` (if remote exists) and check for smort files (`AGENTS.md` with `Template version:`, `PROGRAM.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT.md`, `HANDOFF.md`, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`).
-2. Act immediately without asking:
-   - Missing smort files: **install** (§3 auto-detect → §4 zero-wait execution on `smort/dev`).
-   - Present, `Template version:` older than `2026-12-03.v17` or scripts missing: **upgrade** (§4.2 via `smort-upgrade`), then resume.
-   - Current (`2026-12-03.v17`): **resume** (§1.2).
-3. If remote/PR host is unreachable, state it once, operate from local Git state, and mark unreachable facts `unknown`.
+The mode router already chose RESUME, UPGRADE, or BOOTSTRAP. One marker is enough — a missing doc is not a reason to install, and RESUME/UPGRADE never fall through into §4.1. `git fetch --all --prune` when a remote exists. If the PR host is unreachable, say so once, use local Git, and mark those facts `unknown`. Then §1.2 (RESUME), §4.2 (UPGRADE), or §3–§4 (BOOTSTRAP only).
 
 ### 1.2 Read the state (1-call Hot Set)
 Hot-set ceilings (`AGENTS.md ≤ 20 KB`; `PROGRAM.md ≤ 5 KB`; `HANDOFF.md` & shards `≤ 4 KB / 60 L`; `LESSONS.md ≤ 8 KB`; total `≤ 64 KB / 18k est tok`) are enforced by `ratchet-check --verify-config --budgets verify/budgets.json --check-hot-set`.
@@ -71,7 +74,7 @@ Hot-set ceilings (`AGENTS.md ≤ 20 KB`; `PROGRAM.md ≤ 5 KB`; `HANDOFF.md` & s
 
 ## 3. Owner settings (zero-question auto-detect)
 
-**NEVER pause install with a questionnaire.** Auto-detect from Git, OS, files, and prompt; tag defaults `ASSUMPTION:` and proceed immediately to §4.
+**NEVER pause a bootstrap with a questionnaire.** Auto-detect from Git, OS, files, and prompt; tag defaults `ASSUMPTION:`. Only BOOTSTRAP continues into §4.
 
 ### 3.1 Install-time settings
 | Placeholder | Auto-detect / Default (never block to ask) | Written to |
@@ -106,17 +109,55 @@ Replace per-entry `{{…}}` once real rows exist and delete inapplicable preset 
 ## 4. Install, upgrade, and spikes
 
 ### 4.1 Self-extracting bootstrap & file layout
-Never transcribe 38 files manually (and **never read `§7–§8` into context**). Run from repo root to materialize all 38 files and seed `verify/smort-manifest.json` in `< 0.2 s` (existing files write collisions to `<file>.smort-new`):
+**BOOTSTRAP only.** Do not read `§7–§8`. Seeds 38 files plus `verify/smort-manifest.json` (`edition`, `version`) and prints `installed` vs `latest`. A marker exits with no writes (`RESUME` / `UPGRADE`, or `STOP` exit 1 if the install is newer). Non-smort collisions use `<file>.smort-new`. `SMORT_UPGRADE_FILL=1` creates only missing paths.
 
 ```bash
 SMORT_FILE="${SMORT_FILE:-smort.md}" python3 - <<'PY'
-import hashlib, json, os, re
+import hashlib, json, os, re, subprocess
 from pathlib import Path
 src = Path(os.environ["SMORT_FILE"]).read_text(encoding="utf-8").replace("\r\n", "\n")
-for d in ("tasks/archive", "changes", "docs/decisions", "handoffs", "verify/conflicts", "verify/logs", "verify/lessons", "scripts/verify"):
-    Path(d).mkdir(parents=True, exist_ok=True)
 ver_m = re.search(r"Repo template version:\s*`?([0-9A-Za-z._-]+)`?", src)
-tpl_ver = ver_m.group(1).rstrip(".") if ver_m else ""
+tpl = ver_m.group(1).rstrip(".") if ver_m else ""
+ed_m = re.search(r"Repo edition:\s*`?(v\d+)`?", src)
+edition = ed_m.group(1) if ed_m else ""
+def vt(s):
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})\.v(\d+)", (s or "").strip().rstrip("."))
+    return tuple(map(int, m.groups())) if m else None
+hits, stamp = [], ""
+mf = Path("verify/smort-manifest.json")
+if mf.is_file():
+    hits.append(mf.as_posix())
+    try:
+        mv = str(json.loads(mf.read_text(encoding="utf-8")).get("version") or "")
+        if mv:
+            stamp = mv
+    except Exception:
+        pass
+ag = Path("AGENTS.md")
+if ag.is_file():
+    sm = re.search(r"Template version:\s*`?([0-9A-Za-z._-]+)", ag.read_text(encoding="utf-8", errors="replace"))
+    if sm:
+        hits.append("AGENTS.md")
+        if not stamp:
+            stamp = sm.group(1).rstrip(".")
+for rel in ("PROGRAM.md", "TASKS.md", "AUDIT-LOG.md", "HANDOFF.md"):
+    if Path(rel).is_file():
+        hits.append(rel)
+if not hits:
+    g = subprocess.run(["git","for-each-ref","--format=%(refname)","refs/heads/smort","refs/remotes"],capture_output=True,text=True)
+    if "/smort/" in (g.stdout or ""):
+        hits.append("smort/*")
+fill = os.environ.get("SMORT_UPGRADE_FILL") == "1"
+if hits and not fill:
+    iv, lv = vt(stamp), vt(tpl)
+    if iv and lv and iv > lv:
+        print(f"STOP: installed={stamp} latest={tpl} edition={edition}; refusing to downgrade")
+        raise SystemExit(1)
+    mode = "RESUME" if iv and lv and iv == lv else "UPGRADE"
+    print(f"{mode}: installed={stamp or 'none'} latest={tpl} edition={edition}; refusing to bootstrap or overwrite project state")
+    raise SystemExit(0)
+for d in ("tasks/archive","changes","docs/decisions","handoffs","verify/conflicts","verify/logs","verify/lessons","scripts/verify"):
+    Path(d).mkdir(parents=True, exist_ok=True)
 fence = chr(126) * 4
 pat = re.compile(rf"^### [78]\.\d+ `([^`]+)`[^\n]*\n\n{fence}[a-z]*\n(.*?)\n{fence}", re.M | re.S)
 count, manifest = 0, {}
@@ -124,36 +165,28 @@ for m in pat.finditer(src):
     rel, body = m.group(1), m.group(2) + "\n"
     target = Path(rel)
     existed = target.exists()
+    if existed and fill:
+        count += 1
+        continue
     out = target if not existed else Path(f"{target}.smort-new")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8")
     if rel.startswith("scripts/verify/") and rel != "scripts/verify/_smort_lib.py":
         out.chmod(0o755)
     if not existed and (not rel.startswith("scripts/verify/") or rel == "scripts/verify/project-checks.sh"):
-        manifest[rel] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        manifest[rel] = hashlib.sha256(body.encode()).hexdigest()
     count += 1
-    print(f"wrote {out}")
 assert count == 38, f"expected 38 blocks, wrote {count}"
-mf = Path("verify/smort-manifest.json")
 if manifest and not mf.exists():
-    mf.write_text(json.dumps({"version": tpl_ver, "files": dict(sorted(manifest.items()))}, indent=2) + "\n", encoding="utf-8")
+    mf.parent.mkdir(parents=True, exist_ok=True)
+    mf.write_text(json.dumps({"edition": edition, "version": tpl, "files": dict(sorted(manifest.items()))}, indent=2) + "\n", encoding="utf-8")
 print(f"OK: extracted {count} smort v13 files.")
+print(f"installed={tpl} latest={tpl} edition={edition}")
 PY
 ```
 
 **Verify immediately (must exit 0):** `scripts/verify/ci-guard --self-test && scripts/verify/claim-check --self-test && scripts/verify/smort-doctor`  
-Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run `scripts/verify/install-hooks`.
-
-**Optional always-on assistant snippet** (`CLAUDE.md`, `.cursor/rules`, `.gemini/GEMINI.md`, or `SessionStart` hook):
-```markdown
-## smort orientation & autonomous-first law
-- Start/resume every session in 1 call: `scripts/verify/smort-resume --lane <builder|integration|verifier|solo> --compact`.
-- Use 1-call CLIs: `smort-claim`, `smort-verify`, `smort-handoff`, `smort-integrate`, `smort-upgrade`, `slot-apply`.
-- Autonomous-first: NEVER ask settings questions or *"Should I continue?"*. Stage `A0` on `smort/dev` (`main` untouched), pre-build/verify `A1` into `awaiting-slot`, interrupt only for `A2`.
-- Orient via `project-map --section` and `code-index query|affected --compact` before raw grep; obey Anti-Circularity (live code & tests > maps/indexes).
-```
-
-**Optional tool allowlist** (no shell popups; keeps `main` push/force/deploys gated): `scripts/verify/*`, `python3 scripts/verify/*`, `git status|diff|log|fetch|branch|rev-parse|cat-file|merge-tree|notes*`, `gh pr list|view|checks|create*`, `git checkout -b smort/*`, `git add|commit*`, `git push [-u] origin smort/*`.
+Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run `scripts/verify/install-hooks`. Resume with `scripts/verify/smort-resume --lane <lane> --compact` (prints installed vs latest).
 
 | File / Folder | Tier / Owner | Holds |
 |---|---|---|
@@ -163,14 +196,17 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 | `PROJECT-MAP.md`, `ARCHITECTURE-TDD.md`, `TASKS.md`, `AUDIT*.md` | Cold (`AUDIT §1` hot) · Integration | Map/TOC/edges, contracts, task DAG, 8-domain scorecard & log |
 | `verify/*.json` & `scripts/verify/*` | Tooling · Integration (immutable) | `ratchet`/`claims`/`budgets`/`smort-manifest.json`, optional `allowed_signers`, 23 scripts |
 
-### 4.2 Upgrade (`v3`–`v16` → `v17`, 1-command via `smort-upgrade`)
-1. **`v14+`:** Run `scripts/verify/smort-upgrade --from <smort.md> --dry-run`, then `--execute --bump-version` — atomically upgrades engine scripts & unmodified templates (via `verify/smort-manifest.json`), stages `*.smort-new` ONLY for customized owner files, syncs `.gitignore`, and bumps `Template version`. After reviewing `*.smort-new`, run `--cleanup-new --execute`.
-2. **`v3`–`v13`:** Run §4.1 extractor once, then `smort-upgrade --from <smort.md> --execute --bump-version`, merge remaining `*.smort-new`, run `--cleanup-new --execute`, verify via `smort-doctor`, open `chore(smort): upgrade to 2026-12-03.v17`, and resume.
+### 4.2 Upgrade (any older `YYYY-MM-DD.vN` → this file)
+**Same** stamp → already current. **Older** → `smort-upgrade --from <smort.md> --dry-run` then `--execute --bump-version`. Scripts update in place. A template updates in place only if its hash still matches the manifest; otherwise it stays and the new text is `*.smort-new` (tasks, grades, `AUDIT-LOG.md`, decisions, findings, `HANDOFF.md`, filled-in docs). **Newer** → stop; never downgrade. A current re-run changes nothing. Missing `smort-upgrade`: §4.1 `SMORT_UPGRADE_FILL=1`, then upgrade, `--cleanup-new --execute`, `smort-doctor`.
 
-### 4.3 Path A (new project + Spike) & 4.4 Path B (existing project)
-- *Spike Escape Hatch:* Open a timeboxed **non-mergeable** `spike/<slug>` branch, prove/falsify the risk, log via `lessons-reflect log`, delete it, then start Path A/B.
+**Upgrade notes** — one bullet per release (`YYYY-MM-DD.vN — what changed`). The tool compares versions generically; do not special-case a number.
+- **2026-12-10.v18** — Mode router; manifest `edition` + `version`; install/resume prints installed vs latest; refuse downgrade; project state is never overwritten.
+
+### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
+**BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
+- *Spike Escape Hatch:* Open a timeboxed **non-mergeable** `spike/<slug>` branch, prove/falsify the risk, log via `lessons-reflect log`, delete it, then start Path A/B only if zero markers remain.
 - **Path A (new):** Apply §3 defaults (`stage-smort-dev`) → extract 38 files on `smort/install` → verify (`ci-guard`, `claim-check`, `smort-doctor`, optional `install-hooks`) → fill `PRD.md` (`D#` open questions), `PROJECT-MAP.md`, `ARCHITECTURE-TDD.md` → derive tasks (`project-checks.sh` + `smoke.sh` as `A0` Task 1; lowest-layer contracts `A0` Task 2; CI as `A1` into `awaiting-slot`) → run `project-map` & `tasks-index` → open `smort/install` + queue `D-001` → **immediately branch `smort/dev` and execute**.
-- **Path B (existing, non-destructive):** Survey read-only → apply §3 defaults → extract on `smort/install` → run `code-index build && code-index hubs --cycles` → merge `*.smort-new` (stricter rules win) & `smort-upgrade --cleanup-new --execute` → reverse-engineer `PROJECT-MAP.md`, `ARCHITECTURE-TDD.md`, `PRD.md`, Day-0 `AUDIT-LOG.md` → wire `project-checks.sh` & `verify/claims.json` → open `smort/install` + queue `D-001` → **immediately branch `smort/dev` and execute**.
+- **Path B (existing repo, zero markers):** Survey read-only → apply §3 defaults → extract on `smort/install` → run `code-index build && code-index hubs --cycles` → merge `*.smort-new` (stricter rules win; never over a smort marker that appeared) & `smort-upgrade --cleanup-new --execute` → reverse-engineer `PROJECT-MAP.md`, `ARCHITECTURE-TDD.md`, `PRD.md`, Day-0 `AUDIT-LOG.md` → wire `project-checks.sh` & `verify/claims.json` → open `smort/install` + queue `D-001` → **immediately branch `smort/dev` and execute**.
 - **Interim checks:** Until `project-checks.sh` replaces its `exit 2` stub, `gate` honestly reports `exit=2 reason=unverifiable`. Record install summary in `smort/install` PR & `HANDOFF.md` (`smort-handoff --rollup --mode install`).
 
 ---
@@ -243,7 +279,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. Template version: 2026-12-03.v17.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v18.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -1158,7 +1194,7 @@ Owner: {{OWNER}}. Map only—canonical rules live in linked files; if this disag
 | Sharded bounded resume state (≤ 4 KB / ≤ 60 lines; 1-call `smort-resume` & `smort-handoff`) | `handoffs/<agent-slug>.md` & `HANDOFF.md` (`smort.md §1`) |
 
 ## 2. Flow from idea to project completion
-1. **Zero-Question Install** (`smort.md §3–§4`, `smort-doctor`, optional `spike/<slug>` & `install-hooks`) → auto-detect defaults (`ASSUMPTION:`), draft `PRD.md` + `PROJECT-MAP.md` + `ARCHITECTURE-TDD.md`, open `smort/install`, queue async **Spec Slot (`D-001`)**, and **immediately branch `smort/dev`** (`main` stays 100% untouched — zero chat confirmation!).
+1. **Mode router first** (`smort.md` top): matching stamp resumes; any older stamp upgrades in place (§4.2); a newer stamp stops (never downgrade). **Zero-Question Install** only with zero markers (`smort.md §3–§4`, `smort-doctor`, optional `spike/<slug>` & `install-hooks`) → auto-detect defaults (`ASSUMPTION:`), draft `PRD.md` + `PROJECT-MAP.md` + `ARCHITECTURE-TDD.md`, open `smort/install`, queue async **Spec Slot (`D-001`)**, and **immediately branch `smort/dev`** (`main` stays 100% untouched — zero chat confirmation!).
 2. **1-Call Resume & Atomic Claim** → `scripts/verify/smort-resume --lane <lane> --compact` → `scripts/verify/smort-claim --lane <lane> --agent <slug> --compact` (`smort/T-nnn`).
 3. **Orient & Build Red → Green (+ Negative Control)** → `code-index affected --compact`/`query --compact` + `project-map --section` + Reference-Coding (`docs/PLAYBOOK.md §2.9`) → cohesive single-scope build (no arbitrary line cap) → `scripts/verify/gate --fast --red-sha <sha> [--verify-red-cmd "<cmd>"] --emit-pow` + `changes/T-nnn.md` + `lessons-reflect log` + `smort-handoff --agent <slug>`.
 4. **Independent Verify** → run `scripts/verify/smort-verify T-nnn --verifier <id> --execute --push` from clean detached checkout (records `refs/notes/smort-verify` + optional SSH signature) with full read-coverage logged, negative-control proof checked, & anti-circularity obeyed.
@@ -1186,7 +1222,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-03.v17`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v18`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1696,6 +1732,77 @@ def read_template_version(path: Path) -> str:
         return ""
     m = re.search(r"Template version:\s*`?([0-9A-Za-z._-]+)`?", path.read_text(encoding="utf-8", errors="replace"))
     return m.group(1).rstrip(".") if m else ""
+
+_TPL_VER_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\.v(\d+)$")
+
+def parse_template_version(value: str) -> tuple[int, int, int, int] | None:
+    """Parse YYYY-MM-DD.vN. None when the stamp is empty or not that shape."""
+    m = _TPL_VER_RE.fullmatch((value or "").strip().rstrip("."))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+def cmp_template_version(installed: str, latest: str) -> int | None:
+    """-1 if installed is older, 0 if same, 1 if installed is newer. None if either side does not parse."""
+    a, b = parse_template_version(installed), parse_template_version(latest)
+    if a is None or b is None:
+        if installed and latest and installed.strip().rstrip(".") == latest.strip().rstrip("."):
+            return 0
+        return None
+    return (a > b) - (a < b)
+
+def read_repo_template_version(text: str) -> str:
+    m = re.search(r"Repo template version:\s*`?([0-9A-Za-z._-]+)`?", text or "")
+    return m.group(1).rstrip(".") if m else ""
+
+def read_repo_edition(text: str) -> str:
+    m = re.search(r"Repo edition:\s*`?(v\d+)`?", text or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"(?m)^smort (v\d+)\b", text or "")
+    return m.group(1) if m else ""
+
+def version_report(smort_path: Path | None = None) -> dict[str, str]:
+    """Installed identity (manifest, else AGENTS.md) vs the smort.md in use (latest)."""
+    installed, edition = "", ""
+    mf = Path("verify/smort-manifest.json")
+    if mf.is_file():
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                installed = str(data.get("version") or "")
+                edition = str(data.get("edition") or "")
+        except Exception:
+            pass
+    agents_txt = Path("AGENTS.md").read_text(encoding="utf-8", errors="replace") if Path("AGENTS.md").is_file() else ""
+    if not installed:
+        installed = read_template_version(Path("AGENTS.md"))
+    if not edition:
+        em = re.search(r"smort edition:\s*`?(v\d+)`?", agents_txt)
+        edition = em.group(1) if em else ""
+    latest, latest_edition = "", ""
+    src = smort_path or Path("smort.md")
+    if src.is_file():
+        text = src.read_text(encoding="utf-8", errors="replace")
+        latest = read_repo_template_version(text)
+        latest_edition = read_repo_edition(text)
+    if not edition:
+        edition = latest_edition
+    rel = cmp_template_version(installed, latest)
+    if rel == 0:
+        mode = "resume"
+    elif rel == 1:
+        mode = "stop"
+    elif rel == -1:
+        mode = "upgrade"
+    elif not latest:
+        mode = "resume"
+    else:
+        mode = "upgrade"
+    return {
+        "installed_version": installed or "unknown",
+        "latest_version": latest or "unknown",
+        "edition": edition or "unknown",
+        "version_mode": mode,
+    }
 
 def is_immutable_verify(path: str) -> bool:
     p = path.strip().removeprefix("./").lstrip("/").lower()
@@ -8642,7 +8749,8 @@ def main():
         lifecycle = lifecycle or "active"
         freeze = freeze or "off"
         dnt = S.load_do_not_touch(base_ref=base_ref)
-        tpl_ver = S.read_template_version(Path("AGENTS.md")) or "unknown"
+        vrep = S.version_report()
+        tpl_ver = S.read_template_version(Path("AGENTS.md")) or vrep["installed_version"]
         health, progress = collect_health_and_progress(known_refs)
 
         agents_txt = read_file_safe(Path("AGENTS.md"))
@@ -8688,6 +8796,10 @@ def main():
             "sha": sha,
             "base": base,
             "template_version": tpl_ver,
+            "installed_version": vrep["installed_version"],
+            "latest_version": vrep["latest_version"],
+            "edition": vrep["edition"],
+            "version_mode": vrep["version_mode"],
             "lane": args.lane,
             "a0_flow": a0_flow,
             "lifecycle": lifecycle,
@@ -8721,7 +8833,7 @@ def main():
 
     if args.compact:
         lines = [
-            f"@state branch={branch} sha={sha} base={base} tpl={tpl_ver} lane={args.lane} a0_flow={a0_flow} lifecycle={lifecycle} freeze={freeze}",
+            f"@state branch={branch} sha={sha} base={base} tpl={tpl_ver} installed={vrep['installed_version']} latest={vrep['latest_version']} edition={vrep['edition']} mode={vrep['version_mode']} lane={args.lane} a0_flow={a0_flow} lifecycle={lifecycle} freeze={freeze}",
             f"@health dirty={health['dirty_files']} dev_ahead={health['dev_ahead']} hooks={health['hooks']} code_index={health['code_index']}",
             f"@progress features=\"{progress['features']}\" awaiting_slot_local={progress['awaiting_slot_local']}",
             f"@role {tip}",
@@ -8760,6 +8872,7 @@ def main():
 
     sections = [
         f"# smort-resume ({args.lane}) · `{branch}` @ `{sha}` (base=`{base}`, tpl=`{tpl_ver}`)",
+        f"- **Version:** installed=`{vrep['installed_version']}` latest=`{vrep['latest_version']}` edition=`{vrep['edition']}` mode=`{vrep['version_mode']}`",
         f"- **Autonomy:** `A0_FLOW={a0_flow}` · **Lifecycle:** `{lifecycle}` · **Release freeze:** `{freeze}`",
         f"- **Health:** dirty={health['dirty_files']} · smort/dev ahead={health['dev_ahead']} · hooks={health['hooks']} · code-index={health['code_index']}",
         f"- **Progress:** {progress['features']} · local awaiting-slot={progress['awaiting_slot_local']}",
@@ -9842,7 +9955,7 @@ def main():
         try:
             md = json.loads(mf.read_text(encoding="utf-8"))
             if isinstance(md, dict) and isinstance(md.get("files"), dict):
-                add("manifest", "ok", f"valid ({len(md['files'])} tracked templates, ver={md.get('version') or 'n/a'})")
+                add("manifest", "ok", f"valid ({len(md['files'])} tracked templates, edition={md.get('edition') or 'n/a'}, ver={md.get('version') or 'n/a'})")
             else:
                 add("manifest", "error", "corrupt verify/smort-manifest.json (expected object with 'files' map)")
         except Exception as exc:
@@ -10959,7 +11072,7 @@ NON_EXEC_SCRIPTS = {"scripts/verify/_smort_lib.py"}
 MANIFEST_PATH = Path("verify/smort-manifest.json")
 GITIGNORE_ENTRIES = ("verify/logs/", "verify/code-index*.json")
 
-def load_manifest() -> dict[str, str]:
+def load_manifest_doc() -> dict:
     if not MANIFEST_PATH.is_file():
         return {}
     try:
@@ -10968,7 +11081,22 @@ def load_manifest() -> dict[str, str]:
         raise ValueError(f"corrupt {MANIFEST_PATH}: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("files", {}), dict):
         raise ValueError(f"corrupt {MANIFEST_PATH}: expected object with 'files' map")
-    return {str(k): str(v) for k, v in data.get("files", {}).items()}
+    return data
+
+def load_manifest() -> dict[str, str]:
+    return {str(k): str(v) for k, v in load_manifest_doc().get("files", {}).items()}
+
+def install_identity() -> tuple[str, str]:
+    """Canonical installed (edition, template version): manifest, else AGENTS.md."""
+    doc = load_manifest_doc()
+    edition = str(doc.get("edition") or "")
+    version = str(doc.get("version") or "")
+    if not version:
+        version = S.read_template_version(Path("AGENTS.md"))
+    if not edition and Path("AGENTS.md").is_file():
+        m = re.search(r"smort edition:\s*`?(v\d+)`?", Path("AGENTS.md").read_text(encoding="utf-8", errors="replace"))
+        edition = m.group(1) if m else ""
+    return edition, version
 
 def validate_rel_target(rel: str, root: Path) -> Path:
     """Block absolute paths, '..' traversal outside repo root, and any write into .git/."""
@@ -11047,6 +11175,8 @@ def main():
         sys.exit(2)
 
     tpl_ver = ""
+    edition = ""
+    inst_ver = ""
     upgraded_engine: list[str] = []
     upgraded_unmodified: list[str] = []
     created_files: list[str] = []
@@ -11060,9 +11190,46 @@ def main():
     if src_path and not args.cleanup_new:
         src_text = src_path.read_text(encoding="utf-8").replace("\r\n", "\n")
         tpl_ver, blocks = parse_smort_blocks(src_text)
+        edition = S.read_repo_edition(src_text)
         if not blocks:
             print(f"ERROR: no §7/§8 extraction blocks found in {src_path}", file=sys.stderr)
             sys.exit(1)
+        try:
+            inst_edition, inst_ver = install_identity()
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+        agents_ver = S.read_template_version(Path("AGENTS.md"))
+        seen: list[str] = []
+        for cand in (inst_ver, agents_ver):
+            if cand and cand not in seen:
+                seen.append(cand)
+        rels = [S.cmp_template_version(v, tpl_ver) for v in seen]
+        newer = [seen[i] for i, rel in enumerate(rels) if rel == 1]
+        if newer:
+            msg = (
+                f"STOP: installed={newer[0]} latest={tpl_ver} "
+                f"edition={edition or inst_edition or 'unknown'}; refusing to downgrade"
+            )
+            print(msg, file=sys.stderr)
+            if args.json:
+                print(json.dumps({
+                    "ok": False, "mode": "stop", "installed_version": newer[0], "latest_version": tpl_ver,
+                    "edition": edition or inst_edition, "target_template_version": tpl_ver,
+                }))
+            sys.exit(1)
+        if seen and rels and all(rel == 0 for rel in rels):
+            payload = {
+                "ok": True, "mode": "noop", "installed_version": inst_ver or agents_ver, "latest_version": tpl_ver,
+                "edition": edition or inst_edition, "target_template_version": tpl_ver,
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            elif args.compact:
+                print(f"@ok mode=noop installed={payload['installed_version']} latest={tpl_ver} edition={payload['edition']}")
+            else:
+                print(f"smort-upgrade (noop): installed={payload['installed_version']} latest={tpl_ver} edition={payload['edition']}; already current")
+            return
         root = Path.cwd().resolve()
         validated: list[tuple[str, Path, str]] = []
         for rel, content in blocks:
@@ -11124,11 +11291,13 @@ def main():
                     if not (new_p.is_file() and new_p.read_text(encoding="utf-8", errors="replace") == content):
                         S.atomic_write_text(new_p, content)
         if do_exec and next_manifest:
-            S.atomic_write_text(
-                MANIFEST_PATH,
-                json.dumps({"version": tpl_ver, "files": dict(sorted(next_manifest.items()))}, indent=2) + "\n",
-            )
-            manifest_updated = True
+            manifest_body = json.dumps(
+                {"edition": edition, "version": tpl_ver, "files": dict(sorted(next_manifest.items()))},
+                indent=2,
+            ) + "\n"
+            if not (MANIFEST_PATH.is_file() and MANIFEST_PATH.read_text(encoding="utf-8") == manifest_body):
+                S.atomic_write_text(MANIFEST_PATH, manifest_body)
+                manifest_updated = True
         gi_added = sync_gitignore(do_exec)
         if args.bump_version:
             bumped = bump_template_versions(tpl_ver, do_exec)
@@ -11144,6 +11313,9 @@ def main():
         "mode": "execute" if do_exec else "dry-run",
         "source": src_path.as_posix() if src_path and not args.cleanup_new else None,
         "target_template_version": tpl_ver or None,
+        "installed_version": inst_ver or None,
+        "latest_version": tpl_ver or None,
+        "edition": edition or None,
         "upgraded_engine": upgraded_engine,
         "upgraded_unmodified": upgraded_unmodified,
         "created": created_files,
@@ -11164,7 +11336,7 @@ def main():
         )
     else:
         print(
-            f"smort-upgrade ({payload['mode']}, version={tpl_ver or 'n/a'}): "
+            f"smort-upgrade ({payload['mode']}, installed={inst_ver or 'none'} latest={tpl_ver or 'n/a'} edition={edition or 'unknown'}): "
             f"engine={len(upgraded_engine)}, unmodified={len(upgraded_unmodified)}, created={len(created_files)}, "
             f"staged_new={len(staged_new)}, unchanged={len(unchanged)}, "
             f"gitignore_added={len(gi_added)}, bumped={len(bumped)}, cleaned={len(cleaned)}"

@@ -1,7 +1,7 @@
 # smort
 
 [![smort CI](https://github.com/smolboon/smort/actions/workflows/ci.yml/badge.svg)](https://github.com/smolboon/smort/actions/workflows/ci.yml)
-![Release](https://img.shields.io/badge/release-v13%20%C2%B7%202026--12--03.v17-blue)
+![Release](https://img.shields.io/badge/release-v13%20%C2%B7%202026--12--10.v18-blue)
 ![Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(Python%20stdlib%20%2B%20Bash%20%2B%20Git)-brightgreen)
 ![Artifacts](https://img.shields.io/badge/self--extracted-38%20artifacts-informational)
 ![Suites](https://img.shields.io/badge/CI%20harness-23%20suites%20(Linux%20%2B%20macOS)-success)
@@ -27,9 +27,9 @@ Follow smort.md for this repository.
 ```
 
 What happens automatically (zero Turn-1 questionnaire, `main` stays untouched):
-1. The agent stops reading at `<!-- SMORT-STOP-READING-HERE -->` (reading only `§0–§6` = **`24.5 KB`**, skipping **`95.9%`** of the file).
-2. It runs the `§4.1` extractor to materialize all **38 files** + `verify/smort-manifest.json` onto `smort/install`, checks health with `smort-doctor`, drafts or reverse-engineers `PRD.md`, `PROJECT-MAP.md`, and `ARCHITECTURE-TDD.md`, and queues `D-001` for your first timeslot.
-3. It immediately branches protected staging **`smort/dev`** and begins claiming, building, verifying, and staging ready work via 1-command CLIs.
+1. The agent hits the mode router at the top of `smort.md` before any install, and stops reading at `<!-- SMORT-STOP-READING-HERE -->`.
+2. If smort markers already exist, it compares the installed stamp with this file: the same version resumes from `HANDOFF.md` / `TASKS.md` / `AUDIT-LOG.md`; an older stamp upgrades in place; a newer stamp stops (never downgrade). Existing tasks, grades, decisions, and logs are not regenerated.
+3. Only a repo with zero markers bootstraps: the `§4.1` extractor materializes **38 files** + `verify/smort-manifest.json` (`edition` + `version`) onto `smort/install`, then branches protected staging **`smort/dev`**.
 
 ### Option 2 — Self-Extract Locally (`< 0.2 s`)
 
@@ -85,7 +85,7 @@ verify/logs/
 verify/code-index*.json
 ```
 
-**Upgrading an existing `smort` repository (`v3–v16 → v17`) in 1 command:**
+**Upgrading an existing `smort` repository (any older `YYYY-MM-DD.vN` → this file) in 1 command:**
 
 ```bash
 scripts/verify/smort-upgrade --from smort.md --dry-run
@@ -126,7 +126,7 @@ Paste into your agent's persistent rules or session-start hook to prevent chat-c
 
 **[Watch `assets/smort_explainer.mp4`](./assets/smort_explainer.mp4)** · **[Direct Download (`17.67 MiB`, 1080p H.264 + AAC)](https://github.com/smolboon/smort/raw/main/assets/smort_explainer.mp4)** · **[Subtitles (`SRT`)](./assets/smort_explainer.srt)**
 
-> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-03.v17`) builds on the same mental model with **38 artifacts**, a **`24.5 KB`** Turn-1 manual, env-scrubbed `smort-verify` + concurrent out-of-band Git Notes & optional OpenSSH signing, `O(1)` polyglot `code-index` v4, formal proof anti-cheat, tightening debt ratchets, and a 23-suite cross-platform CI harness.*
+> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-10.v18`) builds on the same mental model with **38 artifacts**, a Turn-1 manual under **`26 KB`**, env-scrubbed `smort-verify` + concurrent out-of-band Git Notes & optional OpenSSH signing, `O(1)` polyglot `code-index` v4, formal proof anti-cheat, tightening debt ratchets, and a 23-suite cross-platform CI harness.*
 
 <details>
 <summary><strong>Video Chapter Index (10 Chapters)</strong></summary>
@@ -455,7 +455,7 @@ The same suite — plus dogfooding extracted `ci-guard` on [`.github/workflows/c
 
 ### Repository Contents
 
-- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-03.v17`) control plane (`24.5 KB` Turn-1 manual + 38 extracted artifacts).
+- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-10.v18`) control plane (Turn-1 manual under `26 KB` + 38 extracted artifacts).
 - [`README.md`](./README.md) — Overview, quickstart, architecture, CLI reference, and benchmarks.
 - [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 23-suite end-to-end & adversarial security verification harness.
 - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) — Cross-platform CI (`ubuntu-latest` + `macos-latest`, `timeout-minutes: 10`).
