@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v20
+Repo template version: 2026-12-10.v21
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -12,7 +12,7 @@ Repo template version: 2026-12-10.v20
 > - **BOOTSTRAP** — zero markers. Then §3 → §4.1. The extractor refuses to overwrite an existing install.
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
+> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. Its UTF-8 size is reported, not capped. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
 
 smort is a single-file, zero-dependency operating system (38 artifacts) for gated multi-agent engineering. Resume a matching install, upgrade any older stamp in place, or bootstrap only when no markers exist. `main` stays untouched between approval slots.
 
@@ -201,8 +201,9 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 
 **Upgrade notes** — one bullet per release (`YYYY-MM-DD.vN — what changed`). The tool compares versions generically; do not special-case a number.
 - **2026-12-10.v18** — Mode router; manifest `edition` + `version`; install/resume prints installed vs latest; refuse downgrade; project state is never overwritten.
-- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0).
+- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0). The read-first manual (§0–§6) has no byte ceiling; its size is reported, not enforced.
 - **2026-12-10.v20** — smort-verify --review-manifest lists files in scope and a coverage rate; a missing file or a skip without a reason is unverifiable (partial review).
+- **2026-12-10.v21** — Findings must quote the diff; open P0/P1 block integrate and slot-apply; a dismissal needs ground A or B.
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -281,7 +282,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v20.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v21.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -1224,7 +1225,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v20`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v21`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1330,6 +1331,7 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 - **Canonical command:** Run `scripts/verify/smort-verify T-nnn --verifier <full-id> [--red-sha <sha>] [--sign-key <path>] --execute --push` (add `--notes-only` for zero-commit attestation on `HEAD`). `smort-verify` inspects the PR from an isolated detached worktree at PR head against current upstream base (`base...HEAD`, not only tip commit), pre-blocks control-plane/symlink tampering, runs the verifier's own trusted env-scrubbed `gate --fast --fail-fast`, and writes an out-of-band Git Notes attestation on `refs/notes/smort-verify` pinning `head_sha` and `code_tree_hash` (required fail-closed by `smort-integrate` and `slot-apply`; running `gate --fast` manually does **not** create an attestation). When `verify/allowed_signers` exists on `base` (`<verifier-id> namespaces="smort-verify" <ssh-pubkey>`), `--sign-key` / `SMORT_SIGN_KEY` is mandatory.
 - **Manual review checklist alongside `smort-verify`:** verify acceptance checks, negative-control/mutation proof, diff-vs-claim, approval class accuracy (`A0` vs `A1`), Hub Bypass Check (when touching security/auth/validation paths), **horizontal cross-cutting seams** (shared caches/state, auth/capability boundaries, cross-package contracts, dev↔deploy recovery parity, absence of speculative bloat), and touched domain criteria.
 - **Files in scope:** `smort-verify --review-manifest <json>` takes one entry per changed file outside `tasks/`, `handoffs/`, and `changes/`: `path`, `status` (`reviewed` or `skipped`), `reason` (required when skipped), `lines_read`, `total`. The report lists those files as files in scope and states the coverage rate (reviewed / in scope). A missing file, or a skip without a reason, is `unverifiable (partial review)`, never `verified`. Chunk a file longer than 2,000 lines so a silent truncation cannot stand in for a full review.
+- **Findings:** `smort-verify --findings <jsonl>` appends a `## Findings` block. Each line has `path`, `existing_code`, `severity` (`P0`–`P3`), `domain` (1–8), `evidence`, and `status` (`open`, `fixed`, or `dismissed`). `existing_code` must appear verbatim in that file's review diff; if it does not, the finding is `unanchored` and stays on the report. A dismissal stands only on ground A (the quoted code is absent from the diff) or ground B (a cited `file:line` exists, and the evidence quotes that line, which is not the quoted code). Memory safety, concurrency, declaration consistency, behaviour/compatibility change, and unused parameters close only by a fix or an owner waiver (`D-nnn` or `owner`). Open `P0`/`P1` findings block `smort-integrate` and `slot-apply`.
 - **Review diff:** Build the diff with `--no-textconv --no-ext-diff --no-color`, so a textconv filter or external driver cannot rewrite the bytes under review. The file list records an exclusion reason: `binary`, `vendored`, `generated`, `too-large`, or `secret-path`. Paths under `.ssh/`, basenames `id_*`, and credential files (`.netrc`, `.npmrc`, `.pypirc`, `.dockercfg`, and the same family) are never opened. This check reimplements ideas from Alibaba open-code-review (`https://github.com/alibaba/open-code-review`, Apache-2.0). The wording and the code are original; their prompts and rule documents are not copied.
 - **Independence rule:** Prefer a different model from the builder. Single-model setups may use a **fresh clean-context session** (zero builder chat history), explicitly labelled `verified (fresh-session, same-model)`. Same-session self-verification is strictly `unverifiable`.
 - **Verdict:** `verified` (or `verified (fresh-session, same-model)`), `failed (reason)`, or `unverifiable (reason)`. Only `verified` with a matching `refs/notes/smort-verify` attestation may integrate or merge.
@@ -2296,6 +2298,195 @@ def apply_review_manifest(scope_rows: list[dict], manifest: list[dict]) -> tuple
     total_n = len(scope_rows)
     rate = (reviewed / total_n) if total_n else 1.0
     return cov, problems, rate
+
+_FINDING_KEYS = (
+    "path", "existing_code", "severity", "domain", "evidence", "status",
+    "anchor", "dismissal", "ground", "cite", "category", "waiver",
+)
+_PROTECTED_FINDING_CATEGORIES = frozenset({
+    "memory safety",
+    "concurrency",
+    "declaration consistency",
+    "behaviour/compatibility change",
+    "behavior/compatibility change",
+    "unused parameters",
+})
+
+def load_findings_file(path: str) -> tuple[list[dict], str]:
+    """JSONL, a JSON list, or {"findings": [...]}."""
+    p = Path(path)
+    if not p.is_file():
+        return [], f"findings file not found: {path}"
+    raw = p.read_text(encoding="utf-8")
+    stripped = raw.strip()
+    if not stripped:
+        return [], ""
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            data = data.get("findings")
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)], ""
+    return parse_findings_jsonl(raw), ""
+
+def parse_findings_jsonl(blob: str) -> list[dict]:
+    """Parse one finding per line. Unparseable lines stay on the list."""
+    out: list[dict] = []
+    for line in (blob or "").splitlines():
+        line = line.strip()
+        if not line or line == "(none)" or line.startswith("#"):
+            continue
+        if not line.startswith("{"):
+            out.append({
+                "path": "", "existing_code": line, "severity": "P1", "domain": 0,
+                "evidence": "unparseable finding", "status": "open",
+            })
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            out.append({
+                "path": "", "existing_code": line, "severity": "P1", "domain": 0,
+                "evidence": "unparseable finding", "status": "open",
+            })
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+def parse_findings_block(text: str) -> list[dict]:
+    m = re.search(r"(?ms)^## Findings[ \t]*\n(.*?)(?=^## |\Z)", text or "")
+    if not m:
+        return []
+    return parse_findings_jsonl(m.group(1))
+
+def _finding_diff(base: str, head: str, path: str) -> str:
+    if not path or is_secret_review_path(path):
+        return ""
+    res = subprocess.run(review_diff_argv(base, head, [path]), capture_output=True)
+    if res.returncode != 0:
+        return ""
+    return res.stdout.decode("utf-8", errors="replace")
+
+def _cited_line(head: str, cite: str) -> str:
+    m = re.fullmatch(r"(.+):(\d+)", (cite or "").strip())
+    if not m:
+        return ""
+    path, n = m.group(1).strip(), int(m.group(2))
+    if is_secret_review_path(path):
+        return ""
+    lines = git_show_text(head, path).splitlines()
+    if n < 1 or n > len(lines):
+        return ""
+    return lines[n - 1]
+
+def _waiver_ok(waiver: str) -> bool:
+    w = (waiver or "").strip()
+    return w.lower() == "owner" or re.fullmatch(r"D-\d+", w) is not None
+
+def evaluate_findings(raw_findings: list[dict], base: str, head: str) -> list[dict]:
+    """Anchor each quote to the review diff. Invalid dismissals go back to open. Nothing is dropped."""
+    out: list[dict] = []
+    for raw in raw_findings:
+        path = str(raw.get("path") or "").strip().replace("\\", "/").removeprefix("./").lstrip("/")
+        existing = str(raw.get("existing_code") if raw.get("existing_code") is not None else "")
+        sev = str(raw.get("severity") or "").strip().upper()
+        try:
+            domain = int(raw.get("domain") or 0)
+        except (TypeError, ValueError):
+            domain = 0
+        evidence = str(raw.get("evidence") or "")
+        status = str(raw.get("status") or "open").strip().lower()
+        if status not in {"open", "fixed", "dismissed"}:
+            status = "open"
+        ground = str(raw.get("ground") or "").strip().upper()
+        cite = str(raw.get("cite") or raw.get("citation") or "").strip()
+        category = str(raw.get("category") or "").strip().lower()
+        waiver = str(raw.get("waiver") or "").strip()
+        diff_text = _finding_diff(base, head, path)
+        anchor = "anchored" if existing and existing in diff_text else "unanchored"
+        dismissal = ""
+        if status == "dismissed":
+            ground_ok = False
+            if ground == "A":
+                ground_ok = bool(existing) and existing not in diff_text
+            elif ground == "B":
+                line = _cited_line(head, cite)
+                ground_ok = bool(line) and line in evidence and line.strip() != existing.strip()
+            protected = category in _PROTECTED_FINDING_CATEGORIES
+            if protected:
+                dismissal = "valid" if _waiver_ok(waiver) else "invalid"
+            else:
+                dismissal = "valid" if ground_ok else "invalid"
+            if dismissal != "valid":
+                status = "open"
+        out.append({
+            "path": path,
+            "existing_code": redact_secrets(existing),
+            "severity": sev,
+            "domain": domain,
+            "evidence": redact_secrets(evidence),
+            "status": status,
+            "anchor": anchor,
+            "dismissal": dismissal,
+            "ground": ground,
+            "cite": cite,
+            "category": category,
+            "waiver": waiver,
+        })
+    return out
+
+def format_findings_jsonl(findings: list[dict]) -> str:
+    return "\n".join(
+        json.dumps({k: f.get(k, "") for k in _FINDING_KEYS}, ensure_ascii=False) for f in findings
+    )
+
+def is_blocking_finding(finding: dict) -> bool:
+    if str(finding.get("severity") or "").upper() not in {"P0", "P1"}:
+        return False
+    if finding.get("status") == "fixed":
+        return False
+    if finding.get("status") == "dismissed" and finding.get("dismissal") == "valid":
+        return False
+    return True
+
+def _blocker_label(finding: dict) -> str:
+    return (
+        f"{finding.get('path') or '?'} {finding.get('severity') or '?'} "
+        f"({finding.get('status') or 'open'}, {finding.get('anchor') or 'unanchored'})"
+    )
+
+def blocking_findings_in_text(text: str, base: str, head: str) -> list[str]:
+    evaluated = evaluate_findings(parse_findings_block(text), base, head)
+    return [_blocker_label(f) for f in evaluated if is_blocking_finding(f)]
+
+def blocking_findings_for_item(item: dict, base: str, head: str) -> str:
+    """Open P0/P1 on the task being merged. M0 scans changed task files."""
+    texts: list[str] = []
+    tid = str(item.get("task_id") or "").strip()
+    if tid:
+        _, _, txt = read_task_on_ref(head, tid)
+        if txt:
+            texts.append(txt)
+    else:
+        pairs, err = git_diff_name_status(base, head)
+        if err:
+            return f"open P0/P1 findings: unable to list tasks ({err})"
+        for st, path in pairs:
+            if st.startswith("D") or not path.startswith("tasks/") or not path.endswith(".md"):
+                continue
+            txt = git_show_text(head, path)
+            if txt and "## Findings" in txt:
+                texts.append(txt)
+    blockers: list[str] = []
+    for txt in texts:
+        blockers.extend(blocking_findings_in_text(txt, base, head))
+    if blockers:
+        return "open P0/P1 findings: " + "; ".join(blockers)
+    return ""
 
 def resolve_source_ref(tid: str, explicit_branch: str = "") -> str:
     if explicit_branch:
@@ -9359,6 +9550,9 @@ def check_pin_and_attestation(
         )
         if not ok_att:
             return f"{item['code']} ({tid or source_ref}): {att_err}"
+    block_msg = S.blocking_findings_for_item(item, target_ref, check_ref)
+    if block_msg:
+        return f"{item['code']} ({item.get('task_id') or source_ref}): {block_msg}"
     return ""
 
 def extract_pr_number(pr_str: str) -> str:
@@ -10662,7 +10856,7 @@ def main():
             print(f"FROZEN: Release freeze is '{frz}' (pass --ignore-freeze to override)", file=sys.stderr)
             sys.exit(4)
 
-    task_rel, fm, _ = S.read_task_on_ref(source_ref, tid)
+    task_rel, fm, task_txt = S.read_task_on_ref(source_ref, tid)
     if not fm:
         local_p = S.find_task_file(tid)
         if local_p:
@@ -10755,6 +10949,13 @@ def main():
         if not task_status.startswith("verified") and not note_status.startswith("verified"):
             print(f"BLOCKED: {tid} has status='{task_status}' (note status='{note_status}'); must be 'verified' before integrating (or pass --allow-unverified).", file=sys.stderr)
             sys.exit(1)
+
+    if not task_txt and task_rel and Path(task_rel).is_file():
+        task_txt = Path(task_rel).read_text(encoding="utf-8")
+    open_findings = S.blocking_findings_in_text(task_txt, target_ref, source_sha)
+    if open_findings:
+        print("BLOCKED: open P0/P1 findings:\n  " + "\n  ".join(open_findings), file=sys.stderr)
+        sys.exit(1)
 
     # Pre-flight security & scope check
     if not args.skip_checks:
@@ -10942,14 +11143,15 @@ def inspect_source_diff(base: str, source_sha: str, lane: str) -> tuple[list[str
             cov.append({"path": p, "lines": nlines, "status": f"1-{nlines}/{nlines} (tree-measured)"})
     return [], cov
 
-def format_attested_task(text: str, updates: dict[str, str], report_body: str) -> str:
+def format_attested_task(text: str, updates: dict[str, str], report_body: str, findings_jsonl: str = "") -> str:
     updated = S.update_frontmatter(text, updates)
     m = re.match(r"^(---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$))(.*)$", updated, re.S)
     if not m:
         raise ValueError("missing YAML frontmatter")
     head, body = m.group(1), m.group(2)
-    sec_re = re.compile(r"(?ms)^## Verifier report\s*\n.*?(?=^## |\Z)")
-    new_sec = "## Verifier report\n" + S.redact_secrets(report_body.strip()) + "\n\n"
+    sec_re = re.compile(r"(?ms)^## Verifier report\s*\n.*?(?:^## Findings\s*\n.*?)?(?=^## (?!Findings\b)|\Z)")
+    findings_body = findings_jsonl.strip() or "(none)"
+    new_sec = "## Verifier report\n" + S.redact_secrets(report_body.strip()) + "\n\n## Findings\n" + findings_body + "\n\n"
     if sec_re.search(body):
         body = sec_re.sub(lambda _: new_sec, body, count=1)
     elif re.search(r"(?m)^## Log\b", body):
@@ -10989,6 +11191,7 @@ def main():
     ap.add_argument("--execute", action="store_true", help="Write out-of-band Git Note attestation (& task metadata unless --notes-only)")
     ap.add_argument("--push", action="store_true", help="With --execute, push refs/notes/smort-verify & attested branch to origin")
     ap.add_argument("--review-manifest", default="", help="JSON coverage manifest: one entry per file in scope (path, status, reason, lines_read, total)")
+    ap.add_argument("--findings", default="", help="JSONL findings to anchor against the review diff and write under ## Findings")
     ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
     ap.add_argument("--json", action="store_true", help="Emit structured verification report as JSON")
     args = ap.parse_args()
@@ -11090,6 +11293,16 @@ def main():
         print(f"{verdict}: {'; '.join(cov_problems)}", file=sys.stderr)
         sys.exit(2)
 
+    if args.findings:
+        raw_findings, find_err = S.load_findings_file(args.findings)
+        if find_err:
+            print(f"ERROR: {find_err}", file=sys.stderr)
+            sys.exit(2)
+    else:
+        raw_findings = []
+    findings = S.evaluate_findings(raw_findings, base, source_sha)
+    findings_jsonl = S.format_findings_jsonl(findings)
+
     code_hash = S.compute_code_tree_hash(source_sha)
     new_status = ("verified" if approval == "A0" else "awaiting-slot") if args.status == "auto" else args.status
 
@@ -11166,6 +11379,7 @@ def main():
                         "verified_code_hash": code_hash,
                     },
                     report_md,
+                    findings_jsonl,
                 )
                 S.atomic_write_text(wt_task, new_task_txt)
                 subprocess.run(["git", "add", task_rel], cwd=wt_dir, check=True)
@@ -11275,6 +11489,7 @@ def main():
         "files_in_scope": read_cov,
         "read_coverage": read_cov,
         "coverage_rate": coverage_rate,
+        "findings": findings,
         "pushed": pushed,
     }
     if args.json:
