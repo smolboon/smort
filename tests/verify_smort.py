@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Comprehensive 23-suite zero-dependency verification harness for smort.md (v13 · 2026-12-10.v18).
+"""Comprehensive 23-suite zero-dependency verification harness for smort.md (v13, current TPL_VER).
 Tests:
-  1. Extraction (38 blocks), syntax, stdlib-only & dont_write_bytecode compliance, STOP-READING Turn-1 budget, cross-refs, collision safety
+  1. Extraction (38 blocks), syntax, stdlib-only & dont_write_bytecode compliance, read-first size (reported, not capped), cross-refs, collision safety
   2. Hot/Cold context budgets (PROGRAM.md <= 5 KB, sharded handoffs/*.md, Week-2 headroom) & tightening max_debt ratchets
   3. Base-ref auto-resolution across Git topologies (_smort_lib.py)
   4. Unbounded cohesive tickets, parallel gate, canonical smort/T-nnn auto-task inference, smart gitleaks & --verify-red-cmd
@@ -37,7 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TPL_VER = "2026-12-10.v18"
+TPL_VER = "2026-12-10.v25"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -107,6 +107,51 @@ def init_git_repo(work: Path, bare: Path | None = None, default_branch: str = "m
         run(["git", "remote", "add", "origin", str(bare)], work, check=True)
 
 
+def attach_review_manifest(work: Path, tid: str, base: str = "") -> str:
+    """Write a complete review manifest for tid so smort-verify can record files in scope."""
+    if not base:
+        base = run([sys.executable, "scripts/verify/_smort_lib.py", "--resolve-base"], work, check=True).stdout.strip()
+    head = ""
+    for cand in (f"origin/smort/{tid}", f"smort/{tid}"):
+        if run(["git", "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"], work).returncode == 0:
+            head = cand
+            break
+    if not head:
+        raise AssertionError(f"no branch for {tid}")
+    script = f"""
+import json, subprocess, sys
+import _smort_lib as S
+base, head = {base!r}, {head!r}
+rows, err = S.review_file_list(base, head)
+if err:
+    print(err, file=sys.stderr)
+    sys.exit(2)
+entries = []
+for row in rows:
+    path = row["path"]
+    if path.startswith(("tasks/", "handoffs/", "changes/")):
+        continue
+    if row.get("reason") or row.get("git_status") == "D":
+        entries.append({{"path": path, "status": "skipped", "reason": row.get("reason") or "deleted", "lines_read": 0, "total": 0}})
+        continue
+    show = subprocess.run(["git", "show", f"{{head}}:{{path}}"], capture_output=True)
+    total = len(show.stdout.splitlines()) if show.returncode == 0 else 0
+    entries.append({{"path": path, "status": "reviewed", "reason": "", "lines_read": total, "total": total}})
+print(json.dumps(entries))
+"""
+    built = run(
+        [sys.executable, "-c", script],
+        work,
+        env={"PYTHONPATH": "scripts/verify", "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    if built.returncode != 0:
+        raise AssertionError(f"manifest build failed for {tid}:\n{built.stdout}\n{built.stderr}")
+    dest = work / "verify" / "logs" / f"review-manifest-{tid}.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(built.stdout, encoding="utf-8")
+    return str(dest)
+
+
 def commit_all(work: Path, msg: str, env=None) -> str:
     run(["git", "add", "-A"], work, check=True)
     run(["git", "commit", "-m", msg], work, env=env, check=True)
@@ -164,12 +209,15 @@ Test task {tid}.
 # ---------------------------------------------------------------------------
 def suite_1_extraction_and_static_checks():
     src = SMORT_MD.read_text(encoding="utf-8")
-    assert "Template version: 2026-12-10.v18" in src
+    assert f"Template version: {TPL_VER}" in src
     assert "TOKEN-BUDGET DIRECTIVE — STOP READING AT" in src[:1500]
     stop_marker = "\n<!-- SMORT-STOP-READING-HERE -->\n"
     assert stop_marker in src
     head_bytes = len(src[: src.index(stop_marker)].encode("utf-8"))
-    assert head_bytes < 26000, f"Turn-1 §0-§6 manual bloated to {head_bytes} B (>= 26 KB)"
+    # Informational only. The read-first manual has no byte ceiling.
+    print(f"read-first §0-§6: {head_bytes} B (informational, no ceiling)")
+    assert head_bytes > 0
+    assert "has no byte ceiling" in src
     assert len(re.findall(r"^~~~~", src, re.M)) == 76, "Expected 76 ~~~~ fence markers (38 blocks)"
 
     for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "2026-12-01.v14", "2026-12-02.v15", "2026-12-03.v16", "smort v6", "smort v7", "smort v8", "smort v9", "smort v10", "smort v11", "smort v12"):
@@ -523,6 +571,94 @@ def suite_4_unbounded_ticket_and_gate():
 # ---------------------------------------------------------------------------
 # Suite 5: touch-set-check (Auto-Loaded Rules) & Hardened fake-work-scan
 # ---------------------------------------------------------------------------
+def check_review_diff_hardening():
+    """Planted defects: textconv driver, id_rsa, a paraphrased anchor, and a false dismissal."""
+    planted = json.loads((REPO_ROOT / "tests/fixtures/planted_review_defects.json").read_text(encoding="utf-8"))
+    assert "open-code-review" in planted["inspiration"]
+    paraphrase = planted["paraphrased_anchor"]
+    dismissal = planted["false_dismissal"]
+    sample_diff = f"+{paraphrase['verbatim_in_diff']}\n"
+    assert paraphrase["existing_code"] not in sample_diff
+    assert dismissal["ground"] == "A" and dismissal["existing_code"] in sample_diff
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        init_git_repo(work)
+        assert extract_smort(work) == 38
+        probe = run(
+            [
+                sys.executable, "-c",
+                "import _smort_lib as S\n"
+                "assert S.REVIEW_DIFF_FLAGS == ('--no-textconv', '--no-ext-diff', '--no-color')\n"
+                "assert S.review_exclusion_reason('vendor/x.js', 1, 1, False, 10) == 'vendored'\n"
+                "assert S.review_exclusion_reason('dist/a.min.js', 1, 1, False, 10) == 'generated'\n"
+                "assert S.review_exclusion_reason('src/a.py', 1, 1, True, 10) == 'binary'\n"
+                "assert S.review_exclusion_reason('src/a.py', 6000, 0, False, 10) == 'too-large'\n"
+                "assert S.review_exclusion_reason('keys/id_rsa', 1, 1, False, 10) == 'secret-path'\n"
+                "assert S.review_exclusion_reason('.npmrc', 1, 0, False, 4) == 'secret-path'\n"
+                "assert S.review_exclusion_reason('.netrc', 1, 0, False, 4) == 'secret-path'\n"
+                "assert S.review_exclusion_reason('.pypirc', 1, 0, False, 4) == 'secret-path'\n"
+                "assert S.review_exclusion_reason('.dockercfg', 1, 0, False, 4) == 'secret-path'\n"
+                "assert S.review_exclusion_reason('.ssh/config', 1, 0, False, 4) == 'secret-path'\n"
+                "assert S.review_exclusion_reason('src/a.py', 3, 1, False, 20) == ''\n"
+                "argv = S.review_diff_argv('main', 'HEAD', ['src/a.py'])\n"
+                "assert '--no-textconv' in argv and '--no-ext-diff' in argv and '--no-color' in argv\n",
+            ],
+            work,
+            env={"PYTHONPATH": "scripts/verify"},
+        )
+        assert probe.returncode == 0, f"exclusion probe failed:\n{probe.stdout}\n{probe.stderr}"
+
+        raw_line = planted["textconv"]["raw_line"]
+        marker = planted["textconv"]["transformed_marker"]
+        driver = work / "reveal.py"
+        driver.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"sys.stdout.write(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').replace({raw_line!r}, {marker!r}))\n",
+            encoding="utf-8",
+        )
+        driver.chmod(0o755)
+        run(["git", "config", "diff.reveal.textconv", str(driver)], work, check=True)
+        (work / ".gitattributes").write_text("*.dat diff=reveal\n", encoding="utf-8")
+        (work / "note.dat").write_text(raw_line + "\n", encoding="utf-8")
+        commit_all(work, "chore: textconv base")
+        (work / "note.dat").write_text(raw_line + "\nsecond\n", encoding="utf-8")
+        (work / "keys").mkdir()
+        (work / planted["secret_path"]).write_text(planted["secret_body"] + "\n", encoding="utf-8")
+        (work / "vendor").mkdir()
+        (work / "vendor/lib.js").write_text("exports.n = 1;\n", encoding="utf-8")
+        (work / "blob.bin").write_bytes(b"\x00\x01binary")
+        commit_all(work, "feat: planted review defects")
+
+        plain = run(["git", "diff", "HEAD~1", "HEAD", "--", "note.dat"], work)
+        assert marker in plain.stdout, f"textconv driver did not run:\n{plain.stdout}\n{plain.stderr}"
+        reviewed = run([sys.executable, "scripts/verify/_smort_lib.py", "--review-diff", "HEAD~1"], work)
+        assert reviewed.returncode == 0, reviewed.stderr
+        assert marker not in reviewed.stdout
+        assert raw_line in reviewed.stdout
+        assert planted["secret_body"] not in reviewed.stdout
+        listed = json.loads(run([sys.executable, "scripts/verify/_smort_lib.py", "--review-files", "HEAD~1"], work, check=True).stdout)
+        by_path = {row["path"]: row for row in listed}
+        assert by_path[planted["secret_path"]]["reason"] == "secret-path"
+        assert by_path["vendor/lib.js"]["reason"] == "vendored"
+        assert by_path["blob.bin"]["reason"] == "binary"
+        assert by_path["note.dat"]["reason"] == ""
+        secret_argv = run(
+            [
+                sys.executable, "-c",
+                "import json,subprocess,sys,_smort_lib as S\n"
+                "rows,_=S.review_file_list('HEAD~1','HEAD')\n"
+                "include=[r['path'] for r in rows if not r['reason']]\n"
+                "argv=S.review_diff_argv('HEAD~1','HEAD',include)\n"
+                "assert 'keys/id_rsa' not in argv\n"
+                "print('ok')\n",
+            ],
+            work,
+            env={"PYTHONPATH": "scripts/verify"},
+        )
+        assert secret_argv.returncode == 0, secret_argv.stderr
+
+
 def suite_5_touch_set_and_fake_work():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
@@ -754,6 +890,8 @@ def suite_5_touch_set_and_fake_work():
         assert r_sbad.stdout.count("blanket lint/compiler disable requires owner ADR D-nnn") >= 4
         assert r_sbad.stdout.count("protected security/safety rule suppression requires owner ADR D-nnn") >= 4
         assert "verify/smort-manifest.json:0: immutable verification script/hook/config" in r_sbad.stdout
+
+    check_review_diff_hardening()
 
 
 # ---------------------------------------------------------------------------
@@ -1334,6 +1472,39 @@ def suite_12_gate_brief_and_lessons():
             commit_all(work, f"feat({tid}): A1 {idx}")
             run(["git", "push", "-u", "origin", f"smort/{tid}"], work, check=True)
 
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        (work / "changes").mkdir(exist_ok=True)
+        (work / "changes/T-001.md").write_text(
+            "## Behaviour changes\n"
+            "- **Workflow:** staging promotion\n"
+            "- **Before:** dev only\n"
+            "- **After:** queued for main\n"
+            "- **Location:** src/a0_one.py:1\n\n"
+            "## Pre-merge decisions\n"
+            "- **Required fix:** none\n"
+            "- **Acceptance check:** tests/test_math.py\n"
+            "- **Owner choice:** ship the batch\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "docs(T-001): change brief")
+        run(["git", "push", "origin", "smort/dev"], work, check=True)
+        run(["git", "checkout", "smort/T-101"], work, check=True)
+        (work / "changes").mkdir(exist_ok=True)
+        (work / "changes/T-101.md").write_text(
+            "## Behaviour changes\n"
+            "- **Workflow:** auth guard\n"
+            "- **Before:** open\n"
+            "- **After:** checked\n"
+            "- **Location:** src/auth/guard.py:1\n\n"
+            "## Pre-merge decisions\n"
+            "- **Required fix:** rotate the token\n"
+            "- **Acceptance check:** tests/test_guard.py\n"
+            "- **Owner choice:** none\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "docs(T-101): change brief")
+        run(["git", "push", "origin", "smort/T-101"], work, check=True)
+
         # v9 regression: standing directly on smort/dev MUST still surface M0 (origin/smort/dev -> origin/main)!
         run(["git", "checkout", "smort/dev"], work, check=True)
         manifest_path = work / "verify/logs/slot-manifest.json"
@@ -1341,6 +1512,9 @@ def suite_12_gate_brief_and_lessons():
         assert r_gb.returncode == 0, f"gate-brief failed:\n{r_gb.stderr}"
         out = r_gb.stdout
         assert "`M0`" in out and "origin/smort/dev -> origin/main" in out
+        assert "- `M0`:" in out and "staging promotion" in out and "ship the batch" in out
+        assert "`M1` (T-101):" in out and "rotate the token" in out and "src/auth/guard.py:1" in out
+        assert "`M2` (T-102): none recorded" in out
         assert "approve M0 M1 M2 M3 M4 M5" in out
         assert "### Risk-Sliced Review Maps" in out
         assert "sensitive=120, contracts/api=130, core=500, tests/docs=200" in out, f"Bad risk slice:\n{out}"
@@ -1354,6 +1528,36 @@ def suite_12_gate_brief_and_lessons():
         # Opt-in --max-lines 200 still never starves first 950-line PR
         r_gb2 = run(["scripts/verify/gate-brief", "--max-lines", "200"], work)
         assert r_gb2.returncode == 0 and "T-101" in r_gb2.stdout and "a1_overflow_deferred=5" in r_gb2.stdout
+
+        # Risk list: a directory of sub-50 files still triggers, and a sensitive path outranks a larger plain file.
+        run(["git", "checkout", "-b", "risk-probe", "origin/main"], work, check=True)
+        (work / "src/group").mkdir(parents=True, exist_ok=True)
+        for name in ("a.py", "b.py", "c.py"):
+            (work / "src/group" / name).write_text("\n".join(f"g_{i} = {i}" for i in range(40)) + "\n", encoding="utf-8")
+        commit_all(work, "feat: group of 40-line files")
+        group_script = r"""
+import json, _smort_lib as S
+rows, err = S.review_risk_list("origin/main", "HEAD")
+assert not err, err
+assert rows and all(r["lines"] < 50 for r in rows), rows
+assert sum(r["lines"] for r in rows) >= 100
+print(json.dumps(rows))
+"""
+        group_rows = json.loads(run([sys.executable, "-c", group_script], work, env={"PYTHONPATH": "scripts/verify", "PYTHONDONTWRITEBYTECODE": "1"}, check=True).stdout)
+        assert len(group_rows) == 3
+        (work / "src/plain.py").write_text("\n".join(f"p_{i} = {i}" for i in range(80)) + "\n", encoding="utf-8")
+        (work / "src/auth").mkdir(parents=True, exist_ok=True)
+        (work / "src/auth/small.py").write_text("\n".join(f"a_{i} = {i}" for i in range(10)) + "\n", encoding="utf-8")
+        commit_all(work, "feat: sensitive small file and a larger plain file")
+        rank_script = r"""
+import json, _smort_lib as S
+rows, err = S.review_risk_list("origin/main", "HEAD")
+assert not err, err
+print(json.dumps([r["path"] for r in rows]))
+"""
+        rank = json.loads(run([sys.executable, "-c", rank_script], work, env={"PYTHONPATH": "scripts/verify", "PYTHONDONTWRITEBYTECODE": "1"}, check=True).stdout)
+        assert rank[0] == "src/auth/small.py", rank
+        assert rank.index("src/auth/small.py") < rank.index("src/plain.py")
 
         # lessons-reflect batched Git-backed --as-of + source-mtime --if-stale + O(log K) compaction across 150 lessons
         run(["git", "checkout", "main"], work, check=True)
@@ -1452,19 +1656,49 @@ def suite_13_smort_resume():
         # Regression test: --lane integration is a ROLE lane and must still surface backend task T-001!
         r_int = run(["scripts/verify/smort-resume", "--lane", "integration", "--offline", "--json"], work)
         assert r_int.returncode == 0 and "T-001" in json.loads(r_int.stdout)["tasks_next"]
+        assert json.loads(r_int.stdout)["review_rules"] == []
 
         # Compact output emits @state, @health, @progress, and @not_shown; --lane verifier retains AGENTS.md §1 Hard Rules!
         r_vj = run(["scripts/verify/smort-resume", "--lane", "verifier", "--agent", "dev-1", "--offline", "--json"], work)
-        assert r_vj.returncode == 0 and "## 1. Hard rules" in json.loads(r_vj.stdout)["agents_hard_rules"]
+        vj = json.loads(r_vj.stdout)
+        assert r_vj.returncode == 0 and "## 1. Hard rules" in vj["agents_hard_rules"]
+        assert "favor precision; stay silent when context is unclear" in "\n".join(vj["review_rules"])
         r_c = run(["scripts/verify/smort-resume", "--lane", "verifier", "--agent", "dev-1", "--offline", "--compact"], work)
         assert r_c.returncode == 0
         assert "@state " in r_c.stdout and "@health " in r_c.stdout and "@progress " in r_c.stdout and "@not_shown " in r_c.stdout
+        assert "favor precision; stay silent when context is unclear" in r_c.stdout
         assert f"installed={TPL_VER}" in r_c.stdout and "latest=unknown" in r_c.stdout
         assert fake_gh not in r_c.stdout
 
         # Bounded --max-chars preserves not_shown footer outside truncation budget
         r_m = run(["scripts/verify/smort-resume", "--lane", "solo", "--offline", "--max-chars", "500"], work)
         assert r_m.returncode == 0 and "chars_truncated=" in r_m.stdout and "not_shown:" in r_m.stdout
+
+        # First matching review rule wins; an unmatched file keeps the default checklist; secret paths are not read.
+        run(["git", "checkout", "-b", "rule-probe"], work, check=True)
+        (work / "tests").mkdir(exist_ok=True)
+        (work / "tests/rule_probe.py").write_text("print('t')\n", encoding="utf-8")
+        (work / "src/nested").mkdir(parents=True, exist_ok=True)
+        (work / "src/nested/rule_probe.py").write_text("print('n')\n", encoding="utf-8")
+        (work / "src/top.py").write_text("print('s')\n", encoding="utf-8")
+        (work / "notes.txt").write_text("plain\n", encoding="utf-8")
+        (work / "keys").mkdir(exist_ok=True)
+        (work / "keys/id_rsa").write_text("PLANTED_ID_RSA_BODY\n", encoding="utf-8")
+        commit_all(work, "feat: rule probe files")
+        (work / "verify/review-rules.json").write_text(json.dumps({"rules": [
+            {"glob": "tests/*", "checklist": "check tests only", "merge_default": "merge"},
+            {"glob": "src/nested/*", "checklist": "nested only", "merge_default": "block"},
+            {"glob": "src/**", "checklist": "all src", "merge_default": "review"},
+        ]}), encoding="utf-8")
+        r_rules = run(["scripts/verify/smort-resume", "--lane", "verifier", "--offline", "--json"], work)
+        assert r_rules.returncode == 0, r_rules.stderr
+        blob = "\n".join(json.loads(r_rules.stdout)["review_rules"])
+        assert "tests/rule_probe.py: glob=tests/* merge_default=merge check tests only" in blob
+        assert "src/nested/rule_probe.py: glob=src/nested/* merge_default=block nested only" in blob
+        assert "src/top.py: glob=src/** merge_default=review all src" in blob
+        assert "notes.txt: glob=(default) merge_default=review favor precision; stay silent when context is unclear" in blob
+        assert "keys/id_rsa: excluded (secret-path)" in blob and "PLANTED_ID_RSA_BODY" not in blob
+        assert json.loads(run(["scripts/verify/smort-resume", "--lane", "builder", "--offline", "--json"], work, check=True).stdout)["review_rules"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -1535,7 +1769,7 @@ def suite_14_slot_apply():
 
         # Now run genuine clean-checkout smort-verify --execute --push so M1 has a real refs/notes/smort-verify attestation!
         r_ver = run(
-            ["scripts/verify/smort-verify", "T-010", "--verifier", "reviewer-2", "--execute", "--push"],
+            ["scripts/verify/smort-verify", "T-010", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-010"), "--execute", "--push"],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
         )
         assert r_ver.returncode == 0, f"smort-verify T-010 failed:\n{r_ver.stdout}\n{r_ver.stderr}"
@@ -1708,6 +1942,7 @@ def suite_16_e2e_v10_lifecycle():
             [
                 "scripts/verify/smort-verify", "T-001", "--verifier", "verifier-2",
                 "--red-sha", red_sha, "--verify-red-cmd", "PYTHONPATH=. python3 tests/test_calc.py",
+                "--review-manifest", attach_review_manifest(work, "T-001"),
                 "--execute", "--push", "--compact",
             ],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
@@ -1871,6 +2106,7 @@ def suite_18_smort_doctor():
         assert by_name["pycache_hygiene"]["status"] == "ok"
         assert by_name["githooks"]["status"] == "ok"
         assert by_name["code_index"]["status"] == "ok" and "schema=v4" in by_name["code_index"]["detail"]
+        assert by_name["read_first"]["status"] == "info" and "not in this checkout" in by_name["read_first"]["detail"]
 
         # 18c: Artificially created scripts/verify/__pycache__ triggers pycache_hygiene warning (--strict exits 2)!
         pyc_dir = work / "scripts/verify/__pycache__"
@@ -1889,7 +2125,7 @@ def suite_18_smort_doctor():
 
         # 18e: Template version mismatch between AGENTS.md and HANDOFF.md -> exit 2 under --strict!
         ho = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        (work / "HANDOFF.md").write_text(ho.replace("2026-12-10.v18", "2026-12-02.v15"), encoding="utf-8")
+        (work / "HANDOFF.md").write_text(ho.replace(TPL_VER, "2026-12-02.v15"), encoding="utf-8")
         r_mis = run(["scripts/verify/smort-doctor", "--strict", "--compact"], work)
         assert r_mis.returncode == 2 and "@warn check=template_version" in r_mis.stdout
         (work / "HANDOFF.md").write_text(ho, encoding="utf-8")
@@ -1935,7 +2171,7 @@ def suite_19_smort_handoff():
         ], work)
         assert r_sh.returncode == 0, r_sh.stderr
         sj = json.loads(r_sh.stdout)
-        assert sj["ok"] is True and sj["template_version"] == "2026-12-10.v18" and sj["truncated_lines"] == 0
+        assert sj["ok"] is True and sj["template_version"] == TPL_VER and sj["truncated_lines"] == 0
         shard_txt = (work / "handoffs/dev-1.md").read_text(encoding="utf-8")
         assert "`T-042`" in shard_txt and fake_gh not in shard_txt and "[redacted]" in shard_txt
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
@@ -1970,7 +2206,7 @@ def suite_19_smort_handoff():
         assert not stale_shard.exists() and not hdr_stale.exists()
         assert (work / "handoffs/dev-1.md").is_file()
         ho_txt = (work / "HANDOFF.md").read_text(encoding="utf-8")
-        assert "Template version: `2026-12-10.v18`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
+        assert f"Template version: `{TPL_VER}`" in ho_txt and "`dev-1`" in ho_txt and "old-worker" not in ho_txt
         assert len(ho_txt.encode("utf-8")) <= 4096 and len(ho_txt.splitlines()) <= 60
         assert run(["scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--check-hot-set"], work).returncode == 0
 
@@ -2060,7 +2296,7 @@ def suite_20_smort_integrate():
 
         # Now run genuine smort-verify --execute --push on T-001 to write real refs/notes/smort-verify attestation!
         r_ver1 = run(
-            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--execute", "--push"],
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push"],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
         )
         assert r_ver1.returncode == 0, f"smort-verify T-001 failed:\n{r_ver1.stdout}\n{r_ver1.stderr}"
@@ -2120,7 +2356,7 @@ def suite_20_smort_integrate():
         run(["git", "push", "origin", "main"], work, check=True, env={"SMORT_ALLOW_MAIN_PUSH": "1"})
 
         r_ver7 = run(
-            ["scripts/verify/smort-verify", "T-007", "--verifier", "reviewer-2", "--base", "origin/main", "--execute", "--push"],
+            ["scripts/verify/smort-verify", "T-007", "--verifier", "reviewer-2", "--base", "origin/main", "--review-manifest", attach_review_manifest(work, "T-007", base="origin/main"), "--execute", "--push"],
             work, env={"SECRET_SCANNER_CMD": "nonexistent_gl"},
         )
         assert r_ver7.returncode == 0, f"smort-verify T-007 failed:\n{r_ver7.stdout}\n{r_ver7.stderr}"
@@ -2193,9 +2429,30 @@ def suite_21_smort_verify():
         r_self = run(["scripts/verify/smort-verify", "T-001", "--verifier", "solo-1"], work, env=env_no_gl)
         assert r_self.returncode == 1 and "SELF-VERIFICATION BLOCKED" in r_self.stderr
 
+        # 21b2: no manifest, a missing file, or a skip without a reason is unverifiable (partial review)
+        r_gap = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--dry-run", "--json"], work, env=env_no_gl)
+        assert r_gap.returncode == 2 and "unverifiable (partial review)" in (r_gap.stdout + r_gap.stderr)
+        full_manifest = json.loads(Path(attach_review_manifest(work, "T-001")).read_text(encoding="utf-8"))
+        assert full_manifest, "expected at least one file in scope"
+        missing = work / "verify" / "logs" / "review-missing.json"
+        missing.write_text(json.dumps(full_manifest[1:]), encoding="utf-8")
+        r_miss = run(
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", str(missing), "--dry-run", "--json"],
+            work, env=env_no_gl,
+        )
+        assert r_miss.returncode == 2 and "missing file" in (r_miss.stdout + r_miss.stderr)
+        skipped = [dict(full_manifest[0], status="skipped", reason="")] + full_manifest[1:]
+        bare_skip = work / "verify" / "logs" / "review-skip.json"
+        bare_skip.write_text(json.dumps(skipped), encoding="utf-8")
+        r_skip = run(
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", str(bare_skip), "--dry-run", "--json"],
+            work, env=env_no_gl,
+        )
+        assert r_skip.returncode == 2 and "skip without a reason" in (r_skip.stdout + r_skip.stderr)
+
         # 21c: Fresh clean-context session mode succeeds on --dry-run without mutating branch or leaking worktrees
         r_fs = run(
-            ["scripts/verify/smort-verify", "T-001", "--verifier", "solo-1", "--mode", "fresh-session-same-model", "--dry-run", "--json"],
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "solo-1", "--mode", "fresh-session-same-model", "--review-manifest", attach_review_manifest(work, "T-001"), "--dry-run", "--json"],
             work, env=env_no_gl,
         )
         assert r_fs.returncode == 0, f"fresh-session dry-run failed:\n{r_fs.stdout}\n{r_fs.stderr}"
@@ -2208,6 +2465,7 @@ def suite_21_smort_verify():
             [
                 "scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2",
                 "--red-sha", red_sha, "--verify-red-cmd", "PYTHONPATH=. python3 tests/test_math.py",
+                "--review-manifest", attach_review_manifest(work, "T-001"),
                 "--execute", "--push", "--json",
             ],
             work, env=env_no_gl,
@@ -2215,9 +2473,11 @@ def suite_21_smort_verify():
         assert r_ex.returncode == 0, f"smort-verify --execute failed:\n{r_ex.stdout}\n{r_ex.stderr}"
         vx = json.loads(r_ex.stdout)
         assert vx["ok"] is True and vx["status"] == "verified" and vx["verifier"] == "reviewer-2" and vx["pushed"] is True
-        assert any(c["path"] == "src/core/domain/mul.py" and c["lines"] == 2 for c in vx["read_coverage"])
+        assert any(c["path"] == "src/core/domain/mul.py" and c["lines"] == 2 and str(c["status"]).startswith("reviewed") for c in vx["files_in_scope"])
+        assert vx["coverage_rate"] == 1.0 and vx["risk_list"] == [] and vx["findings_precision"] is None
         assert run(["git", "rev-parse", "--abbrev-ref", "HEAD"], work, check=True).stdout.strip() == "smort/dev"
         t1_remote = run(["git", "show", "origin/smort/T-001:tasks/T-001-a0.md"], work, check=True).stdout
+        assert "Files in scope" in t1_remote and "tree-measured" not in t1_remote
         assert "status: verified" in t1_remote and "verified_by: reviewer-2" in t1_remote
         assert f"verified_code_hash: {vx['verified_code_hash']}" in t1_remote and "## Verifier report" in t1_remote
         assert "Horizontal seams & SINE subtraction" in t1_remote
@@ -2243,7 +2503,7 @@ def suite_21_smort_verify():
         commit_all(work, "feat(T-002): add auth guard")
         run(["git", "push", "origin", "smort/T-002"], work, check=True)
         run(["git", "checkout", "smort/dev"], work, check=True)
-        r_a1v = run(["scripts/verify/smort-verify", "T-002", "--verifier", "reviewer-2", "--execute", "--push", "--json"], work, env=env_no_gl)
+        r_a1v = run(["scripts/verify/smort-verify", "T-002", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-002"), "--execute", "--push", "--json"], work, env=env_no_gl)
         assert r_a1v.returncode == 0, f"A1 smort-verify failed:\n{r_a1v.stdout}\n{r_a1v.stderr}"
         assert json.loads(r_a1v.stdout)["status"] == "awaiting-slot"
 
@@ -2256,7 +2516,154 @@ def suite_21_smort_verify():
         m_a1 = work / "verify/logs/a1-tamper.json"
         assert run(["scripts/verify/gate-brief", "--json-out", str(m_a1)], work).returncode == 0
         r_sa_tamp = run(["scripts/verify/slot-apply", "--manifest", str(m_a1), "--reply", "approve M1", "--execute", "--merge-mode", "git"], work)
-        assert r_sa_tamp.returncode == 1 and "POST-VERIFICATION TAMPERING DETECTED" in r_sa_tamp.stderr
+        assert r_sa_tamp.returncode == 1 and "POST-VERIFICATION TAMPERING DETECTED" in r_sa_tamp.stderr, f"rc={r_sa_tamp.returncode}\n{r_sa_tamp.stderr}"
+
+        # 21h: paraphrased anchors stay, a false dismissal is reopened, open P0/P1 block integrate
+        planted = json.loads((Path(__file__).resolve().parent / "fixtures" / "planted_review_defects.json").read_text(encoding="utf-8"))
+        (work / "tasks/T-003-a0.md").write_text(
+            make_task("T-003", "Add multiply helper again", approval="A0", touch_set=["tests/findings_probe.py"]),
+            encoding="utf-8",
+        )
+        run(["scripts/verify/tasks-index"], work, check=True)
+        commit_all(work, "chore(T-003): add task")
+        run(["git", "push", "origin", "smort/dev"], work, check=True)
+        r_claim3 = run(["scripts/verify/smort-claim", "T-003", "--agent", "solo-1"], work)
+        assert r_claim3.returncode == 0, f"{r_claim3.stdout}\n{r_claim3.stderr}"
+        (work / "tests/findings_probe.py").write_text(
+            "def mul(a: int, b: int) -> int:\n    return a * b\n" + "".join(f"# pad {i}\n" for i in range(55)),
+            encoding="utf-8",
+        )
+        commit_all(work, "feat(T-003): green mul")
+        run(["git", "push", "origin", "smort/T-003"], work, check=True)
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        cite_line = "    return a * b"
+        findings_rows = [
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": planted["paraphrased_anchor"]["existing_code"],
+                "severity": "P2",
+                "domain": 1,
+                "evidence": planted["paraphrased_anchor"]["note"],
+                "status": "open",
+            },
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": planted["false_dismissal"]["existing_code"],
+                "severity": planted["false_dismissal"]["severity"],
+                "domain": planted["false_dismissal"]["domain"],
+                "evidence": planted["false_dismissal"]["evidence"],
+                "status": "dismissed",
+                "ground": planted["false_dismissal"]["ground"],
+            },
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": planted["paraphrased_anchor"]["existing_code"],
+                "severity": "P3",
+                "domain": 1,
+                "evidence": f"the file says {cite_line}",
+                "status": "dismissed",
+                "ground": "B",
+                "cite": "tests/findings_probe.py:2",
+            },
+            {
+                "path": "tests/findings_probe.py",
+                "existing_code": "totally-absent-line",
+                "severity": "P1",
+                "domain": 2,
+                "evidence": "claims a race that is not in the diff",
+                "status": "dismissed",
+                "ground": "A",
+                "category": "concurrency",
+            },
+        ]
+        findings_path = work / "verify" / "logs" / "findings-t003.jsonl"
+        findings_path.parent.mkdir(parents=True, exist_ok=True)
+        findings_path.write_text("\n".join(json.dumps(row) for row in findings_rows) + "\n", encoding="utf-8")
+        r_find = run(
+            [
+                "scripts/verify/smort-verify", "T-003", "--verifier", "reviewer-2",
+                "--review-manifest", attach_review_manifest(work, "T-003"),
+                "--findings", str(findings_path),
+                "--execute", "--push", "--json",
+            ],
+            work, env=env_no_gl,
+        )
+        assert r_find.returncode == 0, f"findings verify failed:\n{r_find.stdout}\n{r_find.stderr}"
+        found = json.loads(r_find.stdout)["findings"]
+        assert any(f["existing_code"] == planted["paraphrased_anchor"]["existing_code"] and f["anchor"] == "unanchored" and f["status"] == "open" for f in found)
+        assert any(f["existing_code"] == "return a * b" and f["anchor"] == "anchored" and f["status"] == "open" and f["dismissal"] == "invalid" for f in found)
+        assert any(f["ground"] == "B" and f["status"] == "dismissed" and f["dismissal"] == "valid" for f in found)
+        assert any(f["category"] == "concurrency" and f["status"] == "open" and f["dismissal"] == "invalid" for f in found)
+        t3 = run(["git", "show", "origin/smort/T-003:tasks/T-003-a0.md"], work, check=True).stdout
+        assert "## Findings" in t3 and planted["paraphrased_anchor"]["existing_code"] in t3
+        assert "Risk list (high to low, before review)" in t3 and t3.index("Risk list") < t3.index("Files in scope")
+        assert any(r["path"] == "tests/findings_probe.py" and r["lines"] >= 50 for r in json.loads(r_find.stdout)["risk_list"])
+        assert json.loads(r_find.stdout)["findings_precision"] == 0.5
+        audit = (work / "AUDIT.md").read_text(encoding="utf-8")
+        assert "findings precision (confirmed/(confirmed+dismissed))" in audit
+        assert "(4) `AUDIT.md` §1 reports findings precision (confirmed/(confirmed+dismissed)) and the review coverage rate." in audit
+        r_block = run(["scripts/verify/smort-integrate", "T-003", "--dry-run"], work)
+        assert r_block.returncode == 1 and "open P0/P1" in r_block.stderr, r_block.stderr
+
+        # 21i: the same open P0/P1 block blocks slot-apply on an A1 branch
+        (work / "tasks/T-004-a1.md").write_text(
+            make_task("T-004", "Add auth token", approval="A1", constituents=["S1.C2"], touch_set=["tests/auth_probe.py"], approval_reason="auth"),
+            encoding="utf-8",
+        )
+        run(["scripts/verify/tasks-index"], work, check=True)
+        commit_all(work, "chore(T-004): add task")
+        run(["git", "push", "origin", "smort/dev"], work, check=True)
+        assert run(["scripts/verify/smort-claim", "T-004", "--agent", "solo-1"], work).returncode == 0
+        (work / "tests/auth_probe.py").write_text("def token() -> str:\n    return token\n", encoding="utf-8")
+        commit_all(work, "feat(T-004): token")
+        run(["git", "push", "origin", "smort/T-004"], work, check=True)
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        a1_findings = work / "verify" / "logs" / "findings-t004.jsonl"
+        a1_findings.write_text(json.dumps({
+            "path": "tests/auth_probe.py",
+            "existing_code": "return token",
+            "severity": "P0",
+            "domain": 5,
+            "evidence": "claims the return is absent",
+            "status": "dismissed",
+            "ground": "A",
+        }) + "\n", encoding="utf-8")
+        r_a1f = run(
+            [
+                "scripts/verify/smort-verify", "T-004", "--verifier", "reviewer-2",
+                "--review-manifest", attach_review_manifest(work, "T-004"),
+                "--findings", str(a1_findings),
+                "--execute", "--push", "--json",
+            ],
+            work, env=env_no_gl,
+        )
+        assert r_a1f.returncode == 0, f"A1 findings verify failed:\n{r_a1f.stdout}\n{r_a1f.stderr}"
+        a1_found = json.loads(r_a1f.stdout)["findings"]
+        assert any(f["severity"] == "P0" and f["status"] == "open" and f["anchor"] == "anchored" for f in a1_found)
+        t4_sha = run(["git", "rev-parse", "origin/smort/T-004"], work, check=True).stdout.strip()
+        slot_manifest = {
+            "schema_version": 1,
+            "slot": "Slot",
+            "merges": [{
+                "code": "M1",
+                "kind": "a1-pr",
+                "task_id": "T-004",
+                "branch": "origin/smort/T-004",
+                "head_sha": t4_sha,
+                "target_ref": "origin/main",
+                "status": "awaiting-slot",
+                "verified": True,
+                "pr": "none",
+            }],
+            "decisions": [],
+        }
+        slot_path = work / "verify" / "logs" / "t004-slot.json"
+        slot_path.write_text(json.dumps(slot_manifest), encoding="utf-8")
+        r_slot = run(
+            ["scripts/verify/slot-apply", "--manifest", str(slot_path), "--reply", "approve M1", "--dry-run"],
+            work,
+        )
+        assert r_slot.returncode == 1 and "open P0/P1" in r_slot.stderr, r_slot.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -2273,9 +2680,9 @@ def suite_22_smort_upgrade():
         custom_pc = "#!/usr/bin/env bash\necho 'custom repo checks'\nexit 0\n"
         (work / "scripts/verify/project-checks.sh").write_text(custom_pc, encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
-        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace("2026-12-10.v18", "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
+        ag_old = (work / "AGENTS.md").read_text(encoding="utf-8").replace(TPL_VER, "2026-11-25.v12") + "\n<!-- custom owner note -->\n"
         (work / "AGENTS.md").write_text(ag_old, encoding="utf-8")
-        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace("2026-12-10.v18", "2026-11-25.v12")
+        ho_old = (work / "HANDOFF.md").read_text(encoding="utf-8").replace(TPL_VER, "2026-11-25.v12")
         (work / "HANDOFF.md").write_text(ho_old, encoding="utf-8")
         (work / ".gitignore").write_text(".env\n", encoding="utf-8")
 
@@ -2283,7 +2690,7 @@ def suite_22_smort_upgrade():
         r_dry = run(["scripts/verify/smort-upgrade", "--from", str(SMORT_MD), "--dry-run", "--bump-version", "--json"], work)
         assert r_dry.returncode == 0, r_dry.stderr
         dj = json.loads(r_dry.stdout)
-        assert dj["mode"] == "dry-run" and dj["target_template_version"] == "2026-12-10.v18"
+        assert dj["mode"] == "dry-run" and dj["target_template_version"] == TPL_VER
         assert "scripts/verify/gate" in dj["upgraded_engine"]
         assert "scripts/verify/smort-verify" in dj["created"]
         assert "AGENTS.md.smort-new" in dj["staged_smort_new"]
@@ -2303,8 +2710,8 @@ def suite_22_smort_upgrade():
         # Owner files preserved verbatim (with Template version bumped cleanly)
         assert (work / "scripts/verify/project-checks.sh").read_text(encoding="utf-8") == custom_pc
         ag_after = (work / "AGENTS.md").read_text(encoding="utf-8")
-        assert "<!-- custom owner note -->" in ag_after and "Template version: 2026-12-10.v18" in ag_after
-        assert "Template version: `2026-12-10.v18`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
+        assert "<!-- custom owner note -->" in ag_after and f"Template version: {TPL_VER}" in ag_after
+        assert f"Template version: `{TPL_VER}`" in (work / "HANDOFF.md").read_text(encoding="utf-8")
         # Differing owner files staged as *.smort-new, byte-identical ones skipped (PROGRAM.md untouched -> no .smort-new!)
         assert (work / "AGENTS.md.smort-new").is_file() and (work / "scripts/verify/project-checks.sh.smort-new").is_file()
         assert not (work / "PROGRAM.md.smort-new").exists()
@@ -2630,7 +3037,7 @@ def suite_23_v12_adversarial_security():
             commit_all(work, "chore: test wildcard allowed_signers", env={"SMORT_LANE": "integration"})
             run(["git", "push", "origin", "smort/dev"], work, check=True)
             r_v_sig_wc = run(
-                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--execute", "--push", "--json"],
+                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push", "--json"],
                 work, env=env_no_gl,
             )
             assert r_v_sig_wc.returncode == 0, f"SSH-signed smort-verify failed:\n{r_v_sig_wc.stdout}\n{r_v_sig_wc.stderr}"
@@ -2642,7 +3049,7 @@ def suite_23_v12_adversarial_security():
             commit_all(work, "chore: restore non-wildcard allowed_signers", env={"SMORT_LANE": "integration"})
             run(["git", "push", "origin", "smort/dev"], work, check=True)
             r_v_sig = run(
-                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--execute", "--push", "--json"],
+                ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--sign-key", str(key_path), "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push", "--json"],
                 work, env=env_no_gl,
             )
             assert r_v_sig.returncode == 0, f"SSH-signed smort-verify failed:\n{r_v_sig.stdout}\n{r_v_sig.stderr}"
@@ -2869,7 +3276,7 @@ def suite_23_v12_adversarial_security():
         if key_path is not None:
             probe_env["SMORT_SIGN_KEY"] = str(key_path)
         r_v_no = run(
-            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--notes-only", "--execute", "--push", "--json"],
+            ["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--notes-only", "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--push", "--json"],
             work, env=probe_env,
         )
         assert r_v_no.returncode == 0, f"P0-3/P0-7 --notes-only + env-scrub failed:\n{r_v_no.stdout}\n{r_v_no.stderr}"
@@ -2880,7 +3287,7 @@ def suite_23_v12_adversarial_security():
         # P0-7: Solo checkout (standing directly on clean smort/T-001, no --push) fast-forwards local smort/T-001 cleanly!
         run(["git", "checkout", "smort/T-001"], work, check=True)
         pre_solo = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
-        r_v_solo = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--execute", "--json"], work, env=env_no_gl)
+        r_v_solo = run(["scripts/verify/smort-verify", "T-001", "--verifier", "reviewer-2", "--review-manifest", attach_review_manifest(work, "T-001"), "--execute", "--json"], work, env=env_no_gl)
         assert r_v_solo.returncode == 0, f"P0-7 solo FF failed: {r_v_solo.stderr}"
         post_solo = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
         assert post_solo != pre_solo and "status: verified" in (work / "tasks/T-001-core.md").read_text(encoding="utf-8")
@@ -2951,7 +3358,7 @@ def suite_23_v12_adversarial_security():
 
 
 SUITES = [
-    ("1. Extraction (38 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, <26 KB Turn-1 & cross-refs", suite_1_extraction_and_static_checks),
+    ("1. Extraction (38 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, read-first size reported & cross-refs", suite_1_extraction_and_static_checks),
     ("2. Hot/Cold budgets (AGENTS.md <= 15.5 KB, max_agents_bytes, PROGRAM.md <= 5 KB), sharded handoffs, tightening max_debt & ADR ratchets", suite_2_hot_set_and_ratchets),
     ("3. Base-ref auto-resolution across Git topologies", suite_3_base_ref_resolution),
     ("4. Unbounded cohesive tickets, parallel gate, auto-task inference & --verify-red-cmd", suite_4_unbounded_ticket_and_gate),

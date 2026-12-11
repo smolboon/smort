@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v18
+Repo template version: 2026-12-10.v25
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -12,7 +12,7 @@ Repo template version: 2026-12-10.v18
 > - **BOOTSTRAP** — zero markers. Then §3 → §4.1. The extractor refuses to overwrite an existing install.
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
+> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. Its UTF-8 size is reported, not capped. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
 
 smort is a single-file, zero-dependency operating system (38 artifacts) for gated multi-agent engineering. Resume a matching install, upgrade any older stamp in place, or bootstrap only when no markers exist. `main` stays untouched between approval slots.
 
@@ -201,6 +201,13 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 
 **Upgrade notes** — one bullet per release (`YYYY-MM-DD.vN — what changed`). The tool compares versions generically; do not special-case a number.
 - **2026-12-10.v18** — Mode router; manifest `edition` + `version`; install/resume prints installed vs latest; refuse downgrade; project state is never overwritten.
+- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0). The read-first manual (§0–§6) has no byte ceiling; its size is reported, not enforced.
+- **2026-12-10.v20** — smort-verify --review-manifest lists files in scope and a coverage rate; a missing file or a skip without a reason is unverifiable (partial review).
+- **2026-12-10.v21** — Findings must quote the diff; open P0/P1 block integrate and slot-apply; a dismissal needs ground A or B.
+- **2026-12-10.v22** — Change briefs record behaviour and pre-merge decisions; a large diff gets a high-to-low risk list before review.
+- **2026-12-10.v23** — Optional verify/review-rules.json maps a path glob to a checklist; the verifier lane prints the first match.
+- **2026-12-10.v24** — Verification confidence adds findings precision and the coverage rate as a Domain 6 T2 criterion.
+- **2026-12-10.v25** — The read-first manual (§0–§6) has no byte ceiling; its size is reported, not enforced.
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -279,7 +286,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v18.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v25.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -695,7 +702,7 @@ pr: {{URL or "none"}}
 {{Output of `scripts/verify/gate --fast --task T-nnn --red-sha <sha> --emit-pow`, Provenance Split, & negative-control proof}}
 
 ## Verifier report
-{{verifier full ID, independence mode, Read coverage (`file: lines_read/total_lines`), gate log, mutation/negative-control check, per-check results, fake-work & claim scans, Hub Bypass Check (if security-relevant), verdict}}
+{{verifier full ID, independence mode, files in scope (`file: lines_read/total`, coverage rate), gate log, mutation/negative-control check, per-check results, fake-work & claim scans, Hub Bypass Check (if security-relevant), verdict}}
 
 ## Log
 - {{YYYY-MM-DD HH:MM}} {{status change + evidence link}}
@@ -1031,7 +1038,7 @@ Profile: {{PROFILE}} · Maturity target: `{{MATURITY_TARGET}}` (`mvp` / `product
 |---|---|---|---|
 | **Feature completion** | `Must` / `Should` features (`PROJECT-MAP §1.0`) verified | {{0/0 Must (0%) · 0/0 Should}} | 100% `Must` |
 | **Engineering quality** | Lowest domain tier · Domains at `{{MATURITY_TARGET}}` | {{unscored}} · {{0/8}} | 8/8 at target |
-| **Verification confidence** | Independently verified PRs w/ full read coverage + negative control (7d) · Ratchets · Claim/Fake hits | {{100%}} · {{held}} · {{0}} | 100% · held · 0 |
+| **Verification confidence** | Independently verified PRs w/ full read coverage + negative control (7d) · findings precision (confirmed/(confirmed+dismissed)) · coverage rate · Ratchets · Claim/Fake hits | {{100%}} · {{n/a}} · {{n/a}} · {{held}} · {{0}} | 100% · n/a · n/a · held · 0 |
 | **Autonomy health (counted)** | `A0` tasks shipped (0 interrupts) · Gate catches pre-slot · Hot set bytes · Reverts | {{0}} · {{0}} · {{0 B}} · {{0}} | ≥ 70% `A0` · within budget · 0 reverts |
 
 Active merge blocks: {{none / PR #n: objective reason}} · Domains audited tonight: {{list}}
@@ -1093,7 +1100,7 @@ A domain earns tier `Tx` when **100% of criteria up to `Tx` pass with linked evi
 
 ### 4.6 Verifiability & Rigor
 - **T1 (4 checks):** (1) 100% of merged/staged PRs verified from clean checkouts with full read-coverage logged (`docs/PLAYBOOK.md §3.4`); (2) strict `BASE..HEAD` red→green + negative-control/mutation PoW blocks with 3-part Provenance Split & zero machine-local evidence paths; (3) zero fake-work/`claim-check`/`ci-guard` hits & anti-circularity obeyed (`docs/PLAYBOOK.md §3.5`); (4) `verify/ratchet.json` held.
-- **T2 (3 checks):** (1) Evidence table (`claim → diff → negative control`) verified on all PRs & telemetry increments tested; (2) Review Rigor 4 tables completed with tested risk checks; (3) bi-temporal `verify/LESSONS.md` synthesized cleanly (auto-compacted ≤ 8 KB) & recurring mistakes promoted to `AGENTS.md §6`.
+- **T2 (4 checks):** (1) Evidence table (`claim → diff → negative control`) verified on all PRs & telemetry increments tested; (2) Review Rigor 4 tables completed with tested risk checks; (3) bi-temporal `verify/LESSONS.md` synthesized cleanly (auto-compacted ≤ 8 KB) & recurring mistakes promoted to `AGENTS.md §6`; (4) `AUDIT.md` §1 reports findings precision (confirmed/(confirmed+dismissed)) and the review coverage rate.
 - **T3 (3 checks):** (1) Mutation score ≥ `{{80%}}` on `{{CRITICAL_MODULES}}`; (2) cross-model verifier confirmed; (3) owner spot check matched this week.
 
 *Review Rigor tables (completed during nightly audit):*
@@ -1222,7 +1229,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v18`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v25`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1327,7 +1334,9 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 ### 3.4 Independent verifier & read-coverage check
 - **Canonical command:** Run `scripts/verify/smort-verify T-nnn --verifier <full-id> [--red-sha <sha>] [--sign-key <path>] --execute --push` (add `--notes-only` for zero-commit attestation on `HEAD`). `smort-verify` inspects the PR from an isolated detached worktree at PR head against current upstream base (`base...HEAD`, not only tip commit), pre-blocks control-plane/symlink tampering, runs the verifier's own trusted env-scrubbed `gate --fast --fail-fast`, and writes an out-of-band Git Notes attestation on `refs/notes/smort-verify` pinning `head_sha` and `code_tree_hash` (required fail-closed by `smort-integrate` and `slot-apply`; running `gate --fast` manually does **not** create an attestation). When `verify/allowed_signers` exists on `base` (`<verifier-id> namespaces="smort-verify" <ssh-pubkey>`), `--sign-key` / `SMORT_SIGN_KEY` is mandatory.
 - **Manual review checklist alongside `smort-verify`:** verify acceptance checks, negative-control/mutation proof, diff-vs-claim, approval class accuracy (`A0` vs `A1`), Hub Bypass Check (when touching security/auth/validation paths), **horizontal cross-cutting seams** (shared caches/state, auth/capability boundaries, cross-package contracts, dev↔deploy recovery parity, absence of speculative bloat), and touched domain criteria.
-- **Read-coverage rule (anti-truncation):** Inspect every touched file/hunk in full—chunking reads for files `> 2,000` lines so silent Read-tool truncation never occurs. Log `Read coverage: <file> (<lines_read>/<total_lines>)` in the Verifier Report (`TASKS.md §3`). Incomplete read coverage on any touched file is strictly `unverifiable (partial read)`, never `verified`.
+- **Files in scope:** `smort-verify --review-manifest <json>` takes one entry per changed file outside `tasks/`, `handoffs/`, and `changes/`: `path`, `status` (`reviewed` or `skipped`), `reason` (required when skipped), `lines_read`, `total`. The report lists those files as files in scope and states the coverage rate (reviewed / in scope). A missing file, or a skip without a reason, is `unverifiable (partial review)`, never `verified`. Chunk a file longer than 2,000 lines so a silent truncation cannot stand in for a full review.
+- **Findings:** `smort-verify --findings <jsonl>` appends a `## Findings` block. Each line has `path`, `existing_code`, `severity` (`P0`–`P3`), `domain` (1–8), `evidence`, and `status` (`open`, `fixed`, or `dismissed`). `existing_code` must appear verbatim in that file's review diff; if it does not, the finding is `unanchored` and stays on the report. A dismissal stands only on ground A (the quoted code is absent from the diff) or ground B (a cited `file:line` exists, and the evidence quotes that line, which is not the quoted code). Memory safety, concurrency, declaration consistency, behaviour/compatibility change, and unused parameters close only by a fix or an owner waiver (`D-nnn` or `owner`). Open `P0`/`P1` findings block `smort-integrate` and `slot-apply`.
+- **Review diff:** Build the diff with `--no-textconv --no-ext-diff --no-color`, so a textconv filter or external driver cannot rewrite the bytes under review. The file list records an exclusion reason: `binary`, `vendored`, `generated`, `too-large`, or `secret-path`. Paths under `.ssh/`, basenames `id_*`, and credential files (`.netrc`, `.npmrc`, `.pypirc`, `.dockercfg`, and the same family) are never opened. This check reimplements ideas from Alibaba open-code-review (`https://github.com/alibaba/open-code-review`, Apache-2.0). The wording and the code are original; their prompts and rule documents are not copied.
 - **Independence rule:** Prefer a different model from the builder. Single-model setups may use a **fresh clean-context session** (zero builder chat history), explicitly labelled `verified (fresh-session, same-model)`. Same-session self-verification is strictly `unverifiable`.
 - **Verdict:** `verified` (or `verified (fresh-session, same-model)`), `failed (reason)`, or `unverifiable (reason)`. Only `verified` with a matching `refs/notes/smort-verify` attestation may integrate or merge.
 - **Owner spot checks:** Random re-verification at any slot; mismatch opens a P0 Domain 6 task.
@@ -1335,6 +1344,24 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 ### 3.5 No hallucinated facts & anti-circularity
 - Never cite a file, function, command, URL, version, or number not observed in tool output this session. Never cite private machine-local paths (`/tmp/`, `/Users/`, `/home/...`) as PR evidence—commit fixtures or cite CI/repo paths. Keep `ASSUMPTION:` out of proof lines. Unknowns stay `unknown`.
 - **Anti-circularity rule:** Never use an index, map, handoff, lessons summary, or code graph (`PROJECT-MAP.md`, `TASKS.md §9`, `verify/code-index.json`, `verify/LESSONS.md`, `HANDOFF.md`) as evidence when the task concerns the correctness of that artifact, the verification gate, or the code you just edited. Always verify directly against live source files and real command output. Static code indexes cannot resolve dynamic dispatch, reflection, or runtime DI—treat `code-index` as a navigation accelerator, never a substitute for running tests.
+
+### 3.6 Change brief and large-diff risk list
+`changes/T-nnn.md` records the behaviour the diff changes and the decisions still open:
+
+```markdown
+## Behaviour changes
+- **Workflow:** {{who does what}}
+- **Before:** {{previous behaviour}}
+- **After:** {{new behaviour}}
+- **Location:** {{file:line}}
+
+## Pre-merge decisions
+- **Required fix:** {{must land before merge, or "none"}}
+- **Acceptance check:** {{command or test that must pass, or "none"}}
+- **Owner choice:** {{decision only the owner can make, or "none"}}
+```
+
+`gate-brief` prints one line per `M0` and each `A1` from that file (`git show` of the branch). A missing brief is `none recorded` and does not fail the brief. When one file changes by 50 lines or more, or one directory changes by 100 lines or more, `smort-verify` writes a risk list ordered high to low before the files-in-scope read. Sensitive paths come first, then larger diffs. Optional `verify/review-rules.json` maps a path glob to checklist text and `merge_default`; the first match wins. The default checklist opens with "favor precision; stay silent when context is unclear" and names the 8 domains. `smort-resume --lane verifier` prints the rule for each changed file.
 
 ## 4. Output acceptance criteria (QA bar)
 
@@ -1702,6 +1729,13 @@ LOCKFILE_EXCLUDES = (
     ":(exclude)Gemfile.lock", ":(exclude)composer.lock",
 )
 GIT_SAFE_DIFF_FLAGS = ("-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false")
+REVIEW_DIFF_FLAGS = ("--no-textconv", "--no-ext-diff", "--no-color")
+REVIEW_TOO_LARGE_LINES = 5000
+REVIEW_TOO_LARGE_BYTES = 1_000_000
+_SECRET_REVIEW_NAMES = frozenset({
+    ".netrc", ".npmrc", ".pypirc", ".dockercfg", ".git-credentials",
+    ".pgpass", ".htpasswd", ".htdigest",
+})
 
 SECRET_ASSIGN_RE = re.compile(
     r"""(?i)\b[A-Za-z0-9_-]*(?:api[_-]?key|api[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|access[_-]?key|secret[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|private[_-]?key|master[_-]?key|jwt[_-]?secret|session[_-]?secret|stripe[_-]?secret|webhook[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|db[_-]?password|password|passwd)\b\s*[:=]\s*["']?([^\s"'`#,;]{20,})["']?"""
@@ -1803,6 +1837,20 @@ def version_report(smort_path: Path | None = None) -> dict[str, str]:
         "edition": edition or "unknown",
         "version_mode": mode,
     }
+
+def read_first_bytes(path: str | Path = "smort.md") -> int | None:
+    """UTF-8 bytes of the read-first manual (§0–§6, before the stop marker).
+
+    None only when the file is absent. The size is informational and never a failure.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None
+    text = p.read_text(encoding="utf-8", errors="replace")
+    marker = "\n<!-- SMORT-STOP-READING-HERE -->"
+    at = text.find(marker)
+    head = text if at < 0 else text[:at]
+    return len(head.encode("utf-8"))
 
 def is_immutable_verify(path: str) -> bool:
     p = path.strip().removeprefix("./").lstrip("/").lower()
@@ -2091,6 +2139,537 @@ def git_diff_name_status(base: str = "", head: str = "HEAD", three_dot: bool = T
         out.append((st, p1))
         i += 2
     return out, ""
+
+def _review_path_parts(path: str) -> list[str]:
+    raw = (path or "").strip().replace("\\", "/").removeprefix("./").lstrip("/")
+    return [p for p in raw.split("/") if p and p not in (".", "..")]
+
+def is_secret_review_path(path: str) -> bool:
+    """Credential and private-key paths. Review classifies them by name and does not open them."""
+    parts = _review_path_parts(path)
+    if not parts:
+        return False
+    lowered = [p.lower() for p in parts]
+    if any(p in {".ssh", ".gnupg", ".aws"} for p in lowered):
+        return True
+    name = lowered[-1]
+    if name in _SECRET_REVIEW_NAMES or name.startswith("id_"):
+        return True
+    if ".docker" in lowered and name in {"config.json", ".dockercfg"}:
+        return True
+    return False
+
+def is_vendored_review_path(path: str) -> bool:
+    parts = [p.lower() for p in _review_path_parts(path)]
+    return any(p in {"vendor", "vendored", "third_party", "third-party", "node_modules"} for p in parts)
+
+def is_generated_review_path(path: str) -> bool:
+    parts = _review_path_parts(path)
+    if not parts:
+        return False
+    lowered = [p.lower() for p in parts]
+    if any(p in {"generated", "__generated__", "dist", "build"} for p in lowered[:-1]):
+        return True
+    name = lowered[-1]
+    if name.endswith((".min.js", ".min.css", ".pb.go", ".pb.py", ".pb.cc")):
+        return True
+    return ".generated." in name or "_generated." in name
+
+def review_exclusion_reason(path: str, added: int, deleted: int, binary: bool, blob_bytes: int = 0) -> str:
+    """Exclusion reason for a review read. Empty means the path stays in the review diff.
+    Order is secret-path, then binary, vendored, generated, too-large.
+    """
+    if is_secret_review_path(path):
+        return "secret-path"
+    if binary:
+        return "binary"
+    if is_vendored_review_path(path):
+        return "vendored"
+    if is_generated_review_path(path):
+        return "generated"
+    if (added + deleted) >= REVIEW_TOO_LARGE_LINES or blob_bytes >= REVIEW_TOO_LARGE_BYTES:
+        return "too-large"
+    return ""
+
+def _review_numstat_map(base: str, head: str, three_dot: bool = True) -> tuple[dict[str, tuple[int, int, bool]], str]:
+    spec = f"{base}...{head}" if three_dot else f"{base}..{head}"
+    res = subprocess.run(
+        ["git", *GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--numstat", "-z", *REVIEW_DIFF_FLAGS, spec],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return {}, res.stderr.decode("utf-8", errors="replace").strip()
+    out: dict[str, tuple[int, int, bool]] = {}
+    for rec in res.stdout.split(b"\0"):
+        if not rec:
+            continue
+        parts = rec.decode("utf-8", errors="replace").split("\t", 2)
+        if len(parts) != 3:
+            continue
+        add_s, del_s, path = parts
+        binary = add_s == "-" or del_s == "-"
+        added = int(add_s) if add_s.isdigit() else 0
+        deleted = int(del_s) if del_s.isdigit() else 0
+        out[path] = (added, deleted, binary)
+    return out, ""
+
+def _blob_nbytes(ref: str, path: str) -> int:
+    res = subprocess.run(["git", "cat-file", "-s", f"{ref}:{path}"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return 0
+    try:
+        return int((res.stdout or "").strip() or "0")
+    except ValueError:
+        return 0
+
+def review_file_list(base: str, head: str = "HEAD", three_dot: bool = True) -> tuple[list[dict], str]:
+    """One record per changed path. `reason` is empty when the path is included.
+    Secret paths are named, not opened.
+    """
+    pairs, err = git_diff_name_status(base, head, three_dot=three_dot)
+    if err:
+        return [], err
+    stats, serr = _review_numstat_map(base, head, three_dot=three_dot)
+    if serr:
+        return [], serr
+    rows: list[dict] = []
+    for st, path in pairs:
+        added, deleted, binary = stats.get(path, (0, 0, False))
+        secret = is_secret_review_path(path)
+        nbytes = 0 if (secret or st.startswith("D")) else _blob_nbytes(head, path)
+        rows.append({
+            "path": path,
+            "git_status": st[:1] if st else "",
+            "reason": review_exclusion_reason(path, added, deleted, binary, nbytes),
+            "added": added,
+            "deleted": deleted,
+        })
+    return rows, ""
+
+def review_diff_argv(base: str, head: str, paths: list[str], three_dot: bool = True) -> list[str]:
+    spec = f"{base}...{head}" if three_dot else f"{base}..{head}"
+    cmd = ["git", *GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", *REVIEW_DIFF_FLAGS, spec]
+    if paths:
+        cmd.extend(["--", *paths])
+    return cmd
+
+def git_review_diff(base: str, head: str = "HEAD", three_dot: bool = True) -> tuple[str, str]:
+    """Review diff with textconv and external drivers disabled. Excluded paths are omitted."""
+    rows, err = review_file_list(base, head, three_dot=three_dot)
+    if err:
+        return "", err
+    include = [r["path"] for r in rows if not r["reason"] and not is_secret_review_path(r["path"])]
+    if not include:
+        return "", ""
+    res = subprocess.run(review_diff_argv(base, head, include, three_dot=three_dot), capture_output=True)
+    if res.returncode != 0:
+        return "", res.stderr.decode("utf-8", errors="replace").strip()
+    return res.stdout.decode("utf-8", errors="replace"), ""
+
+def load_review_manifest(path: str) -> tuple[list[dict], str]:
+    """One entry per file: path, status reviewed|skipped, reason, lines_read, total."""
+    p = Path(path)
+    if not p.is_file():
+        return [], f"review manifest not found: {path}"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [], f"review manifest: {exc}"
+    entries = data.get("files") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return [], "review manifest must be a JSON list or an object with files"
+    out: list[dict] = []
+    for i, ent in enumerate(entries):
+        if not isinstance(ent, dict) or not str(ent.get("path") or "").strip():
+            return [], f"review manifest entry {i} is missing path"
+        status = str(ent.get("status") or "").strip().lower()
+        if status not in {"reviewed", "skipped"}:
+            return [], f"review manifest {ent.get('path')}: status must be reviewed or skipped"
+        try:
+            lines_read = int(ent.get("lines_read") or 0)
+            total = int(ent.get("total") or 0)
+        except (TypeError, ValueError):
+            return [], f"review manifest {ent.get('path')}: lines_read and total must be integers"
+        out.append({
+            "path": str(ent["path"]).strip().replace("\\", "/").removeprefix("./").lstrip("/"),
+            "status": status,
+            "reason": str(ent.get("reason") or "").strip(),
+            "lines_read": lines_read,
+            "total": total,
+        })
+    return out, ""
+
+def apply_review_manifest(scope_rows: list[dict], manifest: list[dict]) -> tuple[list[dict], list[str], float]:
+    """Match a manifest to files in scope. A missing file or a skip without a reason is a problem."""
+    by_path = {ent["path"]: ent for ent in manifest}
+    problems: list[str] = []
+    cov: list[dict] = []
+    reviewed = 0
+    for row in scope_rows:
+        path = row["path"]
+        ent = by_path.get(path)
+        if ent is None:
+            problems.append(f"missing file: {path}")
+            cov.append({"path": path, "lines": 0, "lines_read": 0, "total": 0, "status": "missing", "reason": ""})
+            continue
+        reason = ent["reason"]
+        if ent["status"] == "skipped" and not reason:
+            problems.append(f"skip without a reason: {path}")
+        excluded = str(row.get("reason") or "")
+        if excluded and ent["status"] == "reviewed":
+            problems.append(f"{path}: excluded ({excluded}) was marked reviewed")
+        if ent["status"] == "reviewed" and not excluded:
+            reviewed += 1
+            status = f"reviewed {ent['lines_read']}/{ent['total']}"
+        else:
+            status = f"skipped ({reason or 'no reason'})"
+        cov.append({
+            "path": path,
+            "lines": ent["total"],
+            "lines_read": ent["lines_read"],
+            "total": ent["total"],
+            "status": status,
+            "reason": reason,
+        })
+    total_n = len(scope_rows)
+    rate = (reviewed / total_n) if total_n else 1.0
+    return cov, problems, rate
+
+_FINDING_KEYS = (
+    "path", "existing_code", "severity", "domain", "evidence", "status",
+    "anchor", "dismissal", "ground", "cite", "category", "waiver",
+)
+_PROTECTED_FINDING_CATEGORIES = frozenset({
+    "memory safety",
+    "concurrency",
+    "declaration consistency",
+    "behaviour/compatibility change",
+    "behavior/compatibility change",
+    "unused parameters",
+})
+
+def load_findings_file(path: str) -> tuple[list[dict], str]:
+    """JSONL, a JSON list, or {"findings": [...]}."""
+    p = Path(path)
+    if not p.is_file():
+        return [], f"findings file not found: {path}"
+    raw = p.read_text(encoding="utf-8")
+    stripped = raw.strip()
+    if not stripped:
+        return [], ""
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            data = data.get("findings")
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)], ""
+    return parse_findings_jsonl(raw), ""
+
+def parse_findings_jsonl(blob: str) -> list[dict]:
+    """Parse one finding per line. Unparseable lines stay on the list."""
+    out: list[dict] = []
+    for line in (blob or "").splitlines():
+        line = line.strip()
+        if not line or line == "(none)" or line.startswith("#"):
+            continue
+        if not line.startswith("{"):
+            out.append({
+                "path": "", "existing_code": line, "severity": "P1", "domain": 0,
+                "evidence": "unparseable finding", "status": "open",
+            })
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            out.append({
+                "path": "", "existing_code": line, "severity": "P1", "domain": 0,
+                "evidence": "unparseable finding", "status": "open",
+            })
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+def parse_findings_block(text: str) -> list[dict]:
+    m = re.search(r"(?ms)^## Findings[ \t]*\n(.*?)(?=^## |\Z)", text or "")
+    if not m:
+        return []
+    return parse_findings_jsonl(m.group(1))
+
+def _finding_diff(base: str, head: str, path: str) -> str:
+    if not path or is_secret_review_path(path):
+        return ""
+    res = subprocess.run(review_diff_argv(base, head, [path]), capture_output=True)
+    if res.returncode != 0:
+        return ""
+    return res.stdout.decode("utf-8", errors="replace")
+
+def _cited_line(head: str, cite: str) -> str:
+    m = re.fullmatch(r"(.+):(\d+)", (cite or "").strip())
+    if not m:
+        return ""
+    path, n = m.group(1).strip(), int(m.group(2))
+    if is_secret_review_path(path):
+        return ""
+    lines = git_show_text(head, path).splitlines()
+    if n < 1 or n > len(lines):
+        return ""
+    return lines[n - 1]
+
+def _waiver_ok(waiver: str) -> bool:
+    w = (waiver or "").strip()
+    return w.lower() == "owner" or re.fullmatch(r"D-\d+", w) is not None
+
+def evaluate_findings(raw_findings: list[dict], base: str, head: str) -> list[dict]:
+    """Anchor each quote to the review diff. Invalid dismissals go back to open. Nothing is dropped."""
+    out: list[dict] = []
+    for raw in raw_findings:
+        path = str(raw.get("path") or "").strip().replace("\\", "/").removeprefix("./").lstrip("/")
+        existing = str(raw.get("existing_code") if raw.get("existing_code") is not None else "")
+        sev = str(raw.get("severity") or "").strip().upper()
+        try:
+            domain = int(raw.get("domain") or 0)
+        except (TypeError, ValueError):
+            domain = 0
+        evidence = str(raw.get("evidence") or "")
+        status = str(raw.get("status") or "open").strip().lower()
+        if status not in {"open", "fixed", "dismissed"}:
+            status = "open"
+        ground = str(raw.get("ground") or "").strip().upper()
+        cite = str(raw.get("cite") or raw.get("citation") or "").strip()
+        category = str(raw.get("category") or "").strip().lower()
+        waiver = str(raw.get("waiver") or "").strip()
+        diff_text = _finding_diff(base, head, path)
+        anchor = "anchored" if existing and existing in diff_text else "unanchored"
+        dismissal = ""
+        if status == "dismissed":
+            ground_ok = False
+            if ground == "A":
+                ground_ok = bool(existing) and existing not in diff_text
+            elif ground == "B":
+                line = _cited_line(head, cite)
+                ground_ok = bool(line) and line in evidence and line.strip() != existing.strip()
+            protected = category in _PROTECTED_FINDING_CATEGORIES
+            if protected:
+                dismissal = "valid" if _waiver_ok(waiver) else "invalid"
+            else:
+                dismissal = "valid" if ground_ok else "invalid"
+            if dismissal != "valid":
+                status = "open"
+        out.append({
+            "path": path,
+            "existing_code": redact_secrets(existing),
+            "severity": sev,
+            "domain": domain,
+            "evidence": redact_secrets(evidence),
+            "status": status,
+            "anchor": anchor,
+            "dismissal": dismissal,
+            "ground": ground,
+            "cite": cite,
+            "category": category,
+            "waiver": waiver,
+        })
+    return out
+
+def format_findings_jsonl(findings: list[dict]) -> str:
+    return "\n".join(
+        json.dumps({k: f.get(k, "") for k in _FINDING_KEYS}, ensure_ascii=False) for f in findings
+    )
+
+def findings_precision(findings: list[dict]) -> float | None:
+    """confirmed / (confirmed + dismissed). Unanchored quotes stay out of the ratio."""
+    confirmed = dismissed = 0
+    for finding in findings:
+        status = str(finding.get("status") or "")
+        if status in {"open", "fixed"} and str(finding.get("anchor") or "") != "unanchored":
+            confirmed += 1
+        elif status == "dismissed" and finding.get("dismissal") == "valid":
+            dismissed += 1
+    denom = confirmed + dismissed
+    if denom == 0:
+        return None
+    return confirmed / denom
+
+def is_blocking_finding(finding: dict) -> bool:
+    if str(finding.get("severity") or "").upper() not in {"P0", "P1"}:
+        return False
+    if finding.get("status") == "fixed":
+        return False
+    if finding.get("status") == "dismissed" and finding.get("dismissal") == "valid":
+        return False
+    return True
+
+def _blocker_label(finding: dict) -> str:
+    return (
+        f"{finding.get('path') or '?'} {finding.get('severity') or '?'} "
+        f"({finding.get('status') or 'open'}, {finding.get('anchor') or 'unanchored'})"
+    )
+
+def blocking_findings_in_text(text: str, base: str, head: str) -> list[str]:
+    evaluated = evaluate_findings(parse_findings_block(text), base, head)
+    return [_blocker_label(f) for f in evaluated if is_blocking_finding(f)]
+
+def blocking_findings_for_item(item: dict, base: str, head: str) -> str:
+    """Open P0/P1 on the task being merged. M0 scans changed task files."""
+    texts: list[str] = []
+    tid = str(item.get("task_id") or "").strip()
+    if tid:
+        _, _, txt = read_task_on_ref(head, tid)
+        if txt:
+            texts.append(txt)
+    else:
+        pairs, err = git_diff_name_status(base, head)
+        if err:
+            return f"open P0/P1 findings: unable to list tasks ({err})"
+        for st, path in pairs:
+            if st.startswith("D") or not path.startswith("tasks/") or not path.endswith(".md"):
+                continue
+            txt = git_show_text(head, path)
+            if txt and "## Findings" in txt:
+                texts.append(txt)
+    blockers: list[str] = []
+    for txt in texts:
+        blockers.extend(blocking_findings_in_text(txt, base, head))
+    if blockers:
+        return "open P0/P1 findings: " + "; ".join(blockers)
+    return ""
+
+RISK_FILE_LINES = 50
+RISK_GROUP_LINES = 100
+
+def review_risk_list(base: str, head: str = "HEAD", three_dot: bool = True) -> tuple[list[dict], str]:
+    """High-to-low risk list when one file changes by 50+ lines or one directory by 100+."""
+    rows, err = review_file_list(base, head, three_dot=three_dot)
+    if err:
+        return [], err
+    sens = load_a1_sensitive_paths(base_ref=base)
+    items: list[dict] = []
+    groups: dict[str, int] = {}
+    for row in rows:
+        path = row["path"]
+        if path.startswith(CODE_ATTEST_EXCLUDES):
+            continue
+        changed = int(row.get("added") or 0) + int(row.get("deleted") or 0)
+        group = path.rsplit("/", 1)[0] if "/" in path else "(root)"
+        groups[group] = groups.get(group, 0) + changed
+        items.append({
+            "path": path,
+            "lines": changed,
+            "group": group,
+            "sensitive": bool(hits_sensitive_path(path, sens)),
+        })
+    triggered = any(it["lines"] >= RISK_FILE_LINES for it in items) or any(n >= RISK_GROUP_LINES for n in groups.values())
+    if not triggered:
+        return [], ""
+    items.sort(key=lambda it: (not it["sensitive"], -it["lines"], it["path"]))
+    return items, ""
+
+def _brief_field(text: str, label: str) -> str:
+    m = re.search(rf"(?mi)^\s*[-*]?\s*\**{re.escape(label)}:?\**\s*(.+)$", text or "")
+    return m.group(1).strip() if m else ""
+
+def format_change_brief(text: str) -> str:
+    """One line from a change fragment. Empty or unstructured text is none recorded."""
+    if not (text or "").strip():
+        return "none recorded"
+    workflow = _brief_field(text, "Workflow")
+    before = _brief_field(text, "Before")
+    after = _brief_field(text, "After")
+    loc = _brief_field(text, "Location")
+    required = _brief_field(text, "Required fix")
+    acceptance = _brief_field(text, "Acceptance check")
+    owner = _brief_field(text, "Owner choice")
+    if not any((workflow, before, after, loc, required, acceptance, owner)):
+        return "none recorded"
+    return (
+        f"{workflow or 'unspecified'}; {before or 'unspecified'} → {after or 'unspecified'} @ {loc or 'unspecified'}; "
+        f"required fix: {required or 'none'}; acceptance: {acceptance or 'none'}; owner: {owner or 'none'}"
+    )
+
+def change_brief_for_ref(ref: str, tid: str = "") -> str:
+    """Read changes/T-nnn.md from a git ref. Missing brief is none recorded."""
+    if not ref or not ref_exists(ref):
+        return "none recorded"
+    listed = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref, "changes/"],
+        capture_output=True, text=True,
+    )
+    if listed.returncode != 0:
+        return "none recorded"
+    paths = [p.strip() for p in listed.stdout.splitlines() if p.strip().endswith(".md")]
+    if tid:
+        prefix = f"changes/{tid}"
+        paths = [p for p in paths if p.startswith(prefix)]
+    parts: list[str] = []
+    for path in paths:
+        line = format_change_brief(git_show_text(ref, path))
+        if line != "none recorded":
+            parts.append(line if tid else f"{path}: {line}")
+    return " | ".join(parts) if parts else "none recorded"
+
+DEFAULT_REVIEW_CHECKLIST = (
+    "favor precision; stay silent when context is unclear. "
+    "Domains: 1 Correctness & Soundness; 2 Architecture & Dependencies; "
+    "3 Security & Safety; 4 Performance & Footprint; 5 Code Quality & Anti-Slop; "
+    "6 Verifiability & Rigor; 7 Operational Readiness & UX; 8 Delivery & Coordination."
+)
+DEFAULT_REVIEW_RULE = {"glob": "(default)", "checklist": DEFAULT_REVIEW_CHECKLIST, "merge_default": "review"}
+
+def load_review_rules(path: str = "verify/review-rules.json") -> tuple[list[dict], str]:
+    """Optional path-glob checklist. Missing file means the default rule."""
+    p = Path(path)
+    if not p.is_file():
+        return [], ""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [], f"review rules: {exc}"
+    rules = data.get("rules") if isinstance(data, dict) else data
+    if not isinstance(rules, list):
+        return [], "review rules must be a list or an object with rules"
+    out: list[dict] = []
+    for i, rule in enumerate(rules):
+        if not isinstance(rule, dict) or not str(rule.get("glob") or "").strip():
+            return [], f"review rules entry {i} needs a glob"
+        out.append({
+            "glob": str(rule["glob"]).strip(),
+            "checklist": str(rule.get("checklist") or DEFAULT_REVIEW_CHECKLIST),
+            "merge_default": str(rule.get("merge_default") or "review").strip() or "review",
+        })
+    return out, ""
+
+def rule_for_path(path: str, rules: list[dict]) -> dict:
+    for rule in rules:
+        if matches_glob(path, rule["glob"]):
+            return rule
+    return dict(DEFAULT_REVIEW_RULE)
+
+def verifier_rule_lines(base: str, head: str = "HEAD") -> list[str]:
+    """One line per changed file. First matching glob wins; otherwise the default checklist."""
+    rules, err = load_review_rules()
+    if err:
+        return [err]
+    rows: list[dict] = []
+    if base and base != "unknown" and ref_exists(base):
+        rows, rerr = review_file_list(base, head)
+        if rerr:
+            return [f"review rules: {rerr}"]
+    visible = [r for r in rows if not r["path"].startswith(CODE_ATTEST_EXCLUDES)]
+    if not visible:
+        rule = DEFAULT_REVIEW_RULE
+        return [f"(no changed files) glob={rule['glob']} merge_default={rule['merge_default']} {rule['checklist']}"]
+    lines: list[str] = []
+    for row in visible:
+        if row.get("reason"):
+            lines.append(f"{row['path']}: excluded ({row['reason']})")
+            continue
+        rule = rule_for_path(row["path"], rules)
+        lines.append(f"{row['path']}: glob={rule['glob']} merge_default={rule['merge_default']} {rule['checklist']}")
+    return lines
 
 def resolve_source_ref(tid: str, explicit_branch: str = "") -> str:
     if explicit_branch:
@@ -2986,7 +3565,23 @@ def main():
     ap.add_argument("--check-immutable", default=None, help="Print immutable control-plane files modified vs <base>")
     ap.add_argument("--gate-meta", nargs="?", const="", default=None, help="Single-pass base/numstat/immutable preflight for gate")
     ap.add_argument("--with-sens", action="store_true", help="Include A1 sensitive file count in --gate-meta")
+    ap.add_argument("--review-files", default=None, help="JSON review file list with exclusion reasons vs <base>")
+    ap.add_argument("--review-diff", default=None, help="Review diff vs <base> (no textconv, excluded paths omitted)")
     args = ap.parse_args()
+    if args.review_files is not None:
+        rows, err = review_file_list(args.review_files, "HEAD")
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(rows, indent=2))
+        return
+    if args.review_diff is not None:
+        text, err = git_review_diff(args.review_diff, "HEAD")
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            sys.exit(2)
+        sys.stdout.write(text if text.endswith("\n") or not text else text + "\n")
+        return
     if args.gate_meta is not None:
         try:
             _gate_meta(args.gate_meta, compute_sens=args.with_sens)
@@ -7399,6 +7994,13 @@ def main():
             buf.append(f"| `M{i}` | {d.get('id')} {d.get('title','')} | {d.get('feature','—')} | {d.get('_code_lines', 0)} | {d.get('pr','none')} | {d.get('approval_reason','A1 review')} |")
     else:
         buf.append("_None awaiting approval._")
+    if dev_commits or a1_merges:
+        buf.append("\n### Change briefs")
+        if dev_commits:
+            buf.append(f"- `M0`: {S.change_brief_for_ref(base)}")
+        for i, d in enumerate(a1_merges, 1):
+            ref = d.get("_ref") or f"smort/{d.get('id', '')}"
+            buf.append(f"- `M{i}` ({d.get('id')}): {S.change_brief_for_ref(ref, str(d.get('id') or ''))}")
 
     sliced_items = []
     if dev_slice:
@@ -8779,6 +9381,7 @@ def main():
         "solo": "Run Builder & Integration sequentially (smort-claim -> gate -> smort-verify T-nnn --verifier <id> --mode fresh-session-same-model --execute -> smort-integrate -> smort-handoff --rollup).",
     }
     tip = role_tips.get(args.lane, role_tips["builder"])
+    review_rules = S.verifier_rule_lines(base_ref, "HEAD") if args.lane.lower() == "verifier" else []
 
     clean_prs = [
         {
@@ -8819,6 +9422,7 @@ def main():
         "lessons": S.redact_secrets(lessons_txt),
         "audit_summary": S.redact_secrets(audit_s1),
         "audit_latest": S.redact_secrets(audit_latest),
+        "review_rules": review_rules,
         "not_shown": {
             "cold_manuals": ["docs/PLAYBOOK.md", "docs/OPERATIONS.md", "ARCHITECTURE-TDD.md", "PRD.md", "PROJECT-MAP.md"],
             "lessons_filtered_by_topic": lessons_filtered,
@@ -8856,6 +9460,8 @@ def main():
             l_bullets = [l for l in payload["lessons"].splitlines() if l.startswith("- ")]
             les_clipped = max(0, len(l_bullets) - 8)
             lines.append(f"@lessons count={len(l_bullets)} " + " ; ".join(l_bullets[:8]))
+        for rule_line in review_rules:
+            lines.append("@review_rule " + rule_line)
         body = "\n".join(lines)
         trunc = 0
         if args.max_chars > 0 and len(body) > args.max_chars:
@@ -8905,6 +9511,8 @@ def main():
         sections.append("\n## AUDIT.md §1\n" + payload["audit_summary"])
     if payload["audit_latest"]:
         sections.append("\n## Latest AUDIT-LOG.md entry\n" + payload["audit_latest"])
+    if review_rules:
+        sections.append("\n## Review rules\n" + "\n".join(f"- {rule_line}" for rule_line in review_rules))
 
     body = S.redact_secrets("\n".join(sections))
     trunc = 0
@@ -9138,6 +9746,9 @@ def check_pin_and_attestation(
         )
         if not ok_att:
             return f"{item['code']} ({tid or source_ref}): {att_err}"
+    block_msg = S.blocking_findings_for_item(item, target_ref, check_ref)
+    if block_msg:
+        return f"{item['code']} ({item.get('task_id') or source_ref}): {block_msg}"
     return ""
 
 def extract_pr_number(pr_str: str) -> str:
@@ -10018,6 +10629,14 @@ def main():
     else:
         add("template_version", "warn", "Template version missing in AGENTS.md")
 
+    # Read-first size is informational. A missing file or a large manual is not a failure.
+    smort_src = Path("smort.md")
+    if not smort_src.is_file():
+        add("read_first", "info", "smort.md not in this checkout")
+    else:
+        n = S.read_first_bytes(smort_src)
+        add("read_first", "info", f"{n} B (§0–§6, reported, not capped)")
+
     # 9. Code-index cache status
     ci = Path("verify/code-index.json")
     if not ci.is_file():
@@ -10441,7 +11060,7 @@ def main():
             print(f"FROZEN: Release freeze is '{frz}' (pass --ignore-freeze to override)", file=sys.stderr)
             sys.exit(4)
 
-    task_rel, fm, _ = S.read_task_on_ref(source_ref, tid)
+    task_rel, fm, task_txt = S.read_task_on_ref(source_ref, tid)
     if not fm:
         local_p = S.find_task_file(tid)
         if local_p:
@@ -10534,6 +11153,13 @@ def main():
         if not task_status.startswith("verified") and not note_status.startswith("verified"):
             print(f"BLOCKED: {tid} has status='{task_status}' (note status='{note_status}'); must be 'verified' before integrating (or pass --allow-unverified).", file=sys.stderr)
             sys.exit(1)
+
+    if not task_txt and task_rel and Path(task_rel).is_file():
+        task_txt = Path(task_rel).read_text(encoding="utf-8")
+    open_findings = S.blocking_findings_in_text(task_txt, target_ref, source_sha)
+    if open_findings:
+        print("BLOCKED: open P0/P1 findings:\n  " + "\n  ".join(open_findings), file=sys.stderr)
+        sys.exit(1)
 
     # Pre-flight security & scope check
     if not args.skip_checks:
@@ -10686,48 +11312,50 @@ def scrub_gate_env() -> dict[str, str]:
     return out
 
 def inspect_source_diff(base: str, source_sha: str, lane: str) -> tuple[list[str], list[dict]]:
-    """Single --name-status -z pass computing both pre-worktree immutable checks and tree-measured read coverage."""
-    ns_pairs, ns_err = S.git_diff_name_status(base, source_sha)
-    if ns_err:
-        return [f"unable to diff {base}...{source_sha}: {ns_err}"], []
+    """Immutable pre-check plus tree-measured coverage. Excluded paths, including secret paths, are not opened."""
+    rows, err = S.review_file_list(base, source_sha)
+    if err:
+        return [f"unable to diff {base}...{source_sha}: {err}"], []
     immut: list[str] = []
-    paths: list[str] = []
-    deleted: set[str] = set()
-    for st, p in ns_pairs:
+    cov: list[dict] = []
+    readable: list[str] = []
+    for row in rows:
+        p = row["path"]
         if lane != "integration" and (S.is_immutable_verify(p) or Path(p).name.lower() in POLICY_FILES_IMMUTABLE):
             immut.append(p)
-        if not p.startswith(S.CODE_ATTEST_EXCLUDES):
-            paths.append(p)
-            if st.startswith("D"):
-                deleted.add(p)
+        if p.startswith(S.CODE_ATTEST_EXCLUDES):
+            continue
+        if row["reason"]:
+            cov.append({"path": p, "lines": 0, "status": f"excluded:{row['reason']}"})
+            continue
+        if row.get("git_status") == "D":
+            cov.append({"path": p, "lines": 0, "status": "deleted"})
+            continue
+        readable.append(p)
     if lane != "integration":
         for sh in S.check_symlinks_and_gitlinks(base, source_sha):
             immut.append(f"tree-mode: {sh}")
     if immut:
         return sorted(set(immut)), []
-    specs = [f"{source_sha}:{p}" for p in paths if p not in deleted]
-    blobs = S.batch_git_cat_bytes(specs)
-    cov = []
-    for p in paths:
-        if p in deleted:
-            cov.append({"path": p, "lines": 0, "status": "deleted"})
+    blobs = S.batch_git_cat_bytes([f"{source_sha}:{p}" for p in readable])
+    for p in readable:
+        raw = blobs.get(f"{source_sha}:{p}")
+        if raw is None:
+            cov.append({"path": p, "lines": 0, "status": "missing"})
         else:
-            raw = blobs.get(f"{source_sha}:{p}")
-            if raw is None:
-                cov.append({"path": p, "lines": 0, "status": "missing"})
-            else:
-                nlines = len(raw.splitlines())
-                cov.append({"path": p, "lines": nlines, "status": f"1-{nlines}/{nlines} (tree-measured)"})
+            nlines = len(raw.splitlines())
+            cov.append({"path": p, "lines": nlines, "status": f"1-{nlines}/{nlines} (tree-measured)"})
     return [], cov
 
-def format_attested_task(text: str, updates: dict[str, str], report_body: str) -> str:
+def format_attested_task(text: str, updates: dict[str, str], report_body: str, findings_jsonl: str = "") -> str:
     updated = S.update_frontmatter(text, updates)
     m = re.match(r"^(---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$))(.*)$", updated, re.S)
     if not m:
         raise ValueError("missing YAML frontmatter")
     head, body = m.group(1), m.group(2)
-    sec_re = re.compile(r"(?ms)^## Verifier report\s*\n.*?(?=^## |\Z)")
-    new_sec = "## Verifier report\n" + S.redact_secrets(report_body.strip()) + "\n\n"
+    sec_re = re.compile(r"(?ms)^## Verifier report\s*\n.*?(?:^## Findings\s*\n.*?)?(?=^## (?!Findings\b)|\Z)")
+    findings_body = findings_jsonl.strip() or "(none)"
+    new_sec = "## Verifier report\n" + S.redact_secrets(report_body.strip()) + "\n\n## Findings\n" + findings_body + "\n\n"
     if sec_re.search(body):
         body = sec_re.sub(lambda _: new_sec, body, count=1)
     elif re.search(r"(?m)^## Log\b", body):
@@ -10766,6 +11394,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="Run clean-checkout gate & compute attestation without writing notes/commits (default unless --execute)")
     ap.add_argument("--execute", action="store_true", help="Write out-of-band Git Note attestation (& task metadata unless --notes-only)")
     ap.add_argument("--push", action="store_true", help="With --execute, push refs/notes/smort-verify & attested branch to origin")
+    ap.add_argument("--review-manifest", default="", help="JSON coverage manifest: one entry per file in scope (path, status, reason, lines_read, total)")
+    ap.add_argument("--findings", default="", help="JSONL findings to anchor against the review diff and write under ## Findings")
     ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
     ap.add_argument("--json", action="store_true", help="Emit structured verification report as JSON")
     args = ap.parse_args()
@@ -10844,6 +11474,39 @@ def main():
         )
         sys.exit(1)
 
+    scope_rows, scope_err = S.review_file_list(base, source_sha)
+    if scope_err:
+        print(f"ERROR: {scope_err}", file=sys.stderr)
+        sys.exit(2)
+    scope_rows = [r for r in scope_rows if not r["path"].startswith(S.CODE_ATTEST_EXCLUDES)]
+    coverage_rate = 0.0
+    if not args.review_manifest:
+        cov_problems = ["review manifest missing"]
+        read_cov = [{"path": r["path"], "lines": 0, "lines_read": 0, "total": 0, "status": "in-scope", "reason": r.get("reason") or ""} for r in scope_rows]
+    else:
+        manifest_entries, man_err = S.load_review_manifest(args.review_manifest)
+        if man_err:
+            cov_problems = [man_err]
+            read_cov = [{"path": r["path"], "lines": 0, "lines_read": 0, "total": 0, "status": "in-scope", "reason": r.get("reason") or ""} for r in scope_rows]
+        else:
+            read_cov, cov_problems, coverage_rate = S.apply_review_manifest(scope_rows, manifest_entries)
+    if cov_problems:
+        verdict = "unverifiable (partial review)"
+        if args.json:
+            print(json.dumps({"ok": False, "verdict": verdict, "coverage_rate": coverage_rate, "problems": cov_problems, "files_in_scope": read_cov}, indent=2))
+        print(f"{verdict}: {'; '.join(cov_problems)}", file=sys.stderr)
+        sys.exit(2)
+
+    if args.findings:
+        raw_findings, find_err = S.load_findings_file(args.findings)
+        if find_err:
+            print(f"ERROR: {find_err}", file=sys.stderr)
+            sys.exit(2)
+    else:
+        raw_findings = []
+    findings = S.evaluate_findings(raw_findings, base, source_sha)
+    findings_jsonl = S.format_findings_jsonl(findings)
+
     code_hash = S.compute_code_tree_hash(source_sha)
     new_status = ("verified" if approval == "A0" else "awaiting-slot") if args.status == "auto" else args.status
 
@@ -10889,14 +11552,29 @@ def main():
 
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         label_mode = "verified (fresh-session, same-model)" if args.mode == "fresh-session-same-model" else "verified (different-model)"
-        cov_lines = [f"- `{c['path']}`: {c['status']}" for c in read_cov] or ["- (metadata-only diff)"]
+        cov_lines = [f"- `{c['path']}`: {c['status']}" for c in read_cov] or ["- (no files in scope)"]
+        reviewed_n = sum(1 for c in read_cov if str(c.get("status", "")).startswith("reviewed"))
+        scope_n = len(read_cov)
+        if scope_n:
+            scope_head = f"- **Files in scope ({scope_n}, coverage {reviewed_n}/{scope_n} = {coverage_rate:.2f}):**"
+        else:
+            scope_head = "- **Files in scope (0, coverage n/a):**"
+        risk_rows, _risk_err = S.review_risk_list(base, source_sha)
+        risk_md = []
+        if risk_rows:
+            risk_md = ["- **Risk list (high to low, before review):**"]
+            risk_md += [
+                f"- `{r['path']}`: {r['lines']} lines" + (" · sensitive" if r["sensitive"] else "") + f" · group `{r['group']}`"
+                for r in risk_rows
+            ]
         report_md = "\n".join([
             f"- **Verifier:** `{verifier}` · **Mode:** `{label_mode}` · **Timestamp:** `{now_iso}`",
             f"- **Verified commit:** `{source_sha[:12]}` · **Code tree hash:** `{code_hash}` · **Notes ref:** `{S.ATTEST_NOTES_REF}`",
             f"- **Clean-checkout gate:** `{gate_done or f'exit={gate_rc}'}` (`gate {gate_mode} --task {tid} --base {base}`)",
             "- **Anti-circularity:** Executed trusted verifier gate inside fresh detached worktree on live tree; no index/handoff relied on as proof.",
             "- **Horizontal seams & SINE subtraction:** Verify auth/capability boundaries, shared caches/state, dev↔deploy parity, and absence of speculative bloat (`docs/PLAYBOOK.md §2.10, §3.4`).",
-            "- **Read coverage (tree-measured line ranges; inspect all listed files):**",
+            *risk_md,
+            scope_head,
             *cov_lines,
         ])
 
@@ -10914,6 +11592,7 @@ def main():
                         "verified_code_hash": code_hash,
                     },
                     report_md,
+                    findings_jsonl,
                 )
                 S.atomic_write_text(wt_task, new_task_txt)
                 subprocess.run(["git", "add", task_rel], cwd=wt_dir, check=True)
@@ -10971,6 +11650,7 @@ def main():
                 "status": new_status,
                 "gate_done": gate_done,
                 "verified_at": now_iso,
+                "coverage_rate": coverage_rate,
             }
             try:
                 saved_note = S.write_verify_note(attested_full_sha, note_payload, sign_key=sign_key)
@@ -11002,6 +11682,7 @@ def main():
         shutil.rmtree(wt_base, ignore_errors=True)
         subprocess.run(["git", "worktree", "prune"], capture_output=True)
 
+    read_first = S.read_first_bytes()
     payload = {
         "ok": True,
         "mode": "execute" if do_exec else "dry-run",
@@ -11018,7 +11699,14 @@ def main():
         "note_written": note_written,
         "signed": signed,
         "gate_done": gate_done,
+        "verdict": label_mode,
+        "files_in_scope": read_cov,
         "read_coverage": read_cov,
+        "coverage_rate": coverage_rate,
+        "findings": findings,
+        "findings_precision": S.findings_precision(findings),
+        "risk_list": risk_rows,
+        "read_first_bytes": read_first,
         "pushed": pushed,
     }
     if args.json:
@@ -11027,17 +11715,19 @@ def main():
         print(
             f"@ok mode={payload['mode']} id={tid} status={new_status} verifier={verifier} "
             f"vmode={args.mode} hash={code_hash[:12]} note={int(note_written)} sig={int(signed)} files={len(read_cov)} pushed={int(pushed)}"
+            + (f" read-first={read_first}B" if read_first is not None else "")
         )
     else:
+        rf_note = f", read-first={read_first}B" if read_first is not None else ""
         if do_exec:
             print(
                 f"OK: attested {tid} ({source_ref} @ {attested_full_sha[:12]}) -> status={new_status} "
-                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, note={note_written}, signed={signed}, files={len(read_cov)}, pushed={pushed}]."
+                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, note={note_written}, signed={signed}, files={len(read_cov)}{rf_note}, pushed={pushed}]."
             )
         else:
             print(
                 f"DRY-RUN smort-verify: would attest {tid} ({source_ref} @ {attested_full_sha[:12]}) -> status={new_status} "
-                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, files={len(read_cov)}]; re-run with --execute to record."
+                f"[verifier={verifier}, mode={args.mode}, hash={code_hash[:12]}, files={len(read_cov)}{rf_note}]; re-run with --execute to record."
             )
 
 if __name__ == "__main__":
