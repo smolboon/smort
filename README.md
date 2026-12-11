@@ -126,7 +126,7 @@ Paste into your agent's persistent rules or session-start hook to prevent chat-c
 
 **[Watch `assets/smort_explainer.mp4`](./assets/smort_explainer.mp4)** · **[Direct Download (`17.67 MiB`, 1080p H.264 + AAC)](https://github.com/smolboon/smort/raw/main/assets/smort_explainer.mp4)** · **[Subtitles (`SRT`)](./assets/smort_explainer.srt)**
 
-> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-10.v18`) builds on the same mental model with **38 artifacts**, a Turn-1 manual whose size is reported, not capped, env-scrubbed `smort-verify` + concurrent out-of-band Git Notes & optional OpenSSH signing, `O(1)` polyglot `code-index` v4, formal proof anti-cheat, tightening debt ratchets, and a 23-suite cross-platform CI harness.*
+> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-10.v25`) builds on the same mental model with **38 artifacts**, a Turn-1 manual whose size is reported and not capped, env-scrubbed `smort-verify` + concurrent out-of-band Git Notes & optional OpenSSH signing, `O(1)` polyglot `code-index` v4, formal proof anti-cheat, tightening debt ratchets, and a 23-suite cross-platform CI harness.*
 
 <details>
 <summary><strong>Video Chapter Index (10 Chapters)</strong></summary>
@@ -260,7 +260,7 @@ Startup context tax compounds on every turn and compaction. `smort` gates hot-se
 
 | Tier | Loaded When | Files / Commands | Measured Budget (`smort v13`) |
 |---|---|---|---|
-| **Tier 0: Turn-1 Guard** | Initial read of `smort.md` only | Top-of-file directive + `<!-- SMORT-STOP-READING-HERE -->` | **Reported, not capped.** `tests/verify_smort.py` prints the UTF-8 size; nothing fails on it. `§7–§8` stay unread. |
+| **Tier 0: Turn-1 Guard** | Initial read of `smort.md` only | Top-of-file directive + `<!-- SMORT-STOP-READING-HERE -->` | **Reported, not capped.** `smort-doctor` and `tests/verify_smort.py` print the UTF-8 size; nothing fails on it. `§7–§8` stay unread. |
 | **Tier 1: Hot Set** | Every session start / resume (`smort-resume --compact`) | `AGENTS.md` (**`14,931 B`**, gated `≤ 20 KB`), `PROGRAM.md` (**`4,293 B`**, gated `≤ 5 KB`), `HANDOFF.md` (**`2,327 B`**, gated `≤ 4 KB / 60 L`) + `handoffs/*.md`, `verify/LESSONS.md` (`≤ 8 KB`), `AUDIT.md §1`, latest `AUDIT-LOG.md` | **Day-1: `21,551 B`** (`~5,388` tok)<br>**Week-2 max: `31,512 / 65,536 B`** (**`51.9%` permanent headroom**; `45.7%` with a full `4 KB` shard) |
 | **Tier 2: Cold Manuals & Specs** | On demand per task / event | `project-map --section "<heading>"` (supports `docs/PLAYBOOK.md::§3.4`, CommonMark §4.5 live redacted read + `not_shown`) | Keeps `docs/PLAYBOOK.md` (`21.0 KB`), `docs/OPERATIONS.md` (`19.2 KB`), `PRD.md`, `ARCHITECTURE-TDD.md`, and `tasks/archive/` out of startup context |
 | **Tier 3: Native Code Graph** | Before grepping or editing | `code-index query` & `code-index affected --compact` | Incremental `(mtime_ns, size)` single-pass `git ls-files -z` graph across 9+ languages |
@@ -457,7 +457,7 @@ The same suite — plus dogfooding extracted `ci-guard` on [`.github/workflows/c
 
 ### Repository Contents
 
-- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-10.v18`) control plane (Turn-1 manual, size reported and not capped, + 38 extracted artifacts).
+- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-10.v25`) control plane (Turn-1 manual, size reported and not capped, + 38 extracted artifacts).
 - [`README.md`](./README.md) — Overview, quickstart, architecture, CLI reference, and benchmarks.
 - [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 23-suite end-to-end & adversarial security verification harness.
 - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) — Cross-platform CI (`ubuntu-latest` + `macos-latest`, `timeout-minutes: 10`).

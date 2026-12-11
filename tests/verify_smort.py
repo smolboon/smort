@@ -37,7 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TPL_VER = "2026-12-10.v23"
+TPL_VER = "2026-12-10.v25"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -214,9 +214,10 @@ def suite_1_extraction_and_static_checks():
     stop_marker = "\n<!-- SMORT-STOP-READING-HERE -->\n"
     assert stop_marker in src
     head_bytes = len(src[: src.index(stop_marker)].encode("utf-8"))
-    # Informational only. The read-first size is reported, not enforced.
+    # Informational only. The read-first manual has no byte ceiling.
     print(f"read-first §0-§6: {head_bytes} B (informational, no ceiling)")
     assert head_bytes > 0
+    assert "has no byte ceiling" in src
     assert len(re.findall(r"^~~~~", src, re.M)) == 76, "Expected 76 ~~~~ fence markers (38 blocks)"
 
     for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "2026-12-01.v14", "2026-12-02.v15", "2026-12-03.v16", "smort v6", "smort v7", "smort v8", "smort v9", "smort v10", "smort v11", "smort v12"):
@@ -2105,6 +2106,7 @@ def suite_18_smort_doctor():
         assert by_name["pycache_hygiene"]["status"] == "ok"
         assert by_name["githooks"]["status"] == "ok"
         assert by_name["code_index"]["status"] == "ok" and "schema=v4" in by_name["code_index"]["detail"]
+        assert by_name["read_first"]["status"] == "info" and "not in this checkout" in by_name["read_first"]["detail"]
 
         # 18c: Artificially created scripts/verify/__pycache__ triggers pycache_hygiene warning (--strict exits 2)!
         pyc_dir = work / "scripts/verify/__pycache__"
@@ -2472,7 +2474,7 @@ def suite_21_smort_verify():
         vx = json.loads(r_ex.stdout)
         assert vx["ok"] is True and vx["status"] == "verified" and vx["verifier"] == "reviewer-2" and vx["pushed"] is True
         assert any(c["path"] == "src/core/domain/mul.py" and c["lines"] == 2 and str(c["status"]).startswith("reviewed") for c in vx["files_in_scope"])
-        assert vx["coverage_rate"] == 1.0 and vx["risk_list"] == []
+        assert vx["coverage_rate"] == 1.0 and vx["risk_list"] == [] and vx["findings_precision"] is None
         assert run(["git", "rev-parse", "--abbrev-ref", "HEAD"], work, check=True).stdout.strip() == "smort/dev"
         t1_remote = run(["git", "show", "origin/smort/T-001:tasks/T-001-a0.md"], work, check=True).stdout
         assert "Files in scope" in t1_remote and "tree-measured" not in t1_remote
@@ -2596,6 +2598,10 @@ def suite_21_smort_verify():
         assert "## Findings" in t3 and planted["paraphrased_anchor"]["existing_code"] in t3
         assert "Risk list (high to low, before review)" in t3 and t3.index("Risk list") < t3.index("Files in scope")
         assert any(r["path"] == "tests/findings_probe.py" and r["lines"] >= 50 for r in json.loads(r_find.stdout)["risk_list"])
+        assert json.loads(r_find.stdout)["findings_precision"] == 0.5
+        audit = (work / "AUDIT.md").read_text(encoding="utf-8")
+        assert "findings precision (confirmed/(confirmed+dismissed))" in audit
+        assert "(4) `AUDIT.md` §1 reports findings precision (confirmed/(confirmed+dismissed)) and the review coverage rate." in audit
         r_block = run(["scripts/verify/smort-integrate", "T-003", "--dry-run"], work)
         assert r_block.returncode == 1 and "open P0/P1" in r_block.stderr, r_block.stderr
 
