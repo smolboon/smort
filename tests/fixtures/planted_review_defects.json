@@ -1,0 +1,26 @@
+{
+  "inspiration": "Planted review defects. The checks reimplement ideas from https://github.com/alibaba/open-code-review (Apache-2.0). Wording and code are original.",
+  "textconv": {
+    "attribute": "*.dat diff=reveal",
+    "raw_line": "RAW_SECRET_LINE",
+    "transformed_marker": "TEXTCONV_RAN"
+  },
+  "secret_path": "keys/id_rsa",
+  "secret_body": "PLANTED_ID_RSA_BODY",
+  "paraphrased_anchor": {
+    "path": "src/core/domain/mul.py",
+    "existing_code": "return a * b plus one",
+    "verbatim_in_diff": "return a * b",
+    "note": "The quoted line is a paraphrase. It must stay on the report and be marked unanchored."
+  },
+  "false_dismissal": {
+    "path": "src/core/domain/mul.py",
+    "existing_code": "return a * b",
+    "severity": "P1",
+    "domain": 1,
+    "evidence": "claims the multiplication line is absent",
+    "status": "dismissed",
+    "ground": "A",
+    "note": "Ground A says the described code is not in the diff, but the verbatim line is present. The dismissal is false."
+  }
+}
