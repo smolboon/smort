@@ -12,7 +12,7 @@
 
 | Footprint | Context Efficiency | Zero-Trust Verification | Speed & Cross-Platform CI |
 |---|---|---|---|
-| **1 file → 38 artifacts**<br>12 templates · 23 scripts/lib · 3 configs<br>**0 external deps** · 0 daemons · 0 telemetry | **`24.5 KB` Turn-1** (`4.1%` · **`95.9%` skipped**)<br>**`21.0 KB` Day-1 Hot Set** (`~5.4K` tok)<br>**`51.9%` Week-2 headroom** (`31.5 / 65.5 KB`) | Env-scrubbed detached-worktree verifier<br>Out-of-band `refs/notes/smort-verify` + optional OpenSSH signing<br>4-lang formal proof anti-cheat · `base`-auth policies | `O(1)` polyglot `code-index` v4 (`~0.5 s` / 500 Go or Java files)<br>Parallel `gate` & `conflict-matrix`<br>**23/23 suites** (`ubuntu-latest` + `macos-latest`) |
+| **1 file → 38 artifacts**<br>12 templates · 23 scripts/lib · 3 configs<br>**0 external deps** · 0 daemons · 0 telemetry | **Read-first size reported** (not capped)<br>**`21.0 KB` Day-1 Hot Set** (`~5.4K` tok)<br>**`51.9%` Week-2 headroom** (`31.5 / 65.5 KB`) | Env-scrubbed detached-worktree verifier<br>Out-of-band `refs/notes/smort-verify` + optional OpenSSH signing<br>4-lang formal proof anti-cheat · `base`-auth policies | `O(1)` polyglot `code-index` v4 (`~0.5 s` / 500 Go or Java files)<br>Parallel `gate` & `conflict-matrix`<br>**23/23 suites** (`ubuntu-latest` + `macos-latest`) |
 
 ---
 
@@ -126,7 +126,7 @@ Paste into your agent's persistent rules or session-start hook to prevent chat-c
 
 **[Watch `assets/smort_explainer.mp4`](./assets/smort_explainer.mp4)** · **[Direct Download (`17.67 MiB`, 1080p H.264 + AAC)](https://github.com/smolboon/smort/raw/main/assets/smort_explainer.mp4)** · **[Subtitles (`SRT`)](./assets/smort_explainer.srt)**
 
-> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-10.v18`) builds on the same mental model with **38 artifacts**, a Turn-1 manual under **`26 KB`**, env-scrubbed `smort-verify` + concurrent out-of-band Git Notes & optional OpenSSH signing, `O(1)` polyglot `code-index` v4, formal proof anti-cheat, tightening debt ratchets, and a 23-suite cross-platform CI harness.*
+> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-10.v18`) builds on the same mental model with **38 artifacts**, a Turn-1 manual whose size is reported, not capped, env-scrubbed `smort-verify` + concurrent out-of-band Git Notes & optional OpenSSH signing, `O(1)` polyglot `code-index` v4, formal proof anti-cheat, tightening debt ratchets, and a 23-suite cross-platform CI harness.*
 
 <details>
 <summary><strong>Video Chapter Index (10 Chapters)</strong></summary>
@@ -157,7 +157,7 @@ Teams adopting coding agents typically hit one of two walls: **constant babysitt
 | **Interrupt fatigue (*"Proceed?"*)** | Risk-based **`A0` / `A1` / `A2` routing** + scheduled daily owner timeslots. `A0` work flows onto protected `smort/dev` continuously (`main` untouched); `A1` pre-builds into `awaiting-slot` for 1-line batch approval via `slot-apply`; `A2` interrupts only for real incidents. |
 | **Honor-system self-approval & tampering** | Independent **`smort-verify`** pre-blocks control-plane/symlink tampering, scrubs sensitive env vars, runs verifier-owned `SCRIPT_DIR/gate` in a detached worktree, and writes **out-of-band Git Notes** (`refs/notes/smort-verify`, optionally OpenSSH-signed via `verify/allowed_signers`) enforced fail-closed by `smort-integrate` & `slot-apply`. |
 | **Green test theater, proof cheats & slop** | Strict `BASE..HEAD` Red→Green SHAs + detached-worktree `--verify-red-cmd`, single-pass formal proof anti-cheat (Dafny, Lean 4, Coq, Verus, Kani), LF-only nonce-framed diff & commit-history secret scanning, protected suppression guards, tightening `max_debt` ratchets, and `claim-check` / `ci-guard`. |
-| **Context cliffs & startup token burn** | **`24.5 KB` Turn-1 `STOP-READING` manual** (`95.9%` skipped), Dual Hot/Cold split (`AGENTS.md` `14.6 KB` gated `≤ 20 KB` + `PROGRAM.md` `4.2 KB` gated `≤ 5 KB` + Cold `docs/PLAYBOOK.md` & `docs/OPERATIONS.md`), **`51.9%` permanent Week-2 headroom**, and 1-call `smort-resume`. |
+| **Context cliffs & startup token burn** | **Read-first `STOP-READING` manual** (size reported, not capped; `§7–§8` stay unread), Dual Hot/Cold split (`AGENTS.md` `14.6 KB` gated `≤ 20 KB` + `PROGRAM.md` `4.2 KB` gated `≤ 5 KB` + Cold `docs/PLAYBOOK.md` & `docs/OPERATIONS.md`), **`51.9%` permanent Week-2 headroom**, and 1-call `smort-resume`. |
 | **Blind grepping & scaling cliffs** | **`PROJECT-MAP.md` + `code-index` v4**: incremental `(mtime_ns, size)` polyglot code graph across 9+ languages with `O(1)` Go/Java resolution, zero-copy Rust/C++ lexing, `query`, scoped `affected`, runtime-only multi-hop hub `bypass`, and strict 9-col `verify-docs`. |
 | **Arbitrary line caps & multi-agent races** | Cohesive single-scope tickets (**no 400-line cap**) paired with **Risk-Sliced Review Maps** and exact 40-char `head_sha` TOCTOU pinning; atomic Git CAS claiming (`smort-claim`), `base:tasks/` authority, parallel `conflict-matrix`, and sharded `≤ 4 KB` `smort-handoff` / `lessons-reflect`. |
 
@@ -260,7 +260,7 @@ Startup context tax compounds on every turn and compaction. `smort` gates hot-se
 
 | Tier | Loaded When | Files / Commands | Measured Budget (`smort v13`) |
 |---|---|---|---|
-| **Tier 0: Turn-1 Guard** | Initial read of `smort.md` only | Top-of-file directive + `<!-- SMORT-STOP-READING-HERE -->` | **`25,076 B`** (`24.5 KB`, `~6.3K` tok, **`4.1%`**) — **`579,868 B` (`566.3 KB`, `95.9%`) skipped** |
+| **Tier 0: Turn-1 Guard** | Initial read of `smort.md` only | Top-of-file directive + `<!-- SMORT-STOP-READING-HERE -->` | **Reported, not capped.** `tests/verify_smort.py` prints the UTF-8 size; nothing fails on it. `§7–§8` stay unread. |
 | **Tier 1: Hot Set** | Every session start / resume (`smort-resume --compact`) | `AGENTS.md` (**`14,931 B`**, gated `≤ 20 KB`), `PROGRAM.md` (**`4,293 B`**, gated `≤ 5 KB`), `HANDOFF.md` (**`2,327 B`**, gated `≤ 4 KB / 60 L`) + `handoffs/*.md`, `verify/LESSONS.md` (`≤ 8 KB`), `AUDIT.md §1`, latest `AUDIT-LOG.md` | **Day-1: `21,551 B`** (`~5,388` tok)<br>**Week-2 max: `31,512 / 65,536 B`** (**`51.9%` permanent headroom**; `45.7%` with a full `4 KB` shard) |
 | **Tier 2: Cold Manuals & Specs** | On demand per task / event | `project-map --section "<heading>"` (supports `docs/PLAYBOOK.md::§3.4`, CommonMark §4.5 live redacted read + `not_shown`) | Keeps `docs/PLAYBOOK.md` (`21.0 KB`), `docs/OPERATIONS.md` (`19.2 KB`), `PRD.md`, `ARCHITECTURE-TDD.md`, and `tasks/archive/` out of startup context |
 | **Tier 3: Native Code Graph** | Before grepping or editing | `code-index query` & `code-index affected --compact` | Incremental `(mtime_ns, size)` single-pass `git ls-files -z` graph across 9+ languages |
@@ -433,6 +433,8 @@ scripts/verify/slot-apply --manifest verify/logs/slot.json --reply "approve M0 M
 | `smort-resume --offline --compact` (200-file repo) | `408.3 ms` | **`398.7 ms`** | **`1.02×` faster** |
 | `gate --fast` / `smort-verify --dry-run` (200-file repo) | `1,043.4` / `1,369.3 ms` | `1,052.1` / `1,453.0 ms` | Parity (+env-scrub, symlink/gitlink & proof guards) |
 
+The Turn-1 row is a v13 measurement. The read-first section (`§0–§6`) has no byte ceiling; the suite prints the current size.
+
 </details>
 
 ---
@@ -455,7 +457,7 @@ The same suite — plus dogfooding extracted `ci-guard` on [`.github/workflows/c
 
 ### Repository Contents
 
-- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-10.v18`) control plane (Turn-1 manual under `26 KB` + 38 extracted artifacts).
+- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-10.v18`) control plane (Turn-1 manual, size reported and not capped, + 38 extracted artifacts).
 - [`README.md`](./README.md) — Overview, quickstart, architecture, CLI reference, and benchmarks.
 - [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 23-suite end-to-end & adversarial security verification harness.
 - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) — Cross-platform CI (`ubuntu-latest` + `macos-latest`, `timeout-minutes: 10`).
