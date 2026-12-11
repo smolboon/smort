@@ -12,7 +12,7 @@ Repo template version: 2026-12-10.v20
 > - **BOOTSTRAP** — zero markers. Then §3 → §4.1. The extractor refuses to overwrite an existing install.
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
+> Only `§0–§6` is the control manual (**never** read `§7–§8` into context). Stop at `<!-- SMORT-STOP-READING-HERE -->`. Its UTF-8 size is reported, not capped. BOOTSTRAP runs the §4.1 extractor from disk (`assert count == 38`). RESUME and UPGRADE use **1 command**: `scripts/verify/smort-resume`.
 
 smort is a single-file, zero-dependency operating system (38 artifacts) for gated multi-agent engineering. Resume a matching install, upgrade any older stamp in place, or bootstrap only when no markers exist. `main` stays untouched between approval slots.
 
@@ -201,7 +201,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 
 **Upgrade notes** — one bullet per release (`YYYY-MM-DD.vN — what changed`). The tool compares versions generically; do not special-case a number.
 - **2026-12-10.v18** — Mode router; manifest `edition` + `version`; install/resume prints installed vs latest; refuse downgrade; project state is never overwritten.
-- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0).
+- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0). The read-first manual (§0–§6) has no byte ceiling; its size is reported, not enforced.
 - **2026-12-10.v20** — smort-verify --review-manifest lists files in scope and a coverage rate; a missing file or a skip without a reason is unverifiable (partial review).
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
