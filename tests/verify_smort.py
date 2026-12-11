@@ -37,7 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TPL_VER = "2026-12-10.v21"
+TPL_VER = "2026-12-10.v22"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -1471,6 +1471,39 @@ def suite_12_gate_brief_and_lessons():
             commit_all(work, f"feat({tid}): A1 {idx}")
             run(["git", "push", "-u", "origin", f"smort/{tid}"], work, check=True)
 
+        run(["git", "checkout", "smort/dev"], work, check=True)
+        (work / "changes").mkdir(exist_ok=True)
+        (work / "changes/T-001.md").write_text(
+            "## Behaviour changes\n"
+            "- **Workflow:** staging promotion\n"
+            "- **Before:** dev only\n"
+            "- **After:** queued for main\n"
+            "- **Location:** src/a0_one.py:1\n\n"
+            "## Pre-merge decisions\n"
+            "- **Required fix:** none\n"
+            "- **Acceptance check:** tests/test_math.py\n"
+            "- **Owner choice:** ship the batch\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "docs(T-001): change brief")
+        run(["git", "push", "origin", "smort/dev"], work, check=True)
+        run(["git", "checkout", "smort/T-101"], work, check=True)
+        (work / "changes").mkdir(exist_ok=True)
+        (work / "changes/T-101.md").write_text(
+            "## Behaviour changes\n"
+            "- **Workflow:** auth guard\n"
+            "- **Before:** open\n"
+            "- **After:** checked\n"
+            "- **Location:** src/auth/guard.py:1\n\n"
+            "## Pre-merge decisions\n"
+            "- **Required fix:** rotate the token\n"
+            "- **Acceptance check:** tests/test_guard.py\n"
+            "- **Owner choice:** none\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "docs(T-101): change brief")
+        run(["git", "push", "origin", "smort/T-101"], work, check=True)
+
         # v9 regression: standing directly on smort/dev MUST still surface M0 (origin/smort/dev -> origin/main)!
         run(["git", "checkout", "smort/dev"], work, check=True)
         manifest_path = work / "verify/logs/slot-manifest.json"
@@ -1478,6 +1511,9 @@ def suite_12_gate_brief_and_lessons():
         assert r_gb.returncode == 0, f"gate-brief failed:\n{r_gb.stderr}"
         out = r_gb.stdout
         assert "`M0`" in out and "origin/smort/dev -> origin/main" in out
+        assert "- `M0`:" in out and "staging promotion" in out and "ship the batch" in out
+        assert "`M1` (T-101):" in out and "rotate the token" in out and "src/auth/guard.py:1" in out
+        assert "`M2` (T-102): none recorded" in out
         assert "approve M0 M1 M2 M3 M4 M5" in out
         assert "### Risk-Sliced Review Maps" in out
         assert "sensitive=120, contracts/api=130, core=500, tests/docs=200" in out, f"Bad risk slice:\n{out}"
@@ -1491,6 +1527,36 @@ def suite_12_gate_brief_and_lessons():
         # Opt-in --max-lines 200 still never starves first 950-line PR
         r_gb2 = run(["scripts/verify/gate-brief", "--max-lines", "200"], work)
         assert r_gb2.returncode == 0 and "T-101" in r_gb2.stdout and "a1_overflow_deferred=5" in r_gb2.stdout
+
+        # Risk list: a directory of sub-50 files still triggers, and a sensitive path outranks a larger plain file.
+        run(["git", "checkout", "-b", "risk-probe", "origin/main"], work, check=True)
+        (work / "src/group").mkdir(parents=True, exist_ok=True)
+        for name in ("a.py", "b.py", "c.py"):
+            (work / "src/group" / name).write_text("\n".join(f"g_{i} = {i}" for i in range(40)) + "\n", encoding="utf-8")
+        commit_all(work, "feat: group of 40-line files")
+        group_script = r"""
+import json, _smort_lib as S
+rows, err = S.review_risk_list("origin/main", "HEAD")
+assert not err, err
+assert rows and all(r["lines"] < 50 for r in rows), rows
+assert sum(r["lines"] for r in rows) >= 100
+print(json.dumps(rows))
+"""
+        group_rows = json.loads(run([sys.executable, "-c", group_script], work, env={"PYTHONPATH": "scripts/verify", "PYTHONDONTWRITEBYTECODE": "1"}, check=True).stdout)
+        assert len(group_rows) == 3
+        (work / "src/plain.py").write_text("\n".join(f"p_{i} = {i}" for i in range(80)) + "\n", encoding="utf-8")
+        (work / "src/auth").mkdir(parents=True, exist_ok=True)
+        (work / "src/auth/small.py").write_text("\n".join(f"a_{i} = {i}" for i in range(10)) + "\n", encoding="utf-8")
+        commit_all(work, "feat: sensitive small file and a larger plain file")
+        rank_script = r"""
+import json, _smort_lib as S
+rows, err = S.review_risk_list("origin/main", "HEAD")
+assert not err, err
+print(json.dumps([r["path"] for r in rows]))
+"""
+        rank = json.loads(run([sys.executable, "-c", rank_script], work, env={"PYTHONPATH": "scripts/verify", "PYTHONDONTWRITEBYTECODE": "1"}, check=True).stdout)
+        assert rank[0] == "src/auth/small.py", rank
+        assert rank.index("src/auth/small.py") < rank.index("src/plain.py")
 
         # lessons-reflect batched Git-backed --as-of + source-mtime --if-stale + O(log K) compaction across 150 lessons
         run(["git", "checkout", "main"], work, check=True)
@@ -2376,7 +2442,7 @@ def suite_21_smort_verify():
         vx = json.loads(r_ex.stdout)
         assert vx["ok"] is True and vx["status"] == "verified" and vx["verifier"] == "reviewer-2" and vx["pushed"] is True
         assert any(c["path"] == "src/core/domain/mul.py" and c["lines"] == 2 and str(c["status"]).startswith("reviewed") for c in vx["files_in_scope"])
-        assert vx["coverage_rate"] == 1.0
+        assert vx["coverage_rate"] == 1.0 and vx["risk_list"] == []
         assert run(["git", "rev-parse", "--abbrev-ref", "HEAD"], work, check=True).stdout.strip() == "smort/dev"
         t1_remote = run(["git", "show", "origin/smort/T-001:tasks/T-001-a0.md"], work, check=True).stdout
         assert "Files in scope" in t1_remote and "tree-measured" not in t1_remote
@@ -2431,7 +2497,10 @@ def suite_21_smort_verify():
         run(["git", "push", "origin", "smort/dev"], work, check=True)
         r_claim3 = run(["scripts/verify/smort-claim", "T-003", "--agent", "solo-1"], work)
         assert r_claim3.returncode == 0, f"{r_claim3.stdout}\n{r_claim3.stderr}"
-        (work / "tests/findings_probe.py").write_text("def mul(a: int, b: int) -> int:\n    return a * b\n", encoding="utf-8")
+        (work / "tests/findings_probe.py").write_text(
+            "def mul(a: int, b: int) -> int:\n    return a * b\n" + "".join(f"# pad {i}\n" for i in range(55)),
+            encoding="utf-8",
+        )
         commit_all(work, "feat(T-003): green mul")
         run(["git", "push", "origin", "smort/T-003"], work, check=True)
         run(["git", "checkout", "smort/dev"], work, check=True)
@@ -2495,6 +2564,8 @@ def suite_21_smort_verify():
         assert any(f["category"] == "concurrency" and f["status"] == "open" and f["dismissal"] == "invalid" for f in found)
         t3 = run(["git", "show", "origin/smort/T-003:tasks/T-003-a0.md"], work, check=True).stdout
         assert "## Findings" in t3 and planted["paraphrased_anchor"]["existing_code"] in t3
+        assert "Risk list (high to low, before review)" in t3 and t3.index("Risk list") < t3.index("Files in scope")
+        assert any(r["path"] == "tests/findings_probe.py" and r["lines"] >= 50 for r in json.loads(r_find.stdout)["risk_list"])
         r_block = run(["scripts/verify/smort-integrate", "T-003", "--dry-run"], work)
         assert r_block.returncode == 1 and "open P0/P1" in r_block.stderr, r_block.stderr
 
