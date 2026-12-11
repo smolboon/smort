@@ -201,7 +201,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 
 **Upgrade notes** — one bullet per release (`YYYY-MM-DD.vN — what changed`). The tool compares versions generically; do not special-case a number.
 - **2026-12-10.v18** — Mode router; manifest `edition` + `version`; install/resume prints installed vs latest; refuse downgrade; project state is never overwritten.
-- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0).
+- **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0). The read-first manual (§0–§6) has no byte ceiling; its size is reported, not enforced.
 - **2026-12-10.v20** — smort-verify --review-manifest lists files in scope and a coverage rate; a missing file or a skip without a reason is unverifiable (partial review).
 - **2026-12-10.v21** — Findings must quote the diff; open P0/P1 block integrate and slot-apply; a dismissal needs ground A or B.
 - **2026-12-10.v22** — Change briefs record behaviour and pre-merge decisions; a large diff gets a high-to-low risk list before review.
