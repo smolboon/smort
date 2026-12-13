@@ -1,0 +1,1401 @@
+#!/usr/bin/env python3
+"""Automated continuous task ticket synthesis & promotion engine implementing TASKS.md §8 (5 triggers + 3-Outcome Triage).
+Subcommands:
+  scan    — discover evidenced gaps across (1) unbuilt PRD/PROJECT-MAP features/constituents, (2) open P0-P2 findings
+            & AUDIT.md gaps, (3) revert:/base gate regressions, (4) stale feature flags (> N days), and (5) optional
+            CVE/dependency advisory JSON (--audit-json); emit deduplicated tasks/draft-*.md via content-addressed source_fingerprint.
+  promote — validate tasks/draft-*.md against 3-Outcome Triage, enforce base A1_SENSITIVE_PATHS approval classification,
+            assign sequential T-nnn IDs, route in-spec drafts to status: ready (or out-of-spec to needs-approval),
+            log ticket_promoted events, and refresh TASKS.md §9.
+Exit codes: 0 ok, 1 validation/error, 2 usage."""
+from __future__ import annotations
+import argparse, datetime, hashlib, json, os, re, subprocess, sys, time
+from collections import deque
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+_PLACEHOLDER_CSV = frozenset({"none", "n/a", "na", "—", "-", "–", "null", "nil"})
+_TIER_ORDER = {"T0": 0, "T1": 1, "T2": 2, "T3": 3}
+_PRIO_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+_VALID_PRIORITIES = frozenset(_PRIO_ORDER)
+_VALID_APPROVALS = frozenset({"A0", "A1", "A2"})
+_DOMAIN_NAMES = {
+    1: "1 Correctness & Soundness",
+    2: "2 Architecture & Dependencies",
+    3: "3 Security & Safety",
+    4: "4 Performance & Footprint",
+    5: "5 Code Quality & Anti-Slop",
+    6: "6 Verifiability & Rigor",
+    7: "7 Operational Readiness & UX",
+    8: "8 Delivery & Coordination",
+}
+_IMMUTABLE_GLOBS = (
+    "scripts/verify/**", ".githooks/**", "docs/decisions/**",
+    "agents.md", "program.md", "prd.md", "verify/*.json",
+    "verify/allowed_signers", "verify/lessons/human.jsonl",
+    ".gitattributes", ".gitmodules",
+)
+
+def fingerprint(trigger: str, canonical_target: str) -> str:
+    raw = f"{trigger.strip().lower()}|{canonical_target.strip().lower()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+def slugify(text: str, limit: int = 44) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return (s[:limit].rstrip("-") or "task")
+
+def split_csv(val: str) -> list[str]:
+    out: list[str] = []
+    for raw in (val or "").split(","):
+        tok = raw.strip().strip("`").strip()
+        if not tok or "{{" in tok or tok.lower() in _PLACEHOLDER_CSV:
+            continue
+        out.append(tok)
+    return out
+
+def _clean_line(val: str) -> str:
+    return S._UNICODE_NL_RE.sub(" ", S.redact_secrets(str(val or ""))).strip()
+
+def _yaml_scalar(val: str, limit: int = 0) -> str:
+    s = _clean_line(val)
+    if limit > 0:
+        s = s[:limit].rstrip()
+    if not s:
+        return '""'
+    if re.search(r'[:#\[\]{}"\'\\]', s) or s.startswith(("-", "?", "!", "&", "*", "@", "`", "|", ">", "%")):
+        return '"' + s.replace("\\", "/").replace('"', "'") + '"'
+    return s
+
+def _yaml_inline_list(items: list[str]) -> str:
+    cleaned: list[str] = []
+    for raw in items:
+        s = _clean_line(raw)
+        if not s:
+            continue
+        if re.search(r'[,:#\[\]{}"\'\\]', s):
+            cleaned.append('"' + s.replace("\\", "/").replace('"', "'") + '"')
+        else:
+            cleaned.append(s)
+    return "[" + ", ".join(cleaned) + "]"
+
+def _md_table_cell(val: str, *, code: bool = False) -> str:
+    s = _clean_line(val).replace("|", r"\|").replace("`", "'")
+    return f"`{s}`" if code else s
+
+def _defang_context(text: str) -> str:
+    norm = S._UNICODE_NL_RE.sub("\n", S.redact_secrets(str(text or "")))
+    out_lines: list[str] = []
+    for ln in norm.split("\n"):
+        if re.match(r"^\s*#{1,6}(?:\s+|$)", ln):
+            ln = re.sub(r"^(\s*)#{1,6}\s*", r"\1- ", ln)
+        elif re.match(r"^\s{0,3}(?:`{3,}|~{3,})", ln):
+            ln = "> " + ln.lstrip()
+        out_lines.append(ln)
+    return "\n".join(out_lines).strip()
+
+def _scope_key(fm: dict) -> tuple[str, tuple[str, ...], str]:
+    feat = _clean_line(str(fm.get("feature") or "")).lower()
+    consts = tuple(sorted(_clean_line(c).lower() for c in S.as_list(fm.get("constituents")) if _clean_line(c)))
+    title = _clean_line(str(fm.get("title") or "")).lower()
+    return (feat, consts, title)
+
+def _resolve_scan_ref(base: str, explicit_base: bool) -> str:
+    if explicit_base:
+        return base if (base and S.ref_exists(base)) else "HEAD"
+    cur_br = S.current_branch()
+    if base and S.ref_exists(base) and cur_br and cur_br != S.strip_origin(base):
+        return base
+    return "HEAD"
+
+def _all_pm_constituent_ids(ref: str = "") -> set[str]:
+    text = S.git_show_text(ref, "PROJECT-MAP.md") if (ref and ref != "HEAD") else ""
+    if not text and Path("PROJECT-MAP.md").is_file():
+        text = Path("PROJECT-MAP.md").read_text(encoding="utf-8", errors="replace")
+    if not text:
+        return set()
+    rows = S.parse_pm_table(text, "<!-- PROJECT-MAP:CONSTITUENTS:START -->", "<!-- PROJECT-MAP:CONSTITUENTS:END -->", optional=True)
+    return {
+        str(r.get("ID", "")).strip()
+        for r in rows
+        if str(r.get("ID", "")).strip()
+        and "{{" not in str(r.get("ID", ""))
+        and "{{" not in str(r.get("Source path", ""))
+    }
+
+def existing_fingerprints_and_coverage(
+    base: str = "",
+    *,
+    include_drafts: bool = True,
+) -> tuple[set[str], set[tuple[str, str]], dict[str, list[tuple[str, str]]], int, set[tuple[str, tuple[str, ...], str]]]:
+    """Scan tasks/T-*.md, optional tasks/draft-*.md, tasks/archive/T-*.md, base ref, and open smort/T-* branches."""
+    fps: set[str] = set()
+    fc_covered: set[tuple[str, str]] = set()
+    const_tasks: dict[str, list[tuple[str, str]]] = {}
+    seen_scopes: set[tuple[str, tuple[str, ...], str]] = set()
+    max_num = 0
+
+    def _ingest_fm(fm: dict, is_draft: bool = False, is_archive: bool = False) -> None:
+        nonlocal max_num
+        fp = str(fm.get("source_fingerprint") or "").strip()
+        if fp and (include_drafts or not is_draft):
+            fps.add(fp)
+        tid = str(fm.get("id") or "").strip()
+        m = re.match(r"^T-(\d+)$", tid)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+        feat = str(fm.get("feature") or "").strip()
+        st = str(fm.get("status") or "").strip().lower()
+        if not is_draft and st != "rejected" and str(fm.get("title") or "").strip():
+            seen_scopes.add(_scope_key(fm))
+        for c in S.as_list(fm.get("constituents")):
+            if feat and st != "rejected" and (include_drafts or not is_draft):
+                fc_covered.add((feat, c))
+            if tid and not is_draft and not is_archive and st not in ("merged", "staged", "archived", "rejected"):
+                entry = (tid, feat)
+                if entry not in const_tasks.setdefault(c, []):
+                    const_tasks[c].append(entry)
+
+    dirs: list[tuple[Path, str, bool, bool]] = [(Path("tasks"), "T-*.md", False, False)]
+    if include_drafts:
+        dirs.append((Path("tasks"), "draft-*.md", True, False))
+    dirs.append((Path("tasks/archive"), "T-*.md", False, True))
+    for d, pat, is_d, is_a in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob(pat)):
+            if not p.is_file():
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            _ingest_fm(S.parse_fm(txt), is_draft=is_d, is_archive=is_a)
+
+    bref = base
+    if not bref:
+        try:
+            bref = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True)
+        except Exception:
+            bref = ""
+    if bref and S.ref_exists(bref):
+        try:
+            ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", bref, "tasks/"], capture_output=True)
+            if ls.returncode == 0:
+                bpaths = [raw.decode("utf-8", errors="replace") for raw in ls.stdout.split(b"\0") if raw]
+                specs = [
+                    f"{bref}:{bp}"
+                    for bp in bpaths
+                    if re.match(r"^tasks/(?:archive/)?T-[^/]+\.md$", bp)
+                    or (include_drafts and re.match(r"^tasks/draft-[^/]+\.md$", bp))
+                ]
+                blobs = S.batch_git_cat_files(specs)
+                for bp in bpaths:
+                    blob = blobs.get(f"{bref}:{bp}")
+                    if not blob:
+                        continue
+                    _ingest_fm(
+                        S.parse_fm(blob),
+                        is_draft=bp.startswith("tasks/draft-"),
+                        is_archive=bp.startswith("tasks/archive/"),
+                    )
+        except Exception:
+            pass
+
+    # Include open local & remote smort/T-* branch numbers in max_num to avoid ID collisions
+    try:
+        refs = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/smort/T-*", "refs/remotes/origin/smort/T-*"],
+            capture_output=True, text=True,
+        )
+        if refs.returncode == 0:
+            for ln in refs.stdout.splitlines():
+                m = re.search(r"/T-(\d+)$", ln.strip())
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+    except Exception:
+        pass
+
+    return fps, fc_covered, const_tasks, max_num, seen_scopes
+
+def classify_approval(touch_set: list[str], sens_tokens: list[str], default_appr: str = "A0", default_reason: str = "none") -> tuple[str, str]:
+    hits = [f"{p}({S.hits_sensitive_path(p, sens_tokens)})" for p in touch_set if S.hits_sensitive_path(p, sens_tokens)]
+    if hits:
+        return "A1", f"sensitive path ({hits[0]})"
+    return default_appr, default_reason
+
+def render_draft_markdown(item: dict) -> str:
+    now_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    ts_lines = "\n".join(f"  - {_yaml_scalar(p)}" for p in (item.get("touch_set") or ["src/**"]))
+    deps_s = _yaml_inline_list(item.get("depends_on") or [])
+    consts_s = _yaml_inline_list(item.get("constituents") or [])
+    traces_s = _yaml_inline_list(item.get("traces_to") or [])
+    ac_rows = item.get("ac") or [
+        {"id": "AC-1", "criterion": item["title"], "check": "Add targeted failing-first regression test before implementing", "expected": "exit 0", "type": "manual"}
+    ]
+    ac_md = "\n".join(
+        f"| {_md_table_cell(r['id'])} | {_md_table_cell(r['criterion'])} | {_md_table_cell(r['check'], code=True)} | {_md_table_cell(r['expected'])} | {_md_table_cell(r.get('type', 'manual'))} |"
+        for r in ac_rows
+    )
+    out_spec_line = "out_of_spec: true\n" if item.get("out_of_spec") else ""
+    return (
+        "---\n"
+        "id: draft\n"
+        f"title: {_yaml_scalar(item['title'], limit=70)}\n"
+        f"feature: {_yaml_scalar(item.get('feature', 'infra'))}\n"
+        f"constituents: {consts_s}\n"
+        f"domain: {_yaml_scalar(item.get('domain', '1 Correctness & Soundness'))}\n"
+        f"traces_to: {traces_s}\n"
+        f"lane: {_yaml_scalar(item.get('lane', 'backend'))}\n"
+        f"approval: {_yaml_scalar(item.get('approval', 'A0'))}\n"
+        f"approval_reason: {_yaml_scalar(item.get('approval_reason', 'none'))}\n"
+        f"priority: {_yaml_scalar(item.get('priority', 'P2'))}\n"
+        f"estimate: {_yaml_scalar(item.get('estimate', 'M'))}\n"
+        f"depends_on: {deps_s}\n"
+        "contract_only: false\n"
+        "touch_set:\n"
+        f"{ts_lines}\n"
+        "regenerate:\n"
+        "  - none\n"
+        "flag: none\n"
+        "status: draft\n"
+        "claim: none\n"
+        "pr: none\n"
+        f"source_trigger: {_yaml_scalar(item['trigger'])}\n"
+        f"source_fingerprint: {_yaml_scalar(item['fingerprint'])}\n"
+        f"{out_spec_line}"
+        "---\n\n"
+        "## Context\n"
+        f"{_defang_context(item['context'])}\n\n"
+        "## Acceptance checks (written first; must be seen failing)\n"
+        "| ID | Criterion (Given/When/Then) | Check (command or test) | Expected | Type |\n"
+        "|---|---|---|---|---|\n"
+        f"{ac_md}\n\n"
+        "## Applicable QA bar items (docs/PLAYBOOK.md §4)\n"
+        "- [ ] 4.1 Code  - [ ] 4.2 Tests  - [ ] 4.5 Security\n\n"
+        "## Definition of done\n"
+        "`docs/PLAYBOOK.md §5`\n\n"
+        "## Proof of work\n"
+        "(pending)\n\n"
+        "## Verifier report\n"
+        "(pending)\n\n"
+        "## Findings\n"
+        "(none)\n\n"
+        "## Log\n"
+        f"- {now_s} auto-drafted by smort-triage ({_clean_line(item['trigger'])}, fp={_clean_line(item['fingerprint'])})\n"
+    )
+
+def scan_trigger_unbuilt_features(
+    leaves: dict,
+    edges: list[dict],
+    feats: list[dict],
+    build_order: dict[str, int],
+    fc_covered: set[tuple[str, str]],
+    const_tasks: dict[str, list[tuple[str, str]]],
+    sens: list[str],
+) -> list[dict]:
+    req_edges: dict[str, list[str]] = {}
+    for e in edges:
+        u, v = e.get("From", ""), e.get("To", "")
+        if u and v and u != v and e.get("Required", "yes").strip().lower() == "yes" and e.get("Type", "").strip().lower() not in S.NON_RUNTIME_EDGE_TYPES:
+            req_edges.setdefault(u, []).append(v)
+    items: list[dict] = []
+    for f in feats:
+        fid = str(f.get("Feature", "")).strip()
+        moscow = str(f.get("MoSCoW", "")).strip()
+        fst = str(f.get("Status", "")).strip().lower()
+        if not fid or fid.startswith("{{") or moscow.lower() not in ("must", "should") or fst == "verified":
+            continue
+        reqs = split_csv(f.get("PRD Reqs", ""))
+        f_consts = sorted(split_csv(f.get("Constituents", "")), key=lambda c: (build_order.get(c, 999), c))
+        for cid in f_consts:
+            c = leaves.get(cid)
+            if not c or str(c.get("Status", "")).strip().lower().split()[0:1] in (["verified"], ["deprecated"]):
+                continue
+            if (fid, cid) in fc_covered:
+                continue
+            src_paths = split_csv(c.get("Source path", ""))
+            test_paths = split_csv(c.get("Tests", ""))
+            touch = sorted({(p.rstrip("/") + "/**" if not any(ch in p for ch in "*?.") else p) for p in (src_paths + test_paths) if p})
+            if not touch:
+                continue
+            deps: list[str] = []
+            for up_c in req_edges.get(cid, []):
+                up_raw_st = str((leaves.get(up_c) or {}).get("Status", "")).strip().lower()
+                up_st = up_raw_st.split()[0] if up_raw_st else ""
+                up_unbuilt = up_st not in ("built", "verified")
+                for ut, ufeat in const_tasks.get(up_c, []):
+                    if (up_unbuilt or (ufeat and ufeat == fid)) and ut not in deps:
+                        deps.append(ut)
+            appr, areason = classify_approval(touch, sens)
+            title = f"Implement {fid} in {cid} ({c.get('Name', cid)})"
+            items.append({
+                "trigger": "unbuilt_feature",
+                "fingerprint": fingerprint("unbuilt_feature", f"{fid}|{cid}"),
+                "title": title[:70],
+                "feature": fid,
+                "constituents": [cid],
+                "domain": "1 Correctness & Soundness",
+                "traces_to": reqs or [fid],
+                "lane": str(c.get("Lane") or "backend").strip().lower(),
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P1" if moscow.lower() == "must" else "P2",
+                "estimate": "M",
+                "depends_on": deps,
+                "touch_set": touch,
+                "context": f"Unbuilt {moscow} feature `{fid}` ({f.get('Name', '')}) lacks task coverage for constituent `{cid}` (`{c.get('Source path', '')}`). Derived from PROJECT-MAP.md §1.0/§1.1.",
+                "ac": [{"id": "AC-1", "criterion": f"{fid} acceptance checks pass for {cid}", "check": f"Add targeted failing-first tests for {fid} in {cid}", "expected": "exit 0", "type": "manual"}],
+            })
+    return items
+
+def _resolve_domain_label(raw_dom, sev: str) -> str:
+    if isinstance(raw_dom, int) and raw_dom in _DOMAIN_NAMES:
+        return _DOMAIN_NAMES[raw_dom]
+    s = str(raw_dom or "").strip()
+    if s.isdigit() and int(s) in _DOMAIN_NAMES:
+        return _DOMAIN_NAMES[int(s)]
+    if s and s != "0":
+        return s
+    return "6 Verifiability & Rigor" if sev == "P2" else "1 Correctness & Soundness"
+
+def _iter_task_texts(scan_ref: str) -> list[tuple[str, str]]:
+    """Yield (stem, raw_text) for tasks/T-*.md and tasks/archive/T-*.md from scan_ref (or local tree when HEAD)."""
+    out: list[tuple[str, str]] = []
+    if scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref):
+        ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", scan_ref, "tasks/"], capture_output=True)
+        if ls.returncode == 0:
+            paths = sorted(
+                raw.decode("utf-8", errors="replace")
+                for raw in ls.stdout.split(b"\0")
+                if raw and re.match(r"^tasks/(?:archive/)?T-[^/]+\.md$", raw.decode("utf-8", errors="replace"))
+            )
+            blobs = S.batch_git_cat_files([f"{scan_ref}:{p}" for p in paths])
+            for p in paths:
+                blob = blobs.get(f"{scan_ref}:{p}", "")
+                if blob:
+                    out.append((Path(p).stem, blob))
+            return out
+    for d in (Path("tasks"), Path("tasks/archive")):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("T-*.md")):
+            if p.is_file():
+                out.append((p.stem, p.read_text(encoding="utf-8", errors="replace")))
+    return out
+
+def _read_doc_for_scan(rel_path: str, scan_ref: str) -> str:
+    if scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref):
+        txt = S.git_show_text(scan_ref, rel_path)
+        if txt:
+            return txt
+    p = Path(rel_path)
+    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
+def scan_trigger_findings_and_audit(leaves: dict, sens: list[str], scan_ref: str = "HEAD") -> list[dict]:
+    items: list[dict] = []
+    for stem, raw in _iter_task_texts(scan_ref):
+        fm = S.parse_fm(raw)
+        src_tid = str(fm.get("id") or stem).strip()
+        for f in S.parse_findings_block(raw):
+            bullet_m = None
+            if str(f.get("evidence") or "") == "unparseable finding" and str(f.get("existing_code") or "").lstrip().startswith(("-", "*")):
+                bullet_m = re.match(
+                    r"^[-*]\s*(?:\[(?P<st>[^\]]+)\]\s*)?(?P<sev>P[0-3])\s+(?:(?P<fid>[A-Za-z0-9._-]+)\s+)?`?(?P<path>[^`:\s]+)(?::(?P<line>\d+))?`?\s*(?:[—–:-]\s*)?(?P<msg>.*)$",
+                    str(f.get("existing_code") or "").strip(),
+                    re.I,
+                )
+            if bullet_m:
+                st = (bullet_m.group("st") or "open").strip().lower()
+                if st != "open":
+                    continue
+                sev = bullet_m.group("sev").upper()
+                if sev not in ("P0", "P1", "P2"):
+                    continue
+                fpath = S.norm_rel_path(bullet_m.group("path") or "")
+                fline = bullet_m.group("line") or "1"
+                existing_code = ""
+                evidence = (bullet_m.group("msg") or "").strip()
+                msg = evidence or "resolve open review finding"
+                cite = f"{fpath}:{fline}" if fpath else ""
+                dom_label = _resolve_domain_label(f.get("domain"), sev)
+                detail_src = existing_code or evidence or msg
+                detail_h = hashlib.sha256(detail_src.encode("utf-8")).hexdigest()[:12]
+                fid = (bullet_m.group("fid") or "").strip() or detail_h[:8]
+            else:
+                if str(f.get("status", "open")).strip().lower() != "open":
+                    continue
+                sev = str(f.get("severity", "P2")).strip().upper()
+                if sev not in ("P0", "P1", "P2"):
+                    continue
+                fpath = S.norm_rel_path(str(f.get("path") or ""))
+                cite = str(f.get("cite") or f.get("citation") or "").strip()
+                fline_raw = f.get("line")
+                if not fline_raw and cite:
+                    cm = re.search(r":(\d+)$", cite)
+                    if cm:
+                        fline_raw = cm.group(1)
+                fline = str(fline_raw or "")
+                existing_code = str(f.get("existing_code") or "").strip()
+                evidence = str(f.get("evidence") or "").strip()
+                msg = str(f.get("message") or f.get("title") or evidence or existing_code or "resolve open review finding").strip()
+                dom_label = _resolve_domain_label(f.get("domain"), sev)
+                detail_src = existing_code or evidence or msg
+                detail_h = hashlib.sha256(detail_src.encode("utf-8")).hexdigest()[:12]
+                fid = str(f.get("id") or "").strip() or detail_h[:8]
+            touch = [fpath] if fpath else (S.as_list(fm.get("touch_set")) or ["src/**"])
+            cid = S.file_to_leaf(fpath, leaves) if fpath else ""
+            consts = [cid] if cid else S.as_list(fm.get("constituents"))
+            lane = str(leaves[cid].get("Lane", "backend")).strip().lower() if cid in leaves else str(fm.get("lane", "backend")).strip().lower()
+            appr, areason = classify_approval(touch, sens)
+            loc_str = cite or (f"{fpath}:{fline}" if (fpath and fline) else (fpath or src_tid))
+            snippet_part = f" (code: `{existing_code[:80]}`)" if existing_code and existing_code != msg else ""
+            items.append({
+                "trigger": "finding",
+                "fingerprint": fingerprint("finding", f"{src_tid}|{fpath}|{detail_h}"),
+                "title": f"Fix {sev} finding {fid} from {src_tid} ({fpath or src_tid})"[:70],
+                "feature": str(fm.get("feature") or "infra"),
+                "constituents": consts,
+                "domain": dom_label,
+                "traces_to": [src_tid, fid],
+                "lane": lane or "backend",
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": sev,
+                "estimate": "S",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"Unresolved {sev} verifier finding `{fid}` from `{src_tid}` at `{loc_str}`: {msg}{snippet_part}",
+                "ac": [{"id": "AC-1", "criterion": f"Finding {fid} resolved with regression check", "check": f"Add targeted regression test covering {loc_str}", "expected": "exit 0", "type": "manual"}],
+            })
+
+    audit_txt = _read_doc_for_scan("AUDIT.md", scan_ref)
+    if audit_txt:
+        # AUDIT.md §2: below-target domains (Verified tier < Target, non-empty Missing criteria, empty Task)
+        sec = ""
+        fence_ch, fence_len = "", 0
+        s2_hdr: list[str] = []
+        s3_hdr: list[str] = []
+        for ln in audit_txt.splitlines():
+            fence_ch, fence_len, toggled = S.step_fence(ln, fence_ch, fence_len)
+            if fence_ch or toggled:
+                continue
+            if re.match(r"^##\s+2\.", ln):
+                sec = "s2"
+                s2_hdr = []
+                continue
+            if re.match(r"^##\s+3\.\s+(?:Open\s+)?Findings\b", ln, re.I):
+                sec = "s3"
+                s3_hdr = []
+                continue
+            if re.match(r"^##\s+", ln):
+                sec = ""
+                continue
+            if not sec or not ln.strip().startswith("|"):
+                continue
+            cols = S.split_md_row(ln)
+            if not cols or all(re.fullmatch(r":?-+:?", c.strip()) for c in cols if c.strip()):
+                continue
+
+            if sec == "s2":
+                if not s2_hdr:
+                    s2_hdr = [c.strip().lower() for c in cols]
+                    continue
+                def _s2(col_keys: tuple[str, ...], fallback: int) -> str:
+                    for i, h in enumerate(s2_hdr):
+                        if any(k in h for k in col_keys) and i < len(cols):
+                            return cols[i].strip()
+                    return cols[fallback].strip() if fallback < len(cols) else ""
+                dnum = _s2(("#", "num"), 0).strip("`")
+                dname = _s2(("domain",), 1).strip("`")
+                tgt_raw = _s2(("target",), 2)
+                ver_raw = _s2(("verified",), 3)
+                miss_raw = _s2(("missing",), 5).strip("`").strip()
+                task_raw = _s2(("task",), 7).strip("`").strip()
+                if not dname or "{{" in dname or "{{" in tgt_raw or "{{" in ver_raw or "{{" in miss_raw:
+                    continue
+                tm = re.search(r"\b(T[0-3])\b", tgt_raw, re.I)
+                vm = re.search(r"\b(T[0-3])\b", ver_raw, re.I)
+                if not tm or not vm:
+                    continue
+                tgt_t, ver_t = tm.group(1).upper(), vm.group(1).upper()
+                if _TIER_ORDER[ver_t] >= _TIER_ORDER[tgt_t]:
+                    continue
+                if not miss_raw or miss_raw.lower() in _PLACEHOLDER_CSV:
+                    continue
+                if task_raw and "{{" not in task_raw and task_raw.lower() not in _PLACEHOLDER_CSV:
+                    continue
+                if re.search(r"\bT-\d+\b", task_raw):
+                    continue
+                dom_lbl = f"{dnum} {dname}" if dnum.isdigit() else dname
+                prio = "P1" if ver_t == "T0" else "P2"
+                touch = ["src/**"]
+                appr, areason = classify_approval(touch, sens)
+                items.append({
+                    "trigger": "audit_gap",
+                    "fingerprint": fingerprint("audit_gap", f"s2|{dom_lbl}|{tgt_t}|{miss_raw}"),
+                    "title": f"Raise Domain {dnum or dname} {ver_t}->{tgt_t}: {miss_raw}"[:70],
+                    "feature": "infra",
+                    "constituents": [],
+                    "domain": dom_lbl,
+                    "traces_to": [f"AUDIT-D{dnum}" if dnum.isdigit() else "AUDIT-§2"],
+                    "lane": "backend",
+                    "approval": appr,
+                    "approval_reason": areason,
+                    "priority": prio,
+                    "estimate": "M",
+                    "depends_on": [],
+                    "touch_set": touch,
+                    "context": f"AUDIT.md §2 domain `{dom_lbl}` is at `{ver_t}` below target `{tgt_t}`; missing criteria: {miss_raw}",
+                    "ac": [{"id": "AC-1", "criterion": f"Domain {dom_lbl} meets {tgt_t} criteria: {miss_raw}", "check": f"Verify AUDIT.md §2 criteria for {dom_lbl}", "expected": "exit 0", "type": "manual"}],
+                })
+            elif sec == "s3":
+                if not s3_hdr:
+                    s3_hdr = [c.strip().lower() for c in cols]
+                    continue
+                def _s3_idx(col_keys: tuple[str, ...]) -> int | None:
+                    for i, h in enumerate(s3_hdr):
+                        if any(k in h for k in col_keys):
+                            return i
+                    return None
+                id_i = _s3_idx(("id",))
+                sev_i = _s3_idx(("severity",))
+                dom_i = _s3_idx(("domain",))
+                find_i = _s3_idx(("finding", "issue", "description"))
+                evid_i = _s3_idx(("evidence", "location", "file"))
+                task_i = _s3_idx(("task",))
+                stat_i = _s3_idx(("status",))
+                id_i = 0 if id_i is None else id_i
+                sev_i = 1 if sev_i is None else sev_i
+                dom_i = 2 if dom_i is None else dom_i
+                if find_i is None and evid_i is None:
+                    find_i, evid_i = (3, 4) if len(cols) >= 6 else (4, 3)
+                elif find_i is None:
+                    find_i = 4 if evid_i == 3 else 3
+                elif evid_i is None:
+                    evid_i = 4 if find_i == 3 else 3
+                if len(cols) <= max(id_i, sev_i, dom_i, find_i, evid_i):
+                    continue
+                aid = cols[id_i].strip().strip("`")
+                if not aid or aid.lower() == "id" or aid.startswith(("-", "{{")) or "{{" in aid:
+                    continue
+                if stat_i is not None and stat_i < len(cols):
+                    row_st = cols[stat_i].strip().strip("`").lower()
+                    if row_st in ("resolved", "fixed", "closed", "dismissed", "done", "wontfix"):
+                        continue
+                if task_i is not None and task_i < len(cols):
+                    if re.search(r"\bT-\d+\b", cols[task_i]):
+                        continue
+                sev_m = re.match(r"^(P[0-3])\b", cols[sev_i].strip().strip("`").upper())
+                sev = sev_m.group(1) if sev_m else ""
+                if sev not in ("P0", "P1", "P2"):
+                    continue
+                issue = cols[find_i].strip()
+                loc_raw = cols[evid_i].strip()
+                dom_val = cols[dom_i].strip() or "1 Correctness & Soundness"
+                loc_tok = ""
+                bt_m = re.search(r"`([^`]+)`", loc_raw)
+                cand_loc = bt_m.group(1).strip() if bt_m else loc_raw.split()[0].strip("`") if loc_raw.split() else ""
+                cand_path = S.norm_rel_path(cand_loc.split(":", 1)[0])
+                if cand_path and "{{" not in cand_path and ("/" in cand_path or "." in cand_path):
+                    loc_tok = cand_loc
+                    fpath = cand_path
+                else:
+                    loc_tok = loc_raw.strip("`")
+                    fpath = ""
+                touch = [fpath] if fpath else ["src/**"]
+                cid = S.file_to_leaf(fpath, leaves) if fpath else ""
+                lane = str(leaves[cid].get("Lane", "backend")).strip().lower() if cid in leaves else "backend"
+                appr, areason = classify_approval(touch, sens)
+                items.append({
+                    "trigger": "audit_gap",
+                    "fingerprint": fingerprint("audit_gap", f"{aid}|{loc_tok}"),
+                    "title": f"Resolve {sev} audit finding {aid}: {issue}"[:70],
+                    "feature": "infra",
+                    "constituents": [cid] if cid else [],
+                    "domain": dom_val,
+                    "traces_to": [aid],
+                    "lane": lane or "backend",
+                    "approval": appr,
+                    "approval_reason": areason,
+                    "priority": sev,
+                    "estimate": "S",
+                    "depends_on": [],
+                    "touch_set": touch,
+                    "context": f"Open {sev} finding `{aid}` in AUDIT.md §3 (`{dom_val}` @ `{loc_tok}`): {issue}",
+                    "ac": [{"id": "AC-1", "criterion": f"Audit finding {aid} passes verification", "check": f"Add targeted verification check for {aid} ({loc_tok or dom_val})", "expected": "exit 0", "type": "manual"}],
+                })
+    return items
+
+def scan_trigger_regressions(leaves: dict, sens: list[str], scan_ref: str = "HEAD") -> list[dict]:
+    items: list[dict] = []
+    log_ref = scan_ref if (scan_ref and S.ref_exists(scan_ref)) else "HEAD"
+    gl = subprocess.run(["git", "log", "-n", "30", "--format=%H\t%s", log_ref], capture_output=True, text=True)
+    if gl.returncode == 0:
+        for ln in gl.stdout.splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            sha, subj = parts[0].strip(), parts[1].strip()
+            if not re.match(r"^revert\b", subj, re.I):
+                continue
+            df, _ = S.git_diff_names(f"{sha}~1", sha, three_dot=False) if S.ref_exists(f"{sha}~1") else ([], "")
+            non_meta = [p for p in df if not p.startswith(S.META_PREFIXES)]
+            touch = non_meta[:20] or ["src/**"]
+            consts = sorted({c for p in non_meta if (c := S.file_to_leaf(p, leaves))})
+            lane = str(leaves[consts[0]].get("Lane", "backend")).strip().lower() if consts and consts[0] in leaves else "backend"
+            appr, areason = classify_approval(touch, sens)
+            items.append({
+                "trigger": "regression",
+                "fingerprint": fingerprint("regression", f"revert|{sha[:12]}"),
+                "title": f"Fix regression from revert {sha[:7]}: {subj}"[:70],
+                "feature": "infra",
+                "constituents": consts,
+                "domain": "1 Correctness & Soundness",
+                "traces_to": [sha[:12]],
+                "lane": lane or "backend",
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P0",
+                "estimate": "M",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"Detected revert commit `{sha[:12]}` (`{subj}`) in git history (`{log_ref}`) without a tracked follow-up task.",
+                "ac": [{"id": "AC-1", "criterion": f"Regression from {sha[:7]} fixed with failing-first test", "check": f"Add failing-first regression test reproducing revert {sha[:7]}", "expected": "exit 0", "type": "manual"}],
+            })
+
+    ev_ref = log_ref if log_ref != "HEAD" else ""
+    base_evs_by_br: dict[str, list[dict]] = {}
+    for ev in S.load_events(event_type="gate_run", since_days=7.0, ref=ev_ref, include_local_log=False):
+        br = str(ev.get("branch") or "")
+        if br in ("main", "master", "smort/dev"):
+            base_evs_by_br.setdefault(br, []).append(ev)
+    for br, ev_list in sorted(base_evs_by_br.items()):
+        if not ev_list or ev_list[-1].get("ok"):
+            continue
+        # Only consider rc == 1 failures after the last passing gate_run on this branch
+        last_ok_idx = -1
+        for i, ev in enumerate(ev_list):
+            if ev.get("ok"):
+                last_ok_idx = i
+        unrecovered = [ev for ev in ev_list[last_ok_idx + 1 :] if not ev.get("ok") and int(ev.get("rc") or 0) == 1]
+        for ev in unrecovered[-1:]:
+            sha = str(ev.get("sha") or "")[:12]
+            reason = str(ev.get("reason") or "fail")
+            touch = ["src/**"]
+            if sha and S.ref_exists(sha) and S.ref_exists(f"{sha}~1"):
+                df, _ = S.git_diff_names(f"{sha}~1", sha, three_dot=False)
+                non_meta = [p for p in df if not p.startswith(S.META_PREFIXES)]
+                if non_meta:
+                    touch = non_meta[:20]
+            items.append({
+                "trigger": "regression",
+                "fingerprint": fingerprint("regression", f"base-gate|{br}|{sha}|{reason}"),
+                "title": f"Fix red {br} gate @ {sha[:7]} ({reason})"[:70],
+                "feature": "infra",
+                "constituents": [],
+                "domain": "1 Correctness & Soundness",
+                "traces_to": [str(ev.get("id") or sha)],
+                "lane": "integration",
+                "approval": "A1",
+                "approval_reason": "integration lane",
+                "priority": "P0",
+                "estimate": "S",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"Observed unrecovered failing gate on base branch `{br}` @ `{sha}` (rc={ev.get('rc')}, reason={reason}, log={ev.get('ref', '')}).",
+                "ac": [{"id": "AC-1", "criterion": f"Gate passes green on {br}", "check": f"Verify gate passes green on {br} for {reason}", "expected": "exit 0", "type": "manual"}],
+            })
+    return items
+
+def _grep_code_refs_for_flag(flag: str, scan_ref: str = "HEAD") -> list[str]:
+    cmd = ["git", "grep", "-F", "-l", "-e", flag]
+    if scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref):
+        cmd.append(scan_ref)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    hits: list[str] = []
+    pref = f"{scan_ref}:" if (scan_ref and scan_ref != "HEAD") else ""
+    for ln in res.stdout.splitlines():
+        p = ln.strip()
+        if pref and p.startswith(pref):
+            p = p[len(pref):]
+        p = S.norm_rel_path(p)
+        if p and not p.startswith(S.META_PREFIXES) and not p.lower().endswith(".md"):
+            hits.append(p)
+    return sorted(set(hits))
+
+def scan_trigger_stale_flags(
+    flag_max_days: float,
+    leaves: dict,
+    sens: list[str],
+    verify_code_flags: bool = False,
+    scan_ref: str = "HEAD",
+) -> list[dict]:
+    items: list[dict] = []
+    now_ep = time.time()
+    sources: list[tuple[str, str, bool]] = []
+    if scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref):
+        ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", scan_ref, "tasks/"], capture_output=True)
+        if ls.returncode == 0:
+            paths = sorted(
+                raw.decode("utf-8", errors="replace")
+                for raw in ls.stdout.split(b"\0")
+                if raw and re.match(r"^tasks/(?:archive/)?T-[^/]+\.md$", raw.decode("utf-8", errors="replace"))
+            )
+            blobs = S.batch_git_cat_files([f"{scan_ref}:{p}" for p in paths])
+            for p in paths:
+                blob = blobs.get(f"{scan_ref}:{p}", "")
+                if blob:
+                    sources.append((p, blob, p.startswith("tasks/archive/")))
+    if not sources:
+        for d in (Path("tasks"), Path("tasks/archive")):
+            if not d.is_dir():
+                continue
+            for p in sorted(d.glob("T-*.md")):
+                if p.is_file():
+                    sources.append((p.as_posix(), p.read_text(encoding="utf-8", errors="replace"), d.name == "archive"))
+    for rel_p, raw_txt, is_arch in sources:
+        fm = S.parse_fm(raw_txt)
+        st = str(fm.get("status") or "").strip().lower()
+        if not is_arch and st not in ("merged", "archived"):
+            continue
+        flag = str(fm.get("flag") or "").strip()
+        if not flag or flag.lower() in _PLACEHOLDER_CSV or "{{" in flag:
+            continue
+        age_d = -1.0
+        for ts_key in ("merged_at", "verified_at", "claimed_at"):
+            ts_v = str(fm.get(ts_key) or "").strip()
+            if ts_v:
+                try:
+                    dt = datetime.datetime.fromisoformat(ts_v.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=datetime.timezone.utc)
+                    age_d = (now_ep - dt.timestamp()) / 86400.0
+                    break
+                except Exception:
+                    pass
+        if age_d < 0:
+            log_ref = scan_ref if (scan_ref and S.ref_exists(scan_ref)) else "HEAD"
+            gl = subprocess.run(["git", "log", "-n", "1", "--format=%ct", log_ref, "--", rel_p], capture_output=True, text=True)
+            if gl.returncode == 0 and gl.stdout.strip().isdigit():
+                age_d = (now_ep - int(gl.stdout.strip())) / 86400.0
+        if age_d < flag_max_days:
+            continue
+        code_hits = _grep_code_refs_for_flag(flag, scan_ref=scan_ref)
+        if code_hits:
+            touch = code_hits[:20]
+            ref_note = f" ({len(code_hits)} code ref(s): {', '.join(touch[:5])})"
+        elif verify_code_flags:
+            continue
+        else:
+            touch = S.as_list(fm.get("touch_set")) or ["src/**"]
+            ref_note = " (0 code refs found; verify removal)"
+        appr, areason = classify_approval(touch, sens)
+        consts = sorted({c for fpath in code_hits if (c := S.file_to_leaf(fpath, leaves))}) or S.as_list(fm.get("constituents"))
+        stem = Path(rel_p).stem
+        items.append({
+            "trigger": "stale_flag",
+            "fingerprint": fingerprint("stale_flag", flag),
+            "title": f"Remove stale feature flag '{flag}' (> {int(flag_max_days)}d)"[:70],
+            "feature": str(fm.get("feature") or "infra"),
+            "constituents": consts,
+            "domain": "5 Code Quality & Anti-Slop",
+            "traces_to": [str(fm.get("id") or stem)],
+            "lane": str(fm.get("lane") or "backend").strip().lower(),
+            "approval": appr,
+            "approval_reason": areason,
+            "priority": "P2",
+            "estimate": "S",
+            "depends_on": [],
+            "touch_set": touch,
+            "context": f"Feature flag `{flag}` from completed task `{fm.get('id', stem)}` is {age_d:.1f}d old (> {flag_max_days:g}d){ref_note}; remove dead flag branch and tests.",
+            "ac": [{"id": "AC-1", "criterion": f"Flag '{flag}' removed and tests pass", "check": f"Verify zero code references remain for '{flag}' and targeted tests pass", "expected": "exit 0", "type": "manual"}],
+        })
+    return items
+
+def _detect_lockfiles(manifest: str) -> list[str]:
+    locks_by_mf = {
+        "package.json": ("package-lock.json", "pnpm-lock.yaml", "yarn.lock"),
+        "Cargo.toml": ("Cargo.lock",),
+        "pyproject.toml": ("poetry.lock", "uv.lock"),
+        "requirements.txt": ("poetry.lock", "uv.lock"),
+        "go.mod": ("go.sum",),
+    }
+    out = [manifest]
+    for lf in locks_by_mf.get(manifest, ()):
+        if Path(lf).is_file() and lf not in out:
+            out.append(lf)
+    return out
+
+def _detect_py_manifest() -> str:
+    if Path("pyproject.toml").is_file():
+        return "pyproject.toml"
+    if Path("requirements.txt").is_file():
+        return "requirements.txt"
+    return "pyproject.toml"
+
+def _npm_needs_a1(info: dict, fix) -> tuple[bool, str]:
+    if fix is False:
+        return True, "no fix available"
+    if isinstance(fix, dict):
+        if fix.get("isSemVerMajor"):
+            return True, "major dependency upgrade"
+        fix_ver = str(fix.get("version") or "").strip()
+        rng = str(info.get("range") or "").strip()
+        m_fix = re.search(r"(\d+)\.(\d+)\.(\d+)", fix_ver)
+        m_rng = re.search(r"(\d+)\.(\d+)\.(\d+)", rng)
+        if m_fix and m_rng:
+            if int(m_fix.group(1)) != int(m_rng.group(1)) or int(m_fix.group(2)) != int(m_rng.group(2)):
+                return True, "minor/major dependency upgrade"
+        elif fix.get("name") and str(fix.get("name")) != str(info.get("name") or ""):
+            return True, "transitive dependency upgrade"
+    return False, "none"
+
+def _parse_audit_payload(raw_text: str):
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError:
+        # Streaming concatenated JSON objects (e.g. `govulncheck -json`)
+        dec = json.JSONDecoder()
+        objs: list[dict] = []
+        idx, n = 0, len(raw_text)
+        while idx < n:
+            while idx < n and raw_text[idx].isspace():
+                idx += 1
+            if idx >= n:
+                break
+            obj, end = dec.raw_decode(raw_text, idx)
+            if isinstance(obj, dict):
+                objs.append(obj)
+            idx = end
+        if objs:
+            return {"_stream": objs}
+        raise
+
+def scan_trigger_dep_cves(audit_json_path: str, sens: list[str]) -> list[dict]:
+    if not audit_json_path:
+        return []
+    p = Path(audit_json_path)
+    if not p.is_file():
+        print(f"ERROR: --audit-json file not found: {audit_json_path}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        raw = _parse_audit_payload(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"ERROR: invalid JSON in {audit_json_path}: {exc}", file=sys.stderr)
+        sys.exit(2)
+    entries: list[dict] = []
+    if isinstance(raw, dict) and "_stream" in raw:
+        osvs: dict[str, dict] = {}
+        found_osvs: dict[str, str] = {}
+        for obj in raw["_stream"]:
+            if isinstance(obj.get("osv"), dict) and obj["osv"].get("id"):
+                osvs[str(obj["osv"]["id"])] = obj["osv"]
+            if isinstance(obj.get("finding"), dict) and obj["finding"].get("osv"):
+                oid = str(obj["finding"]["osv"])
+                trace = obj["finding"].get("trace") or []
+                mod = str((trace[0] or {}).get("module") or "") if trace and isinstance(trace[0], dict) else ""
+                found_osvs.setdefault(oid, mod)
+        target_ids = sorted(found_osvs) if found_osvs else sorted(osvs)
+        for oid in target_ids:
+            osv = osvs.get(oid) or {}
+            pkg = found_osvs.get(oid) or ""
+            if not pkg:
+                aff = osv.get("affected") or []
+                if aff and isinstance(aff[0], dict):
+                    pkg = str((aff[0].get("package") or {}).get("name") or "")
+            entries.append({"package": pkg or oid, "severity": "high", "id": oid, "major": False, "manifest": "go.mod"})
+    elif isinstance(raw, list):
+        py_mf = _detect_py_manifest()
+        for x in raw:
+            if not isinstance(x, dict):
+                continue
+            if isinstance(x.get("vulns"), list) and x.get("name"):
+                for v in x["vulns"]:
+                    if isinstance(v, dict):
+                        entries.append({
+                            "package": str(x.get("name", "")),
+                            "severity": str(v.get("severity", "high")),
+                            "id": str(v.get("id", "")),
+                            "major": not bool(v.get("fix_versions", True)),
+                            "manifest": py_mf,
+                        })
+            else:
+                entries.append(x)
+    elif isinstance(raw, dict):
+        # Check cargo audit BEFORE npm audit (cargo's raw["vulnerabilities"] is ALSO a dict with "list"!)
+        if isinstance((raw.get("vulnerabilities") or {}).get("list"), list):
+            for v in raw["vulnerabilities"]["list"]:
+                if not isinstance(v, dict):
+                    continue
+                adv = v.get("advisory") or {}
+                if not isinstance(adv, dict) or not adv:
+                    continue
+                pkg = str(adv.get("package") or (v.get("package") or {}).get("name") or "").strip()
+                patched = (v.get("versions") or {}).get("patched")
+                no_fix = isinstance(patched, list) and len(patched) == 0
+                entries.append({
+                    "package": pkg,
+                    "severity": "high",
+                    "id": str(adv.get("id", "")),
+                    "major": no_fix,
+                    "reason": "no patched crate version available" if no_fix else "none",
+                    "manifest": "Cargo.toml",
+                })
+        elif isinstance(raw.get("vulnerabilities"), dict):
+            for pkg, info in raw["vulnerabilities"].items():
+                if not isinstance(info, dict):
+                    continue
+                via = info.get("via") or []
+                dict_vias = [v for v in via if isinstance(v, dict)]
+                if not dict_vias:
+                    # Skip pure-string transitive propagation entries
+                    continue
+                fix = info.get("fixAvailable")
+                needs_a1, a1_reason = _npm_needs_a1(info, fix)
+                for v in dict_vias:
+                    url = str(v.get("url") or "")
+                    m_adv = re.search(r"\b(GHSA-[A-Za-z0-9-]+|CVE-\d{4}-\d+)\b", url, re.I)
+                    if m_adv:
+                        vid = m_adv.group(1)
+                    elif v.get("source"):
+                        vid = f"npm-advisory-{v['source']}"
+                    elif v.get("id"):
+                        vid = str(v["id"])
+                    else:
+                        vid = f"npm-{pkg}-{hashlib.sha256(str(v.get('title') or pkg).encode('utf-8')).hexdigest()[:8]}"
+                    entries.append({
+                        "package": str(v.get("name") or pkg),
+                        "severity": str(v.get("severity") or info.get("severity") or "moderate"),
+                        "id": vid,
+                        "major": needs_a1,
+                        "reason": a1_reason,
+                        "manifest": "package.json",
+                    })
+        elif isinstance(raw.get("dependencies"), list):
+            py_mf = _detect_py_manifest()
+            for dep in raw["dependencies"]:
+                if isinstance(dep, dict):
+                    for v in dep.get("vulns") or []:
+                        if isinstance(v, dict):
+                            entries.append({
+                                "package": dep.get("name", ""),
+                                "severity": str(v.get("severity", "high")),
+                                "id": str(v.get("id", "")),
+                                "major": not bool(v.get("fix_versions", True)),
+                                "manifest": py_mf,
+                            })
+        elif isinstance(raw.get("osv"), dict) and raw["osv"].get("id"):
+            osv = raw["osv"]
+            aff = osv.get("affected") or []
+            pkg = str((aff[0].get("package") or {}).get("name") or "") if aff and isinstance(aff[0], dict) else ""
+            entries.append({"package": pkg or str(osv["id"]), "severity": "high", "id": str(osv["id"]), "major": False, "manifest": "go.mod"})
+
+    items: list[dict] = []
+    for e in entries:
+        pkg = str(e.get("package") or "").strip()
+        if not pkg:
+            continue
+        vid = str(e.get("id") or pkg).strip()
+        sev = str(e.get("severity") or "moderate").strip().lower()
+        is_major = bool(e.get("major", False))
+        manifest = str(e.get("manifest") or "package.json").strip()
+        prio = "P1" if sev in ("critical", "high") else "P2"
+        def_appr = "A1" if is_major else "A0"
+        def_reason = str(e.get("reason") or ("major dependency upgrade" if is_major else "none"))
+        touch = _detect_lockfiles(manifest)
+        appr, reason = classify_approval(touch, sens, default_appr=def_appr, default_reason=def_reason)
+        items.append({
+            "trigger": "dep_cve",
+            "fingerprint": fingerprint("dep_cve", f"{pkg}|{vid}"),
+            "title": f"Patch CVE {vid} in dependency '{pkg}'"[:70],
+            "feature": "infra",
+            "constituents": [],
+            "domain": "3 Security & Safety",
+            "traces_to": [vid],
+            "lane": "infra",
+            "approval": appr,
+            "approval_reason": reason,
+            "priority": prio,
+            "estimate": "S",
+            "depends_on": [],
+            "touch_set": touch,
+            "context": f"Observed dependency advisory `{vid}` ({sev}) for `{pkg}` in `{audit_json_path}` (breaking_or_nofix={is_major}).",
+            "ac": [{"id": "AC-1", "criterion": f"Advisory {vid} resolved and checks pass", "check": f"Re-run dependency audit verifying {vid} for {pkg} is resolved", "expected": "exit 0", "type": "manual"}],
+        })
+    return items
+
+def cmd_scan(args) -> None:
+    try:
+        base = S.resolve_base_ref(args.base, for_new_task=True, allow_head_fallback=True)
+    except ValueError:
+        base = ""
+    scan_ref = _resolve_scan_ref(base, explicit_base=bool(args.base))
+    pm_ref = scan_ref if scan_ref != "HEAD" else ""
+    leaves, edges, feats, build_order = S.load_constituent_leaves(ref=pm_ref)
+    sens = S.load_a1_sensitive_paths(base_ref=base)
+    seen_fps, fc_covered, const_tasks, _, _ = existing_fingerprints_and_coverage(base=base, include_drafts=True)
+
+    candidates: list[dict] = []
+    candidates.extend(scan_trigger_unbuilt_features(leaves, edges, feats, build_order, fc_covered, const_tasks, sens))
+    candidates.extend(scan_trigger_findings_and_audit(leaves, sens, scan_ref=scan_ref))
+    candidates.extend(scan_trigger_regressions(leaves, sens, scan_ref=scan_ref))
+    candidates.extend(scan_trigger_stale_flags(args.flag_max_days, leaves, sens, verify_code_flags=args.verify_code_flags, scan_ref=scan_ref))
+    candidates.extend(scan_trigger_dep_cves(args.audit_json, sens))
+
+    lane_filter = (args.lane or "").strip().lower()
+    if lane_filter:
+        candidates = [c for c in candidates if str(c.get("lane") or "").strip().lower() == lane_filter]
+
+    candidates.sort(key=lambda c: (_PRIO_ORDER.get(str(c.get("priority") or "P3").upper(), 9), c["trigger"], c["title"], c["fingerprint"]))
+
+    created, skipped_dup = [], []
+    batch_fps: set[str] = set()
+    clipped_by_cap = 0
+    max_drafts = max(0, int(args.max_drafts or 0))
+    do_exec = bool(args.execute) and not bool(args.dry_run)
+    for item in candidates:
+        fp = item["fingerprint"]
+        if fp in seen_fps or fp in batch_fps:
+            skipped_dup.append({"trigger": item["trigger"], "title": item["title"], "fingerprint": fp})
+            continue
+        if max_drafts > 0 and len(created) >= max_drafts:
+            clipped_by_cap += 1
+            continue
+        batch_fps.add(fp)
+        slug = slugify(f"{item['trigger']}-{item['title']}")
+        out_path = Path("tasks") / f"draft-{slug}-{fp[:6]}.md"
+        if do_exec:
+            S.atomic_write_text(out_path, render_draft_markdown(item))
+            S.append_event(
+                "ticket_drafted", task="draft", lane=item.get("lane", ""), ok=True, rc=0,
+                reason=item["trigger"], ref=out_path.as_posix(),
+                extra={"fingerprint": fp, "approval": item["approval"], "priority": item["priority"]},
+                shard="triage",
+            )
+        created.append({"path": out_path.as_posix(), "trigger": item["trigger"], "title": item["title"], "approval": item["approval"], "priority": item["priority"], "fingerprint": fp})
+
+    res = {
+        "ok": True, "mode": "execute" if do_exec else "dry-run", "created": created,
+        "skipped_duplicates": len(skipped_dup), "clipped_by_max_drafts": clipped_by_cap,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.compact:
+        print(f"@ok cmd=scan mode={res['mode']} drafted={len(created)} skipped_dup={len(skipped_dup)} clipped={clipped_by_cap}")
+        for c in created:
+            print(f"@draft trigger={c['trigger']} prio={c['priority']} appr={c['approval']} path={c['path']} fp={c['fingerprint']}")
+    else:
+        verb = "Drafted" if do_exec else "DRY-RUN would draft"
+        cap_note = f", clipped_by_max_drafts={clipped_by_cap}" if clipped_by_cap else ""
+        print(f"OK: {verb} {len(created)} ticket(s) (skipped_duplicates={len(skipped_dup)}{cap_note}).")
+        for c in created:
+            print(f"  [{c['trigger']}/{c['priority']}/{c['approval']}] {c['path']} — {c['title']}")
+
+def _has_path_traversal(pattern: str) -> bool:
+    raw = str(pattern or "").strip()
+    if not raw or raw.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", raw):
+        return True
+    segs = raw.replace("\\", "/").split("/")
+    return any(s == ".." or s.lower() == ".git" for s in segs)
+
+def _touches_policy_or_immutable(pattern: str) -> bool:
+    if S.is_policy_or_immutable(pattern):
+        return True
+    low = S.norm_rel_path(pattern).lower()
+    return any(S.patterns_overlap(low, ip) for ip in _IMMUTABLE_GLOBS)
+
+def _detect_dag_cycle(tasks_map: dict[str, dict]) -> list[str]:
+    indeg = {tid: 0 for tid in tasks_map}
+    adj: dict[str, list[str]] = {tid: [] for tid in tasks_map}
+    for tid, fm in tasks_map.items():
+        for dep in S.parse_task_deps(fm):
+            if dep in tasks_map:
+                adj[dep].append(tid)
+                indeg[tid] += 1
+    q = deque(sorted(k for k, v in indeg.items() if v == 0))
+    seen = 0
+    while q:
+        u = q.popleft()
+        seen += 1
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    if seen != len(tasks_map):
+        return sorted(k for k, v in indeg.items() if v > 0)
+    return []
+
+def _check_promote_tree_clean() -> list[str]:
+    bad: list[str] = []
+    for ln in S.is_dirty_tree(untracked="all"):
+        if len(ln) < 4:
+            continue
+        code = ln[:2]
+        fpath = S.unquote_git_path(ln[3:].strip())
+        if " -> " in fpath:
+            fpath = fpath.split(" -> ", 1)[-1].strip()
+        if code == "??" and (re.match(r"^tasks/draft-[^/]+\.md$", fpath) or fpath.startswith(("verify/events/", "verify/logs/"))):
+            continue
+        if fpath.startswith("verify/events/") and fpath.endswith(".jsonl") and code.strip() in ("M", "A", "??"):
+            continue
+        bad.append(f"{code.strip() or '?'} {fpath}")
+    return bad
+
+def cmd_promote(args) -> None:
+    try:
+        base = S.resolve_base_ref(args.base, for_new_task=True, allow_head_fallback=True)
+    except ValueError:
+        base = ""
+    do_exec = bool(args.execute) and not bool(args.dry_run)
+
+    if do_exec:
+        cur_br = S.current_branch()
+        allowed_brs = {"main", "master", "smort/dev", "HEAD"}
+        if base:
+            allowed_brs.add(S.strip_origin(base))
+        if not args.allow_branch and (cur_br.startswith("smort/T-") or (cur_br and cur_br not in allowed_brs)):
+            print(
+                f"ERROR: refusing to promote drafts on non-integration branch '{cur_br}' "
+                "(switch to smort/dev or main, or pass --allow-branch)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        dirty_bad = _check_promote_tree_clean()
+        if dirty_bad:
+            print(
+                "ERROR: working tree has unrelated dirty changes before promote --execute: "
+                + ", ".join(dirty_bad[:10]),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    sens = S.load_a1_sensitive_paths(base_ref=base)
+    dnt = S.load_do_not_touch(base_ref=base)
+    task_fps, _, _, max_num, seen_scopes = existing_fingerprints_and_coverage(base=base, include_drafts=False)
+    valid_consts = _all_pm_constituent_ids(ref=base if (args.base and S.ref_exists(base)) else "")
+
+    tdir = Path("tasks")
+    drafts = sorted(p for p in tdir.glob("draft-*.md") if p.is_file()) if tdir.is_dir() else []
+
+    existing_tasks: dict[str, dict] = {}
+    if tdir.is_dir():
+        for p in sorted(tdir.glob("T-*.md")):
+            if p.is_file():
+                efm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"))
+                etid = str(efm.get("id") or "").strip()
+                if etid:
+                    existing_tasks[etid] = efm
+
+    planned: list[dict] = []
+    rejected: list[dict] = []
+    next_num = max_num
+    for dp in drafts:
+        raw = dp.read_text(encoding="utf-8", errors="replace")
+        try:
+            fm = S.parse_fm(raw, dp.as_posix(), require=True)
+        except ValueError as exc:
+            rejected.append({"path": dp.as_posix(), "reason": f"malformed YAML: {exc}"})
+            continue
+        title = str(fm.get("title") or "").strip()
+        touch = S.as_list(fm.get("touch_set"))
+        lane = str(fm.get("lane") or "").strip()
+        prio = str(fm.get("priority") or "").strip().upper()
+        decl_appr = str(fm.get("approval") or "A0").strip().upper()
+        acs = S.parse_acceptance_checks(raw)
+        fp = str(fm.get("source_fingerprint") or "").strip()
+        has_trigger = bool(str(fm.get("source_trigger") or "").strip() and fp)
+        traces_valid = [
+            x for x in S.as_list(fm.get("traces_to"))
+            if x.lower() not in _PLACEHOLDER_CSV and "{{" not in x
+        ]
+        feat_val = str(fm.get("feature") or "").strip()
+        has_trace = bool(re.match(r"^F-\d+$", feat_val) or traces_valid)
+        if not title or "{{" in title:
+            rejected.append({"path": dp.as_posix(), "reason": "missing/placeholder title"})
+            continue
+        if not touch or any("{{" in p for p in touch):
+            rejected.append({"path": dp.as_posix(), "reason": "missing/placeholder touch_set"})
+            continue
+        if any(_has_path_traversal(p) for p in touch):
+            rejected.append({"path": dp.as_posix(), "reason": "touch_set contains forbidden path traversal / absolute / .git entry"})
+            continue
+        if not lane or "{{" in lane:
+            rejected.append({"path": dp.as_posix(), "reason": "missing/placeholder lane"})
+            continue
+        if prio not in _VALID_PRIORITIES:
+            rejected.append({"path": dp.as_posix(), "reason": f"invalid priority '{prio or '<missing>'}' (must be P0-P3)"})
+            continue
+        if "{{" in decl_appr or decl_appr not in _VALID_APPROVALS:
+            rejected.append({"path": dp.as_posix(), "reason": f"invalid/placeholder approval '{decl_appr}' (must be A0/A1/A2)"})
+            continue
+        if dnt and any(S.patterns_overlap(p.lower(), pat.lower()) for p in touch for pat in dnt):
+            rejected.append({"path": dp.as_posix(), "reason": "touch_set overlaps DO_NOT_TOUCH"})
+            continue
+        if lane.lower() != "integration" and any(_touches_policy_or_immutable(p) for p in touch):
+            rejected.append({"path": dp.as_posix(), "reason": "non-integration draft touch_set touches policy or immutable verification file"})
+            continue
+        if not acs:
+            rejected.append({"path": dp.as_posix(), "reason": "3-Outcome Triage: missing concrete Acceptance checks"})
+            continue
+        if not has_trigger and not has_trace:
+            rejected.append({"path": dp.as_posix(), "reason": "3-Outcome Triage: draft lacks observed evidence trigger or valid PRD/Feature traceability"})
+            continue
+        if valid_consts:
+            bad_c = [c for c in S.as_list(fm.get("constituents")) if c not in valid_consts]
+            if bad_c:
+                rejected.append({"path": dp.as_posix(), "reason": f"unknown constituent(s) not in PROJECT-MAP.md: {', '.join(bad_c)}"})
+                continue
+        if fp and fp in task_fps:
+            rejected.append({"path": dp.as_posix(), "reason": f"duplicate source_fingerprint '{fp}'"})
+            continue
+        skey = _scope_key(fm)
+        if skey in seen_scopes:
+            rejected.append({"path": dp.as_posix(), "reason": "duplicate task scope (feature, constituents, title)"})
+            continue
+
+        appr, areason = classify_approval(touch, sens, default_appr=decl_appr, default_reason=str(fm.get("approval_reason") or "none"))
+        if lane.lower() == "integration":
+            appr = "A1"
+            if not areason or areason.lower() == "none":
+                areason = "integration lane"
+        out_of_spec = str(fm.get("out_of_spec", "false")).strip().lower() == "true" or str(fm.get("needs_decision", "false")).strip().lower() == "true"
+        new_status = "needs-approval" if out_of_spec else "ready"
+        next_num += 1
+        tid = f"T-{next_num:03d}"
+        out_path = tdir / f"{tid}-{slugify(title, 36)}.md"
+        if fp:
+            task_fps.add(fp)
+        seen_scopes.add(skey)
+        planned.append({
+            "id": tid, "dp": dp, "raw": raw, "fm": fm, "out_path": out_path,
+            "status": new_status, "approval": appr, "approval_reason": areason,
+            "priority": prio, "lane": lane, "title": title,
+        })
+
+    # Pre-validate DAG cycles across existing + planned tasks BEFORE touching disk
+    if planned:
+        comb = dict(existing_tasks)
+        for it in planned:
+            comb[it["id"]] = {**it["fm"], "id": it["id"], "status": it["status"]}
+        cyc = _detect_dag_cycle(comb)
+        if cyc:
+            print(f"ERROR: promoting drafts would introduce dependency cycle involving: {', '.join(cyc)}", file=sys.stderr)
+            sys.exit(1)
+
+    promoted: list[dict] = []
+    written_paths: list[Path] = []
+    removed_drafts: list[tuple[Path, str]] = []
+    if do_exec and planned:
+        try:
+            for it in planned:
+                dp = it["dp"]
+                upd = S.update_frontmatter(it["raw"], {
+                    "id": it["id"],
+                    "status": it["status"],
+                    "approval": it["approval"],
+                    "approval_reason": it["approval_reason"],
+                })
+                upd = S.append_task_log_entry(upd, f"promoted from {dp.name} -> {it['id']} (status={it['status']}, approval={it['approval']})")
+                S.atomic_write_text(it["out_path"], upd)
+                written_paths.append(it["out_path"])
+                removed_drafts.append((dp, it["raw"]))
+                dp.unlink(missing_ok=True)
+            if Path("TASKS.md").is_file() and Path("scripts/verify/tasks-index").is_file():
+                ti = subprocess.run([sys.executable, "scripts/verify/tasks-index"], capture_output=True, text=True)
+                if ti.returncode != 0:
+                    raise RuntimeError(f"tasks-index refresh failed after promotion: {ti.stderr.strip() or ti.stdout.strip()}")
+        except Exception as exc:
+            # Transactional rollback: restore removed drafts & clean newly created task files
+            for wp in written_paths:
+                wp.unlink(missing_ok=True)
+            for dp_orig, orig_txt in removed_drafts:
+                S.atomic_write_text(dp_orig, orig_txt)
+            print(f"ERROR: {exc} (rolled back promoted task files and restored drafts)", file=sys.stderr)
+            sys.exit(1)
+
+        for it in planned:
+            S.append_event(
+                "ticket_promoted", task=it["id"], lane=it["lane"], ok=True, rc=0, reason=it["status"],
+                ref=it["out_path"].as_posix(),
+                extra={"from": it["dp"].as_posix(), "approval": it["approval"], "trigger": str(it["fm"].get("source_trigger") or "manual")},
+                shard=it["id"],
+            )
+
+    for it in planned:
+        promoted.append({
+            "id": it["id"], "from": it["dp"].as_posix(), "path": it["out_path"].as_posix(),
+            "status": it["status"], "approval": it["approval"], "priority": it["priority"], "title": it["title"],
+        })
+
+    if do_exec and promoted and (args.commit or args.push):
+        stage_paths = [p["path"] for p in promoted]
+        for p_item in promoted:
+            if subprocess.run(["git", "ls-files", "--error-unmatch", "--", p_item["from"]], capture_output=True).returncode == 0:
+                stage_paths.append(p_item["from"])
+        if Path("TASKS.md").is_file():
+            stage_paths.append("TASKS.md")
+        for p_item in promoted:
+            ev_p = Path("verify/events") / f"{p_item['id']}.jsonl"
+            if ev_p.is_file():
+                stage_paths.append(ev_p.as_posix())
+        add_r = subprocess.run(["git", "add", "-A", "--", *stage_paths], capture_output=True, text=True)
+        if add_r.returncode != 0:
+            print(f"ERROR: git add failed: {add_r.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+        c_env = {**os.environ, "SMORT_LANE": "integration"}
+        msg = f"chore(triage): promote {len(promoted)} task(s) ({', '.join(p['id'] for p in promoted[:5])})"
+        cm_r = subprocess.run(["git", "commit", "-m", msg], capture_output=True, text=True, env=c_env)
+        if cm_r.returncode != 0:
+            print(f"ERROR: git commit failed: {cm_r.stderr.strip() or cm_r.stdout.strip()}", file=sys.stderr)
+            sys.exit(1)
+        if args.push:
+            cur_br = S.current_branch()
+            p_env = dict(c_env)
+            if cur_br in ("main", "master"):
+                p_env["SMORT_ALLOW_MAIN_PUSH"] = "1"
+            ps_r = subprocess.run(["git", "push", "origin", cur_br], capture_output=True, text=True, env=p_env)
+            if ps_r.returncode != 0:
+                print(f"ERROR: git push origin {cur_br} failed: {ps_r.stderr.strip() or ps_r.stdout.strip()}", file=sys.stderr)
+                sys.exit(1)
+
+    res = {"ok": True, "mode": "execute" if do_exec else "dry-run", "promoted": promoted, "rejected_drafts": rejected}
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.compact:
+        print(f"@ok cmd=promote mode={res['mode']} promoted={len(promoted)} rejected={len(rejected)}")
+        for p_item in promoted:
+            print(f"@promoted id={p_item['id']} status={p_item['status']} appr={p_item['approval']} path={p_item['path']}")
+    else:
+        verb = "Promoted" if do_exec else "DRY-RUN would promote"
+        print(f"OK: {verb} {len(promoted)} draft(s) (rejected={len(rejected)}).")
+        for p_item in promoted:
+            print(f"  {p_item['id']} [{p_item['status']}/{p_item['approval']}/{p_item['priority']}] <- {p_item['from']}")
+        for r_item in rejected:
+            print(f"  SKIP {r_item['path']}: {r_item['reason']}")
+
+def main():
+    ap = argparse.ArgumentParser(description="Automated continuous task ticket synthesis & promotion engine (TASKS.md §8)")
+    ap.add_argument("cmd", choices=("scan", "promote"), help="scan (emit deduplicated drafts) | promote (number & promote valid drafts)")
+    ap.add_argument("--base", default="", help="Git integration base ref")
+    ap.add_argument("--flag-max-days", type=float, default=14.0, help="Stale feature-flag age threshold in days (default: 14)")
+    ap.add_argument("--verify-code-flags", action="store_true", help="Skip stale-flag drafts when git grep finds 0 code references")
+    ap.add_argument("--audit-json", default="", help="Optional CVE/dependency advisory JSON path (npm/pip-audit/cargo-audit/govulncheck/generic)")
+    ap.add_argument("--lane", default="", help="Filter scan candidates to a single lane")
+    ap.add_argument("--max-drafts", type=int, default=0, help="Cap max drafts created per scan (0 = unlimited; priority-sorted P0->P3)")
+    ap.add_argument("--allow-branch", action="store_true", help="Allow promote --execute from non-integration branches")
+    ap.add_argument("--commit", action="store_true", help="Commit promoted tasks, TASKS.md, and events on --execute")
+    ap.add_argument("--push", action="store_true", help="Commit and push promoted tasks to origin on --execute")
+    ap.add_argument("--dry-run", action="store_true", help="Preview scan/promote actions without writing files (default unless --execute)")
+    ap.add_argument("--execute", action="store_true", help="Write drafted/promoted task files and refresh TASKS.md")
+    ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
+    ap.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    args = ap.parse_args()
+    if args.cmd == "scan":
+        cmd_scan(args)
+    else:
+        cmd_promote(args)
+
+if __name__ == "__main__":
+    main()

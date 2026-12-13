@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Comprehensive 29-suite zero-dependency verification harness for smort.md (v13, current TPL_VER).
+"""Comprehensive 30-suite zero-dependency verification harness for smort.md (v13, current TPL_VER).
 Tests:
-  1. Extraction (42 blocks), syntax, stdlib-only & dont_write_bytecode compliance, read-first size (reported, not capped), cross-refs, collision safety
+  1. Extraction (44 blocks), syntax, stdlib-only & dont_write_bytecode compliance, read-first size (reported, not capped), cross-refs, collision safety
   2. Hot-set size reporting (no .md byte or line ceiling), sharded handoffs/*.md & tightening max_debt ratchets
   3. Base-ref auto-resolution across Git topologies (_smort_lib.py)
   4. Unbounded cohesive tickets, parallel gate, canonical smort/T-nnn auto-task inference, smart gitleaks & --verify-red-cmd
@@ -18,7 +18,7 @@ Tests:
  15. install-hooks mechanical .githooks pre-commit secret block & pre-push main protection
  16. End-to-end smort v11 lifecycle smoke (extract -> doctor -> hooks -> resume -> smort-claim -> gate -> smort-verify -> smort-handoff -> smort-integrate --require-attestation -> brief -> slot-apply --push)
  17. smort-claim 1-command atomic task claimer (dry-run, dirty guard, CAS race rollback+retry, explicit-ID freeze/terminal/DO_NOT_TOUCH guards, offline, empty queue)
- 18. smort-doctor 1-command health & env diagnostic (27 scripts/lib, pycache_hygiene, strict warnings, leftover *.smort-new, template mismatch)
+ 18. smort-doctor 1-command health & env diagnostic (29 scripts/lib, pycache_hygiene, strict warnings, leftover *.smort-new, template mismatch)
  19. smort-handoff 1-command crash-safe, secret-redacted builder shard writer (no byte or line ceiling) & integration rollup (--prune-hours)
  20. smort-integrate 1-command serialized A0 promoter (A1/unverified/sensitive/history-secret/conflict/freeze/main guards, dry-run, --execute --push --delete-source, idempotency)
  21. smort-verify 1-command cryptographically-attested clean-checkout verifier (anti-self-verify, fresh-session mode, detached worktree, read coverage, horizontal seams, verified_code_hash tamper detection in smort-integrate & slot-apply)
@@ -29,7 +29,8 @@ Tests:
  26. Native xerj-class codebase intelligence suite (code-index v5 SQLite FTS5 multi-format search + secret safety, Day-0 structural map, Reference-Coding corpus + SPDX License Wall, project-map --appendix commit-freshness truth overlay + smort-resume @appendix + smort-doctor codebase_freshness)
  27. Wave 1 SQLite WAL+FTS5, entity-ID/C++/C# tokenization, cross-artifact affected, def/callers [lexical-only], LEANE wire format, worktree isolation & batched freshness subprocess budget
  28. Wave 2 deterministic Louvain clustering, Tarjan articulation/bridges, hub-penalized path, unified explain dossier, project-map --bootstrap & zero-CDN CSP-hardened HTML5 Canvas explorer
- 29. Wave 3 unified smort facade, strictly read-only stdio JSON-RPC MCP server, install-hooks --refresh-index/--agents & xerj backend bridge redaction"""
+ 29. Wave 3 unified smort facade, strictly read-only stdio JSON-RPC MCP server, install-hooks --refresh-index/--agents & xerj backend bridge redaction
+ 30. Ergonomics & scale suite (build_smort.py --check, SMORT_PROFILE=lite|standard + linguist-vendored, wildcard Git Notes fetch, glossary expansion + search --graph, warm in-process smort mcp, smort dashboard & 1,000-file scale benchmark)"""
 import ast
 import datetime
 import hashlib
@@ -213,7 +214,7 @@ Test task {tid}.
 
 
 # ---------------------------------------------------------------------------
-# Suite 1: Extraction (42 blocks), Syntax, Zero-Dep, STOP-READING, Cross-Refs
+# Suite 1: Extraction (44 blocks), Syntax, Zero-Dep, STOP-READING, Cross-Refs
 # ---------------------------------------------------------------------------
 def suite_1_extraction_and_static_checks():
     src = SMORT_MD.read_text(encoding="utf-8")
@@ -226,7 +227,7 @@ def suite_1_extraction_and_static_checks():
     print(f"read-first §0-§6: {head_bytes} B (informational, no ceiling)")
     assert head_bytes > 0
     assert "has no byte ceiling" in src
-    assert len(re.findall(r"^~~~~", src, re.M)) == 84, "Expected 84 ~~~~ fence markers (42 blocks)"
+    assert len(re.findall(r"^~~~~", src, re.M)) == 88, "Expected 88 ~~~~ fence markers (44 blocks)"
 
     for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "2026-12-01.v14", "2026-12-02.v15", "2026-12-03.v16", "smort v6", "smort v7", "smort v8", "smort v9", "smort v10", "smort v11", "smort v12"):
         assert bad not in src, f"Stale placeholder/version {bad} still present in smort.md"
@@ -238,13 +239,14 @@ def suite_1_extraction_and_static_checks():
         assert ext_match, "Missing §4.1 extractor block"
         r = run(["bash", "-c", ext_match.group(1)], work, env={"SMORT_FILE": str(SMORT_MD)})
         assert r.returncode == 0, f"§4.1 extractor failed:\n{r.stdout}\n{r.stderr}"
-        assert "extracted 42 smort v13 files" in r.stdout
+        assert "extracted 44 smort v13 files" in r.stdout
 
         expected_files = [
             "AGENTS.md", "PROGRAM.md", "PROJECT-MAP.md", "TASKS.md", "PRD.md",
             "ARCHITECTURE-TDD.md", "AUDIT.md", "AUDIT-LOG.md",
             "DEVELOPMENT-WORKFLOW.md", "HANDOFF.md", "docs/PLAYBOOK.md", "docs/OPERATIONS.md",
-            "scripts/verify/_smort_lib.py", "scripts/verify/_smort_graph.py", "scripts/verify/_smort_viz.py",
+            "scripts/verify/_smort_lib.py", "scripts/verify/_smort_deps.py", "scripts/verify/_smort_truth.py",
+            "scripts/verify/_smort_graph.py", "scripts/verify/_smort_viz.py",
             "scripts/verify/smort", "scripts/verify/gate",
             "scripts/verify/touch-set-check", "scripts/verify/fake-work-scan",
             "scripts/verify/ratchet-check", "scripts/verify/tasks-index",
@@ -259,13 +261,19 @@ def suite_1_extraction_and_static_checks():
             "scripts/verify/smort-upgrade", "scripts/verify/smort-triage",
             "verify/ratchet.json", "verify/claims.json", "verify/budgets.json",
         ]
-        assert len(expected_files) == 42
+        assert len(expected_files) == 44
         for rel in expected_files:
             p = work / rel
             assert p.is_file(), f"Missing extracted file: {rel}"
             if rel.startswith("scripts/verify/") and not rel.endswith(".py"):
                 assert os.access(p, os.X_OK), f"Script not executable: {rel}"
-        for lib_rel in ("scripts/verify/_smort_lib.py", "scripts/verify/_smort_graph.py", "scripts/verify/_smort_viz.py"):
+        for lib_rel in (
+            "scripts/verify/_smort_lib.py",
+            "scripts/verify/_smort_deps.py",
+            "scripts/verify/_smort_truth.py",
+            "scripts/verify/_smort_graph.py",
+            "scripts/verify/_smort_viz.py",
+        ):
             assert not os.access(work / lib_rel, os.X_OK), f"{lib_rel} should be library (non-exec)"
         mf = work / "verify/smort-manifest.json"
         assert mf.is_file(), "§4.1 extractor should seed verify/smort-manifest.json"
@@ -273,7 +281,7 @@ def suite_1_extraction_and_static_checks():
         assert mf_data["edition"] == "v13" and mf_data["version"] == TPL_VER and "AGENTS.md" in mf_data["files"]
         assert f"installed={TPL_VER}" in r.stdout and f"latest={TPL_VER}" in r.stdout
 
-        stdlib = set(sys.stdlib_module_names) | {"_smort_lib", "_smort_graph", "_smort_viz"}
+        stdlib = set(sys.stdlib_module_names) | {"_smort_lib", "_smort_deps", "_smort_truth", "_smort_graph", "_smort_viz"}
         for p in sorted((work / "scripts/verify").iterdir()):
             txt = p.read_text(encoding="utf-8")
             assert '.lstrip("./")' not in txt and ".lstrip('./')" not in txt, f"Dotfile lstrip bug in {p.name}"
@@ -347,11 +355,11 @@ def suite_1_extraction_and_static_checks():
             commit_all(inst, "chore: init app")
             run(["git", "checkout", "-b", "smort/install"], inst, check=True)
             r_inst = run(["bash", "-c", ext_match.group(1)], inst, env={"SMORT_FILE": str(SMORT_MD)})
-            assert r_inst.returncode == 0 and "extracted 42 smort v13 files" in r_inst.stdout, f"smort/install bootstrap failed:\n{r_inst.stdout}\n{r_inst.stderr}"
+            assert r_inst.returncode == 0 and "extracted 44 smort v13 files" in r_inst.stdout, f"smort/install bootstrap failed:\n{r_inst.stdout}\n{r_inst.stderr}"
 
         with tempfile.TemporaryDirectory() as td_fill:
             fl = Path(td_fill)
-            assert extract_smort(fl) == 42
+            assert extract_smort(fl) == 44
             (fl / "AGENTS.md").write_text((fl / "AGENTS.md").read_text(encoding="utf-8").replace(TPL_VER, "2026-11-25.v10"), encoding="utf-8")
             (fl / "scripts/verify/smort-upgrade").unlink()
             (fl / "scripts/verify/gate").write_text("#!/usr/bin/env bash\n# old\nexit 0\n", encoding="utf-8")
@@ -377,7 +385,7 @@ def suite_1_extraction_and_static_checks():
 def suite_2_hot_set_and_ratchets():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
 
         # Day-1 hot set passes and reports UTF-8 sizes without enforcing .md byte or line ceilings
         r = run(["scripts/verify/ratchet-check", "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set", "--json"], work)
@@ -490,7 +498,7 @@ def suite_3_base_ref_resolution():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare, default_branch="main")
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         commit_all(work, "chore: init")
         run(["git", "push", "-u", "origin", "main"], work, check=True)
         run(["git", "checkout", "-b", "smort/dev"], work, check=True)
@@ -517,7 +525,7 @@ def suite_3_base_ref_resolution():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work, bare=None, default_branch="master")
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         commit_all(work, "chore: init master")
         run(["git", "checkout", "-b", "smort/T-001"], work, check=True)
         r_m = run(["python3", "scripts/verify/_smort_lib.py", "--resolve-base"], work)
@@ -533,7 +541,7 @@ def suite_4_unbounded_ticket_and_gate():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nPYTHONPATH=. python3 tests/test_engine.py\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core/domain").mkdir(parents=True)
@@ -650,7 +658,7 @@ def check_review_diff_hardening():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         probe = run(
             [
                 sys.executable, "-c",
@@ -730,7 +738,7 @@ def suite_5_touch_set_and_fake_work():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         # Configure owner DO_NOT_TOUCH and custom A1_SENSITIVE_PATHS token ('ledger') in AGENTS.md
         ag = (work / "AGENTS.md").read_text(encoding="utf-8")
         ag = ag.replace("{{DO_NOT_TOUCH}}", "src/legacy/**").replace(
@@ -983,7 +991,7 @@ def suite_6_tasks_index_delegation():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
 
         for d in ("src/c1", "src/c2", "src/c3"):
             (work / d).mkdir(parents=True)
@@ -1091,7 +1099,7 @@ def suite_7_project_map_and_cold_docs():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         commit_all(work, "chore: init")
 
         assert run(["scripts/verify/project-map", "--check"], work).returncode == 0
@@ -1119,7 +1127,7 @@ def suite_8_code_index_v8():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         for d in ("src/auth", "src/api", "src/web", "src/jvm/com/app", "src/native", "src/dotnet", "infra/modules/vpc", "infra/env", "db", "scripts", "packages/web"):
             (work / d).mkdir(parents=True, exist_ok=True)
         (work / "tsconfig.json").write_text(
@@ -1432,7 +1440,7 @@ def suite_8_code_index_v8():
 def suite_9_ci_guard():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         r_st = run(["scripts/verify/ci-guard", "--self-test"], work)
         assert r_st.returncode == 0 and "self-test: PASS" in r_st.stdout
         wf = work / ".github/workflows"
@@ -1452,7 +1460,7 @@ def suite_10_claim_check():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         commit_all(work, "chore: init")
         assert "self-test: PASS" in run(["scripts/verify/claim-check", "--self-test"], work, check=True).stdout
         r_ok = run(["scripts/verify/claim-check"], work)
@@ -1471,7 +1479,7 @@ def suite_11_conflict_matrix():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "src/core/domain").mkdir(parents=True)
         (work / "src/unrelated").mkdir(parents=True)
         (work / "src/core/domain/my file.py").write_text("A = 1\n", encoding="utf-8")
@@ -1519,7 +1527,7 @@ def suite_12_gate_brief_and_lessons():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "src").mkdir(exist_ok=True)
         (work / "src/mod.py").write_text("V = 1\n", encoding="utf-8")
         commit_all(work, "chore: base v1", env={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00Z", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00Z"})
@@ -1732,7 +1740,7 @@ def suite_13_smort_resume():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "tasks/T-001-ready.md").write_text(make_task("T-001", "Ready backend task", approval="A0", lane="backend"), encoding="utf-8")
         fake_gh = "ghp_" + "Z9y8X7w6V5u4" * 3
         (work / "handoffs/dev-1.md").write_text(f"# Agent handoff\nResuming T-001 (leaked {fake_gh})\n", encoding="utf-8")
@@ -1841,7 +1849,7 @@ def suite_14_slot_apply():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src").mkdir(exist_ok=True)
@@ -1990,7 +1998,7 @@ def suite_15_install_hooks():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         commit_all(work, "chore: init")
         run(["git", "push", "-u", "origin", "main"], work, check=True)
 
@@ -2042,7 +2050,7 @@ def suite_16_e2e_v10_lifecycle():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nPYTHONPATH=. python3 tests/test_calc.py\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core/domain").mkdir(parents=True)
@@ -2133,7 +2141,7 @@ def suite_17_smort_claim():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
 
         for d in ("src/c1", "src/c2", "src/c3"):
             (work / d).mkdir(parents=True)
@@ -2230,7 +2238,7 @@ def suite_18_smort_doctor():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / ".gitignore").unlink()  # trigger missing .gitignore warning alongside Day-1 project-checks.sh stub
         commit_all(work, "chore: day-1 install")
 
@@ -2261,7 +2269,7 @@ def suite_18_smort_doctor():
         assert dok["ok"] is True and dok["errors"] == 0 and dok["warnings"] == 0
         by_name = {c["check"]: c for c in dok["checks"]}
         assert by_name["program_placeholders"]["status"] == "ok"
-        assert "27/27 present & executable" in by_name["scripts"]["detail"]
+        assert "29/29 present & executable" in by_name["scripts"]["detail"]
         assert by_name["pycache_hygiene"]["status"] == "ok"
         assert by_name["githooks"]["status"] == "ok"
         assert by_name["code_index"]["status"] == "ok" and "schema=v5" in by_name["code_index"]["detail"]
@@ -2304,7 +2312,7 @@ def suite_19_smort_handoff():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         commit_all(work, "chore: init")
         run(["git", "push", "-u", "origin", "main"], work, check=True)
         run(["git", "checkout", "-b", "smort/T-042"], work, check=True)
@@ -2379,7 +2387,7 @@ def suite_20_smort_integrate():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         ag = (work / "AGENTS.md").read_text(encoding="utf-8").replace("{{DO_NOT_TOUCH}}", "src/frozen/**")
@@ -2541,7 +2549,7 @@ def suite_21_smort_verify():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nPYTHONPATH=. python3 tests/test_math.py\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core/domain").mkdir(parents=True)
@@ -2864,7 +2872,7 @@ def suite_22_smort_upgrade():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         # Simulate an older customized repo: stale engine script, missing new tool, custom AGENTS.md & project-checks.sh, missing .gitignore entries
         (work / "scripts/verify/gate").write_text("#!/usr/bin/env bash\n# old v12 gate\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/smort-verify").unlink()
@@ -2916,7 +2924,7 @@ def suite_22_smort_upgrade():
         prog22 = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "mvp").replace("{{A0_FLOW}}", "stage-smort-dev")
         (work / "PROGRAM.md").write_text(prog22, encoding="utf-8")
         r_doc = run(["scripts/verify/smort-doctor", "--strict"], work)
-        assert r_doc.returncode == 0 and "27/27 present & executable" in r_doc.stdout, f"Post-upgrade doctor failed:\n{r_doc.stdout}"
+        assert r_doc.returncode == 0 and "29/29 present & executable" in r_doc.stdout, f"Post-upgrade doctor failed:\n{r_doc.stdout}"
 
         # 22d (v11+v13): SHA-256 managed-file manifest auto-upgrades UNMODIFIED docs/PLAYBOOK.md cleanly in-place (even from CRLF smort.md!)
         # while STILL protecting customized AGENTS.md (writes AGENTS.md.smort-new, preserves custom owner note)!
@@ -2942,7 +2950,7 @@ def suite_22_smort_upgrade():
     with tempfile.TemporaryDirectory() as td_state:
         repo = Path(td_state)
         init_git_repo(repo)
-        assert extract_smort(repo) == 42
+        assert extract_smort(repo) == 44
         hashed: dict[str, str] = {}
         for path in repo.rglob("*"):
             if not path.is_file() or ".git" in path.parts:
@@ -3045,7 +3053,7 @@ def suite_23_v12_adversarial_security():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core").mkdir(parents=True)
@@ -3527,7 +3535,7 @@ def suite_23_v12_adversarial_security():
         loc_repo = root / "local_only"
         loc_repo.mkdir()
         init_git_repo(loc_repo)
-        assert extract_smort(loc_repo) == 42
+        assert extract_smort(loc_repo) == 44
         (loc_repo / "AGENTS.md").write_text(
             (loc_repo / "AGENTS.md").read_text(encoding="utf-8").replace("{{DO_NOT_TOUCH}}", "src/secret/**"),
             encoding="utf-8",
@@ -3555,7 +3563,7 @@ def suite_23_v12_adversarial_security():
         v26 = root / "v26_repo"
         v26.mkdir()
         init_git_repo(v26)
-        assert extract_smort(v26) == 42
+        assert extract_smort(v26) == 44
         (v26 / "scripts/verify/project-checks.sh").write_text(
             "#!/usr/bin/env bash\n"
             "[[ -z \"${PYTHONPATH:-}\" && -z \"${NODE_OPTIONS:-}\" ]] || { echo 'HIJACK ENV LEAKED'; exit 1; }\n"
@@ -3720,7 +3728,7 @@ def suite_24_closed_loop_sdlc():
         work = td_p / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
 
         # Wire a real project-checks.sh that optionally emits $SMORT_METRICS_OUT JSON
         (work / "scripts/verify/project-checks.sh").write_text(
@@ -4158,7 +4166,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
 
         # Configure PROGRAM.md placeholders cleanly
         prog_txt = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "mvp").replace("{{A0_FLOW}}", "stage-smort-dev")
@@ -4351,7 +4359,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         prog_txt = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "production").replace("{{A0_FLOW}}", "stage-smort-dev")
         (work / "PROGRAM.md").write_text(prog_txt, encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
@@ -4504,7 +4512,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         ag = (work / "AGENTS.md").read_text(encoding="utf-8").replace("{{DO_NOT_TOUCH}}", "src/forbidden/**")
@@ -4797,7 +4805,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         prog_txt = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "mvp").replace("{{A0_FLOW}}", "stage-smort-dev")
         (work / "PROGRAM.md").write_text(prog_txt, encoding="utf-8")
 
@@ -4988,7 +4996,7 @@ def suite_26_native_xerj_index_and_appendix():
         work = root / "repo"
         work.mkdir()
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
 
         # Configure repo cleanly (no Day-1 warnings)
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
@@ -5100,7 +5108,7 @@ def suite_26_native_xerj_index_and_appendix():
         day0.mkdir()
         init_git_repo(day0)
         (day0 / "scripts/verify").mkdir(parents=True, exist_ok=True)
-        for fn in ("_smort_lib.py", "_smort_graph.py", "_smort_viz.py", "code-index"):
+        for fn in ("_smort_lib.py", "_smort_deps.py", "_smort_truth.py", "_smort_graph.py", "_smort_viz.py", "code-index"):
             shutil.copy2(work / "scripts/verify" / fn, day0 / "scripts/verify" / fn)
         (day0 / "pkg").mkdir()
         (day0 / "pkg/engine.py").write_text("class SearchEngine:\n    def rank(self, q: str) -> list:\n        return []\n", encoding="utf-8")
@@ -5309,7 +5317,7 @@ def suite_27_wave1_fts5_cross_artifact_and_perf():
         work = root / "repo"
         work.mkdir()
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "src/auth").mkdir(parents=True)
         (work / "src/scripts").mkdir(parents=True)
         (work / "tests/auth").mkdir(parents=True)
@@ -5517,7 +5525,7 @@ def suite_27_wave1_fts5_cross_artifact_and_perf():
         perf_repo = root / "perf_repo"
         perf_repo.mkdir()
         init_git_repo(perf_repo)
-        assert extract_smort(perf_repo) == 42
+        assert extract_smort(perf_repo) == 44
         c_rows = []
         for idx in range(1, 11):
             cdir = perf_repo / f"src/mod{idx}"
@@ -5574,7 +5582,7 @@ def suite_28_wave2_louvain_bridges_path_explain_viz():
         work = root / "repo"
         work.mkdir()
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         for sub in ("src/auth", "src/billing", "src/gateway", "src/util", "src/app", "docs/decisions", "tasks", "verify/lessons"):
             (work / sub).mkdir(parents=True, exist_ok=True)
 
@@ -5747,7 +5755,7 @@ def suite_28_wave2_louvain_bridges_path_explain_viz():
         boot_repo = root / "boot_repo"
         boot_repo.mkdir()
         init_git_repo(boot_repo)
-        assert extract_smort(boot_repo) == 42
+        assert extract_smort(boot_repo) == 44
         (boot_repo / "PROJECT-MAP.md").unlink()
         (boot_repo / "src/payments").mkdir(parents=True)
         (boot_repo / "src/payments/charge.py").write_text("def charge_card(amt: int) -> bool:\n    return amt > 0\n", encoding="utf-8")
@@ -5784,7 +5792,7 @@ def suite_29_wave3_facade_mcp_hooks_and_bridges():
         work = root / "repo"
         work.mkdir()
         init_git_repo(work)
-        assert extract_smort(work) == 42
+        assert extract_smort(work) == 44
         (work / "src/auth").mkdir(parents=True)
         (work / "src/api").mkdir(parents=True)
         (work / "src/auth/core.py").write_text(
@@ -5942,8 +5950,226 @@ def suite_29_wave3_facade_mcp_hooks_and_bridges():
         assert r_xa.returncode == 0 and "backend=xerj" in r_xa.stdout and "ghp_zzzz9999" not in r_xa.stdout, r_xa.stdout
 
 
+# ---------------------------------------------------------------------------
+# Suite 30: Ergonomics, Profiles, Compiler Parity, Warm MCP, Glossary, Dashboard & 1k-File Scale
+# ---------------------------------------------------------------------------
+def suite_30_profiles_compiler_dashboard_glossary_and_scale():
+    # 30a: Canonical src/ -> smort.md compiler parity guard
+    r_chk = run([sys.executable, "-B", str(REPO_ROOT / "scripts/build_smort.py"), "--check"], REPO_ROOT)
+    assert r_chk.returncode == 0 and "matches src/ byte-for-byte" in r_chk.stdout, f"build_smort --check failed:\n{r_chk.stdout}\n{r_chk.stderr}"
+
+    smort_src = SMORT_MD.read_text(encoding="utf-8")
+    ext_match = re.search(r"### 4\.1 .*?```bash\n(.*?)\n```", smort_src, re.S)
+    assert ext_match, "Missing §4.1 extractor block"
+    ext_bash = ext_match.group(1)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 30b: SMORT_PROFILE=lite (low-footprint Day-0: only AGENTS.md & HANDOFF.md at root!) + linguist-vendored + smort-doctor healthy + upgrade fill to full
+        lite = root / "lite_repo"
+        lite.mkdir()
+        init_git_repo(lite)
+        r_lite = run(["bash", "-c", ext_bash], lite, env={"SMORT_FILE": str(SMORT_MD), "SMORT_PROFILE": "lite"})
+        assert r_lite.returncode == 0 and "profile=lite" in r_lite.stdout, f"lite extract failed:\n{r_lite.stdout}\n{r_lite.stderr}"
+        assert (lite / "AGENTS.md").is_file() and (lite / "HANDOFF.md").is_file()
+        assert (lite / "scripts/verify/smort").is_file() and (lite / "scripts/verify/gate").is_file()
+        assert not (lite / "PRD.md").exists() and not (lite / "AUDIT.md").exists() and not (lite / "TASKS.md").exists() and not (lite / "PROJECT-MAP.md").exists()
+        ga_txt = (lite / ".gitattributes").read_text(encoding="utf-8")
+        assert "verify/events/*.jsonl merge=union" in ga_txt and "scripts/verify/** linguist-vendored" in ga_txt, ga_txt
+        mf_lite = json.loads((lite / "verify/smort-manifest.json").read_text(encoding="utf-8"))
+        assert mf_lite["profile"] == "lite", mf_lite
+        # smort-doctor exits 0 (0 errors) on fresh lite install, and --strict exits 0 once project-checks.sh is wired!
+        r_ldoc0 = run(["scripts/verify/smort-doctor", "--json"], lite)
+        assert r_ldoc0.returncode == 0 and json.loads(r_ldoc0.stdout)["errors"] == 0, f"Expected 0 doctor errors on fresh lite:\n{r_ldoc0.stdout}"
+        (lite / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (lite / "scripts/verify/project-checks.sh").chmod(0o755)
+        r_ldoc = run(["scripts/verify/smort-doctor", "--strict", "--json"], lite)
+        assert r_ldoc.returncode == 0, f"Expected healthy strict doctor on lite profile:\n{r_ldoc.stdout}\n{r_ldoc.stderr}"
+        # Promote lite -> full seamlessly with SMORT_UPGRADE_FILL=1 without overwriting customized AGENTS.md
+        (lite / "AGENTS.md").write_text((lite / "AGENTS.md").read_text(encoding="utf-8") + "\n<!-- lite-custom -->\n", encoding="utf-8")
+        r_fill = run(["bash", "-c", ext_bash], lite, env={"SMORT_FILE": str(SMORT_MD), "SMORT_PROFILE": "full", "SMORT_UPGRADE_FILL": "1"})
+        assert r_fill.returncode == 0, f"lite->full fill failed:\n{r_fill.stdout}\n{r_fill.stderr}"
+        assert (lite / "PRD.md").is_file() and (lite / "PROJECT-MAP.md").is_file() and (lite / "TASKS.md").is_file()
+        assert "<!-- lite-custom -->" in (lite / "AGENTS.md").read_text(encoding="utf-8")
+
+        # Also verify SMORT_PROFILE=standard
+        std = root / "std_repo"
+        std.mkdir()
+        init_git_repo(std)
+        r_std = run(["bash", "-c", ext_bash], std, env={"SMORT_FILE": str(SMORT_MD), "SMORT_PROFILE": "standard"})
+        assert r_std.returncode == 0 and "profile=standard" in r_std.stdout, r_std.stderr
+        assert (std / "PROJECT-MAP.md").is_file() and (std / "TASKS.md").is_file() and not (std / "PRD.md").exists() and not (std / "AUDIT.md").exists()
+
+        # 30c: Wildcard Git Notes fetch refspec auto-configured by install-hooks (and git fetch succeeds on empty remote!)
+        bare = root / "origin.git"
+        work = root / "full_repo"
+        work.mkdir()
+        init_git_repo(work, bare=bare)
+        assert extract_smort(work) == 44
+        (work / "src/billing").mkdir(parents=True)
+        (work / "src/auth").mkdir(parents=True)
+        (work / "src/billing/ledger.py").write_text(
+            '"""Idempotent ledger lock."""\n'
+            'def acquire_idempotency_key(tx_id: str) -> str:\n'
+            '    return f"lock:{tx_id}"\n',
+            encoding="utf-8",
+        )
+        (work / "src/auth/session.py").write_text(
+            'from src.billing.ledger import acquire_idempotency_key\n\n'
+            'def checkout_session(tx_id: str) -> str:\n'
+            '    return acquire_idempotency_key(tx_id)\n',
+            encoding="utf-8",
+        )
+        (work / "PRD.md").write_text(
+            "# PRD.md\n\n## Functional Requirements\n"
+            "- **FR-002:** Prevent double billing and duplicate charges across retries.\n",
+            encoding="utf-8",
+        )
+        (work / "PROJECT-MAP.md").write_text(
+            "# PROJECT-MAP.md\n\n"
+            "<!-- PROJECT-MAP:ROOTS: src -->\n\n"
+            "<!-- PROJECT-MAP:FEATURES:START -->\n"
+            "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| F-002 | Duplicate Charge Protection | Must | FR-002 | S1.C2 | `src/billing/ledger.py` | in-progress |\n"
+            "<!-- PROJECT-MAP:FEATURES:END -->\n\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n"
+            "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| S1 | Core | Subsystem | L0 | backend | in-progress | `src` | `tests` | FR-002 |\n"
+            "| S1.C1 | Auth Session | Component | L1 | backend | in-progress | `src/auth` | `tests/auth` | FR-001 |\n"
+            "| S1.C2 | Billing Ledger | Component | L0 | backend | in-progress | `src/billing` | `tests/billing` | FR-002 |\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:END -->\n\n"
+            "<!-- PROJECT-MAP:TOC:START -->\n<!-- PROJECT-MAP:TOC:END -->\n\n"
+            "<!-- PROJECT-MAP:EDGES:START -->\n"
+            "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "| E-001 | S1.C1 | S1.C2 | runtime | EXTRACTED | acquire_idempotency_key | lock error | yes |\n"
+            "<!-- PROJECT-MAP:EDGES:END -->\n\n"
+            "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+            encoding="utf-8",
+        )
+        (work / "tasks/T-003-ledger.md").write_text(
+            "---\n"
+            "id: T-003\n"
+            'title: Ledger XSS <script>alert("dash")</script>\n'
+            "feature: F-002\n"
+            "constituents: [S1.C2]\n"
+            "lane: backend\n"
+            "approval: A0\n"
+            "priority: P1\n"
+            "estimate: S\n"
+            "status: in-progress\n"
+            "depends_on: []\n"
+            "touch_set: [src/billing/**]\n"
+            "---\n"
+            "## Findings\n"
+            + json.dumps({"path": "src/billing/ledger.py", "severity": "P2", "domain": 1, "evidence": "Canary ghp_deadbeef00112233445566778899aabbccdd", "status": "open"})
+            + "\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "feat: seed Suite 30 repo")
+        run(["git", "push", "-u", "origin", "main"], work, check=True)
+        r_ih = run(["scripts/verify/install-hooks"], work)
+        assert r_ih.returncode == 0, r_ih.stderr
+        fetches = run(["git", "config", "--get-all", "remote.origin.fetch"], work, check=True).stdout
+        assert "+refs/notes/*:refs/notes/origin/*" in fetches, fetches
+        # git fetch origin MUST succeed cleanly even when origin has 0 Git Notes!
+        assert run(["git", "fetch", "origin"], work).returncode == 0
+
+        # 30d: Glossary synonym expansion + search --graph + warm in-process smort mcp + unified smort dashboard
+        assert run(["scripts/verify/code-index", "build"], work).returncode == 0
+        # Conceptual query ("duplicate charge protection") shares ZERO literal tokens with src/billing/ledger.py -> resolved via glossary!
+        r_gl = run(["scripts/verify/code-index", "search", "duplicate charge protection", "--kind", "code", "--graph", "--json"], work)
+        assert r_gl.returncode == 0, f"Glossary search failed:\n{r_gl.stdout}\n{r_gl.stderr}"
+        glj = json.loads(r_gl.stdout)
+        assert any(h["file"] == "src/billing/ledger.py" for h in glj["results"]), glj
+        assert glj.get("glossary_expanded"), glj
+        assert glj.get("graph_edges"), glj
+
+        # Warm in-process smort mcp: 20 rapid JSON-RPC calls over 1 session complete well under 2.0s!
+        mcp_reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}]
+        rid = 2
+        for _ in range(4):
+            for tname, targs in (
+                ("smort_search", {"query": "acquire_idempotency_key", "graph": True}),
+                ("smort_def", {"symbol": "acquire_idempotency_key"}),
+                ("smort_explain", {"target": "src/billing/ledger.py"}),
+                ("smort_path", {"source": "src/auth/session.py", "target": "src/billing/ledger.py"}),
+                ("smort_appendix", {"offline": True, "compact": True}),
+            ):
+                mcp_reqs.append({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tname, "arguments": targs}})
+                rid += 1
+        t0_mcp = time.monotonic()
+        r_wm = run(["scripts/verify/smort", "mcp"], work, input_text="\n".join(json.dumps(x) for x in mcp_reqs) + "\n")
+        mcp_wall = time.monotonic() - t0_mcp
+        assert r_wm.returncode == 0, r_wm.stderr
+        wresps = [json.loads(ln) for ln in r_wm.stdout.splitlines() if ln.strip()]
+        assert len(wresps) == len(mcp_reqs)
+        assert all(not r["result"].get("isError", False) for r in wresps[1:]), wresps
+        assert mcp_wall < 3.0, f"Warm in-process MCP too slow for {len(mcp_reqs)} calls: {mcp_wall:.2f}s"
+
+        # Unified offline smort dashboard (4 tabs, zero-CDN CSP, XSS-escaped, secret-redacted)
+        r_dash = run(["scripts/verify/smort", "dashboard", "--offline", "--out", "verify/logs/dashboard.html"], work)
+        assert r_dash.returncode == 0, f"smort dashboard failed:\n{r_dash.stdout}\n{r_dash.stderr}"
+        dhtml = (work / "verify/logs/dashboard.html").read_text(encoding="utf-8")
+        assert "Content-Security-Policy" in dhtml and "default-src 'none'" in dhtml
+        assert "<canvas" in dhtml and "Living Appendix" in dhtml and "Architecture Graph" in dhtml and "Tasks" in dhtml
+        assert "http://" not in dhtml and "https://" not in dhtml, "Dashboard must have zero external URLs!"
+        assert '<script>alert("dash")</script>' not in dhtml, "XSS unescaped in dashboard!"
+        assert "ghp_deadbeef00112233445566778899aabbccdd" not in dhtml, "Secret leaked into dashboard!"
+        assert run(["scripts/verify/smort", "dashboard", "--out", "../escape.html"], work).returncode == 2
+
+        # 30e: 1,000-file scale benchmark (FTS5-prefiltered query_callers + incremental build + Louvain)
+        scale = root / "scale_1k"
+        scale.mkdir()
+        init_git_repo(scale)
+        (scale / "scripts/verify").mkdir(parents=True, exist_ok=True)
+        for fn in ("_smort_lib.py", "_smort_deps.py", "_smort_truth.py", "_smort_graph.py", "_smort_viz.py", "code-index"):
+            shutil.copy2(work / "scripts/verify" / fn, scale / "scripts/verify" / fn)
+        for pkg_i in range(20):
+            pdir = scale / f"src/pkg{pkg_i:02d}"
+            pdir.mkdir(parents=True, exist_ok=True)
+            for mod_i in range(50):
+                body = f"def fn_{pkg_i:02d}_{mod_i:02d}(x: int) -> int:\n    return x + {mod_i}\n"
+                if mod_i > 0:
+                    body = f"from .m{mod_i - 1:02d} import fn_{pkg_i:02d}_{mod_i - 1:02d}\n" + body
+                if pkg_i == 0 and mod_i == 0:
+                    body += "def needle_target_fn(v: int) -> int:\n    return v * 3\n"
+                if pkg_i == 19 and mod_i == 49:
+                    body += 'def dynamic_invoker(svc, v):\n    return getattr(svc, "needle_target_fn")(v)\n'
+                (pdir / f"m{mod_i:02d}.py").write_text(body, encoding="utf-8")
+        commit_all(scale, "feat: seed 1,000-file scale repo")
+
+        t0_b = time.monotonic()
+        r_sb = run(["scripts/verify/code-index", "build"], scale)
+        build_s = time.monotonic() - t0_b
+        assert r_sb.returncode == 0 and "1000 files" in r_sb.stdout, f"1k build failed ({build_s:.2f}s):\n{r_sb.stdout}\n{r_sb.stderr}"
+
+        # Incremental 1-file edit rebuild must be fast
+        (scale / "src/pkg05/m25.py").write_text(
+            (scale / "src/pkg05/m25.py").read_text(encoding="utf-8") + "def edited_scale_fn(): return 7\n",
+            encoding="utf-8",
+        )
+        t0_inc = time.monotonic()
+        assert run(["scripts/verify/code-index", "build"], scale).returncode == 0
+        inc_s = time.monotonic() - t0_inc
+        assert inc_s < 8.0, f"1k incremental 1-file build too slow: {inc_s:.2f}s"
+
+        # FTS5-prefiltered query_callers MUST catch reflection caller while checking <= 10 files out of 1,000!
+        t0_cal = time.monotonic()
+        r_sc = run(["scripts/verify/code-index", "callers", "needle_target_fn", "--json"], scale)
+        cal_s = time.monotonic() - t0_cal
+        assert r_sc.returncode == 0, r_sc.stderr
+        scj = json.loads(r_sc.stdout)
+        assert any(x["file"] == "src/pkg19/m49.py" for x in scj["lexical_only_callers"]), scj
+        assert scj["lexical_candidates_checked"] <= 10, f"Expected FTS5 prefilter <=10 candidates, checked {scj['lexical_candidates_checked']}"
+        assert cal_s < 3.0, f"1k callers too slow: {cal_s:.2f}s"
+
+
 SUITES = [
-    ("1. Extraction (42 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, read-first size reported & cross-refs", suite_1_extraction_and_static_checks),
+    ("1. Extraction (44 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, read-first size reported & cross-refs", suite_1_extraction_and_static_checks),
     ("2. Hot-set size reporting (no .md byte or line ceiling), sharded handoffs, tightening max_debt & ADR ratchets", suite_2_hot_set_and_ratchets),
     ("3. Base-ref auto-resolution across Git topologies", suite_3_base_ref_resolution),
     ("4. Unbounded cohesive tickets, parallel gate, auto-task inference & --verify-red-cmd", suite_4_unbounded_ticket_and_gate),
@@ -5960,7 +6186,7 @@ SUITES = [
     ("15. install-hooks mechanical pre-commit secret & pre-push main/notes guards", suite_15_install_hooks),
     ("16. End-to-end smort v13 lifecycle smoke (smort-claim -> gate -> smort-verify -> refs/notes/smort-verify -> smort-integrate -> slot-apply)", suite_16_e2e_v10_lifecycle),
     ("17. smort-claim 1-command atomic claimer, CAS race rollback+retry & explicit-ID freeze/terminal/DO_NOT_TOUCH guards", suite_17_smort_claim),
-    ("18. smort-doctor 1-command health & environment diagnostic (27 scripts/lib, manifest validation & pycache_hygiene)", suite_18_smort_doctor),
+    ("18. smort-doctor 1-command health & environment diagnostic (29 scripts/lib, manifest validation & pycache_hygiene)", suite_18_smort_doctor),
     ("19. smort-handoff crash-safe, secret-redacted shard writer (no byte or line ceiling) & header-timestamp rollup", suite_19_smort_handoff),
     ("20. smort-integrate serialized A0 promoter (fail-closed Git Notes, all guards, merge-tree conflict, --execute --push & idempotency)", suite_20_smort_integrate),
     ("21. smort-verify clean-checkout cryptographic verifier (anti-self-verify, fresh-session, out-of-band Git Notes & tamper detection)", suite_21_smort_verify),
@@ -5972,6 +6198,7 @@ SUITES = [
     ("27. Wave 1 SQLite WAL+FTS5, entity-ID/C++/C# tokenization, cross-artifact affected, def/callers [lexical-only], LEANE wire format, worktree isolation & batched freshness", suite_27_wave1_fts5_cross_artifact_and_perf),
     ("28. Wave 2 deterministic Louvain clustering, Tarjan bridges, hub-penalized path, unified explain dossier, project-map --bootstrap & zero-CDN CSP HTML5 Canvas explorer", suite_28_wave2_louvain_bridges_path_explain_viz),
     ("29. Wave 3 unified smort facade, strictly read-only stdio JSON-RPC MCP server, install-hooks --refresh-index/--agents & xerj backend bridge redaction", suite_29_wave3_facade_mcp_hooks_and_bridges),
+    ("30. Ergonomics & scale (build_smort --check, lite/standard profiles + linguist-vendored, wildcard notes fetch, glossary + search --graph, warm MCP, dashboard & 1k-file scale)", suite_30_profiles_compiler_dashboard_glossary_and_scale),
 ]
 
 

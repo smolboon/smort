@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+"""Validate PROJECT-MAP.md (features, leaf ownership, monotonicity, epistemic confidence, runtime cycles, layers, shrink-guard), regenerate TOC & build order (--dry-run supported), compute reverse impact (--impact [--compact]), emit Living Codebase Appendix (--appendix [--write <path>]), and read live Markdown sections (--section, incl. docs/PLAYBOOK.md & docs/OPERATIONS.md) with explicit not_shown accounting.
+Exit codes: 0 ok, 1 error/drift, 2 usage, 3 ambiguous, 4 not found or NEEDS_DECISION (write shrink-guard)."""
+from __future__ import annotations
+import argparse, json, re, subprocess, sys
+from collections import deque
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+import _smort_graph as G
+import _smort_viz as V
+
+F_START, F_END = "<!-- PROJECT-MAP:FEATURES:START -->", "<!-- PROJECT-MAP:FEATURES:END -->"
+C_START, C_END = "<!-- PROJECT-MAP:CONSTITUENTS:START -->", "<!-- PROJECT-MAP:CONSTITUENTS:END -->"
+T_START, T_END = "<!-- PROJECT-MAP:TOC:START -->", "<!-- PROJECT-MAP:TOC:END -->"
+E_START, E_END = "<!-- PROJECT-MAP:EDGES:START -->", "<!-- PROJECT-MAP:EDGES:END -->"
+O_START, O_END = "<!-- PROJECT-MAP:ORDER:START -->", "<!-- PROJECT-MAP:ORDER:END -->"
+A_START, A_END = "<!-- PROJECT-MAP:APPENDIX:START -->", "<!-- PROJECT-MAP:APPENDIX:END -->"
+STATUS_RANK = {"planned": 0, "in-progress": 1, "built": 2, "verified": 3}
+VALID_INFERRED_TIERS = {"0.55", "0.65", "0.75", "0.85", "0.95"}
+DEFAULT_SECTION_DOCS = (
+    "PROJECT-MAP.md", "ARCHITECTURE-TDD.md", "PRD.md", "AGENTS.md",
+    "docs/PLAYBOOK.md", "docs/OPERATIONS.md", "PROGRAM.md", "TASKS.md", "AUDIT.md", "HANDOFF.md", "verify/LESSONS.md",
+)
+BODY_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+def nat_key(s: str) -> tuple:
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", s))
+
+def parse_table_strict(text: str, start: str, end: str, optional: bool = False) -> tuple[list[dict], list[str]]:
+    m = re.search(rf"{re.escape(start)}\s*(.*?)\s*{re.escape(end)}", text, re.S)
+    if not m:
+        if optional:
+            return [], []
+        sys.exit(f"ERROR: missing markers {start} / {end} in PROJECT-MAP.md")
+    lines = [l.strip() for l in m.group(1).splitlines() if l.strip().startswith("|")]
+    if len(lines) < 2:
+        return [], []
+    headers = S.split_md_row(lines[0])
+    rows, errs = [], []
+    for idx, l in enumerate(lines[2:], start=1):
+        cells = [c.strip("`") for c in S.split_md_row(l)]
+        if len(cells) != len(headers):
+            errs.append(f"malformed row #{idx} in {start} (expected {len(headers)} cols, got {len(cells)}): {l[:80]}")
+            continue
+        if not cells[0].startswith("{{"):
+            rows.append(dict(zip(headers, cells)))
+    return rows, errs
+
+def layer_num(layer: str) -> int:
+    m = re.search(r"L(\d+)", layer)
+    return int(m.group(1)) if m else -1
+
+def split_csv(raw: str) -> list[str]:
+    return [S.norm_rel_path(p.strip().strip("`")) for p in raw.split(",") if p.strip()]
+
+def validate_confidence(val: str) -> str:
+    v = val.strip()
+    if v.startswith("{{"):
+        return ""
+    if not v:
+        return "missing Confidence (use EXTRACTED, INFERRED (0.55|0.65|0.75|0.85|0.95), or AMBIGUOUS)"
+    up = v.upper()
+    if up in ("EXTRACTED", "AMBIGUOUS"):
+        return ""
+    m = re.match(r"^INFERRED\s*\(\s*([0-9.]+)\s*\)$", up)
+    if m:
+        score = m.group(1)
+        if score in ("0.5", "0.50"):
+            return "confidence 0.5 is banned (use discrete rubric 0.55/0.65/0.75/0.85/0.95 or AMBIGUOUS)"
+        if score in VALID_INFERRED_TIERS:
+            return ""
+    return f"invalid Confidence '{val}' (use EXTRACTED, INFERRED (0.55|0.65|0.75|0.85|0.95), or AMBIGUOUS)"
+
+def parse_headings(lines: list[str]) -> list[tuple[int, int, str]]:
+    out, fence_ch, fence_len = [], "", 0
+    for idx, line in enumerate(lines):
+        fence_ch, fence_len, toggled = S.step_fence(line, fence_ch, fence_len)
+        if toggled or fence_ch:
+            continue
+        # Only strip optional closing ATX hashes when preceded by whitespace (preserves '## 1. C#')
+        hm = re.match(r"^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$", line)
+        if hm:
+            out.append((idx + 1, len(hm.group(1)), hm.group(2).strip()))
+    return out
+
+def read_section_live(query: str, file_hint: str, max_chars: int):
+    if max_chars <= 0:
+        print(f"USAGE: --max-chars must be > 0, got {max_chars}", file=sys.stderr)
+        sys.exit(2)
+    root = Path.cwd().resolve()
+    if "::" in query and not file_hint:
+        left, right = query.split("::", 1)
+        ls = left.strip()
+        if "/" in ls or ls.lower().endswith((".md", ".txt")) or (root / ls).is_file():
+            file_hint, query = ls, right
+    candidates = [file_hint.strip()] if file_hint else [d for d in DEFAULT_SECTION_DOCS if (root / d).is_file()]
+    files = []
+    for c in candidates:
+        p = S.safe_repo_path(c, root, allow_secret=False)
+        if p is None:
+            print(f"ERROR: refusing to read '{c}' (outside repository root, .git/, or secret path).", file=sys.stderr)
+            sys.exit(1)
+        if p.is_file():
+            files.append(p)
+    if not files:
+        print(f"NOT FOUND: no readable doc for '{file_hint or query}'.", file=sys.stderr)
+        sys.exit(4)
+
+    q_clean = re.sub(r"^(?:§\s*|section\s+)", "", query.strip(), flags=re.I).lower()
+    if not q_clean:
+        print(f"USAGE: empty section query '{query}'", file=sys.stderr)
+        sys.exit(2)
+    num_pref_re = re.compile(rf"^{re.escape(q_clean)}(?:\.(?=\s|$)|\s|:|$)")
+    exact, prefix, sub = [], [], []
+    for f in files:
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        heads = parse_headings(lines)
+        for i, (ln, lv, title) in enumerate(heads):
+            tl = title.lower()
+            rec = (f, lines, heads, i, ln, lv, title)
+            if tl == q_clean:
+                exact.append(rec)
+            elif num_pref_re.match(tl):
+                prefix.append(rec)
+            elif q_clean in tl:
+                sub.append(rec)
+    matches = exact or prefix or sub
+    if not matches:
+        print(f"NOT FOUND: heading matching '{query}' not found.", file=sys.stderr)
+        sys.exit(4)
+    if len(matches) > 1:
+        print(f"AMBIGUOUS: '{query}' matched {len(matches)} headings (use --file or path::Heading):", file=sys.stderr)
+        for f, _, _, _, ln, _, title in matches[:10]:
+            safe_t = S.redact_secrets(BODY_CTRL_RE.sub("", title))
+            print(f"  {f.relative_to(root).as_posix()}:L{ln}  {safe_t}", file=sys.stderr)
+        if len(matches) > 10:
+            print(f"not_shown: matches_clipped={len(matches) - 10}", file=sys.stderr)
+        sys.exit(3)
+
+    f, lines, heads, _, start, level, title = matches[0]
+    end = next((ln - 1 for ln, lv, _ in heads if ln > start and lv <= level), len(lines))
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    body = "\n".join(BODY_CTRL_RE.sub("", l) for l in lines[start - 1:end])
+    body = S.redact_secrets(body)
+    safe_title = S.redact_secrets(BODY_CTRL_RE.sub("", title))
+    rel = f.relative_to(root).as_posix()
+    total_chars = len(body)
+    clipped_chars = max(0, total_chars - max_chars)
+    shown_body = body[:max_chars] if clipped_chars else body
+    print(f"Section: {safe_title}  [{rel}:L{start}-L{end}]")
+    print("")
+    print(shown_body)
+    if clipped_chars:
+        print(f"\nnot_shown: truncated_chars={clipped_chars}, total_chars={total_chars} (inspect {rel}:L{start}-L{end} for remainder)")
+
+def _build_children_map(constituents: dict) -> dict[str, list[str]]:
+    ids = sorted(constituents, key=nat_key)
+    children_map: dict[str, list[str]] = {cid: [] for cid in ids}
+    for cid in ids:
+        if "." in cid:
+            parent = cid.rsplit(".", 1)[0]
+            if parent in children_map:
+                children_map[parent].append(cid)
+    return children_map
+
+def render_toc(constituents: dict, children_map: dict[str, list[str]]) -> str:
+    ids = sorted(constituents, key=nat_key)
+    roots = [cid for cid in ids if "." not in cid or cid.rsplit(".", 1)[0] not in constituents]
+    lines = ["```text", "SYS"]
+    def walk(pid: str, prefix: str, is_last: bool):
+        c = constituents[pid]
+        conn = "└── " if is_last else "├── "
+        children = children_map.get(pid, [])
+        detail = f" — {c['Source path']}" if not children else ""
+        lines.append(f"{prefix}{conn}{pid} {c['Name']} [{c['Layer']}, {c['Lane']}, {c['Status']}]{detail}")
+        child_prefix = prefix + ("    " if is_last else "│   ")
+        for i, ch in enumerate(children):
+            walk(ch, child_prefix, i == len(children) - 1)
+    for i, r in enumerate(roots):
+        walk(r, "", i == len(roots) - 1)
+    lines.append("```")
+    return "\n".join(lines)
+
+def _status_token(val: str) -> str:
+    toks = str(val or "").strip().lower().split()
+    return toks[0] if toks else ""
+
+def _escape_md_cell(cell: str) -> str:
+    """Re-escape literal '|' outside backtick code spans (exact inverse of S.split_md_row)."""
+    out: list[str] = []
+    in_code = False
+    for ch in str(cell):
+        if ch == "`":
+            in_code = not in_code
+            out.append(ch)
+        elif ch == "|" and not in_code:
+            out.append(r"\|")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+def build_bootstrap_project_map(root_dir: Path) -> str:
+    """Synthesize a Day-0 Path B draft PROJECT-MAP.md from Louvain communities, manifests & SPDX license detection."""
+    dbp = S.resolve_code_index_db_path()
+    if not dbp.is_file():
+        ci_script = Path(__file__).resolve().parent / "code-index"
+        if ci_script.is_file():
+            subprocess.run([sys.executable, "-B", str(ci_script), "build", "--quiet"], capture_output=True)
+    comms, edges_m, manifests = [], [], {}
+    if dbp.is_file():
+        conn = G.open_db(dbp, create=False)
+        struct = G.analyze_graph_structure(conn)
+        comms = struct.get("communities") or []
+        node_c = {r["id"]: r["community_id"] for r in conn.execute("SELECT id, community_id FROM nodes WHERE node_type = 'code'").fetchall()}
+        ce_seen: set[tuple[int, int]] = set()
+        for e in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
+            cu, cv = node_c.get(e["src"], -1), node_c.get(e["dst"], -1)
+            if cu >= 0 and cv >= 0 and cu != cv and (cu, cv) not in ce_seen:
+                ce_seen.add((cu, cv))
+                edges_m.append((cu, cv))
+        conn.close()
+    ci_json = S.find_existing_code_index_path()
+    if ci_json and ci_json.is_file():
+        try:
+            manifests = json.loads(ci_json.read_text(encoding="utf-8")).get("manifests") or {}
+        except Exception:
+            manifests = {}
+    spdx, _ = S.detect_spdx_license(root_dir)
+    proj_name = root_dir.name or "project"
+    roots_top = sorted({Path(m).parts[0] for c in comms for m in c.get("members", []) if len(Path(m).parts) > 1}) or ["src"]
+
+    const_rows = [
+        "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |",
+        "|---|---|---|---|---|---|---|---|---|",
+        f"| S1 | {proj_name} Core | Subsystem | L0 | backend | in-progress | `{','.join(roots_top[:3])}` | `tests` | FR-001 |",
+    ]
+    cids = []
+    out_cnt: dict[int, int] = {c["id"]: 0 for c in comms}
+    for cu, _ in edges_m:
+        out_cnt[cu] = out_cnt.get(cu, 0) + 1
+    for idx, c in enumerate(comms[:12], 1):
+        cid = f"S1.C{idx}"
+        cids.append((c["id"], cid))
+        layer = "L0" if out_cnt.get(c["id"], 0) == 0 else ("L1" if out_cnt.get(c["id"], 0) <= 2 else "L2")
+        dirs = sorted({Path(m).parent.as_posix() for m in c.get("members", []) if Path(m).parent.as_posix() != "."}) or c.get("members", [])[:2]
+        src_p = ", ".join(f"`{d}`" for d in dirs[:3]) or "`src`"
+        const_rows.append(f"| {cid} | {c['label']} | Component | {layer} | backend | in-progress | {src_p} | `tests` | FR-001 |")
+    if not cids:
+        cids = [(0, "S1.C1")]
+        const_rows.append("| S1.C1 | Core Module | Component | L0 | backend | planned | `src` | `tests` | FR-001 |")
+
+    cid_map = dict(cids)
+    edge_rows = [
+        "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    e_num = 1
+    for cu, cv in sorted(edges_m):
+        if cu in cid_map and cv in cid_map and cid_map[cu] != cid_map[cv]:
+            edge_rows.append(f"| E-{e_num:03d} | {cid_map[cu]} | {cid_map[cv]} | runtime | EXTRACTED | module import | typed error | yes |")
+            e_num += 1
+
+    ext_rows = [
+        "| Ext | Name | Kind | Pin | License | Allowed? | Purpose | Used by | Exit / update plan |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    x_num = 1
+    for mf, deps in sorted(manifests.items()):
+        for dep in deps[:15]:
+            ext_rows.append(f"| X-{x_num:03d} | `{dep}` | library | pinned | {spdx} | yes | manifest dep ({mf}) | {cids[0][1]} | patch weekly |")
+            x_num += 1
+
+    return (
+        f"# PROJECT-MAP.md: {proj_name} (Draft Bootstrap)\n\n"
+        f"<!-- PROJECT-MAP:ROOTS: {','.join(roots_top)} -->\n\n"
+        "## 1. Feature index & constituents\n\n"
+        f"{F_START}\n"
+        "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+        "|---|---|---|---|---|---|---|\n"
+        f"| F-001 | Core Capabilities | Must | FR-001 | {', '.join(cid for _, cid in cids)} | `{comms[0]['hub_node'] if comms else 'src'}` | in-progress |\n"
+        f"{F_END}\n\n"
+        f"{C_START}\n" + "\n".join(const_rows) + f"\n{C_END}\n\n"
+        f"{T_START}\n{T_END}\n\n"
+        "## 2. Dependencies\n\n"
+        f"{E_START}\n" + "\n".join(edge_rows) + f"\n{E_END}\n\n"
+        "### 2.2 External dependencies and licenses\n\n"
+        + "\n".join(ext_rows) + "\n\n"
+        "## 3. Build order\n\n"
+        f"{O_START}\n{O_END}\n"
+    )
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="Report whether TOC/build order would change without writing PROJECT-MAP.md")
+    ap.add_argument("--base", default="", help="Git ref for shrink-guard baseline (defaults to HEAD if dirty, else integration base)")
+    ap.add_argument("--roots", default="")
+    ap.add_argument("--impact", default="", help="Print all constituents and features transitively affected by constituent ID")
+    ap.add_argument("--compact", action="store_true", help="Single-line machine output strictly for agent-to-tool use")
+    ap.add_argument("--section", default="", help="Read a live Markdown section by heading (or path::Heading)")
+    ap.add_argument("--file", default="", help="Restrict --section lookup to a single repo-relative Markdown file")
+    ap.add_argument("--progress", action="store_true", help="Print bottom-up derived Feature & Constituent progress rollup")
+    ap.add_argument("--appendix", action="store_true", help="Emit Living Codebase Appendix (What Works / Needs Attention / Lacking + Symbol TOC)")
+    ap.add_argument("--bootstrap", action="store_true", help="Generate a non-destructive Day-0 Path B draft PROJECT-MAP.md from Louvain communities & manifests")
+    ap.add_argument("--html", action="store_true", help="With --appendix, emit zero-CDN CSP-hardened offline HTML5 Canvas explorer")
+    ap.add_argument("--write", default="", help="With --appendix or --bootstrap, write output atomically to a repo-relative path")
+    ap.add_argument("--update-appendix", action="store_true", help="Also refresh optional PROJECT-MAP:APPENDIX markers inside PROJECT-MAP.md")
+    ap.add_argument("--max-symbols", type=int, default=80, help="Max symbol files included in --appendix TOC")
+    ap.add_argument("--offline", action="store_true", help="Inspect local smort/T-* branches only for --progress / --appendix")
+    ap.add_argument("--sync-status", action="store_true", help="Advance Feature/Constituent Status cells in PROJECT-MAP.md from verified task progress")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output (for --progress / --appendix)")
+    ap.add_argument("--max-chars", type=int, default=8000)
+    ap.add_argument("--force", action="store_true", help="Override shrink-guard if features/constituents were intentionally removed")
+    args = ap.parse_args()
+
+    if args.bootstrap:
+        draft = build_bootstrap_project_map(Path.cwd().resolve())
+        if args.write:
+            safe_out = S.safe_repo_path(args.write, Path.cwd().resolve(), allow_secret=False)
+            if safe_out is None:
+                print(f"ERROR: refusing to write --write '{args.write}' (outside repo root, .git/, or secret path).", file=sys.stderr)
+                sys.exit(2)
+            if safe_out.exists() and not args.force:
+                print(f"NEEDS_DECISION (BOOTSTRAP GUARD): '{args.write}' already exists; pass a new path or --force to overwrite.", file=sys.stderr)
+                sys.exit(4)
+            S.atomic_write_text(safe_out, draft)
+            print(f"OK: wrote draft PROJECT-MAP bootstrap to {args.write} (review & run scripts/verify/project-map).")
+        else:
+            sys.stdout.write(draft)
+        return
+
+    if args.appendix:
+        if args.max_symbols <= 0:
+            print(f"USAGE: --max-symbols must be > 0, got {args.max_symbols}", file=sys.stderr)
+            sys.exit(2)
+        app_data = S.build_codebase_appendix(args.base, offline=args.offline, include_symbols=True, max_symbols=args.max_symbols)
+        s = app_data["summary"]
+        dbp = S.resolve_code_index_db_path()
+        if args.html:
+            if not dbp.is_file():
+                ci_sc = Path(__file__).resolve().parent / "code-index"
+                if ci_sc.is_file():
+                    subprocess.run([sys.executable, "-B", str(ci_sc), "build", "--quiet"], capture_output=True)
+            conn = G.open_db(dbp, create=True)
+            struct = G.analyze_graph_structure(conn)
+            html_out = V.render_offline_html_explorer(conn, title="smort Living Codebase Appendix", appendix_data=app_data, struct_data=struct)
+            conn.close()
+            if args.write:
+                safe_out = S.safe_repo_path(args.write, Path.cwd().resolve(), allow_secret=False)
+                if safe_out is None:
+                    print(f"ERROR: refusing to write --write '{args.write}' (outside repo root, .git/, or secret path).", file=sys.stderr)
+                    sys.exit(2)
+                S.atomic_write_text(safe_out, html_out)
+                print(f"OK: wrote offline HTML codebase appendix to {args.write} (working={s['working']}/{s['constituents_total']}, stale={s['stale']}, degraded={s['degraded']}).")
+            else:
+                sys.stdout.write(html_out)
+            return
+        mermaid_extra = ""
+        if app_data.get("constituents"):
+            conn_m = G.open_db(dbp, create=False) if dbp.is_file() else None
+            mermaid_extra = "\n#### Constituent Truth Map\n" + V.render_mermaid_architecture(conn_m, app_data["constituents"]) + "\n"
+            if conn_m is not None:
+                conn_m.close()
+        if args.write:
+            safe_out = S.safe_repo_path(args.write, Path.cwd().resolve(), allow_secret=False)
+            if safe_out is None:
+                print(f"ERROR: refusing to write --write '{args.write}' (outside repository root, .git/, or secret path).", file=sys.stderr)
+                sys.exit(2)
+            body = (json.dumps(app_data, indent=2) + "\n") if args.json else ("# Living Codebase Appendix\n\n" + S.render_codebase_appendix_md(app_data) + mermaid_extra)
+            S.atomic_write_text(safe_out, body)
+            print(
+                f"OK: wrote codebase appendix to {args.write} "
+                f"(working={s['working']}/{s['constituents_total']}, stale={s['stale']}, degraded={s['degraded']}, lacking={s['lacking']})."
+            )
+            return
+        if args.json:
+            print(json.dumps(app_data, indent=2))
+        elif args.compact:
+            print(
+                f"@ok working={s['working']}/{s['constituents_total']} stale={s['stale']} degraded={s['degraded']} "
+                f"in_progress={s['in_progress']} lacking={s['lacking']} open_findings={s['open_findings']} "
+                f"flaky={s['flaky_active']} audit_gaps={s['audit_domain_gaps']} adrs={len(app_data.get('adrs') or [])}"
+            )
+            for cid in sorted((app_data.get("constituents") or {}).keys(), key=nat_key)[:25]:
+                c = app_data["constituents"][cid]
+                print(
+                    f'@const id={cid} badge={c["truth_badge"]} decl={c["declared_status"]} '
+                    f'att={c["attested_sha"] or "none"} reason="{S.compact_escape(c["reason"])}"'
+                )
+        else:
+            sys.stdout.write(S.render_codebase_appendix_md(app_data) + mermaid_extra)
+        return
+
+    if args.progress:
+        dyn = S.compute_dynamic_progress(args.base, live=True, offline=args.offline)
+        if args.json:
+            print(json.dumps(dyn, indent=2))
+        elif args.compact:
+            ms = dyn["must_summary"]
+            drift_f = [fid for fid, v in dyn["features"].items() if v.get("status_drift")]
+            drift_c = [cid for cid, v in dyn["constituents"].items() if v.get("status_drift")]
+            print(f"@ok must={ms['verified']}/{ms['total']} strict_pct={ms['strict_pct']} weighted_pct={ms['weighted_pct']} drift_features={','.join(drift_f) or 'none'} drift_constituents={','.join(drift_c) or 'none'}")
+        else:
+            ms = dyn["must_summary"]
+            print(f"Dynamic Progress: Must {ms['verified']}/{ms['total']} ({ms['strict_pct']}% strict, {ms['weighted_pct']}% weighted)")
+            for fid, info in sorted(dyn["features"].items()):
+                dr = f" [DRIFT: declared={info['declared_status']} -> derived={info['derived_status']}]" if info["status_drift"] else ""
+                print(f"  {fid} ({info['moscow']}): {info['tasks_done']}/{info['tasks_total']} tasks ({info['weighted_pct']}%){dr}")
+        return
+
+    if args.section:
+        read_section_live(args.section, args.file, args.max_chars)
+        return
+
+    doc = Path("PROJECT-MAP.md")
+    if not doc.is_file():
+        print("ERROR: PROJECT-MAP.md not found", file=sys.stderr)
+        sys.exit(1)
+    root = Path.cwd().resolve()
+    orig_text = doc.read_text(encoding="utf-8")
+    text = orig_text
+    sync_changes: list[str] = []
+
+    if args.sync_status:
+        dyn = S.compute_dynamic_progress(
+            args.base,
+            live=False,
+            offline=True,
+            use_working_tree=(not bool(args.base)),
+        )
+        def _sync_table_status(
+            doc_txt: str,
+            start_m: str,
+            end_m: str,
+            id_header: str,
+            status_header: str,
+            derived_map: dict[str, str],
+        ) -> tuple[str, list[str]]:
+            m_t = re.search(rf"({re.escape(start_m)}\s*)(.*?)(\s*{re.escape(end_m)})", doc_txt, re.S)
+            if not m_t:
+                return doc_txt, []
+            changes: list[str] = []
+            out_lines: list[str] = []
+            row_i = 0
+            id_col: int | None = None
+            status_col: int | None = None
+            for ln in m_t.group(2).splitlines():
+                if not ln.strip().startswith("|"):
+                    out_lines.append(ln)
+                    continue
+                row_i += 1
+                if row_i == 1:
+                    hdrs = [c.strip().lower() for c in S.split_md_row(ln)]
+                    for idx, h in enumerate(hdrs):
+                        if h == id_header.lower() and id_col is None:
+                            id_col = idx
+                        elif h == status_header.lower() and status_col is None:
+                            status_col = idx
+                    out_lines.append(ln)
+                    continue
+                if row_i == 2 or id_col is None or status_col is None:
+                    out_lines.append(ln)
+                    continue
+                cols = S.split_md_row(ln)
+                if len(cols) > max(id_col, status_col):
+                    rid = cols[id_col].strip().strip("`")
+                    cur_st = _status_token(cols[status_col])
+                    new_st = _status_token(derived_map.get(rid, ""))
+                    if new_st in STATUS_RANK and cur_st in STATUS_RANK and STATUS_RANK[new_st] > STATUS_RANK[cur_st]:
+                        cols[status_col] = new_st
+                        changes.append(f"{rid}: {cur_st} -> {new_st}")
+                        out_lines.append("| " + " | ".join(_escape_md_cell(c) for c in cols) + " |")
+                        continue
+                out_lines.append(ln)
+            if not changes:
+                return doc_txt, []
+            repl = m_t.group(1) + "\n".join(out_lines) + m_t.group(3)
+            return doc_txt[: m_t.start()] + repl + doc_txt[m_t.end() :], changes
+
+        c_map = {cid: v["derived_status"] for cid, v in dyn["constituents"].items() if v.get("tasks_total", 0) > 0}
+        f_map = {fid: v["derived_status"] for fid, v in dyn["features"].items() if v.get("tasks_total", 0) > 0}
+        # Compute effective post-sync child statuses first, then propagate monotonic child minimum bottom-up to parents
+        raw_consts = {r["ID"]: r for r in S.parse_pm_table(text, C_START, C_END, optional=True) if r.get("ID")}
+        ch_map = _build_children_map(raw_consts)
+        eff_st: dict[str, str] = {}
+        for cid, crow in raw_consts.items():
+            cur = _status_token(crow.get("Status", "planned"))
+            der = _status_token(c_map.get(cid, ""))
+            if der in STATUS_RANK and cur in STATUS_RANK and STATUS_RANK[der] > STATUS_RANK[cur]:
+                eff_st[cid] = der
+            else:
+                eff_st[cid] = cur
+        inv_rank = {v: k for k, v in STATUS_RANK.items()}
+        for pid in sorted(raw_consts, key=lambda x: (-x.count("."), -len(x), nat_key(x))):
+            if ch_map.get(pid):
+                child_ranks = [STATUS_RANK[eff_st[ch]] for ch in ch_map[pid] if eff_st.get(ch) in STATUS_RANK]
+                if child_ranks:
+                    min_st = inv_rank[min(child_ranks)]
+                    c_map[pid] = min_st
+                    p_cur = eff_st.get(pid, "")
+                    if p_cur in STATUS_RANK and STATUS_RANK[min_st] > STATUS_RANK[p_cur]:
+                        eff_st[pid] = min_st
+        text, c_chg = _sync_table_status(text, C_START, C_END, "ID", "Status", c_map)
+        text, f_chg = _sync_table_status(text, F_START, F_END, "Feature", "Status", f_map)
+        sync_changes = c_chg + f_chg
+    errors, shrink_errors = [], []
+    features, f_errs = parse_table_strict(text, F_START, F_END, optional=True)
+    const_rows, c_errs = parse_table_strict(text, C_START, C_END)
+    edges, e_errs = parse_table_strict(text, E_START, E_END)
+    errors.extend(f_errs + c_errs + e_errs)
+
+    seen_f: set[str] = set()
+    for f in features:
+        fid = f.get("Feature", "").strip()
+        if fid in seen_f:
+            errors.append(f"duplicate Feature ID '{fid}'")
+        seen_f.add(fid)
+    constituents: dict[str, dict] = {}
+    for r in const_rows:
+        cid = r.get("ID", "").strip()
+        if not cid:
+            errors.append("constituent row missing ID")
+            continue
+        if cid in constituents:
+            errors.append(f"duplicate Constituent ID '{cid}'")
+        constituents[cid] = r
+    seen_e: set[str] = set()
+    for e in edges:
+        eid = e.get("Edge", "").strip()
+        if eid and eid in seen_e:
+            errors.append(f"duplicate Edge ID '{eid}'")
+        if eid:
+            seen_e.add(eid)
+
+    if args.impact:
+        target = args.impact.strip()
+        if target not in constituents:
+            print(f"NOT FOUND: unknown constituent '{target}'", file=sys.stderr)
+            sys.exit(4)
+        rev = {cid: [] for cid in constituents}
+        for e in edges:
+            if e["From"] in constituents and e["To"] in constituents:
+                rev[e["To"]].append(e["From"])
+        seed = {target} | {cid for cid in constituents if cid.startswith(target + ".")}
+        affected, q = set(seed), deque(sorted(seed, key=nat_key))
+        while q:
+            u = q.popleft()
+            for nxt in rev.get(u, []):
+                if nxt not in affected:
+                    affected.add(nxt)
+                    q.append(nxt)
+        aff_feats = [f"{f['Feature']} ({f['Name']})" for f in features if any(c in affected for c in split_csv(f.get("Constituents", "")))]
+        aff_feat_ids = [f["Feature"] for f in features if any(c in affected for c in split_csv(f.get("Constituents", "")))]
+        if args.compact:
+            print(f"@ok target={target} constituents={','.join(sorted(affected, key=nat_key))} features={','.join(aff_feat_ids) or 'none'}")
+            return
+        print(f"Impact of changing {target}:")
+        print("  Constituents:", ", ".join(sorted(affected, key=nat_key)))
+        print("  Features:    ", ", ".join(aff_feats) or "none")
+        return
+
+    if not args.force:
+        ref_txt = ""
+        if args.base:
+            if not S.ref_exists(args.base):
+                print(f"ERROR: invalid or missing --base ref '{args.base}'", file=sys.stderr)
+                sys.exit(2)
+            ref_txt = S.git_show_text(args.base, "PROJECT-MAP.md")
+        else:
+            head_txt = S.git_show_text("HEAD", "PROJECT-MAP.md")
+            # When working tree equals HEAD (e.g. inside clean-tree `gate --check`), compare against integration base!
+            if head_txt and head_txt == orig_text:
+                try:
+                    base_ref = S.resolve_base_ref("")
+                    if base_ref and S.rev_sha(base_ref) != S.rev_sha("HEAD"):
+                        ref_txt = S.git_show_text(base_ref, "PROJECT-MAP.md")
+                except ValueError:
+                    pass
+            else:
+                ref_txt = head_txt
+        if ref_txt:
+            old_feats = S.parse_pm_table(ref_txt, F_START, F_END, optional=True)
+            old_consts = S.parse_pm_table(ref_txt, C_START, C_END, optional=True)
+            old_f_ids = {r.get("Feature", "").strip() for r in old_feats if r.get("Feature", "").strip()}
+            cur_f_ids = {r.get("Feature", "").strip() for r in features if r.get("Feature", "").strip()}
+            dropped_f = sorted(old_f_ids - cur_f_ids, key=nat_key)
+            if dropped_f:
+                shrink_errors.append(f"SHRINK-GUARD: Features dropped/renumbered ({', '.join(dropped_f)}); deprecate instead or pass --force")
+            old_c_ids = {r.get("ID", "").strip() for r in old_consts if r.get("ID", "").strip()}
+            dropped_c = sorted(old_c_ids - set(constituents), key=nat_key)
+            if dropped_c:
+                shrink_errors.append(f"SHRINK-GUARD: Constituents dropped/renumbered ({', '.join(dropped_c)}); deprecate instead or pass --force")
+
+    children_map = _build_children_map(constituents)
+    leaves = {
+        cid: c for cid, c in constituents.items()
+        if not children_map.get(cid) and c.get("Level", "").lower() not in ("system", "subsystem")
+    } or constituents
+
+    for f in features:
+        for cid in split_csv(f.get("Constituents", "")):
+            if cid not in constituents:
+                errors.append(f"{f['Feature']}: references unknown constituent '{cid}'")
+
+    leaf_paths, skipped_planned = [], 0
+    for cid, c in constituents.items():
+        paths = split_csv(c["Source path"])
+        st_toks = c.get("Status", "").lower().split()
+        st = st_toks[0] if st_toks else ""
+        if not st:
+            errors.append(f"{cid}: missing Status")
+        elif st not in STATUS_RANK and st != "deprecated":
+            errors.append(f"{cid}: invalid Status '{c.get('Status', '')}'")
+        if cid in leaves and st != "deprecated":
+            leaf_paths.extend(p.rstrip("/") for p in paths if p)
+        if st in ("planned", "deprecated", ""):
+            skipped_planned += 1
+        else:
+            for sp in paths:
+                safe_sp = S.safe_repo_path(sp, root, allow_secret=True)
+                if safe_sp is None or not safe_sp.exists():
+                    errors.append(f"{cid}: source path '{sp}' does not exist inside repo (status={c['Status']})")
+
+    for pid, p in constituents.items():
+        ptoks = p.get("Status", "").lower().split()
+        pst = ptoks[0] if ptoks else ""
+        if pst not in STATUS_RANK:
+            continue
+        child_ranks: list[int] = []
+        q_ch = deque(children_map.get(pid, []))
+        while q_ch:
+            cid = q_ch.popleft()
+            q_ch.extend(children_map.get(cid, []))
+            ctoks = constituents[cid].get("Status", "").lower().split()
+            cst = ctoks[0] if ctoks else ""
+            if cst != "deprecated" and cst in STATUS_RANK:
+                child_ranks.append(STATUS_RANK[cst])
+        if child_ranks and STATUS_RANK[pst] > min(child_ranks):
+            errors.append(f"{pid}: parent status '{pst}' exceeds lowest child status")
+
+    roots_str = args.roots
+    if not roots_str:
+        rm = re.search(r"<!--\s*PROJECT-MAP:ROOTS:\s*(.*?)\s*-->", text)
+        if rm and "{{" not in rm.group(1):
+            roots_str = rm.group(1)
+    roots = [r.strip().strip("/") for r in roots_str.split(",") if r.strip()]
+    if roots:
+        ls_res = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "-z", "--", *roots], capture_output=True)
+        if ls_res.returncode != 0:
+            errors.append(f"git ls-files failed: {ls_res.stderr.decode('utf-8', errors='replace').strip()}")
+        else:
+            tracked = [f.decode("utf-8", errors="replace") for f in ls_res.stdout.split(b"\0") if f]
+            for f in tracked:
+                if not any(f == sp or f.startswith(sp + "/") for sp in leaf_paths):
+                    errors.append(f"unowned source file (no leaf constituent): {f}")
+
+    deps = {cid: set() for cid in leaves}
+    adj = {cid: [] for cid in leaves}
+    indeg = {cid: 0 for cid in leaves}
+    all_adj = {cid: [] for cid in constituents}
+    all_indeg = {cid: 0 for cid in constituents}
+    deferred_edges = 0
+    for e in edges:
+        u, v = e["From"], e["To"]
+        if u not in constituents or v not in constituents:
+            errors.append(f"{e['Edge']}: unknown constituent ({u} -> {v})")
+            continue
+        if "Confidence" in e:
+            cerr = validate_confidence(e["Confidence"])
+            if cerr:
+                errors.append(f"{e['Edge']}: {cerr}")
+        lu, lv = layer_num(constituents[u]["Layer"]), layer_num(constituents[v]["Layer"])
+        if lu >= 0 and lv >= 0 and lu < lv and not re.search(r"\bD-0*[1-9]\d*\b", e.get("Interface", "")):
+            errors.append(f"{e['Edge']}: upward layer edge {u}(L{lu}) -> {v}(L{lv}) without D-nnn decision")
+        if e.get("Type", "").strip().lower() in S.NON_RUNTIME_EDGE_TYPES:
+            deferred_edges += 1
+            continue
+        all_adj[v].append(u)
+        all_indeg[u] += 1
+        if u in leaves and v in leaves and v not in deps[u]:
+            deps[u].add(v)
+            adj[v].append(u)
+            indeg[u] += 1
+
+    # Check cycles across ALL constituents (including subsystems)
+    q_all = deque(sorted((c for c, d in all_indeg.items() if d == 0), key=nat_key))
+    vis_all = 0
+    while q_all:
+        u = q_all.popleft()
+        vis_all += 1
+        for nxt in sorted(all_adj[u], key=nat_key):
+            all_indeg[nxt] -= 1
+            if all_indeg[nxt] == 0:
+                q_all.append(nxt)
+    if vis_all != len(constituents):
+        cyc_all = sorted((c for c, d in all_indeg.items() if d > 0), key=nat_key)
+        errors.append(f"dependency cycle involving: {', '.join(cyc_all)}")
+
+    q = deque(sorted((c for c, d in indeg.items() if d == 0), key=nat_key))
+    order_lvl, visited = {}, 0
+    while q:
+        u = q.popleft()
+        visited += 1
+        order_lvl[u] = max([order_lvl[p] for p in deps[u]], default=0) + 1
+        for nxt in sorted(adj[u], key=nat_key):
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+    if visited != len(leaves) and vis_all == len(constituents):
+        cyc = sorted((c for c, d in indeg.items() if d > 0), key=nat_key)
+        errors.append(f"dependency cycle involving: {', '.join(cyc)}")
+
+    if T_START not in text or T_END not in text:
+        errors.append(f"missing TOC markers {T_START} / {T_END}")
+    if O_START not in text or O_END not in text:
+        errors.append(f"missing ORDER markers {O_START} / {O_END}")
+
+    if errors:
+        print("PROJECT-MAP errors:\n  " + "\n  ".join(shrink_errors + errors))
+        sys.exit(1)
+    if shrink_errors:
+        print("PROJECT-MAP errors:\n  " + "\n  ".join(shrink_errors))
+        sys.exit(1 if args.check else 4)
+
+    updated = text
+    toc_block = f"{T_START}\n{render_toc(constituents, children_map)}\n{T_END}"
+    updated = re.sub(rf"{re.escape(T_START)}.*?{re.escape(T_END)}", lambda _: toc_block, updated, flags=re.S)
+
+    rows = ["| Order | Constituent | Layer | Depends on | Status |", "|---|---|---|---|---|"]
+    for cid in sorted(leaves, key=lambda c: (order_lvl[c], nat_key(c))):
+        c = leaves[cid]
+        dstr = ", ".join(sorted(deps[cid], key=nat_key)) or "—"
+        rows.append(f"| {order_lvl[cid]} | {cid} | {c['Layer']} | {dstr} | {c['Status']} |")
+    order_block = f"{O_START}\n" + "\n".join(rows) + f"\n{O_END}"
+    updated = re.sub(rf"{re.escape(O_START)}.*?{re.escape(O_END)}", lambda _: order_block, updated, flags=re.S)
+    if args.update_appendix and A_START in updated and A_END in updated:
+        app_data = S.build_codebase_appendix(args.base, offline=args.offline, include_symbols=True, max_symbols=max(1, args.max_symbols))
+        app_block = f"{A_START}\n{S.render_codebase_appendix_md(app_data).rstrip()}\n{A_END}"
+        updated = re.sub(rf"{re.escape(A_START)}.*?{re.escape(A_END)}", lambda _: app_block, updated, flags=re.S)
+
+    musts = [f for f in features if f.get("MoSCoW", "").lower() == "must"]
+    must_done = sum(1 for f in musts if f.get("Status", "").lower() == "verified")
+    extra = f", {deferred_edges} type-only/deferred edge(s) excluded from build cycles" if deferred_edges else ""
+    ns_parts = [p for p in (
+        f"type_only_deferred={deferred_edges}" if deferred_edges else "",
+        f"planned_or_deprecated_paths_skipped={skipped_planned}" if skipped_planned else "",
+    ) if p]
+    ns_note = f" [not_shown: {', '.join(ns_parts)}]" if ns_parts else ""
+
+    if args.check:
+        if updated != orig_text:
+            cmd_hint = "scripts/verify/project-map --sync-status" if (args.sync_status and sync_changes) else "scripts/verify/project-map"
+            detail = "status, TOC, or build order" if (args.sync_status and sync_changes) else "TOC or build order"
+            sys.exit(f"DRIFT: PROJECT-MAP.md {detail} is stale; run {cmd_hint}")
+        print(f"OK: PROJECT-MAP.md valid ({len(leaves)} leaves, {len(edges)} edges{extra}, Must features {must_done}/{len(musts)} verified).{ns_note}")
+    elif args.dry_run:
+        if args.sync_status:
+            if sync_changes:
+                print("DRY-RUN would sync PROJECT-MAP.md status: " + ", ".join(sync_changes))
+            else:
+                print("OK: PROJECT-MAP.md statuses already match derived task progress.")
+        state = "would update status/TOC/build order" if updated != orig_text else "no changes needed"
+        print(f"DRY-RUN: PROJECT-MAP.md valid ({state}; {len(leaves)} leaves, Must features {must_done}/{len(musts)} verified).{ns_note}")
+    else:
+        S.atomic_write_text(doc, updated)
+        if args.sync_status:
+            if sync_changes:
+                print("Synced PROJECT-MAP.md status: " + ", ".join(sync_changes))
+            else:
+                print("OK: PROJECT-MAP.md statuses already match derived task progress.")
+        print(f"Updated PROJECT-MAP.md TOC & build order ({len(leaves)} leaves{extra}, Must features {must_done}/{len(musts)} verified).{ns_note}")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""Verify monotonic quality ratchets (verify/ratchet.json: rising floors + tightening max_debt ceilings), config schema integrity (--verify-config), hot-set size reporting & path safety (no byte or line ceiling on .md files), and perf ceilings/sanity floors (verify/budgets.json).
+Exit codes: 0 ok, 1 regression/stale-debt-slack/over-budget/invalid-config, 2 unverifiable/usage, 4 NEEDS_DECISION (--allow-lower without valid owner ADR --decision D-nnn)."""
+from __future__ import annotations
+import argparse, json, math, os, re, sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+_NL_OR_CTRL_RE = re.compile(r"[\x00-\x1f\x85\u2028\u2029]")
+_ANY_NL_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+
+def _reject_nan_const(tok: str):
+    raise ValueError(f"non-standard JSON constant {tok!r} forbidden")
+
+def _loads_strict(raw: str):
+    return json.loads(raw, parse_constant=_reject_nan_const)
+
+def _has_newline_str(obj) -> bool:
+    if isinstance(obj, str):
+        return bool(_ANY_NL_RE.search(obj))
+    if isinstance(obj, list):
+        return any(_has_newline_str(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_has_newline_str(k) or _has_newline_str(v) for k, v in obj.items())
+    return False
+
+def load_metrics_file(path_str: str) -> tuple[dict, list[str]]:
+    """Strictly load & validate a JSON metrics file (rejecting symlinks, NaN/Inf, bools-as-ints, and newlines)."""
+    p = Path(path_str)
+    if p.is_symlink():
+        return {}, [f"{path_str}: symlink forbidden for --metrics-file"]
+    if not p.exists():
+        return {}, [f"{path_str}: metrics file not found"]
+    if not p.is_file():
+        return {}, [f"{path_str}: metrics path must be a regular file"]
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return {}, [f"{path_str}: unable to read metrics file ({exc})"]
+    if not raw.strip():
+        return {}, [f"{path_str}: empty metrics file"]
+    try:
+        data = _loads_strict(raw)
+    except Exception as exc:
+        return {}, [f"{path_str}: invalid JSON ({exc})"]
+    if not isinstance(data, dict):
+        return {}, [f"{path_str}: root must be a JSON object"]
+    if _has_newline_str(data):
+        return {}, [f"{path_str}: newline characters forbidden inside metrics JSON strings"]
+
+    errs: list[str] = []
+    out: dict = {"test_count": None, "coverage_pct": None, "mutation_pct": None, "debt": {}, "perf": {}}
+    if "test_count" in data and data["test_count"] is not None:
+        tc = data["test_count"]
+        if isinstance(tc, bool) or not isinstance(tc, int) or tc < 0:
+            errs.append(f"{path_str}: test_count must be a non-negative integer, got {tc!r}")
+        else:
+            out["test_count"] = tc
+    for key in ("coverage_pct", "mutation_pct"):
+        if key in data and data[key] is not None:
+            v = data[key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not (0.0 <= float(v) <= 100.0):
+                errs.append(f"{path_str}: {key} must be a finite number in [0, 100], got {v!r}")
+            else:
+                out[key] = float(v)
+    if "debt" in data and data["debt"] is not None:
+        d_raw = data["debt"]
+        if not isinstance(d_raw, dict):
+            errs.append(f"{path_str}: debt must be a JSON object")
+        else:
+            for dk, dv in sorted(d_raw.items()):
+                if not isinstance(dk, str) or not dk.strip() or _NL_OR_CTRL_RE.search(dk) or "=" in dk:
+                    errs.append(f"{path_str}: invalid debt key {dk!r}")
+                    continue
+                if isinstance(dv, bool) or not isinstance(dv, int) or dv < 0:
+                    errs.append(f"{path_str}: debt.{dk} must be a non-negative integer, got {dv!r}")
+                    continue
+                out["debt"][dk.strip()] = dv
+    if "perf" in data and data["perf"] is not None:
+        p_raw = data["perf"]
+        if not isinstance(p_raw, dict):
+            errs.append(f"{path_str}: perf must be a JSON object")
+        else:
+            for pk, pv in sorted(p_raw.items()):
+                if not isinstance(pk, str) or not pk.strip() or _NL_OR_CTRL_RE.search(pk) or "=" in pk:
+                    errs.append(f"{path_str}: invalid perf key {pk!r}")
+                    continue
+                if isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)) or float(pv) < 0.0:
+                    errs.append(f"{path_str}: perf.{pk} must be a finite non-negative number, got {pv!r}")
+                    continue
+                out["perf"][pk.strip()] = float(pv)
+    return out, errs
+
+def verify_ratchet_config(path: Path) -> list[str]:
+    errs = []
+    if not path.is_file():
+        return [f"{path}: missing (commit verify/ratchet.json)"]
+    try:
+        data = _loads_strict(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"{path}: invalid JSON ({exc})"]
+    if not isinstance(data, dict):
+        return [f"{path}: root must be a JSON object"]
+    tc = data.get("test_count", 0)
+    if isinstance(tc, bool) or not isinstance(tc, int) or tc < 0:
+        errs.append(f"{path}: test_count must be a non-negative integer, got {tc!r}")
+    for key in ("coverage_pct", "mutation_pct"):
+        v = data.get(key, 0.0)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not (0.0 <= float(v) <= 100.0):
+            errs.append(f"{path}: {key} must be a finite number in [0, 100], got {v!r}")
+    if "max_debt" in data:
+        md = data["max_debt"]
+        if not isinstance(md, dict):
+            errs.append(f"{path}: max_debt must be a JSON object")
+        else:
+            for dk, dv in md.items():
+                if isinstance(dv, bool) or not isinstance(dv, int) or dv < 0:
+                    errs.append(f"{path}: max_debt.{dk} must be a non-negative integer, got {dv!r}")
+    return errs
+
+def verify_budgets_config(path: Path, cfg: dict) -> list[str]:
+    errs = []
+    if not isinstance(cfg, dict):
+        return [f"{path}: root must be a JSON object"]
+    hs = cfg.get("hot_set")
+    if hs is None:
+        hs = {}
+    if not isinstance(hs, dict):
+        return [f"{path}: hot_set must be an object"]
+    if "files" in hs:
+        fl = hs["files"]
+        if not isinstance(fl, list) or not all(isinstance(x, str) and x.strip() for x in fl):
+            errs.append(f"{path}: hot_set.files must be a list of non-empty strings")
+    if "tool_catalog_path" in hs and hs["tool_catalog_path"] is not None:
+        if not isinstance(hs["tool_catalog_path"], str):
+            errs.append(f"{path}: hot_set.tool_catalog_path must be a string")
+    if "max_tool_catalog_bytes" in hs and hs["max_tool_catalog_bytes"] is not None:
+        v = hs["max_tool_catalog_bytes"]
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            errs.append(f"{path}: hot_set.max_tool_catalog_bytes must be a positive integer, got {v!r}")
+    # Legacy .md byte/line/token ceiling keys are accepted (non-negative int or null) for backward compatibility,
+    # but are no longer enforced on .md files.
+    for key in ("max_agents_bytes", "max_program_bytes", "max_handoff_bytes", "max_handoff_lines", "max_lessons_bytes", "max_total_bytes", "max_total_est_tokens"):
+        if key in hs and hs[key] is not None:
+            v = hs[key]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                errs.append(f"{path}: hot_set.{key} must be a non-negative integer or null, got {v!r}")
+    perf = cfg.get("perf")
+    if perf is not None:
+        if not isinstance(perf, dict):
+            errs.append(f"{path}: perf must be an object")
+        else:
+            for pk, pv in perf.items():
+                if pk.startswith(("max_", "min_")) and pv is not None:
+                    if isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)):
+                        errs.append(f"{path}: perf.{pk} must be a finite number, got {pv!r}")
+                    elif pk == "max_regression_pct" and float(pv) < 0:
+                        errs.append(f"{path}: perf.max_regression_pct must be >= 0, got {pv!r}")
+    return errs
+
+def check_hot_set(cfg: dict) -> tuple[int, dict, list[str]]:
+    hs = cfg.get("hot_set") if isinstance(cfg.get("hot_set"), dict) else {}
+    raw_files = hs.get("files") if isinstance(hs.get("files"), list) else ["AGENTS.md", "PROGRAM.md", "HANDOFF.md", "verify/LESSONS.md"]
+    files = list(dict.fromkeys(S.norm_rel_path(str(x)) for x in raw_files if isinstance(x, str) and S.norm_rel_path(x)))
+    root = Path.cwd().resolve()
+    total_bytes, total_tokens = 0, 0
+    per_file, handoff_shards, missing_optional, violations = {}, {}, [], []
+
+    for rel in files:
+        p = S.safe_repo_path(rel, root, allow_secret=True)
+        if p is None:
+            violations.append(f"{rel}: path escapes repository root")
+            continue
+        if not p.is_file():
+            missing_optional.append(rel)
+            continue
+        raw = p.read_bytes()
+        txt = raw.decode("utf-8", errors="replace")
+        b = len(raw)
+        lines = len(txt.splitlines())
+        toks = S.est_tokens(txt, b)
+        total_bytes += b
+        total_tokens += toks
+        per_file[rel] = {"bytes": b, "lines": lines, "est_tokens": toks}
+
+    # Generated .md files (AGENTS.md, PROGRAM.md, HANDOFF.md, handoffs/*.md, verify/LESSONS.md, etc.)
+    # have no byte or line ceiling; their UTF-8 sizes, line counts, and estimated tokens are reported informatively.
+    hdir = Path("handoffs")
+    if hdir.is_dir():
+        for sp in sorted(hdir.rglob("*.md")):
+            if not sp.is_file():
+                continue
+            resolved_sp = S.safe_repo_path(sp, root, allow_secret=True)
+            if resolved_sp is None:
+                violations.append(f"{sp.as_posix()}: symlink/path escapes repository root")
+                continue
+            raw = resolved_sp.read_bytes()
+            txt = raw.decode("utf-8", errors="replace")
+            b, lines = len(raw), len(txt.splitlines())
+            rel = sp.as_posix()
+            handoff_shards[rel] = {"bytes": b, "lines": lines}
+
+    cat_path = hs.get("tool_catalog_path") or ""
+    cat_info = None
+    if isinstance(cat_path, str) and cat_path:
+        cp = S.safe_repo_path(cat_path, root, allow_secret=True)
+        if cp is None:
+            violations.append(f"tool catalog {cat_path}: path escapes repository root")
+        elif cp.is_file():
+            raw = cp.read_bytes()
+            cb = len(raw)
+            ct = S.est_tokens(raw.decode("utf-8", errors="replace"), cb)
+            cat_info = {"path": cat_path, "bytes": cb, "est_tokens": ct}
+            if not cat_path.lower().endswith(".md") and hs.get("max_tool_catalog_bytes") and cb > hs["max_tool_catalog_bytes"]:
+                violations.append(f"tool catalog {cat_path} bytes {cb} > cap {hs['max_tool_catalog_bytes']}")
+        else:
+            missing_optional.append(cat_path)
+
+    report = {
+        "md_byte_ceilings": False,
+        "handoff_line_ceiling": False,
+        "total_bytes": total_bytes,
+        "total_est_tokens": total_tokens,
+        "files": per_file,
+        "handoff_shards": handoff_shards,
+        "tool_catalog": cat_info,
+        "violations": violations,
+        "not_shown": {"missing_optional_files": missing_optional},
+    }
+    text_lines = []
+    if violations:
+        text_lines.append("HOT-SET CHECK VIOLATIONS:\n  " + "\n  ".join(violations))
+        if missing_optional:
+            text_lines.append(f"not_shown: missing_optional_files={','.join(missing_optional)}")
+    else:
+        shard_note = f", {len(handoff_shards)} shard(s)" if handoff_shards else ""
+        note = f" (not_shown: missing_optional={len(missing_optional)})" if missing_optional else ""
+        text_lines.append(f"OK: hot-set sizes reported (no .md size ceiling; {total_bytes} B, ~{total_tokens} est tokens across {len(per_file)} file(s){shard_note}){note}.")
+    return (1 if violations else 0), report, text_lines
+
+def check_perf_budgets(
+    cfg: dict,
+    raw_measures: list[str],
+    baseline_path: str,
+    extra_measures: dict[str, float] | None = None,
+) -> tuple[int, dict, list[str]]:
+    perf = cfg.get("perf") or {}
+    measured: dict[str, float] = dict(extra_measures or {})
+    for item in raw_measures:
+        if "=" not in item:
+            print(f"USAGE: --measure expects key=number, got '{item}'", file=sys.stderr)
+            return 2, {}, []
+        k, v = item.split("=", 1)
+        try:
+            fv = float(v.strip())
+            if not math.isfinite(fv):
+                raise ValueError("non-finite")
+            measured[k.strip()] = fv
+        except ValueError:
+            print(f"USAGE: non-numeric/non-finite value in --measure '{item}'", file=sys.stderr)
+            return 2, {}, []
+
+    violations, skipped, invalid_baselines = [], [], []
+    for k, limit in sorted(perf.items()):
+        if limit is None:
+            continue
+        if not isinstance(limit, (int, float)) or isinstance(limit, bool) or not math.isfinite(float(limit)):
+            violations.append(f"perf.{k}: invalid non-finite/non-numeric budget limit {limit!r}")
+            continue
+        if k.startswith("max_") and k != "max_regression_pct":
+            metric = k[4:]
+            if metric not in measured:
+                skipped.append(metric)
+            elif measured[metric] > limit:
+                violations.append(f"{metric}: measured {measured[metric]} > max {limit}")
+        elif k.startswith("min_"):
+            metric = k[4:]
+            if metric not in measured:
+                skipped.append(metric)
+            elif measured[metric] < limit:
+                violations.append(f"{metric}: measured {measured[metric]} < min {limit} (sanity/floor broken)")
+
+    max_reg = perf.get("max_regression_pct")
+    if baseline_path and max_reg is not None:
+        if isinstance(max_reg, bool) or not isinstance(max_reg, (int, float)) or not math.isfinite(float(max_reg)) or float(max_reg) < 0:
+            return 1, {"violations": ["perf.max_regression_pct invalid"]}, ["PERF CONFIG ERROR: max_regression_pct invalid"]
+        bp = Path(baseline_path)
+        if bp.is_symlink():
+            return 1, {"violations": [f"baseline '{baseline_path}' must not be a symlink"]}, [f"PERF BASELINE ERROR: '{baseline_path}' is a symlink"]
+        if not bp.is_file():
+            print(f"UNVERIFIABLE: baseline file '{baseline_path}' missing", file=sys.stderr)
+            return 2, {}, []
+        try:
+            base = _loads_strict(bp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"UNVERIFIABLE: invalid baseline JSON '{baseline_path}': {exc}", file=sys.stderr)
+            return 2, {}, []
+        if not isinstance(base, dict):
+            print(f"UNVERIFIABLE: baseline '{baseline_path}' root must be a JSON object", file=sys.stderr)
+            return 2, {}, []
+        for bk, bv in sorted(base.items()):
+            if bv is None:
+                continue
+            if isinstance(bv, bool) or not isinstance(bv, (int, float)) or not math.isfinite(float(bv)) or float(bv) <= 0:
+                invalid_baselines.append(bk)
+                violations.append(f"{bk}: invalid baseline value {bv!r} in '{baseline_path}' (must be finite number > 0)")
+        for metric, cur in sorted(measured.items()):
+            bv = base.get(metric)
+            if bv is None or metric in invalid_baselines:
+                continue
+            bval = float(bv)
+            if perf.get(f"max_{metric}") is not None:
+                pct = ((cur - bval) / bval) * 100.0
+                if pct > max_reg:
+                    violations.append(f"{metric}: regressed +{pct:.1f}% vs baseline {bval} (cap +{max_reg}%)")
+            if perf.get(f"min_{metric}") is not None:
+                pct = ((bval - cur) / bval) * 100.0
+                if pct > max_reg:
+                    violations.append(f"{metric}: dropped -{pct:.1f}% vs baseline {bval} (cap -{max_reg}%)")
+
+    ns_perf: dict = {"unmeasured_budget_keys": sorted(set(skipped))}
+    if invalid_baselines:
+        ns_perf["invalid_baseline_keys"] = sorted(set(invalid_baselines))
+    payload = {"measured": measured, "violations": violations, "not_shown": ns_perf}
+    text_lines = []
+    if violations:
+        text_lines.append("PERF/FOOTPRINT BUDGET VIOLATIONS:\n  " + "\n  ".join(violations))
+    else:
+        note = f" (not_shown: unmeasured_keys={len(set(skipped))})" if skipped else ""
+        text_lines.append(f"OK: performance/footprint budgets held ({len(measured)} metric(s) checked){note}.")
+    return (1 if violations else 0), payload, text_lines
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ratchet", default="verify/ratchet.json")
+    ap.add_argument("--budgets", default="", help="Path to verify/budgets.json")
+    ap.add_argument("--metrics-file", default="", help="Strict JSON metrics file (test_count, coverage_pct, mutation_pct, debt, perf)")
+    ap.add_argument("--verify-config", action="store_true", help="Validate ratchet.json and budgets.json schemas")
+    ap.add_argument("--check-hot-set", action="store_true", help="Report hot-set .md sizes (no .md byte or line ceiling) & enforce path safety")
+    ap.add_argument("--measure", action="append", default=[], help="Check perf metric key=value against verify/budgets.json (repeatable)")
+    ap.add_argument("--baseline", default="", help="Optional baseline JSON for max_regression_pct comparison")
+    ap.add_argument("--base", default="", help="Optional git base ref for authoritative ADR verification")
+    ap.add_argument("--tests", type=int, default=None)
+    ap.add_argument("--coverage", type=float, default=None)
+    ap.add_argument("--mutation", type=float, default=None)
+    ap.add_argument("--debt", action="append", default=[], help="Check tightening debt ceiling key=int against ratchet.json max_debt (repeatable)")
+    ap.add_argument("--tighten", action="store_true", help="Fail if any --debt actual is strictly below its max_debt ceiling (eliminates stale slack)")
+    ap.add_argument("--update", action="store_true", help="Integration lane: raise floors and tighten max_debt ceilings downward")
+    ap.add_argument("--allow-lower", action="store_true")
+    ap.add_argument("--decision", default="")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    # Reject non-finite / out-of-range CLI inputs (prevents IEEE 754 NaN floor bypass!)
+    if args.tests is not None and args.tests < 0:
+        print(f"USAGE: --tests must be >= 0, got {args.tests}", file=sys.stderr)
+        sys.exit(2)
+    for flag, val in (("--coverage", args.coverage), ("--mutation", args.mutation)):
+        if val is not None and (not math.isfinite(val) or not (0.0 <= val <= 100.0)):
+            print(f"USAGE: {flag} must be a finite number in [0, 100], got {val!r}", file=sys.stderr)
+            sys.exit(2)
+
+    metrics_data: dict = {"test_count": None, "coverage_pct": None, "mutation_pct": None, "debt": {}, "perf": {}}
+    if args.metrics_file:
+        metrics_data, m_errs = load_metrics_file(args.metrics_file)
+        if m_errs:
+            if args.json:
+                print(json.dumps({"ok": False, "metrics_errors": m_errs}, indent=2, allow_nan=False))
+            else:
+                print("METRICS FILE ERRORS:\n  " + "\n  ".join(m_errs))
+            sys.exit(1)
+
+    eff_tests = args.tests if args.tests is not None else metrics_data["test_count"]
+    eff_coverage = args.coverage if args.coverage is not None else metrics_data["coverage_pct"]
+    eff_mutation = args.mutation if args.mutation is not None else metrics_data["mutation_pct"]
+    metrics_perf: dict[str, float] = dict(metrics_data["perf"])
+    metrics_debt: dict[str, int] = dict(metrics_data["debt"])
+
+    rc = 0
+    config_errs: list[str] = []
+    if args.verify_config:
+        r_errs = verify_ratchet_config(Path(args.ratchet))
+        if r_errs:
+            config_errs.extend(r_errs)
+            if not args.json:
+                print("RATCHET CONFIG ERRORS:\n  " + "\n  ".join(r_errs))
+            rc = 1
+
+    has_perf_ops = bool(args.measure) or bool(metrics_perf)
+    has_ratchet_ops = (
+        any(v is not None for v in (eff_tests, eff_coverage, eff_mutation))
+        or bool(args.debt)
+        or bool(metrics_debt)
+        or bool(args.update)
+    )
+    hs_rep, perf_rep = None, None
+
+    if args.budgets or args.check_hot_set or has_perf_ops:
+        bpath = Path(args.budgets or "verify/budgets.json")
+        if not bpath.is_file():
+            print(f"UNVERIFIABLE: {bpath} missing", file=sys.stderr)
+            sys.exit(2)
+        try:
+            cfg = _loads_strict(bpath.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"BUDGET CONFIG ERROR: {bpath}: invalid JSON ({exc})", file=sys.stderr if args.json else sys.stdout)
+            sys.exit(1)
+        b_errs = verify_budgets_config(bpath, cfg)
+        if b_errs:
+            config_errs.extend(b_errs)
+            if not args.json:
+                print("BUDGET CONFIG ERRORS:\n  " + "\n  ".join(b_errs))
+            rc = 1
+        if args.check_hot_set:
+            hrc, hs_rep, hlines = check_hot_set(cfg)
+            rc = max(rc, hrc)
+            if not args.json:
+                for l in hlines:
+                    print(l)
+        if has_perf_ops:
+            prc, perf_rep, plines = check_perf_budgets(cfg, args.measure, args.baseline, extra_measures=metrics_perf)
+            if prc == 2:
+                sys.exit(2)
+            rc = max(rc, prc)
+            if not args.json:
+                for l in plines:
+                    print(l)
+        if not has_ratchet_ops:
+            if args.json:
+                if hs_rep is not None and perf_rep is None and not config_errs:
+                    print(json.dumps(hs_rep, indent=2, allow_nan=False))
+                elif perf_rep is not None and hs_rep is None and not config_errs:
+                    print(json.dumps(perf_rep, indent=2, allow_nan=False))
+                else:
+                    out_obj: dict = {"ok": rc == 0}
+                    if config_errs:
+                        out_obj["config_errors"] = config_errs
+                    if hs_rep is not None:
+                        out_obj["hot_set"] = hs_rep
+                    if perf_rep is not None:
+                        out_obj["perf"] = perf_rep
+                    print(json.dumps(out_obj, indent=2, allow_nan=False))
+            if rc:
+                sys.exit(rc)
+            return
+    elif args.verify_config and not has_ratchet_ops:
+        if args.json:
+            print(json.dumps({"ok": rc == 0, "config_errors": config_errs}, indent=2, allow_nan=False))
+        if rc:
+            sys.exit(rc)
+        if not args.json:
+            print(f"OK: ratchet config valid ({args.ratchet}).")
+        return
+    elif args.metrics_file and not has_ratchet_ops:
+        if args.json:
+            print(json.dumps({"ok": rc == 0, "updated": False}, indent=2, allow_nan=False))
+        else:
+            print(f"OK: metrics file valid ({args.metrics_file}; 0 metrics checked).")
+        if rc:
+            sys.exit(rc)
+        return
+
+    dec = args.decision.strip()
+    if dec and not re.match(r"^D-0*[1-9]\d*$", dec):
+        print("USAGE: --decision must match D-nnn (positive integer ADR ID).", file=sys.stderr)
+        sys.exit(4 if args.allow_lower else 2)
+    if args.allow_lower:
+        if not dec:
+            print("NEEDS_DECISION: --allow-lower requires an approved owner ADR (--decision D-nnn).", file=sys.stderr)
+            sys.exit(4)
+        adr_base = args.base.strip()
+        if not adr_base:
+            try:
+                adr_base = S.resolve_base_ref("", allow_head_fallback=False)
+            except ValueError:
+                adr_base = ""
+        adr_st = S.decision_status(dec, ref=adr_base)
+        if adr_st != "accepted":
+            where = f"{adr_base}:docs/decisions/{dec}*.md" if adr_base else f"docs/decisions/{dec}*.md"
+            print(f"NEEDS_DECISION: ADR {where} is {adr_st} (must be accepted).", file=sys.stderr)
+            sys.exit(4)
+
+    debt_measured: dict[str, int] = dict(metrics_debt)
+    for item in args.debt:
+        if "=" not in item:
+            print(f"USAGE: --debt expects key=int, got '{item}'", file=sys.stderr)
+            sys.exit(2)
+        dk, dv = item.split("=", 1)
+        dk = dk.strip()
+        try:
+            iv = int(dv.strip())
+            if iv < 0 or not dk:
+                raise ValueError("invalid")
+            debt_measured[dk] = iv
+        except ValueError:
+            print(f"USAGE: --debt expects non-negative integer in '{item}'", file=sys.stderr)
+            sys.exit(2)
+
+    path = Path(args.ratchet)
+    if not path.exists():
+        if args.update:
+            data = {"test_count": 0, "coverage_pct": 0.0, "mutation_pct": 0.0, "last_decision": ""}
+        else:
+            print(f"UNVERIFIABLE: {path} missing", file=sys.stderr)
+            sys.exit(2)
+    else:
+        r_schema_errs = verify_ratchet_config(path)
+        if r_schema_errs:
+            print("RATCHET CONFIG ERRORS:\n  " + "\n  ".join(r_schema_errs), file=sys.stderr if args.json else sys.stdout)
+            sys.exit(1)
+        data = _loads_strict(path.read_text(encoding="utf-8"))
+
+    measured = {"test_count": eff_tests, "coverage_pct": eff_coverage, "mutation_pct": eff_mutation}
+    regressions, unknown_debt, stale_slack = [], [], []
+    for key, val in measured.items():
+        if val is None:
+            continue
+        floor = data.get(key, 0)
+        if val < floor:
+            regressions.append(f"{key}: measured {val} < floor {floor}")
+
+    max_debt = data.get("max_debt") if isinstance(data.get("max_debt"), dict) else {}
+    for dk, dv in sorted(debt_measured.items()):
+        if dk in max_debt:
+            cap = int(max_debt[dk])
+            if dv > cap:
+                regressions.append(f"max_debt.{dk}: actual {dv} > ceiling {cap}")
+            elif args.tighten and not args.update and dv < cap:
+                stale_slack.append(f"max_debt.{dk}: actual {dv} < ceiling {cap} (tighten ceiling with --update so debt only shrinks)")
+        elif not args.update:
+            unknown_debt.append(f"max_debt.{dk}: unknown debt key (not declared in {path}; seed with --update)")
+
+    active_reg = unknown_debt + ([] if (args.allow_lower and dec) else regressions)
+    if active_reg or stale_slack or rc:
+        if args.json:
+            out_fail: dict = {"ok": False, "ratchet": data, "regressions": active_reg, "stale_slack": stale_slack}
+            if config_errs:
+                out_fail["config_errors"] = config_errs
+            if hs_rep is not None:
+                out_fail["hot_set"] = hs_rep
+            if perf_rep is not None:
+                out_fail["perf"] = perf_rep
+            print(json.dumps(out_fail, indent=2, allow_nan=False))
+        else:
+            if active_reg:
+                print("Ratchet regression:\n  " + "\n  ".join(active_reg))
+            if stale_slack:
+                print("STALE RATCHET SLACK:\n  " + "\n  ".join(stale_slack))
+        sys.exit(1)
+
+    if args.update:
+        for key, val in measured.items():
+            if val is not None:
+                data[key] = val if args.allow_lower else max(data.get(key, 0), val)
+        if debt_measured:
+            md_out = dict(max_debt)
+            for dk, dv in sorted(debt_measured.items()):
+                md_out[dk] = dv if (args.allow_lower or dk not in md_out) else min(int(md_out[dk]), dv)
+            data["max_debt"] = md_out
+        if dec:
+            data["last_decision"] = dec
+        path.parent.mkdir(parents=True, exist_ok=True)
+        S.atomic_write_text(path, json.dumps(data, indent=2, allow_nan=False) + "\n")
+        if args.json:
+            out_ok: dict = {"ok": True, "updated": True, "ratchet": data}
+            if hs_rep is not None:
+                out_ok["hot_set"] = hs_rep
+            if perf_rep is not None:
+                out_ok["perf"] = perf_rep
+            print(json.dumps(out_ok, indent=2, allow_nan=False))
+        else:
+            print(f"Updated {path}: {data}")
+    else:
+        if args.json:
+            out_ok = {"ok": True, "updated": False, "ratchet": data}
+            if hs_rep is not None:
+                out_ok["hot_set"] = hs_rep
+            if perf_rep is not None:
+                out_ok["perf"] = perf_rep
+            print(json.dumps(out_ok, indent=2, allow_nan=False))
+        else:
+            print(f"OK: ratchets held ({data}).")
+
+if __name__ == "__main__":
+    main()

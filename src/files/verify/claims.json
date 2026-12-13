@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "SMORT-NO-LOCAL-EVIDENCE",
+      "title": "Machine-local workstation path cited as public evidence",
+      "sev": "ERROR",
+      "pattern": "(?<![a-z0-9:/._-])(?:(?:/private)?(?:/tmp/|/users/|/home/|/var/folders/)[a-z0-9._/-]+|~/(?:[a-z0-9._/-]+)|[a-z]:[/\\\\]users[/\\\\][^\\s`]+)",
+      "context": "\\b(?:evidence|proof|verified|benchmark|measured|passed|output|report|gate log)\\b",
+      "exempt": [
+        "never cite|never machine-local|banned|forbid|prohibit|must not cite|do not cite|anti-slop|slop list|bad example|anti-example"
+      ],
+      "reason": "Machine-local paths (/tmp, /Users, /home, /var/folders, ~/, C:\\Users) cannot be inspected or reproduced by another contributor or CI.",
+      "rewrite": "Commit the fixture/report under the repo or cite a CI artifact or verify/logs/ relative path.",
+      "evidence": [
+        "AGENTS.md:1.7",
+        "docs/PLAYBOOK.md:3.5"
+      ],
+      "files": ["*.md"],
+      "code": false
+    },
+    {
+      "id": "SMORT-NO-FALSE-CI-GREEN",
+      "title": "Claiming CI green when CI was unavailable or skipped",
+      "sev": "ERROR",
+      "pattern": "\\bci(?:\\s*:\\s*|\\s+(?:is\\s+)?)(?:green|passed|passing)\\b",
+      "context": "\\b(?:unavailable|not run|skipped|offline|local[\\s-]+only)\\b",
+      "exempt": [
+        "never write|do not write|must not write|must not claim|banned|claiming `ci green`|cannot claim"
+      ],
+      "reason": "When CI did not execute, claiming 'CI green' fabricates verification authority.",
+      "rewrite": "Write `ci: unavailable (<reason>); local log verify/logs/... -> exit 0`.",
+      "evidence": [
+        "docs/PLAYBOOK.md:3.3",
+        "docs/PLAYBOOK.md:4.8"
+      ],
+      "files": ["*.md"],
+      "code": false
+    }
+  ]
+}

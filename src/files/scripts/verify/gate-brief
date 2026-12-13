@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""Generate a secret-redacted 1-screen plain-prose Availability Slot Brief with batched M0 (smort/dev -> main) promotion, PR-count slot cap (--max-prs 5, never starving large cohesive PRs), topological + natural A1 ordering, Risk-Sliced Review Maps for large PRs, counted autonomous ROI, JSON manifest export for slot-apply, and explicit not_shown accounting."""
+from __future__ import annotations
+import argparse, datetime, heapq, json, re, subprocess, sys, time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+CONTRACT_PATH_RE = re.compile(r"(?i)(?:^|/)(?:api|contracts?|schemas?|proto|openapi|types?|interfaces?|routes?|models?)(?:/|\.|$)")
+TEST_OR_DOC_RE = re.compile(r"(?i)(?:^|/)(?:tests?|__tests__|docs?)(?:/|$)|(?:\.test\.|\.spec\.|_test\.|\.md$)")
+
+def _md_cell(text: str) -> str:
+    return S._UNICODE_NL_RE.sub(" ", S.redact_secrets(str(text or ""))).replace("|", "\\|").strip()
+
+def _is_lockfile(path: str) -> bool:
+    name = Path(path.lower()).name
+    return name in S._LOCKFILE_BASENAMES or name.endswith(".lock") or "-lock." in name
+
+def natural_tid_key(tid: str) -> tuple[int, str]:
+    m = re.search(r"(\d+)", tid or "")
+    return (int(m.group(1)) if m else 999999, tid or "")
+
+def topo_sort_a1(items: list[dict]) -> list[dict]:
+    """Order A1 tasks topologically by depends_on, breaking ties globally by natural numeric task ID (T-2 before T-10)."""
+    by_id = {d.get("id", ""): d for d in items if d.get("id")}
+    indeg = {tid: 0 for tid in by_id}
+    adj: dict[str, list[str]] = {tid: [] for tid in by_id}
+    for tid, d in by_id.items():
+        deps = S.as_list(d.get("depends_on"))
+        for dep in deps:
+            if dep in by_id and dep != tid:
+                adj[dep].append(tid)
+                indeg[tid] += 1
+    heap = [(natural_tid_key(tid), tid) for tid, deg in indeg.items() if deg == 0]
+    heapq.heapify(heap)
+    ordered = []
+    while heap:
+        _, u = heapq.heappop(heap)
+        ordered.append(by_id[u])
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                heapq.heappush(heap, (natural_tid_key(v), v))
+    seen = {d.get("id") for d in ordered}
+    for tid in sorted((t for t in by_id if t not in seen), key=natural_tid_key):
+        ordered.append(by_id[tid])
+    return ordered
+
+def risk_slice_diff(base: str, ref: str, sensitive_pats: list[str] | tuple[str, ...]) -> tuple[int, dict]:
+    """Single --numstat -z pass returning (code_lines, risk_slice) for fast slot review."""
+    res = subprocess.run(
+        ["git", *S.GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--numstat", "-z", f"{base}...{ref}"],
+        capture_output=True,
+    )
+    buckets = {"sensitive": 0, "contracts": 0, "core": 0, "tests_docs": 0}
+    if res.returncode != 0:
+        return 0, {**buckets, "total": 0, "top_files": [], "diff_error": res.stderr.decode("utf-8", errors="replace").strip()}
+    per_file = []
+    code_lines = 0
+    for rec in res.stdout.split(b"\0"):
+        if not rec:
+            continue
+        parts = rec.decode("utf-8", errors="replace").split("\t", 2)
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        add, dele, path = int(parts[0]), int(parts[1]), parts[2].strip()
+        tot = add + dele
+        if not S._is_code_line_excluded(path):
+            code_lines += tot
+        if path.startswith(("tasks/", "changes/", "handoffs/", "verify/", "bindings/")) or _is_lockfile(path):
+            continue
+        if S.hits_sensitive_path(path, sensitive_pats):
+            buckets["sensitive"] += tot
+        elif TEST_OR_DOC_RE.search(path):
+            buckets["tests_docs"] += tot
+        elif CONTRACT_PATH_RE.search(path):
+            buckets["contracts"] += tot
+        else:
+            buckets["core"] += tot
+        per_file.append((tot, path, add, dele))
+    per_file.sort(reverse=True)
+    return code_lines, {
+        **buckets,
+        "total": sum(buckets.values()),
+        "top_files": [{"path": p, "added": a, "deleted": d} for _, p, a, d in per_file[:3]],
+    }
+
+def load_live_tasks(base: str, local_only: bool = False) -> dict[str, dict]:
+    base_sha, head_sha = S.rev_sha(base), S.rev_sha("HEAD")
+    if base_sha and head_sha and base_sha != head_sha:
+        tasks, _, _ = S.load_tasks_from_ref(base, include_archive=False)
+    else:
+        tasks = {}
+        if Path("tasks").is_dir():
+            for p in sorted(Path("tasks").glob("T-*.md")):
+                if not p.is_file():
+                    continue
+                d = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"))
+                if d.get("id"):
+                    tasks[d["id"]] = d
+    for m in S.inspect_live_task_branches(base, with_diff_files=False, with_diff_lines=False, local_only=local_only):
+        if m.get("merged_into_base"):
+            continue
+        tid = m["tid"]
+        base_t = tasks.get(tid)
+        if m["spec"] and m["blob"]:
+            br_t = S.parse_fm(m["blob"])
+            if base_t:
+                # Keep authoritative base fields (depends_on, requires_decisions, feature, approval_reason, title, priority, etc.)
+                merged = dict(base_t)
+                br_st = str(br_t.get("status") or "").strip().lower()
+                if br_st and br_st not in {"merged", "staged", "archived"}:
+                    merged["status"] = br_st
+                for live_k in ("claim", "pr", "verified_by", "verified_code_hash"):
+                    if str(br_t.get(live_k) or "").strip():
+                        merged[live_k] = br_t[live_k]
+                # Allow upward A0 -> A1 escalation from branch, never A1 -> A0 downgrade
+                if str(base_t.get("approval") or "").strip().upper() == "A1":
+                    merged["approval"] = "A1"
+                elif str(br_t.get("approval") or "").strip().upper() == "A1":
+                    merged["approval"] = "A1"
+                    if not str(merged.get("approval_reason") or "").strip() or str(merged.get("approval_reason")).strip().lower() == "none":
+                        merged["approval_reason"] = br_t.get("approval_reason") or "A1 review"
+                tasks[tid] = merged
+            else:
+                tasks[tid] = dict(br_t)
+        if tid in tasks:
+            tasks[tid]["_ref"] = m["ref"]
+            tasks[tid]["_sha"] = m.get("sha") or S.rev_sha(m["ref"])
+            note = S.read_verify_note(tasks[tid]["_sha"])
+            tasks[tid]["_note"] = note
+            if note and note.get("task") == tid and note.get("source_sha") == tasks[tid]["_sha"]:
+                note_st = str(note.get("status") or "").strip().lower()
+                if note_st in {"awaiting-slot", "verified"} and tasks[tid].get("status") not in {"awaiting-slot", "verified"}:
+                    tasks[tid]["status"] = note_st
+                # Escalate A0 -> A1 when verifier attestation note recorded A1 (fixes --notes-only escalation deadlock)
+                note_appr = str(note.get("approval") or "").strip().upper()
+                if note_appr == "A1" and str(tasks[tid].get("approval") or "").strip().upper() != "A1":
+                    tasks[tid]["approval"] = "A1"
+                    if not str(tasks[tid].get("approval_reason") or "").strip() or str(tasks[tid].get("approval_reason")).strip().lower() == "none":
+                        tasks[tid]["approval_reason"] = "escalated to A1 by verifier attestation"
+    return tasks
+
+def latest_signals(draft_inbox: int = 0) -> str:
+    sem_n = 0
+    cdir = Path("verify/conflicts")
+    if cdir.is_dir():
+        cfiles = sorted(cdir.glob("*.md"))
+        if cfiles:
+            sem_n = cfiles[-1].read_text(encoding="utf-8", errors="replace").count("| SEMANTIC-RISK |")
+    less_n, human_n = 0, 0
+    ov = Path("verify/.lessons_overlay.json")
+    if ov.is_file():
+        try:
+            d = json.loads(ov.read_text(encoding="utf-8"))
+            less_n = len(d.get("dead_ends", [])) + len(d.get("contested", []))
+            human_n = len(d.get("human_overrides", []))
+        except Exception:
+            pass
+    draft_part = f" · Draft inbox: {draft_inbox}" if draft_inbox else ""
+    return f"Semantic overlap alerts: {sem_n} · Active dead-ends/contested lessons: {less_n} · Human lesson overrides: {human_n}{draft_part}"
+
+def counted_roi(recent_count: int, staged_count: int, base_ref: str = "") -> str:
+    catches, runs = 0, 0
+    seen_logs: set[str] = set()
+    for ev in S.load_events(event_type="gate_run", since_days=7.0, ref=base_ref):
+        runs += 1
+        if not ev.get("ok"):
+            catches += 1
+        if ev.get("ref"):
+            seen_logs.add(Path(str(ev["ref"])).name)
+    ldir = Path("verify/logs")
+    cutoff_ep = time.time() - (7.0 * 86400.0)
+    if ldir.is_dir():
+        for lf in ldir.glob("gate-*.log"):
+            if not lf.is_file() or lf.name in seen_logs:
+                continue
+            try:
+                if lf.stat().st_mtime < cutoff_ep:
+                    continue
+            except OSError:
+                continue
+            lines = [ln.strip() for ln in lf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            runs += 1
+            tail = lines[-3:] if lines else []
+            done_line = next((ln for ln in reversed(tail) if ln.startswith("smort-done ")), "")
+            if done_line:
+                if "ok=0" in done_line or re.search(r"\bexit=[1-9]\d*\b", done_line):
+                    catches += 1
+            elif any(re.search(r"\(fails=[1-9]\d*\b", ln) for ln in tail):
+                catches += 1
+    hs_bytes, hs_toks = 0, 0
+    hs_files = ["AGENTS.md", "PROGRAM.md", "HANDOFF.md", "verify/LESSONS.md"]
+    bp = Path("verify/budgets.json")
+    if bp.is_file():
+        try:
+            bcfg = json.loads(bp.read_text(encoding="utf-8")).get("hot_set") or {}
+            hs_files = bcfg.get("files") or hs_files
+        except Exception:
+            pass
+    for rel in hs_files:
+        p = Path(rel)
+        if p.is_file():
+            raw = p.read_bytes()
+            b = len(raw)
+            hs_bytes += b
+            hs_toks += S.est_tokens(raw.decode("utf-8", errors="replace"), b)
+    staged_part = f" ({staged_count} staged on smort/dev awaiting M0)" if staged_count else ""
+    return f"{recent_count} base commit(s){staged_part} (0 interrupts) · {catches}/{runs} gate failure(s) caught pre-slot (7d) · Hot set: {hs_bytes} B (~{hs_toks} est tok)"
+
+def _format_usage_line(usage: dict | None) -> str:
+    if not isinstance(usage, dict) or not usage:
+        return ""
+    parts: list[str] = []
+    cost = usage.get("cost_usd")
+    if isinstance(cost, (int, float)) and cost > 0:
+        parts.append(f"${cost:.2f}")
+    tin = usage.get("tokens_in")
+    tout = usage.get("tokens_out")
+    tot = usage.get("tokens_total") or usage.get("total_tokens")
+    if (isinstance(tin, (int, float)) and tin > 0) or (isinstance(tout, (int, float)) and tout > 0):
+        parts.append(f"in={int(tin or 0):,}/out={int(tout or 0):,} tok")
+    elif isinstance(tot, (int, float)) and tot > 0:
+        parts.append(f"{int(tot):,} tok")
+    wall = usage.get("wall_s")
+    if isinstance(wall, (int, float)) and wall > 0:
+        parts.append(f"{wall:.1f}s wall")
+    if not parts:
+        return ""
+    return " · ".join(parts)
+
+def _format_note_v2_badge(note: dict | None) -> str:
+    if not isinstance(note, dict):
+        return ""
+    bits: list[str] = []
+    tier = str(note.get("policy_tier") or "").strip()
+    if tier:
+        bits.append(f"tier={tier}")
+    cov = note.get("coverage_rate")
+    if isinstance(cov, (int, float)):
+        bits.append(f"cov={int(round(cov * 100))}%")
+    ac_res = note.get("ac_results")
+    if isinstance(ac_res, list) and ac_res:
+        passed = sum(1 for r in ac_res if isinstance(r, dict) and r.get("passed"))
+        bits.append(f"ac={passed}/{len(ac_res)}")
+    if note.get("sig"):
+        bits.append("signed=yes")
+    neg = str(note.get("negative_control") or "").strip()
+    if neg:
+        bits.append(f"neg_ctrl={_md_cell(neg)[:60]}")
+    return "[" + ", ".join(bits) + "]" if bits else ""
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--slot", default="Slot")
+    ap.add_argument("--base", default="", help="Git integration base ref (auto-resolves smort/dev vs main/master/local when omitted)")
+    ap.add_argument("--since", default="24 hours ago")
+    ap.add_argument("--max-prs", type=int, default=5, help="Max A1 PRs bundled per slot (always admits >= 1)")
+    ap.add_argument("--max-lines", type=int, default=0, help="Optional opt-in line budget per slot (0 = unlimited; never starves first PR)")
+    ap.add_argument("--slice-lines", type=int, default=300, help="Emit Risk-Sliced Review Map for PRs/M0 with >= N code lines (0 disables)")
+    ap.add_argument("--offline", action="store_true", help="Skip network refs/notes/smort-verify fetch and inspect local branches only")
+    ap.add_argument("--json", action="store_true", help="Print machine-readable slot manifest JSON to stdout")
+    ap.add_argument("--json-out", default="", help="Write slot manifest JSON for scripts/verify/slot-apply")
+    args = ap.parse_args()
+
+    try:
+        base = S.resolve_base_ref(args.base, for_new_task=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    if not args.offline:
+        S.fetch_verify_notes()
+
+    main_ref = S.resolve_main_ref()
+    sens_pats = S.load_a1_sensitive_paths(base_ref=main_ref or base)
+    dev_commits, dev_lines, dev_slice, m0_blockers = [], 0, None, ""
+    if main_ref and base != main_ref and "smort/dev" in base:
+        dev_commits = subprocess.run(
+            ["git", "log", "--oneline", f"{main_ref}..{base}"], capture_output=True, text=True,
+        ).stdout.strip().splitlines()
+        if dev_commits:
+            dev_lines, dev_sl = risk_slice_diff(main_ref, base, sens_pats)
+            if args.slice_lines > 0 and dev_lines >= args.slice_lines:
+                dev_slice = dev_sl
+            m0_blockers = S.blocking_findings_for_item({"code": "M0", "kind": "m0-staging"}, main_ref, base)
+
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    tasks = load_live_tasks(base, local_only=args.offline)
+    a1_raw, decisions, ready_a0, non_ready = [], [], [], 0
+    for tid in sorted(tasks, key=natural_tid_key):
+        d = tasks[tid]
+        st, appr = str(d.get("status") or ""), str(d.get("approval") or "A1").upper()
+        if st in {"awaiting-slot", "verified"} and appr == "A1":
+            a1_raw.append(d)
+        elif st == "needs-approval":
+            decisions.append(d)
+        elif st == "ready" and appr == "A0":
+            ready_a0.append(tid)
+        else:
+            non_ready += 1
+    a1_all = topo_sort_a1(a1_raw)
+
+    all_recent = subprocess.run(
+        ["git", "log", f"--since={args.since}", "--oneline", base],
+        capture_output=True, text=True,
+    ).stdout.strip().splitlines()
+    recent = all_recent[:10]
+    commits_clipped = max(0, len(all_recent) - len(recent))
+
+    a1_merges, a1_deferred, total_lines = [], [], 0
+    deferred_ids: set[str] = set()
+    pr_cap = max(1, args.max_prs)
+    for d in a1_all:
+        ln, sl = (risk_slice_diff(base, d["_ref"], sens_pats) if d.get("_ref") else (0, None))
+        d["_code_lines"] = ln
+        deps_deferred = any(dep in deferred_ids for dep in S.as_list(d.get("depends_on")))
+        within_prs = len(a1_merges) < pr_cap
+        within_lines = (args.max_lines <= 0) or (total_lines + ln <= args.max_lines)
+        if not deps_deferred and (not a1_merges or (within_prs and within_lines)):
+            if args.slice_lines > 0 and ln >= args.slice_lines and sl:
+                d["_risk_slice"] = sl
+            a1_merges.append(d)
+            total_lines += ln
+        else:
+            a1_deferred.append(d)
+            if d.get("id"):
+                deferred_ids.add(str(d["id"]))
+
+    manifest_merges = []
+    blocked_items = 0
+    orphan_items = 0
+    unmet_dec_items = 0
+    unattested_items = 0
+    if dev_commits:
+        if m0_blockers:
+            blocked_items += 1
+        manifest_merges.append({
+            "code": "M0",
+            "kind": "m0-staging",
+            "source_ref": S.redact_secrets(base),
+            "head_sha": S.rev_sha(base),
+            "target_ref": S.redact_secrets(main_ref),
+            "commit_count": len(dev_commits),
+            "code_lines": dev_lines,
+            "verified": not bool(m0_blockers),
+            "blocking_findings": S.redact_secrets(m0_blockers),
+            "blocked_reasons": [S.redact_secrets(m0_blockers)] if m0_blockers else [],
+            "risk_slice": dev_slice,
+        })
+    for i, d in enumerate(a1_merges, 1):
+        br_ref = d.get("_ref") or f"smort/{d.get('id', '')}"
+        br_sha = d.get("_sha") or (S.rev_sha(br_ref) if S.ref_exists(br_ref) else "")
+        note = d.get("_note") if "_note" in d else (S.read_verify_note(br_sha) if br_sha else None)
+        valid_note = bool(note and note.get("task") == d.get("id") and note.get("source_sha") == br_sha)
+        block_msg = S.blocking_findings_for_item({"task_id": d.get("id", "")}, base, br_sha, note=note) if br_sha else ""
+        unmet_adrs = S.unmet_decision_deps(d, ref=base)
+        block_reasons: list[str] = []
+        if block_msg:
+            block_reasons.append(block_msg)
+            blocked_items += 1
+        if unmet_adrs:
+            block_reasons.append("unmet decision dep(s): " + ", ".join(unmet_adrs))
+            unmet_dec_items += 1
+        if br_sha and not valid_note:
+            block_reasons.append("missing attestation note (refs/notes/smort-verify)")
+            unattested_items += 1
+        d["_blocking_findings"] = block_msg
+        d["_block_reasons"] = block_reasons
+        d["_note_resolved"] = note if valid_note else None
+        d["_head_sha"] = br_sha
+        if not br_sha:
+            orphan_items += 1
+        note_obj = note if valid_note else {}
+        manifest_merges.append({
+            "code": f"M{i}",
+            "kind": "a1-pr",
+            "task_id": d.get("id", ""),
+            "title": S.redact_secrets(d.get("title", "")),
+            "feature": S.redact_secrets(str(d.get("feature", ""))),
+            "branch": S.redact_secrets(br_ref),
+            "head_sha": br_sha,
+            "target_ref": S.redact_secrets(main_ref or base),
+            "pr": S.redact_secrets(str(d.get("pr", "none"))),
+            "status": d.get("status", ""),
+            "verified": d.get("status", "") in {"awaiting-slot", "verified"},
+            "attested_note": valid_note,
+            "verified_by": S.redact_secrets(str(note_obj.get("verifier") or d.get("verified_by", ""))),
+            "verified_code_hash": str(note_obj.get("verified_code_hash") or d.get("verified_code_hash", "")),
+            "policy_tier": str(note_obj.get("policy_tier") or ""),
+            "coverage_rate": note_obj.get("coverage_rate"),
+            "ac_results": note_obj.get("ac_results") or [],
+            "signed": bool(note_obj.get("sig")),
+            "negative_control": S.redact_secrets(str(note_obj.get("negative_control") or "")),
+            "code_lines": d.get("_code_lines", 0),
+            "approval_reason": S.redact_secrets(d.get("approval_reason", "A1 review")),
+            "unmet_decisions": unmet_adrs,
+            "blocking_findings": S.redact_secrets(block_msg),
+            "blocked_reasons": [S.redact_secrets(r) for r in block_reasons],
+            "risk_slice": d.get("_risk_slice"),
+        })
+    manifest_decisions = [
+        {
+            "code": f"D{i}",
+            "task_id": d.get("id", ""),
+            "title": S.redact_secrets(d.get("title", "")),
+            "approval_reason": S.redact_secrets(d.get("approval_reason", "decision needed")),
+        }
+        for i, d in enumerate(decisions, 1)
+    ]
+    dyn_prog = S.compute_dynamic_progress(base, live=True, offline=args.offline)
+    draft_inbox = int((dyn_prog.get("tasks") or {}).get("draft_inbox") or 0)
+    usage_7d = S.summarize_usage_7d(ref=base) if hasattr(S, "summarize_usage_7d") else {}
+    usage_line = _format_usage_line(usage_7d)
+    not_shown_map = {
+        "a1_overflow_deferred": len(a1_deferred),
+        "commits_clipped": commits_clipped,
+        "other_non_ready_tasks": non_ready,
+        "blocked_by_findings": blocked_items,
+        "blocked_by_decisions": unmet_dec_items,
+        "blocked_by_missing_attestation": unattested_items,
+        "missing_branch_tasks": orphan_items,
+    }
+    manifest = {
+        "schema_version": 1,
+        "slot": S.redact_secrets(args.slot),
+        "generated_at_utc": now,
+        "base": S.redact_secrets(base),
+        "main": S.redact_secrets(main_ref),
+        "draft_inbox": draft_inbox,
+        "usage_7d": usage_7d if usage_line else None,
+        "merges": manifest_merges,
+        "decisions": manifest_decisions,
+        "not_shown": not_shown_map,
+    }
+    if args.json_out:
+        S.atomic_write_text(Path(args.json_out), json.dumps(manifest, indent=2) + "\n")
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+        return
+
+    if not dev_commits and not a1_all and not decisions and not recent:
+        print("NO-OP: nothing awaiting your slot (send nothing).")
+        return
+
+    merge_codes = [
+        m["code"] for m in manifest_merges
+        if m.get("head_sha")
+        and not m.get("blocking_findings")
+        and not m.get("blocked_reasons")
+        and not m.get("unmet_decisions")
+        and (m.get("kind") != "a1-pr" or m.get("attested_note"))
+    ]
+    reply_parts = [f"approve {' '.join(merge_codes)}" if merge_codes else ""]
+    reply_parts += [f"D{i+1} A" for i in range(len(decisions))]
+    reply_hint = "; ".join(p for p in reply_parts if p) or "no action needed"
+
+    ms_p = dyn_prog["must_summary"]
+    feat_line = f"{ms_p['verified']}/{ms_p['total']} Must ({ms_p['strict_pct']}% strict, {ms_p['weighted_pct']}% weighted)" if ms_p["total"] > 0 else S.format_feature_progress()
+    buf = [
+        f"# Slot brief ({_md_cell(args.slot)}): {now}\n",
+        "## 0. Progress to completion & counted ROI",
+        f"- **Features:** {feat_line}",
+        f"- **Counted autonomous ROI:** {counted_roi(len(all_recent), len(dev_commits), base_ref=base)}",
+        f"- **Signals:** {latest_signals(draft_inbox=draft_inbox)}",
+    ]
+    if usage_line:
+        buf.append(f"- **Usage (7d):** {usage_line}")
+    buf += [
+        f"- **One-line reply template:** `{reply_hint}`\n",
+        f"## 1. Merges awaiting your slot (A1 PRs: {len(a1_merges)}/{pr_cap} max, code diff: {total_lines} lines; staged smort/dev: {len(dev_commits)} commit(s))",
+    ]
+    if dev_commits or a1_merges:
+        buf += ["| Code | Task / Branch | Feature | Code lines | PR | Why owner review focus |", "|---|---|---|---|---|---|"]
+        if dev_commits:
+            m0_why = f"BLOCKED ({m0_blockers})" if m0_blockers else f"Autonomous A0 staging promotion to `{main_ref}`"
+            buf.append(f"| `M0` | `{_md_cell(base)} -> {_md_cell(main_ref)}` | {len(dev_commits)} staged A0 commit(s) | {dev_lines} | batched | {_md_cell(m0_why)} |")
+        for i, d in enumerate(a1_merges, 1):
+            why = d.get("approval_reason", "A1 review")
+            badge = _format_note_v2_badge(d.get("_note_resolved"))
+            if badge:
+                why = f"{why} {badge}"
+            if d.get("_block_reasons"):
+                why = f"BLOCKED ({'; '.join(d['_block_reasons'])}); {why}"
+            elif not d.get("_head_sha"):
+                why = f"NO LIVE BRANCH; {why}"
+            buf.append(
+                f"| `M{i}` | {_md_cell(d.get('id'))} {_md_cell(d.get('title',''))} | {_md_cell(d.get('feature','—'))} "
+                f"| {d.get('_code_lines', 0)} | {_md_cell(d.get('pr','none'))} | {_md_cell(why)} |"
+            )
+    else:
+        buf.append("_None awaiting approval._")
+    if dev_commits or a1_merges:
+        buf.append("\n### Change briefs")
+        if dev_commits:
+            buf.append(f"- `M0`: {_md_cell(S.change_brief_for_ref(base, since_ref=main_ref))}")
+        for i, d in enumerate(a1_merges, 1):
+            ref = d.get("_ref") or f"smort/{d.get('id', '')}"
+            badge = _format_note_v2_badge(d.get("_note_resolved"))
+            b_tail = f" {badge}" if badge else ""
+            buf.append(f"- `M{i}` ({_md_cell(d.get('id'))}): {_md_cell(S.change_brief_for_ref(ref, str(d.get('id') or '')))}{b_tail}")
+
+    sliced_items = []
+    if dev_slice:
+        sliced_items.append(("M0", dev_lines, dev_slice))
+    for i, d in enumerate(a1_merges, 1):
+        if d.get("_risk_slice"):
+            sliced_items.append((f"M{i}", d.get("_code_lines", 0), d["_risk_slice"]))
+    if sliced_items:
+        buf.append(f"\n### Risk-Sliced Review Maps (cohesive changes >= {args.slice_lines} code lines)")
+        for code, ln, sl in sliced_items:
+            tops = ", ".join(f"`{t['path']}` (+{t['added']}/-{t['deleted']})" for t in sl["top_files"]) or "none"
+            buf.append(
+                f"- **`{code}` ({ln} code lines):** sensitive={sl['sensitive']}, contracts/api={sl['contracts']}, "
+                f"core={sl['core']}, tests/docs={sl['tests_docs']} · Top hotspots: {tops}"
+            )
+
+    if a1_deferred:
+        buf.append("\n_Deferred to next slot (slot batch cap reached): " + ", ".join(f"{d.get('id')} ({d.get('_code_lines',0)} lines)" for d in a1_deferred) + "_")
+    buf.append("\n## 2. Decisions awaiting your slot")
+    if decisions:
+        for i, d in enumerate(decisions, 1):
+            buf.append(f"- **`D{i}`** [{_md_cell(d.get('id'))}] {_md_cell(d.get('title',''))} — reason: {_md_cell(d.get('approval_reason','decision needed'))}")
+    else:
+        buf.append("_None._")
+    buf.append(f"\n## 3. Autonomous activity on `{base}` (since {args.since})")
+    buf.append("\n".join(f"- `{l}`" for l in recent) if recent else "- _None._")
+    draft_q = f"\n- Draft inbox (`smort-triage promote`): {draft_inbox}" if draft_inbox else ""
+    buf.append(f"\n## 4. Next autonomous A0 queue\n- {', '.join(ready_a0) or 'none'}{draft_q}")
+    extra_ns = ""
+    if blocked_items:
+        extra_ns += f", blocked_by_findings={blocked_items}"
+    if unmet_dec_items:
+        extra_ns += f", blocked_by_decisions={unmet_dec_items}"
+    if unattested_items:
+        extra_ns += f", blocked_by_missing_attestation={unattested_items}"
+    if orphan_items:
+        extra_ns += f", missing_branch_tasks={orphan_items}"
+    buf.append(f"\n_not_shown: a1_overflow_deferred={len(a1_deferred)}, commits_clipped={commits_clipped}, other_non_ready_tasks={non_ready}{extra_ns}_")
+    print(S.redact_secrets("\n".join(buf)))
+
+if __name__ == "__main__":
+    main()

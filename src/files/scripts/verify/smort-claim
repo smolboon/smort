@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""1-command atomic task claimer: resolves integration base, picks explicit or top unblocked task via tasks-index --live --next,
+creates canonical branch smort/T-nnn, updates task YAML frontmatter (status: claimed, claim, claimed_at), commits, pushes via
+create-only Git CAS lease, runs double-checked --claim-check overlap lock, and cleanly rolls back + retries next candidate on race loss.
+Exit codes: 0 claimed (or dry-run ok), 1 dirty tree / non-ready / blocked / claim race exhausted / git failure, 2 usage/invalid base, 4 no ready task / not found."""
+from __future__ import annotations
+import argparse, datetime, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+DONE_STATES = {"staged", "merged"}
+TERMINAL_RESUME_STATES = {"staged", "merged", "rejected", "archived"}
+
+def paths_overlap_dnt(touch_pats: list[str], dnt_pats: list[str]) -> list[str]:
+    hits = []
+    for tp in touch_pats:
+        for dp in dnt_pats:
+            if S.patterns_overlap(tp.lower(), dp.lower()):
+                hits.append(f"{tp} <-> {dp}")
+    return hits
+
+def _has_recent_handoff(tid: str, claim: str, stale_hours: float) -> bool:
+    """Return True if any handoffs/*.md mentioning tid or owned by claimant was updated within stale_hours."""
+    if stale_hours <= 0:
+        return False
+    hdir = Path("handoffs")
+    if not hdir.is_dir():
+        return False
+    now_t = time.time()
+    cutoff_s = stale_hours * 3600.0
+    claim_slugs = {S.safe_shard_slug(c.strip()).lower() for c in str(claim or "").split(",") if c.strip() and c.strip().lower() != "none"}
+    tid_re = re.compile(rf"\b{re.escape(tid)}\b")
+    for hp in hdir.glob("*.md"):
+        try:
+            st = hp.stat()
+        except OSError:
+            continue
+        if (now_t - st.st_mtime) >= cutoff_s:
+            continue
+        if hp.stem.lower() in claim_slugs:
+            return True
+        try:
+            txt = hp.read_text(encoding="utf-8", errors="replace")[:32768]
+            if tid_re.search(txt):
+                return True
+        except OSError:
+            continue
+    return False
+
+def _unmet_constituent_deps(fm: dict, base: str, base_tasks: dict, base_archived: set[str]) -> list[str]:
+    """Check PROJECT-MAP.md required upstream constituent dependencies for explicit smort-claim T-nnn."""
+    consts = S.as_list(fm.get("constituents"))
+    if not consts:
+        return []
+    pm_ref = base if base != "HEAD" else ""
+    leaves, pm_edges, _, _ = S.load_constituent_leaves(ref=pm_ref)
+    if not pm_edges:
+        return []
+    req_by_const: dict[str, set[str]] = {}
+    for e in pm_edges:
+        u, v = e.get("From", ""), e.get("To", "")
+        if not (u and v and u != v):
+            continue
+        if e.get("Required", "yes").strip().lower() != "yes":
+            continue
+        if e.get("Type", "").strip().lower() in S.NON_RUNTIME_EDGE_TYPES:
+            continue
+        if "{{" in str(e.get("Interface", "")):
+            continue
+        req_by_const.setdefault(u, set()).add(v)
+    if not req_by_const:
+        return []
+    satisfied: set[str] = set()
+    for cid, c in leaves.items():
+        st_toks = str(c.get("Status", "")).strip().lower().split()
+        cst = st_toks[0] if st_toks else ""
+        if "{{" in str(c.get("Source path", "")) or "{{" in str(c.get("Name", "")) or cst in ("built", "verified"):
+            satisfied.add(cid)
+    tasks_by_const: dict[str, list[dict]] = {}
+    for ot in base_tasks.values():
+        ost = str(ot.get("status", "")).strip().lower()
+        if ost == "rejected":
+            continue
+        for c in S.as_list(ot.get("constituents")):
+            tasks_by_const.setdefault(c, []).append(ot)
+    for c, tlist in tasks_by_const.items():
+        if any(str(ot.get("contract_only", "false")).strip().lower() == "true" and str(ot.get("status", "")).strip().lower() in ({"verified", "awaiting-slot"} | DONE_STATES) for ot in tlist):
+            satisfied.add(c)
+        elif tlist and all(str(ot.get("status", "")).strip().lower() in DONE_STATES for ot in tlist):
+            satisfied.add(c)
+    const_set = set(consts)
+    unmet: list[str] = []
+    for c in consts:
+        for dep_c in sorted(req_by_const.get(c, ())):
+            if dep_c not in const_set and dep_c not in satisfied:
+                unmet.append(f"{c}->{dep_c}")
+    return unmet
+
+def rollback_branch(orig_ref: str, branch_name: str, delete_remote: bool, created_untracked: list[Path] | None = None) -> None:
+    if delete_remote:
+        dr = subprocess.run(["git", "push", "origin", "--delete", branch_name], capture_output=True, text=True)
+        if dr.returncode != 0:
+            print(f"WARN: rollback failed to delete origin/{branch_name}: {dr.stderr.strip()}", file=sys.stderr)
+    subprocess.run(["git", "reset", "--hard", "HEAD"], capture_output=True)
+    for up in (created_untracked or []):
+        try:
+            if up.exists():
+                up.unlink()
+        except OSError:
+            pass
+    co = subprocess.run(["git", "checkout", orig_ref], capture_output=True, text=True)
+    if co.returncode != 0:
+        print(f"WARN: rollback failed to checkout '{orig_ref}': {co.stderr.strip()}", file=sys.stderr)
+    dl = subprocess.run(["git", "branch", "-D", branch_name], capture_output=True, text=True)
+    if dl.returncode != 0:
+        print(f"WARN: rollback failed to delete local '{branch_name}': {dl.stderr.strip()}", file=sys.stderr)
+
+def emit_error(args, rc: int, reason: str, msg: str, extra: dict | None = None) -> None:
+    if args.json:
+        print(json.dumps({"ok": False, "reason": reason, "error": msg, **(extra or {})}, indent=2))
+    elif args.compact:
+        clean = S.compact_escape(msg)
+        print(f'@err reason={reason} msg="{clean}"')
+    else:
+        print(msg, file=sys.stderr)
+    sys.exit(rc)
+
+def main():
+    ap = argparse.ArgumentParser(description="1-command atomic smort task claimer with overlap check & auto-rollback")
+    ap.add_argument("task", nargs="?", default="", help="Optional explicit task ID (T-nnn); omit to pick top unblocked candidate")
+    ap.add_argument("--lane", default="", help="Filter --next candidates by lane (e.g. backend, frontend)")
+    ap.add_argument("--approval", default="", help="Filter --next candidates by approval class (A0 or A1)")
+    ap.add_argument("--agent", default=os.environ.get("SMORT_AGENT", "agent"), help="Claimant agent slug (recorded in task YAML claim:)")
+    ap.add_argument("--base", default="", help="Git base ref (auto-resolves smort/dev vs main/master/local when omitted)")
+    ap.add_argument("--retries", type=int, default=3, help="Max candidate retries on CAS/overlap race loss (default: 3)")
+    ap.add_argument("--ignore-lifecycle", action="store_true", help="Ignore PROGRAM.md maintenance/freeze stop guard")
+    ap.add_argument("--resume", action="store_true", help="Resume your existing in-flight smort/T-nnn branch (optionally with --rebase)")
+    ap.add_argument("--rebase", action="store_true", help="With --resume, rebase your in-flight branch onto base if behind")
+    ap.add_argument("--park-stale", action="store_true", help="Integration lane: park stale peer claims (preserving WIP refs under refs/smort/parked/)")
+    ap.add_argument("--stale-hours", type=float, default=2.0, help="Staleness threshold in hours for --park-stale (default: 2.0)")
+    ap.add_argument("--execute", action="store_true", help="With --park-stale, commit parked task resets and remove stale branches (default: dry-run)")
+    ap.add_argument("--push", action="store_true", help="With --park-stale --execute, push updated integration branch and delete stale origin branches")
+    ap.add_argument("--dry-run", action="store_true", help="Show selected task & branch plan without mutating Git or files")
+    ap.add_argument("--offline", action="store_true", help="Skip git fetch/push (still runs local --claim-check overlap guard)")
+    ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
+    ap.add_argument("--json", action="store_true", help="Emit claim result as JSON")
+    args = ap.parse_args()
+
+    agent = (args.agent or "").strip()
+    ok_ag, ag_err = S.validate_agent_slug(agent)
+    if not ok_ag:
+        emit_error(args, 2, "invalid_agent", f"ERROR: {ag_err}")
+    args.agent = agent
+
+    if args.resume and args.park_stale:
+        emit_error(args, 2, "conflicting_flags", "USAGE: pass either --resume or --park-stale, not both")
+
+    is_readonly = bool(args.dry_run) or (bool(args.park_stale) and not bool(args.execute))
+    if S.is_dirty_tree() and not is_readonly and not (args.resume and not args.rebase):
+        emit_error(args, 1, "dirty_tree", "ERROR: working tree dirty; commit or stash WIP before running smort-claim")
+
+    remote_ok = S.has_origin() and not args.offline
+    if remote_ok and (not is_readonly or args.park_stale or args.resume):
+        subprocess.run(["git", "fetch", "origin", "--prune"], capture_output=True)
+
+    try:
+        base = S.resolve_base_ref(args.base, for_new_task=True)
+    except ValueError as exc:
+        emit_error(args, 2, "invalid_base", f"ERROR: {exc}")
+
+    # Mode A: --resume existing in-flight task branch for this agent (or explicit T-nnn)
+    if args.resume:
+        cur_br = S.current_branch()
+        target_tid = args.task.strip()
+        target_br = ""
+        if not target_tid and re.match(r"^smort/(T-\d+)", cur_br):
+            target_tid = re.match(r"^smort/(T-\d+)", cur_br).group(1)
+            target_br = cur_br
+        elif target_tid:
+            target_br = f"smort/{target_tid}"
+        else:
+            # Discover across remote + fallback to unpushed local branches
+            found_live = S.inspect_live_task_branches(base, with_diff_files=False, with_diff_lines=False, local_only=args.offline)
+            if not args.offline:
+                seen_tids = {m["tid"] for m in found_live}
+                for lm in S.inspect_live_task_branches(base, with_diff_files=False, with_diff_lines=False, local_only=True):
+                    if lm["tid"] not in seen_tids:
+                        found_live.append(lm)
+            for m in found_live:
+                fm_b = S.parse_fm(m.get("blob") or "")
+                st_b = str(fm_b.get("status") or "").strip().lower()
+                if st_b in TERMINAL_RESUME_STATES:
+                    continue
+                claim_s = str(fm_b.get("claim") or "").strip().lower()
+                if agent.lower() in [c.strip() for c in claim_s.split(",")]:
+                    target_tid = m["tid"]
+                    target_br = f"smort/{target_tid}"
+                    break
+        if not target_tid:
+            emit_error(args, 4, "no_inflight_claim", f"NOT FOUND: no active smort/T-* claim found for agent '{agent}'")
+
+        has_local_br = S.ref_exists(target_br)
+        has_rem_br = S.ref_exists(f"origin/{target_br}")
+        if not has_local_br and not has_rem_br:
+            emit_error(args, 4, "branch_not_found", f"NOT FOUND: branch '{target_br}' does not exist locally or on origin")
+
+        inspect_ref = target_br if has_local_br else f"origin/{target_br}"
+        remote_behind_local = False
+        local_behind_remote = False
+        if has_local_br and has_rem_br:
+            loc_sha = S.rev_sha(target_br)
+            rem_sha = S.rev_sha(f"origin/{target_br}")
+            if loc_sha != rem_sha:
+                local_behind_remote = subprocess.run(["git", "merge-base", "--is-ancestor", loc_sha, rem_sha], capture_output=True).returncode == 0
+                remote_behind_local = subprocess.run(["git", "merge-base", "--is-ancestor", rem_sha, loc_sha], capture_output=True).returncode == 0
+                if not local_behind_remote and not remote_behind_local:
+                    emit_error(
+                        args, 1, "branch_diverged",
+                        f"DIVERGED: local '{target_br}' ({loc_sha[:10]}) diverged from 'origin/{target_br}' ({rem_sha[:10]}); reconcile before resuming",
+                    )
+                if local_behind_remote:
+                    inspect_ref = f"origin/{target_br}"
+
+        # Verify task non-terminal status & --agent ownership even when already on smort/T-nnn!
+        _, r_fm, _ = S.read_task_on_ref(inspect_ref, target_tid)
+        if r_fm:
+            r_st = str(r_fm.get("status", "")).strip().lower()
+            if r_st in TERMINAL_RESUME_STATES:
+                emit_error(args, 1, "terminal_task", f"BLOCKED: cannot resume {target_tid}; task status is terminal ('{r_st}')")
+            r_claim = str(r_fm.get("claim", "")).strip()
+            if r_claim and r_claim.lower() != "none":
+                claimants = [c.strip().lower() for c in r_claim.split(",") if c.strip()]
+                if agent.lower() not in claimants and args.agent != "agent":
+                    emit_error(
+                        args, 1, "claim_owner_mismatch",
+                        f"BLOCKED: {target_tid} is claimed by '{r_claim}', not '--agent {agent}'",
+                    )
+
+        ahead, behind = 0, 0
+        ab = subprocess.run(["git", "rev-list", "--left-right", "--count", f"{base}...{inspect_ref}"], capture_output=True, text=True)
+        if ab.returncode == 0 and len(ab.stdout.split()) == 2:
+            behind, ahead = int(ab.stdout.split()[0]), int(ab.stdout.split()[1])
+
+        if args.dry_run:
+            out_r = {
+                "ok": True, "mode": "dry-run", "action": "resume", "task_id": target_tid, "branch": target_br,
+                "base": base, "ahead_base": ahead, "behind_base": behind,
+                "would_checkout": cur_br != target_br, "would_ff_remote": local_behind_remote,
+                "would_rebase": bool(args.rebase and behind > 0), "rebased": False,
+            }
+            if args.json:
+                print(json.dumps(out_r, indent=2))
+            elif args.compact:
+                print(f"@ok mode=dry-run action=resume id={target_tid} branch={target_br} base={base} ahead={ahead} behind={behind} ff={int(local_behind_remote)} would_rebase={int(out_r['would_rebase'])}")
+            else:
+                print(f"DRY-RUN smort-claim --resume: would resume {target_tid} on {target_br} (+{ahead}/-{behind} vs {base}, ff_remote={local_behind_remote}, rebase={out_r['would_rebase']}).")
+            return
+
+        if cur_br != target_br:
+            if S.is_dirty_tree():
+                emit_error(args, 1, "dirty_tree", f"ERROR: working tree dirty; cannot switch to '{target_br}'")
+            if has_local_br:
+                co = subprocess.run(["git", "checkout", target_br], capture_output=True, text=True)
+            else:
+                co = subprocess.run(["git", "checkout", "-b", target_br, f"origin/{target_br}"], capture_output=True, text=True)
+            if co.returncode != 0:
+                emit_error(args, 1, "checkout_failed", f"ERROR: git checkout {target_br} failed: {co.stderr.strip()}")
+        ff_applied = False
+        if has_local_br and local_behind_remote:
+            if S.is_dirty_tree():
+                emit_error(args, 1, "dirty_tree", f"ERROR: working tree dirty; cannot fast-forward '{target_br}' to 'origin/{target_br}'")
+            ff = subprocess.run(["git", "merge", "--ff-only", f"origin/{target_br}"], capture_output=True, text=True)
+            if ff.returncode != 0:
+                emit_error(args, 1, "ff_failed", f"ERROR: fast-forward '{target_br}' to 'origin/{target_br}' failed: {ff.stderr.strip()}")
+            ff_applied = True
+        ab_live = subprocess.run(["git", "rev-list", "--left-right", "--count", f"{base}...HEAD"], capture_output=True, text=True)
+        if ab_live.returncode == 0 and len(ab_live.stdout.split()) == 2:
+            behind, ahead = int(ab_live.stdout.split()[0]), int(ab_live.stdout.split()[1])
+        rebased = False
+        rebase_note = ""
+        if args.rebase and behind > 0:
+            rb = subprocess.run(["git", "rebase", base], capture_output=True, text=True)
+            if rb.returncode != 0:
+                subprocess.run(["git", "rebase", "--abort"], capture_output=True)
+                emit_error(args, 1, "rebase_conflict", f"CONFLICT: rebase of {target_br} onto {base} conflicted (aborted cleanly)")
+            rebased = True
+            ab_post = subprocess.run(["git", "rev-list", "--left-right", "--count", f"{base}...HEAD"], capture_output=True, text=True)
+            if ab_post.returncode == 0 and len(ab_post.stdout.split()) == 2:
+                behind, ahead = int(ab_post.stdout.split()[0]), int(ab_post.stdout.split()[1])
+            else:
+                behind = 0
+            rebase_note = "Rebased onto base: push with `git push --force-with-lease` and re-run `smort-verify` if previously verified."
+        out_r = {
+            "ok": True, "mode": "resume", "task_id": target_tid, "branch": target_br, "base": base,
+            "ahead_base": ahead, "behind_base": behind, "ff_remote": ff_applied, "rebased": rebased,
+            **({"note": rebase_note} if rebase_note else {}),
+        }
+        if args.json:
+            print(json.dumps(out_r, indent=2))
+        elif args.compact:
+            print(f"@ok mode=resume id={target_tid} branch={target_br} base={base} ahead={ahead} behind={behind} ff={int(ff_applied)} rebased={int(rebased)}")
+        else:
+            print(f"OK: resumed {target_tid} on {target_br} (+{ahead}/-{behind} vs {base}, ff_remote={ff_applied}, rebased={rebased}).")
+            if rebase_note:
+                print(f"  NOTE: {rebase_note}")
+        return
+
+    # Mode B: --park-stale (Integration lane safe recovery of stale peer claims with WIP preservation)
+    if args.park_stale:
+        ti_cmd = [sys.executable, "scripts/verify/tasks-index", "--live", "--json", "--base", base, "--stale-hours", str(args.stale_hours)]
+        if args.offline:
+            ti_cmd.append("--offline")
+        ti_res = subprocess.run(ti_cmd, capture_output=True, text=True)
+        if ti_res.returncode != 0:
+            emit_error(args, 1, "tasks_index_failed", f"ERROR: tasks-index failed: {ti_res.stderr.strip() or ti_res.stdout.strip()}")
+        ti_data = json.loads(ti_res.stdout)
+        raw_stale = ti_data.get("stale") or []
+        stale_list: list[dict] = []
+        skipped_handoff: list[dict] = []
+        for item in raw_stale:
+            if _has_recent_handoff(item["id"], item.get("claim", ""), args.stale_hours):
+                skipped_handoff.append({"id": item["id"], "ref": item["ref"], "reason": f"recent handoffs/*.md < {args.stale_hours}h"})
+            else:
+                stale_list.append(item)
+        do_park_exec = bool(args.execute) and not bool(args.dry_run)
+        parked_items: list[dict] = []
+        warnings: list[str] = []
+        if do_park_exec and stale_list:
+            cur_br = S.current_branch()
+            expected_br = S.strip_origin(base)
+            if cur_br not in ("main", "master", "smort/dev", "smort/ops-audit", "smort/install"):
+                emit_error(args, 2, "forbidden_branch", f"BLOCKED: --park-stale --execute must run on an integration branch, not '{cur_br}'")
+            if expected_br and cur_br != expected_br:
+                emit_error(args, 2, "branch_base_mismatch", f"BLOCKED: current branch '{cur_br}' does not match base '{base}' (checkout '{expected_br}' first)")
+            if remote_ok and S.ref_exists(f"origin/{cur_br}"):
+                cur_sha = S.rev_sha(cur_br)
+                rem_sha = S.rev_sha(f"origin/{cur_br}")
+                if cur_sha != rem_sha:
+                    if subprocess.run(["git", "merge-base", "--is-ancestor", cur_sha, rem_sha], capture_output=True).returncode == 0:
+                        ff = subprocess.run(["git", "merge", "--ff-only", f"origin/{cur_br}"], capture_output=True, text=True)
+                        if ff.returncode != 0:
+                            emit_error(args, 1, "ff_failed", f"ERROR: fast-forward '{cur_br}' to 'origin/{cur_br}' failed: {ff.stderr.strip()}")
+                    elif subprocess.run(["git", "merge-base", "--is-ancestor", rem_sha, cur_sha], capture_output=True).returncode != 0:
+                        emit_error(args, 1, "branch_diverged", f"ERROR: local '{cur_br}' diverged from 'origin/{cur_br}'; reconcile before --park-stale")
+
+            to_stage: list[str] = []
+            for item in stale_list:
+                tid = item["id"]
+                ref = item["ref"]
+                ref_sha = S.rev_sha(ref)
+                if not ref_sha:
+                    continue
+                backup_ref = f"refs/smort/parked/{tid}/{ref_sha[:10]}"
+                subprocess.run(["git", "update-ref", backup_ref, ref_sha], check=True)
+                lbr = S.strip_origin(ref)
+                local_backup_ref = ""
+                local_ahead = False
+                if S.ref_exists(lbr):
+                    l_sha = S.rev_sha(lbr)
+                    if l_sha and l_sha != ref_sha and subprocess.run(["git", "merge-base", "--is-ancestor", l_sha, ref_sha], capture_output=True).returncode != 0:
+                        local_ahead = True
+                        local_backup_ref = f"refs/smort/parked/{tid}/local-{l_sha[:10]}"
+                        ur_l = subprocess.run(["git", "update-ref", local_backup_ref, l_sha], capture_output=True, text=True)
+                        if ur_l.returncode != 0:
+                            emit_error(args, 1, "backup_failed", f"ERROR: failed to back up unpushed local commits on '{lbr}': {ur_l.stderr.strip()}")
+                tf = S.find_task_file(tid)
+                if tf and tf.is_file():
+                    raw_t = tf.read_text(encoding="utf-8")
+                    upd = S.update_frontmatter(raw_t, {"status": "ready", "claim": "none"})
+                    upd = S.append_task_log_entry(upd, f"parked stale claim ({ref} @ {ref_sha[:10]}, age={item.get('age_h')}h; WIP preserved at {backup_ref}) -> reset to ready")
+                    S.atomic_write_text(tf, upd)
+                    to_stage.append(tf.as_posix())
+                ev = S.append_event(
+                    "claim_parked", task=tid, agent=agent, lane="integration", branch=ref, sha=ref_sha,
+                    ok=True, rc=0, reason="stale-claim-reclaimed", extra={"backup_ref": backup_ref, "local_backup_ref": local_backup_ref or None, "age_h": item.get("age_h")}, shard=tid,
+                )
+                if ev and Path(f"verify/events/{tid}.jsonl").is_file():
+                    to_stage.append(f"verify/events/{tid}.jsonl")
+                parked_items.append({
+                    "id": tid, "ref": ref, "sha": ref_sha[:10], "full_sha": ref_sha,
+                    "backup_ref": backup_ref, "local_backup_ref": local_backup_ref or None,
+                    "local_ahead": local_ahead, "age_h": item.get("age_h"),
+                })
+            if to_stage:
+                if Path("TASKS.md").is_file() and Path("scripts/verify/tasks-index").is_file():
+                    ti_r = subprocess.run([sys.executable, "scripts/verify/tasks-index"], capture_output=True, text=True)
+                    if ti_r.returncode != 0:
+                        emit_error(args, 1, "tasks_index_failed", f"ERROR: tasks-index refresh failed after parking: {ti_r.stderr.strip() or ti_r.stdout.strip()}")
+                    to_stage.append("TASKS.md")
+                subprocess.run(["git", "add", *sorted(set(to_stage))], capture_output=True, text=True, check=True)
+                cm_env = {**os.environ, "SMORT_LANE": "integration"}
+                cm = subprocess.run(["git", "commit", "-m", f"chore(integration): park {len(parked_items)} stale claim(s)"], capture_output=True, text=True, env=cm_env)
+                if cm.returncode != 0:
+                    emit_error(args, 1, "commit_failed", f"ERROR: git commit failed while parking stale claims: {cm.stderr.strip() or cm.stdout.strip()}")
+            # Push integration branch & parked backup refs BEFORE deleting remote stale branches with --force-with-lease!
+            if args.push and remote_ok:
+                if to_stage:
+                    p_env = {**os.environ}
+                    if cur_br in ("main", "master"):
+                        p_env["SMORT_ALLOW_MAIN_PUSH"] = "1"
+                    ps = subprocess.run(["git", "push", "origin", cur_br], capture_output=True, text=True, env=p_env)
+                    if ps.returncode != 0:
+                        emit_error(args, 1, "push_failed", f"ERROR: git push origin {cur_br} failed after parking stale claims: {ps.stderr.strip() or ps.stdout.strip()}")
+                for p_item in parked_items:
+                    bref = p_item["backup_ref"]
+                    pb = subprocess.run(["git", "push", "origin", f"{bref}:{bref}"], capture_output=True, text=True)
+                    if pb.returncode != 0:
+                        emit_error(args, 1, "backup_push_failed", f"ERROR: failed to push WIP backup '{bref}' to origin (refusing remote branch delete): {pb.stderr.strip()}")
+                    if p_item.get("local_backup_ref"):
+                        lbref = p_item["local_backup_ref"]
+                        subprocess.run(["git", "push", "origin", f"{lbref}:{lbref}"], capture_output=True, text=True)
+                    lbr = S.strip_origin(p_item["ref"])
+                    if p_item["ref"].startswith("origin/"):
+                        dl_r = subprocess.run(
+                            ["git", "push", "origin", f"--force-with-lease=refs/heads/{lbr}:{p_item['full_sha']}", f":refs/heads/{lbr}"],
+                            capture_output=True, text=True,
+                        )
+                        if dl_r.returncode != 0:
+                            warnings.append(f"skipped remote delete of origin/{lbr} (branch moved concurrently or push failed): {dl_r.stderr.strip() or dl_r.stdout.strip()}")
+            elif any(p["ref"].startswith("origin/") for p in parked_items):
+                warnings.append("--park-stale --execute ran without --push: remote origin/smort/T-* branches remain until pushed")
+            for p_item in parked_items:
+                lbr = S.strip_origin(p_item["ref"])
+                if S.ref_exists(lbr) and lbr != cur_br:
+                    if p_item.get("local_ahead") and not p_item.get("local_backup_ref"):
+                        warnings.append(f"kept local '{lbr}' (unpushed commits not backed up)")
+                    else:
+                        subprocess.run(["git", "branch", "-D", lbr], capture_output=True)
+        out_p = {
+            "ok": True, "mode": "execute" if do_park_exec else "dry-run",
+            "stale": stale_list, "skipped_active_handoff": skipped_handoff,
+            "parked": parked_items, "warnings": warnings,
+        }
+        if args.json:
+            print(json.dumps(out_p, indent=2))
+        elif args.compact:
+            print(f"@ok mode={out_p['mode']} stale={len(stale_list)} skipped_handoff={len(skipped_handoff)} parked={len(parked_items)}")
+        else:
+            print(f"{'OK: parked' if do_park_exec else 'DRY-RUN stale claims:'} {len(parked_items) if do_park_exec else len(stale_list)} task(s).")
+            for w in warnings:
+                print(f"WARN: {w}", file=sys.stderr)
+        return
+
+    candidates: list[dict] = []
+    stop_reason = ""
+    if args.task:
+        task_rel, fm, _ = S.read_task_on_ref(base, args.task)
+        if not fm:
+            tf = S.find_task_file(args.task)
+            if not tf:
+                emit_error(args, 4, "not_found", f"NOT FOUND: task '{args.task}' not found in tasks/")
+            try:
+                fm = S.parse_fm(tf.read_text(encoding="utf-8"), str(tf), require=True)
+            except ValueError as exc:
+                emit_error(args, 1, "malformed_task", f"ERROR: {exc}")
+        task_lane = str(fm.get("lane", "")).strip().lower()
+        if not args.ignore_lifecycle:
+            lc, frz = S.check_program_pause(ref=base)
+            if lc.startswith(("maintenance", "completed")):
+                stop_reason = f"lifecycle={lc.split()[0]}"
+            elif frz.startswith("on") and args.lane.lower() != "integration" and task_lane != "integration":
+                stop_reason = "release_freeze=on"
+        if not stop_reason:
+            tid_val = str(fm.get("id", args.task))
+            st_val = str(fm.get("status", "")).strip().lower()
+            if st_val != "ready":
+                emit_error(args, 1, "not_ready", f"BLOCKED: {tid_val} has status '{st_val}'; only 'ready' tasks may be claimed.")
+            deps = S.parse_task_deps(fm)
+            unmet = S.unmet_decision_deps(fm, ref=base)
+            base_tasks, base_archived, _ = S.load_tasks_from_ref(base, include_archive=True)
+            archived_ids = set(base_archived)
+            if not base_tasks and not base_archived and Path("tasks/archive").is_dir():
+                archived_ids |= {
+                    S.parse_fm(p.read_text(encoding="utf-8", errors="replace")).get("id", "")
+                    for p in Path("tasks/archive").glob("T-*.md") if p.is_file()
+                }
+                archived_ids.discard("")
+            if deps:
+                for dep in deps:
+                    if not dep or dep.lower() == "none" or dep in archived_ids:
+                        continue
+                    dfm = base_tasks.get(dep)
+                    if not dfm and not base_tasks:
+                        dtf = S.find_task_file(dep)
+                        if dtf:
+                            dfm = S.parse_fm(dtf.read_text(encoding="utf-8"), str(dtf), require=False)
+                    dst = str(dfm.get("status", "missing")).strip().lower() if dfm else "missing"
+                    is_contract_verified = bool(dfm) and str(dfm.get("contract_only", "false")).lower() == "true" and dst == "verified"
+                    if dst not in DONE_STATES and not is_contract_verified:
+                        unmet.append(f"{dep}({dst})")
+            if unmet:
+                emit_error(args, 1, "unsatisfied_deps", f"BLOCKED: {tid_val} has unsatisfied depends_on: {', '.join(unmet)}.")
+            unmet_c = _unmet_constituent_deps(fm, base, base_tasks, archived_ids)
+            if unmet_c:
+                emit_error(args, 1, "unsatisfied_constituent_deps", f"BLOCKED: {tid_val} has unsatisfied upstream constituent dependency(ies): {', '.join(unmet_c)}.")
+            touch_list = S.as_list(fm.get("touch_set"))
+            dnt = S.load_do_not_touch(base_ref=base)
+            dnt_hits = paths_overlap_dnt(touch_list, dnt) if dnt else []
+            if dnt_hits:
+                emit_error(args, 1, "do_not_touch", f"BLOCKED: {tid_val} touch_set overlaps DO_NOT_TOUCH ({', '.join(dnt_hits)}).")
+            candidates.append({
+                "id": tid_val,
+                "title": str(fm.get("title", "")),
+                "lane": str(fm.get("lane", "")),
+                "approval": str(fm.get("approval", "A1")).upper(),
+                "priority": str(fm.get("priority", "")),
+                "constituents": S.as_list(fm.get("constituents")),
+                "touch_set": touch_list,
+            })
+    else:
+        ti_cmd = [sys.executable, "scripts/verify/tasks-index", "--live", "--next", "--json", "--base", base]
+        if args.offline:
+            ti_cmd.append("--offline")
+        if args.lane and args.lane.lower() not in ("solo", "builder", "all"):
+            ti_cmd += ["--lane", args.lane]
+        if args.approval:
+            ti_cmd += ["--approval", args.approval]
+        if args.ignore_lifecycle:
+            ti_cmd.append("--ignore-lifecycle")
+        res = subprocess.run(ti_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            emit_error(args, 1, "tasks_index_failed", f"ERROR: tasks-index failed: {res.stderr.strip() or res.stdout.strip()}")
+        data = json.loads(res.stdout)
+        stop_reason = data.get("stop_reason") or ""
+        candidates = data.get("next") or []
+
+    if not candidates:
+        why = stop_reason or "no-ready-candidates"
+        if args.json:
+            print(json.dumps({"ok": False, "reason": why, "base": base}, indent=2))
+        elif args.compact:
+            print(f"@no why={why} base={base}")
+        else:
+            print(f"NO CLAIM: {why} (base={base}).")
+        sys.exit(4)
+
+    if args.dry_run:
+        top = candidates[0]
+        plan = {
+            "mode": "dry-run", "ok": True, "task_id": top["id"], "branch": f"smort/{top['id']}",
+            "base": base, "agent": args.agent, "approval": top.get("approval", "A1"),
+            "touch_set": top.get("touch_set", []), "title": top.get("title", ""),
+        }
+        if args.json:
+            print(json.dumps(plan, indent=2))
+        elif args.compact:
+            print(f"@ok mode=dry-run id={plan['task_id']} branch={plan['branch']} base={base} appr={plan['approval']} touch={','.join(plan['touch_set'])}")
+        else:
+            print(f"DRY-RUN smort-claim: would claim {plan['task_id']} on {plan['branch']} from {base} (agent={args.agent}, approval={plan['approval']}); omit --dry-run to execute.")
+        return
+
+    orig_branch = S.current_branch()
+    if not orig_branch or orig_branch == "HEAD":
+        orig_branch = S.rev_sha("HEAD")
+
+    attempts = []
+    max_try = 1 if args.task else max(1, min(args.retries, len(candidates)))
+    claimed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for cand in candidates[:max_try]:
+        tid = cand["id"]
+        branch_name = f"smort/{tid}"
+        if S.ref_exists(branch_name):
+            attempts.append({"task_id": tid, "result": "skipped_local_branch_exists"})
+            continue
+        chk = subprocess.run(["git", "checkout", "-b", branch_name, base], capture_output=True, text=True)
+        if chk.returncode != 0:
+            attempts.append({"task_id": tid, "result": f"checkout_failed: {chk.stderr.strip()}"})
+            continue
+        pushed_remote = False
+        created_untracked: list[Path] = []
+        try:
+            tf = S.find_task_file(tid)
+            if not tf:
+                rollback_branch(orig_branch, branch_name, delete_remote=False)
+                attempts.append({"task_id": tid, "result": "task_file_missing_on_base"})
+                continue
+            raw_tf = tf.read_text(encoding="utf-8")
+            live_base_fm = S.parse_fm(raw_tf, tf.as_posix(), require=True)
+            live_st = str(live_base_fm.get("status", "")).strip().lower()
+            if live_st != "ready":
+                rollback_branch(orig_branch, branch_name, delete_remote=False)
+                attempts.append({"task_id": tid, "result": f"status_changed_on_base:{live_st}"})
+                continue
+            new_txt = S.update_frontmatter(raw_tf, {"status": "claimed", "claim": args.agent, "claimed_at": claimed_at})
+            new_txt = S.append_task_log_entry(new_txt, f"claimed by {args.agent} on {branch_name} from {base}")
+            S.atomic_write_text(tf, new_txt)
+            ev_path = Path(f"verify/events/{tid}.jsonl")
+            ev_existed_before = ev_path.exists()
+            ev = S.append_event("task_claimed", task=tid, agent=args.agent, lane=str(live_base_fm.get("lane", "")), branch=branch_name, sha=S.rev_sha("HEAD"), ok=True, rc=0, reason="claimed", shard=tid)
+            stage_files = [tf.as_posix()]
+            if ev and ev_path.is_file():
+                if not ev_existed_before:
+                    created_untracked.append(ev_path)
+                stage_files.append(ev_path.as_posix())
+
+            add_r = subprocess.run(["git", "add", *stage_files], capture_output=True, text=True)
+            if add_r.returncode != 0:
+                rollback_branch(orig_branch, branch_name, delete_remote=False, created_untracked=created_untracked)
+                attempts.append({"task_id": tid, "result": f"git_add_failed: {add_r.stderr.strip() or add_r.stdout.strip()}"})
+                continue
+            cm = subprocess.run(["git", "commit", "-m", f"chore({tid}): claim ({args.agent})"], capture_output=True, text=True)
+            if cm.returncode != 0:
+                rollback_branch(orig_branch, branch_name, delete_remote=False, created_untracked=created_untracked)
+                attempts.append({"task_id": tid, "result": f"commit_failed: {cm.stderr.strip() or cm.stdout.strip()}"})
+                continue
+
+            if remote_ok:
+                ps = subprocess.run(["git", "push", "-u", f"--force-with-lease=refs/heads/{branch_name}:", "origin", branch_name], capture_output=True, text=True)
+                if ps.returncode != 0:
+                    rollback_branch(orig_branch, branch_name, delete_remote=False, created_untracked=created_untracked)
+                    attempts.append({"task_id": tid, "result": "cas_push_lost"})
+                    continue
+                pushed_remote = True
+                fr = subprocess.run(["git", "fetch", "origin", "--prune"], capture_output=True, text=True)
+                if fr.returncode != 0:
+                    emit_error(
+                        args, 1, "fetch_failed",
+                        f"ERROR: claimed & pushed '{branch_name}' but post-push git fetch failed (branch kept): {fr.stderr.strip() or fr.stdout.strip()}",
+                        {"task_id": tid, "branch": branch_name},
+                    )
+                cc = subprocess.run(
+                    [sys.executable, "scripts/verify/tasks-index", "--live", "--claim-check", tid, "--base", base],
+                    capture_output=True, text=True,
+                )
+                if cc.returncode != 0:
+                    rollback_branch(orig_branch, branch_name, delete_remote=True, created_untracked=created_untracked)
+                    attempts.append({"task_id": tid, "result": f"overlap_race_lost: {cc.stderr.strip() or cc.stdout.strip()}"})
+                    continue
+            else:
+                cc = subprocess.run(
+                    [sys.executable, "scripts/verify/tasks-index", "--live", "--offline", "--claim-check", tid, "--base", base],
+                    capture_output=True, text=True,
+                )
+                if cc.returncode != 0:
+                    rollback_branch(orig_branch, branch_name, delete_remote=False, created_untracked=created_untracked)
+                    attempts.append({"task_id": tid, "result": f"local_overlap_lost: {cc.stderr.strip() or cc.stdout.strip()}"})
+                    continue
+        except Exception as exc:
+            rollback_branch(orig_branch, branch_name, delete_remote=pushed_remote, created_untracked=created_untracked)
+            attempts.append({"task_id": tid, "result": f"error: {exc}"})
+            continue
+
+        fm_live = S.parse_fm(tf.read_text(encoding="utf-8"))
+        out = {
+            "ok": True,
+            "task_id": tid,
+            "title": str(fm_live.get("title", cand.get("title", ""))),
+            "branch": branch_name,
+            "base": base,
+            "agent": args.agent,
+            "claimed_at": claimed_at,
+            "approval": str(fm_live.get("approval", cand.get("approval", "A1"))).upper(),
+            "constituents": S.as_list(fm_live.get("constituents")),
+            "touch_set": S.as_list(fm_live.get("touch_set")),
+            "task_file": tf.as_posix(),
+            "remote_verified": remote_ok,
+            "prior_attempts": attempts,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        elif args.compact:
+            print(f"@ok id={tid} branch={branch_name} base={base} appr={out['approval']} remote={int(remote_ok)} file={out['task_file']} touch={','.join(out['touch_set'])}")
+            if attempts:
+                print(f"@not_shown retries={len(attempts)}")
+        else:
+            print(f"OK: claimed {tid} ({out['title']}) on {branch_name} from {base} [approval={out['approval']}, remote_verified={remote_ok}]")
+            print(f"  task_file: {out['task_file']}")
+            print(f"  touch_set: {', '.join(out['touch_set'])}")
+            print(f"  next:      scripts/verify/code-index affected <target> --compact && scripts/verify/gate --fast --task {tid} --red-sha <sha> --emit-pow")
+        return
+
+    emit_error(
+        args, 1, "claim_attempts_exhausted",
+        "CLAIM FAILED (retries exhausted):\n  " + "\n  ".join(f"{a['task_id']}: {a['result']}" for a in attempts),
+        {"attempts": attempts},
+    )
+
+if __name__ == "__main__":
+    main()
