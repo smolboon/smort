@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Run 23-suite smort v13 verification harness
+      - name: Run 25-suite smort v13 verification harness
         run: python3 tests/verify_smort.py
       - name: Dogfood extracted ci-guard and claim-check against this repo
         run: |
@@ -44,7 +44,7 @@ jobs:
                   if m.group(1).startswith("scripts/verify/") and m.group(1) != "scripts/verify/_smort_lib.py":
                       out.chmod(out.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                   cnt += 1
-              assert cnt == 38, f"Expected 38 blocks, got {cnt}"
+              assert cnt == 39, f"Expected 39 blocks, got {cnt}"
               subprocess.run(
                   [sys.executable, str(tdp / "scripts/verify/ci-guard"), "--dir", ".github/workflows", "--require-workflows"],
                   check=True,

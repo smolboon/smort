@@ -1,10 +1,10 @@
 # smort
 
 [![smort CI](https://github.com/smolboon/smort/actions/workflows/ci.yml/badge.svg)](https://github.com/smolboon/smort/actions/workflows/ci.yml)
-![Release](https://img.shields.io/badge/release-v13%20%C2%B7%202026--12--10.v18-blue)
+![Release](https://img.shields.io/badge/release-v13%20%C2%B7%202026--12--13.v26-blue)
 ![Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(Python%20stdlib%20%2B%20Bash%20%2B%20Git)-brightgreen)
-![Artifacts](https://img.shields.io/badge/self--extracted-38%20artifacts-informational)
-![Suites](https://img.shields.io/badge/CI%20harness-23%20suites%20(Linux%20%2B%20macOS)-success)
+![Artifacts](https://img.shields.io/badge/self--extracted-39%20artifacts-informational)
+![Suites](https://img.shields.io/badge/CI%20harness-25%20suites%20(Linux%20%2B%20macOS)-success)
 
 > **Single-file, zero-dependency operating system for autonomous, gated multi-agent software engineering — built to give developers their lives back.**
 
@@ -12,7 +12,7 @@
 
 | Footprint | Context Efficiency | Zero-Trust Verification | Speed & Cross-Platform CI |
 |---|---|---|---|
-| **1 file → 38 artifacts**<br>12 templates · 23 scripts/lib · 3 configs<br>**0 external deps** · 0 daemons · 0 telemetry | **Read-first size reported** (not capped)<br>**`21.0 KB` Day-1 Hot Set** (`~5.4K` tok)<br>**`51.9%` Week-2 headroom** (`31.5 / 65.5 KB`) | Env-scrubbed detached-worktree verifier<br>Out-of-band `refs/notes/smort-verify` + optional OpenSSH signing<br>4-lang formal proof anti-cheat · `base`-auth policies | `O(1)` polyglot `code-index` v4 (`~0.5 s` / 500 Go or Java files)<br>Parallel `gate` & `conflict-matrix`<br>**23/23 suites** (`ubuntu-latest` + `macos-latest`) |
+| **1 file → 39 artifacts**<br>12 templates · 24 scripts/lib · 3 configs<br>**0 external deps** · 0 daemons · 0 telemetry | **Read-first & `.md` sizes reported** (no `.md` size ceiling)<br>**`17.2 KB` Day-1 Hot Set** (`~4.4K` tok)<br>**Dual Hot/Cold split** + 1-call `smort-resume` | Tier-driven `resolve_gate_policy()` + base-auth `AC-*` & `--metrics-file`<br>Isolated standalone clone + enforced schema-v2 `refs/notes/smort-verify` (+ SSH sig)<br>Scoped `verify/events/*.jsonl` · 4-lang proof anti-cheat · `smort-triage` | `O(1)` polyglot `code-index` v4 (`~0.5 s` / 500 Go or Java files)<br>Parallel `gate` & `conflict-matrix`<br>**25/25 suites** (`ubuntu-latest` + `macos-latest`) |
 
 ---
 
@@ -29,7 +29,7 @@ Follow smort.md for this repository.
 What happens automatically (zero Turn-1 questionnaire, `main` stays untouched):
 1. The agent hits the mode router at the top of `smort.md` before any install, and stops reading at `<!-- SMORT-STOP-READING-HERE -->`.
 2. If smort markers already exist, it compares the installed stamp with this file: the same version resumes from `HANDOFF.md` / `TASKS.md` / `AUDIT-LOG.md`; an older stamp upgrades in place; a newer stamp stops (never downgrade). Existing tasks, grades, decisions, and logs are not regenerated.
-3. Only a repo with zero markers bootstraps: the `§4.1` extractor materializes **38 files** + `verify/smort-manifest.json` (`edition` + `version`) onto `smort/install`, then branches protected staging **`smort/dev`**.
+3. Only a repo with zero markers bootstraps: the `§4.1` extractor materializes **39 files** + `verify/smort-manifest.json` (`edition` + `version`) onto `smort/install`, then branches protected staging **`smort/dev`**.
 
 ### Option 2 — Self-Extract Locally (`< 0.2 s`)
 
@@ -37,36 +37,106 @@ What happens automatically (zero Turn-1 questionnaire, `main` stays untouched):
 # 1. Fetch smort.md into your repo root
 curl -fsSLO https://raw.githubusercontent.com/smolboon/smort/main/smort.md
 
-# 2. Extract all 38 files (CRLF-safe, never overwrites existing files, seeds verify/smort-manifest.json)
+# 2. Extract all 39 files (mode-router-aware, path-safe, CRLF-safe, never overwrites existing state, seeds verify/smort-manifest.json)
 SMORT_FILE="${SMORT_FILE:-smort.md}" python3 - <<'PY'
-import hashlib, json, os, re
+import hashlib, json, os, re, subprocess
 from pathlib import Path
 src = Path(os.environ["SMORT_FILE"]).read_text(encoding="utf-8").replace("\r\n", "\n")
-for d in ("tasks/archive", "changes", "docs/decisions", "handoffs", "verify/conflicts", "verify/logs", "verify/lessons", "scripts/verify"):
-    Path(d).mkdir(parents=True, exist_ok=True)
 ver_m = re.search(r"Repo template version:\s*`?([0-9A-Za-z._-]+)`?", src)
-tpl_ver = ver_m.group(1).rstrip(".") if ver_m else ""
+tpl = ver_m.group(1).rstrip(".") if ver_m else ""
+ed_m = re.search(r"Repo edition:\s*`?(v\d+)`?", src)
+edition = ed_m.group(1) if ed_m else ""
+def vt(s):
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})\.v(\d+)", (s or "").strip().rstrip("."))
+    return tuple(map(int, m.groups())) if m else None
+hits, stamps = [], []
+mf = Path("verify/smort-manifest.json")
+if mf.is_file():
+    hits.append(mf.as_posix())
+    try:
+        mv = str(json.loads(mf.read_text(encoding="utf-8")).get("version") or "").rstrip(".")
+        if mv:
+            stamps.append(mv)
+    except Exception:
+        pass
+ag = Path("AGENTS.md")
+if ag.is_file():
+    sm = re.search(r"Template version:\s*`?([0-9A-Za-z._-]+)", ag.read_text(encoding="utf-8", errors="replace"))
+    if sm:
+        hits.append("AGENTS.md")
+        sv = sm.group(1).rstrip(".")
+        if sv and sv not in stamps:
+            stamps.append(sv)
+for rel in ("PROGRAM.md", "TASKS.md", "AUDIT-LOG.md", "HANDOFF.md"):
+    if Path(rel).is_file():
+        hits.append(rel)
+if not hits:
+    try:
+        g = subprocess.run(["git","for-each-ref","--format=%(refname)","refs/heads/smort","refs/remotes"],capture_output=True,text=True)
+        smort_refs = [r.strip() for r in (g.stdout or "").splitlines() if re.match(r"^refs/(?:heads|remotes/[^/]+)/smort/", r.strip()) and r.strip() != "refs/heads/smort/install"]
+        if smort_refs:
+            hits.append("smort/*")
+    except FileNotFoundError:
+        pass
+fill = os.environ.get("SMORT_UPGRADE_FILL") == "1"
+if hits and not fill:
+    lv = vt(tpl)
+    parsed = [(s, vt(s)) for s in stamps if vt(s)]
+    newer = [s for s, iv in parsed if lv and iv > lv]
+    if newer:
+        print(f"STOP: installed={newer[0]} latest={tpl} edition={edition}; refusing to downgrade")
+        raise SystemExit(1)
+    stamp = stamps[0] if stamps else ""
+    mode = "RESUME" if (parsed and lv and all(iv == lv for _, iv in parsed)) else "UPGRADE"
+    print(f"{mode}: installed={stamp or 'none'} latest={tpl} edition={edition}; refusing to bootstrap or overwrite project state")
+    raise SystemExit(0)
+root = Path.cwd().resolve()
+for d in ("tasks/archive","changes","docs/decisions","handoffs","verify/conflicts","verify/logs","verify/lessons","verify/events","scripts/verify"):
+    Path(d).mkdir(parents=True, exist_ok=True)
+gk = Path("verify/events/.gitkeep")
+if not gk.exists() and not gk.is_symlink():
+    gk.write_text("", encoding="utf-8", newline="\n")
 fence = chr(126) * 4
 pat = re.compile(rf"^### [78]\.\d+ `([^`]+)`[^\n]*\n\n{fence}[a-z]*\n(.*?)\n{fence}", re.M | re.S)
 count, manifest = 0, {}
 for m in pat.finditer(src):
-    rel, body = m.group(1), m.group(2) + "\n"
-    target = Path(rel)
+    rel, body = m.group(1).strip(), m.group(2) + "\n"
+    parts = rel.split("/")
+    if not rel or "\\" in rel or rel.startswith("/") or ":" in parts[0] or any(p in ("",".","..") or p.lower()==".git" for p in parts):
+        raise SystemExit(f"SECURITY BLOCK: unsafe extraction path '{rel}'")
+    cur = root
+    for seg in parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise SystemExit(f"SECURITY BLOCK: symlink component in '{rel}'")
+    target = cur.resolve()
+    if not target.is_relative_to(root):
+        raise SystemExit(f"SECURITY BLOCK: path escapes repo root '{rel}'")
     existed = target.exists()
-    out = target if not existed else Path(f"{target}.smort-new")
+    if existed and fill:
+        count += 1
+        continue
+    out = target if not existed else target.with_name(target.name + ".smort-new")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(body, encoding="utf-8")
+    out.write_text(body, encoding="utf-8", newline="\n")
     if rel.startswith("scripts/verify/") and rel != "scripts/verify/_smort_lib.py":
         out.chmod(0o755)
     if not existed and (not rel.startswith("scripts/verify/") or rel == "scripts/verify/project-checks.sh"):
-        manifest[rel] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        manifest[rel] = hashlib.sha256(body.encode()).hexdigest()
     count += 1
-    print(f"wrote {out}")
-assert count == 38, f"expected 38 blocks, wrote {count}"
-mf = Path("verify/smort-manifest.json")
-if manifest and not mf.exists():
-    mf.write_text(json.dumps({"version": tpl_ver, "files": dict(sorted(manifest.items()))}, indent=2) + "\n", encoding="utf-8")
-print(f"OK: extracted {count} smort v13 files.")
+assert count == 39, f"expected 39 blocks, wrote {count}"
+if manifest and not mf.exists() and not fill:
+    mf.parent.mkdir(parents=True, exist_ok=True)
+    mf.write_text(json.dumps({"edition": edition, "version": tpl, "files": dict(sorted(manifest.items()))}, indent=2) + "\n", encoding="utf-8", newline="\n")
+ga = Path(".gitattributes")
+if not fill and not ga.is_symlink():
+    ga_txt = ga.read_text(encoding="utf-8", errors="replace") if ga.is_file() else ""
+    rule = "verify/events/*.jsonl merge=union"
+    if rule not in ga_txt.splitlines():
+        sep = "" if (not ga_txt or ga_txt.endswith("\n")) else "\n"
+        ga.write_text(ga_txt + sep + rule + "\n", encoding="utf-8", newline="\n")
+print(f"OK: extracted {count} smort {edition or 'v13'} files.")
+print(f"installed={tpl} latest={tpl} edition={edition}")
 PY
 
 # 3. Verify immediately (must exit 0)
@@ -104,7 +174,7 @@ Paste into your agent's persistent rules or session-start hook to prevent chat-c
 ```markdown
 ## smort orientation & autonomous-first law (always-on)
 - Start every session and post-compaction resume with 1 call: `scripts/verify/smort-resume --lane <lane> --compact`.
-- Use 1-command lifecycle tools: `smort-claim`, `smort-verify`, `smort-handoff`, `smort-integrate`, `smort-upgrade`, `slot-apply`.
+- Use 1-command lifecycle tools: `smort-claim`, `smort-verify`, `smort-handoff`, `smort-integrate`, `smort-triage`, `smort-upgrade`, `slot-apply`.
 - Autonomous-first: NEVER stop in chat to ask settings questions or *"Should I proceed?"*. Stage verified `A0` work on `smort/dev` (`main` untouched), pre-build and verify `A1` PRs into `awaiting-slot`, and interrupt only for `A2` emergencies.
 - Before raw grepping docs or code, run `scripts/verify/project-map --section "<heading>"`, `scripts/verify/code-index query "<question>" --compact`, or `scripts/verify/code-index affected <file-or-symbol> --compact`.
 - Anti-circularity: never cite maps, indexes, handoffs, or lessons as verification proof for changed code — inspect live files and run `scripts/verify/gate` / `smort-verify`.
@@ -126,7 +196,7 @@ Paste into your agent's persistent rules or session-start hook to prevent chat-c
 
 **[Watch `assets/smort_explainer.mp4`](./assets/smort_explainer.mp4)** · **[Direct Download (`17.67 MiB`, 1080p H.264 + AAC)](https://github.com/smolboon/smort/raw/main/assets/smort_explainer.mp4)** · **[Subtitles (`SRT`)](./assets/smort_explainer.srt)**
 
-> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-10.v25`) builds on the same mental model with **38 artifacts**, a Turn-1 manual whose size is reported and not capped, env-scrubbed `smort-verify` + concurrent out-of-band Git Notes & optional OpenSSH signing, `O(1)` polyglot `code-index` v4, formal proof anti-cheat, tightening debt ratchets, and a 23-suite cross-platform CI harness.*
+> *The video introduces the core `smort` architecture (`v5` 26-artifact layout). `smort v13` (`2026-12-13.v26`) builds on the same mental model with **39 artifacts**, a Turn-1 manual whose size is reported and not capped, tier-driven `resolve_gate_policy()` (base-authoritative `AC-*`, `ratchet-check --metrics-file`, fail-closed `D-nnn` ADR & 13-manifest new-dep guards), isolated standalone-clone `smort-verify` + enforced schema-v2 out-of-band Git Notes & optional OpenSSH signing, scoped `verify/events/*.jsonl` telemetry, structured mid-task continuation & stale-claim parking, dynamic `TASKS.md §9` & `project-map --progress`, automated `smort-triage` (`scan` + `promote`), `O(1)` polyglot `code-index` v4, formal proof anti-cheat, and a 25-suite cross-platform CI harness.*
 
 <details>
 <summary><strong>Video Chapter Index (10 Chapters)</strong></summary>
@@ -156,10 +226,10 @@ Teams adopting coding agents typically hit one of two walls: **constant babysitt
 |---|---|
 | **Interrupt fatigue (*"Proceed?"*)** | Risk-based **`A0` / `A1` / `A2` routing** + scheduled daily owner timeslots. `A0` work flows onto protected `smort/dev` continuously (`main` untouched); `A1` pre-builds into `awaiting-slot` for 1-line batch approval via `slot-apply`; `A2` interrupts only for real incidents. |
 | **Honor-system self-approval & tampering** | Independent **`smort-verify`** pre-blocks control-plane/symlink tampering, scrubs sensitive env vars, runs verifier-owned `SCRIPT_DIR/gate` in a detached worktree, and writes **out-of-band Git Notes** (`refs/notes/smort-verify`, optionally OpenSSH-signed via `verify/allowed_signers`) enforced fail-closed by `smort-integrate` & `slot-apply`. |
-| **Green test theater, proof cheats & slop** | Strict `BASE..HEAD` Red→Green SHAs + detached-worktree `--verify-red-cmd`, single-pass formal proof anti-cheat (Dafny, Lean 4, Coq, Verus, Kani), LF-only nonce-framed diff & commit-history secret scanning, protected suppression guards, tightening `max_debt` ratchets, and `claim-check` / `ci-guard`. |
-| **Context cliffs & startup token burn** | **Read-first `STOP-READING` manual** (size reported, not capped; `§7–§8` stay unread), Dual Hot/Cold split (`AGENTS.md` `14.6 KB` gated `≤ 20 KB` + `PROGRAM.md` `4.2 KB` gated `≤ 5 KB` + Cold `docs/PLAYBOOK.md` & `docs/OPERATIONS.md`), **`51.9%` permanent Week-2 headroom**, and 1-call `smort-resume`. |
-| **Blind grepping & scaling cliffs** | **`PROJECT-MAP.md` + `code-index` v4**: incremental `(mtime_ns, size)` polyglot code graph across 9+ languages with `O(1)` Go/Java resolution, zero-copy Rust/C++ lexing, `query`, scoped `affected`, runtime-only multi-hop hub `bypass`, and strict 9-col `verify-docs`. |
-| **Arbitrary line caps & multi-agent races** | Cohesive single-scope tickets (**no 400-line cap**) paired with **Risk-Sliced Review Maps** and exact 40-char `head_sha` TOCTOU pinning; atomic Git CAS claiming (`smort-claim`), `base:tasks/` authority, parallel `conflict-matrix`, and sharded `≤ 4 KB` `smort-handoff` / `lessons-reflect`. |
+| **Green test theater, proof cheats & slop** | Tier-driven `resolve_gate_policy()` (`T1`/`T2`/`T3` from `PROGRAM.md` `MATURITY_TARGET`), executable `AC-*` checks, `project-metrics.json` → `ratchet-check`, strict `BASE..HEAD` Red→Green SHAs + detached-worktree `--verify-red-cmd`, single-pass formal proof anti-cheat (Dafny, Lean 4, Coq, Verus, Kani), LF-only nonce-framed diff & commit-history secret scanning, protected suppression guards, tightening `max_debt` ratchets, and `claim-check` / `ci-guard`. |
+| **Context cliffs & startup token burn** | **Read-first `STOP-READING` manual** (size reported, not capped; `§7–§8` stay unread), Dual Hot/Cold split (`AGENTS.md` `12.7 KB` + `PROGRAM.md` `3.2 KB` + `HANDOFF.md` `1.3 KB` + Cold `docs/PLAYBOOK.md` & `docs/OPERATIONS.md`; sizes reported, no `.md` size ceiling), 1-call `smort-resume` (with `@continue` mid-task Continuation Packets), and structured `smort-handoff --auto` checkpoints. |
+| **Blind grepping & scaling cliffs** | **`PROJECT-MAP.md` + `code-index` v4**: incremental `(mtime_ns, size)` polyglot code graph across 9+ languages with `O(1)` Go/Java resolution, zero-copy Rust/C++ lexing, `query`, scoped `affected`, runtime-only multi-hop hub `bypass`, strict 9-col `verify-docs`, and bottom-up `project-map --progress` / `--sync-status`. |
+| **Arbitrary line caps, stalls & multi-agent races** | Cohesive single-scope tickets (**no 400-line cap**) paired with **Risk-Sliced Review Maps** and exact 40-char `head_sha` TOCTOU pinning; atomic Git CAS claiming (`smort-claim`, `--resume`, `--park-stale`), `base:tasks/` authority, `D-nnn` ADR & new-dep `A1` guards, sharded `verify/events/*.jsonl` telemetry, dynamic `TASKS.md §9`, automated `smort-triage` (`scan` + `promote`), parallel `conflict-matrix`, and sharded `smort-handoff` / `lessons-reflect` (no byte or line ceiling). |
 
 ---
 
@@ -204,17 +274,17 @@ flowchart TD
     end
 
     subgraph EXEC["3. Execution & Concurrency Lanes"]
-        E0["1-Cmd CLIs: smort-resume · smort-doctor · smort-claim · smort-handoff"]
-        E1["Builder Lanes (Parallel smort/T-nnn, Sharded handoffs/ & lessons/)"]
-        E2["Trusted Verifier (smort-verify -> refs/notes/smort-verify + SSH Sig)"]
-        E3["Serialized Integration Lane (smort-integrate · smort-upgrade · Audits)"]
+        E0["1-Cmd CLIs: smort-resume · smort-doctor · smort-claim · smort-handoff · smort-triage"]
+        E1["Builder Lanes (Parallel smort/T-nnn, Sharded handoffs/, events/ & lessons/)"]
+        E2["Trusted Verifier (smort-verify -> schema-v2 refs/notes/smort-verify + SSH Sig)"]
+        E3["Serialized Integration Lane (smort-integrate · smort-triage promote · smort-upgrade · Audits)"]
     end
 
     subgraph GATES["4. Mechanical Gates, Hooks & Self-Healing Memory"]
         G0["_smort_lib.py (Shared Core, Atomic I/O, Nonce Diff, Notes/SSH)"]
         G1["gate (Single-Pass Parallel Static, Red->Green Proof, Final smort-done)"]
         G2["Guards: fake-work-scan · touch-set-check · ratchet-check · ci-guard · claim-check · install-hooks"]
-        G3["conflict-matrix (Parallel Merge-Tree + Semantic Risk) & lessons-reflect (<= 8 KB)"]
+        G3["conflict-matrix (Parallel Merge-Tree + Semantic Risk) & lessons-reflect (Bi-Temporal Memory)"]
     end
 
     O1 --> I1
@@ -239,30 +309,30 @@ flowchart TD
 
 ### The 6-Step Lifecycle
 
-1. **Zero-Question Install (`smort/install` → `smort/dev`):** Agents read `§0–§6` only, apply `ASSUMPTION:` defaults, extract all 38 files + `verify/smort-manifest.json`, map specs/code, queue async `D-001`, and immediately branch green-only `smort/dev` (`main` untouched).
-2. **1-Call Resume & Atomic Claim:** Every session runs `smort-resume --lane <lane> --compact` (live `@health`, `@progress`, `@dnt`, hot docs, and ready queue in one parallel call), then claims off authoritative `base:tasks/` via `smort-claim` (create-only Git CAS push + automatic rollback/retry).
-3. **Orient & Build Red→Green:** Builders orient with `code-index query`/`affected` and `project-map --section`, commit failing checks first (`Red` SHA strictly inside `BASE..HEAD`), build cohesively inside `base`-authoritative `touch_set` (no 400-line cap), run a SINE subtraction pass, and log discoveries via `lessons-reflect log`.
-4. **Parallel Gate & Env-Scrubbed Verification:** `gate --fast --emit-pow` aborts immediately on immutable tampering, runs static checks concurrently with inline failure snippets, executes trusted `$SCRIPT_DIR/project-checks.sh`, and ends with `smort-done`. An independent verifier runs `smort-verify T-nnn --verifier <id> --execute --push` in an env-scrubbed detached worktree, pushing concurrent retry-merged `refs/notes/smort-verify` before updating the branch.
-5. **Continuous `A0` Promotion & Scheduled Owner Timeslots:** Attested `A0` tasks promote via `smort-integrate` onto `smort/dev` (or `main --allow-main` per `D-001`); `A1` PRs wait in `awaiting-slot`. Before each timeslot, Integration reconciles (`conflict-matrix` + `smort-handoff --rollup`) and emits a 1-screen `gate-brief` (`M0` + up to 5 Risk-Sliced `A1` PRs + `D1..` decisions + pinned 40-char `head_sha`). You reply once:
+1. **Zero-Question Install (`smort/install` → `smort/dev`):** Agents read `§0–§6` only, apply `ASSUMPTION:` defaults, extract all 39 files + `verify/smort-manifest.json`, map specs/code, queue async `D-001`, and immediately branch green-only `smort/dev` (`main` untouched).
+2. **1-Call Resume, Mid-Task Continuation & Atomic Claim:** Every session runs `smort-resume --lane <lane> --compact` (live `@health`, `@progress`, `@dnt`, `@continue` Continuation Packet when on `smort/T-nnn`, hot docs, and ready queue in one parallel call), then claims off authoritative `base:tasks/` via `smort-claim` (enforcing `D-nnn` ADR prerequisites, create-only Git CAS push + rollback/retry; `--resume` to pick up an in-flight branch; `--park-stale` to salvage abandoned claims safely).
+3. **Orient & Build Red→Green:** Builders orient with `code-index query`/`affected` and `project-map --section`, commit failing checks first (`Red` SHA strictly inside `BASE..HEAD`), build cohesively inside `base`-authoritative `touch_set` (no 400-line cap; new runtime deps automatically require `A1`), run a SINE subtraction pass, write structured `smort-handoff --auto` checkpoints, and log discoveries via `lessons-reflect log`.
+4. **Parallel Gate & Env-Scrubbed Verification:** `gate --fast --emit-pow` resolves `resolve_gate_policy()` from `PROGRAM.md`, aborts immediately on immutable tampering, runs static checks concurrently with inline failure snippets, executes `auto` `AC-*` checks, runs trusted `$SCRIPT_DIR/project-checks.sh` (piping emitted `$SMORT_METRICS_OUT` directly into `ratchet-check`), and ends with `smort-done`. An independent verifier runs `smort-verify T-nnn --verifier <id> --review-manifest <json> --execute --push` (scaffolding manifests with `--init-review-manifest`) in an env-scrubbed detached worktree, writing schema-v2 `refs/notes/smort-verify` (policy tier, AC results, metrics, red/green, review rules, negative control) + `verify/events/T-nnn.jsonl` + `## Log` before updating the branch.
+5. **Continuous `A0` Promotion & Scheduled Owner Timeslots:** Attested `A0` tasks promote via `smort-integrate` onto `smort/dev` (or `main --allow-main` per `D-001`), auto-updating `## Log`, dynamic `TASKS.md §9`, and `verify/events/`; `A1` PRs wait in `awaiting-slot`. Before each timeslot, Integration reconciles (`conflict-matrix` + `smort-handoff --rollup` + `project-map --sync-status`) and emits a 1-screen `gate-brief` (`M0` + up to 5 Risk-Sliced `A1` PRs + `D1..` decisions + pinned 40-char `head_sha` + event-backed ROI). You reply once:
    ```text
    approve M0 M1 M2; hold M3 M4 (needs load test); D1 A; D2 defer
    ```
-   `slot-apply --manifest verify/logs/slot.json --reply "<reply>" --execute --push` enforces `M0` + `A1` security guards, Git Notes / SSH signature & `head_sha` pins, merges exact `pinned_sha`, writes sequential `D-nnn` ADRs and `TASKS.md` updates on `main` before push, and logs a receipt.
-6. **Nightly Deep Audit & Completion Mode:** A timeboxed nightly pass runs `gate --full --lane integration`, updates 8-domain `AUDIT.md` + `AUDIT-LOG.md`, compacts `verify/LESSONS.md` (`≤ 8 KB`), rolls up `HANDOFF.md`, and switches automatically to quiet **`maintenance` mode** once all `Must` features and target tiers pass.
+   `slot-apply --manifest verify/logs/slot.json --reply "<reply>" --execute --push` enforces `M0` + `A1` security guards, Git Notes / SSH signature & `head_sha` pins, merges exact `pinned_sha`, writes sequential `D-nnn` ADRs, `## Log`, `verify/events/`, and `TASKS.md` updates on `main` before push, and logs a receipt.
+6. **Nightly Deep Audit, Automated Triage & Completion Mode:** A timeboxed nightly pass runs `gate --full --lane integration`, updates 8-domain `AUDIT.md` + `AUDIT-LOG.md`, synthesizes `verify/LESSONS.md`, rolls up `HANDOFF.md`, runs `smort-triage scan` & `promote` to turn unbuilt features, open findings, regressions, stale flags, and CVEs into deduped, 3-Outcome-Triaged ready tickets, refreshes `project-map --sync-status`, and switches automatically to quiet **`maintenance` mode** once all `Must` features and target tiers pass.
 
 ---
 
 ## Core Pillars
 
-### 1. Tiered Context Budgets & Precedence
+### 1. Tiered Context Architecture & Precedence
 
-Startup context tax compounds on every turn and compaction. `smort` gates hot-set files mechanically via `ratchet-check --verify-config --budgets verify/budgets.json --check-hot-set`:
+Startup context stays lean by splitting Hot state from on-demand Cold manuals and reporting sizes via `ratchet-check --verify-config --budgets verify/budgets.json --check-hot-set` (no byte or line ceiling is enforced on `.md` files):
 
-| Tier | Loaded When | Files / Commands | Measured Budget (`smort v13`) |
+| Tier | Loaded When | Files / Commands | Measured Footprint (`smort v13`) |
 |---|---|---|---|
 | **Tier 0: Turn-1 Guard** | Initial read of `smort.md` only | Top-of-file directive + `<!-- SMORT-STOP-READING-HERE -->` | **Reported, not capped.** `smort-doctor` and `tests/verify_smort.py` print the UTF-8 size; nothing fails on it. `§7–§8` stay unread. |
-| **Tier 1: Hot Set** | Every session start / resume (`smort-resume --compact`) | `AGENTS.md` (**`14,931 B`**, gated `≤ 20 KB`), `PROGRAM.md` (**`4,293 B`**, gated `≤ 5 KB`), `HANDOFF.md` (**`2,327 B`**, gated `≤ 4 KB / 60 L`) + `handoffs/*.md`, `verify/LESSONS.md` (`≤ 8 KB`), `AUDIT.md §1`, latest `AUDIT-LOG.md` | **Day-1: `21,551 B`** (`~5,388` tok)<br>**Week-2 max: `31,512 / 65,536 B`** (**`51.9%` permanent headroom**; `45.7%` with a full `4 KB` shard) |
-| **Tier 2: Cold Manuals & Specs** | On demand per task / event | `project-map --section "<heading>"` (supports `docs/PLAYBOOK.md::§3.4`, CommonMark §4.5 live redacted read + `not_shown`) | Keeps `docs/PLAYBOOK.md` (`21.0 KB`), `docs/OPERATIONS.md` (`19.2 KB`), `PRD.md`, `ARCHITECTURE-TDD.md`, and `tasks/archive/` out of startup context |
+| **Tier 1: Hot Set** | Every session start / resume (`smort-resume --compact`) | `AGENTS.md` (**`12,999 B`**), `PROGRAM.md` (**`3,261 B`**), `HANDOFF.md` (**`1,331 B`**) + `handoffs/*.md`, `verify/LESSONS.md`, `AUDIT.md §1`, latest `AUDIT-LOG.md` | **Reported, not capped.** Starter Day-1 Hot Set: **`17,591 B`** (`~4,398` tok); no byte or line ceiling on `.md` files |
+| **Tier 2: Cold Manuals & Specs** | On demand per task / event | `project-map --section "<heading>"` (supports `docs/PLAYBOOK.md::§3.4`, CommonMark §4.5 live redacted read + `not_shown`) | Keeps `docs/PLAYBOOK.md` (`26.2 KB`), `docs/OPERATIONS.md` (`20.8 KB`), `PRD.md`, `ARCHITECTURE-TDD.md`, and `tasks/archive/` out of startup context |
 | **Tier 3: Native Code Graph** | Before grepping or editing | `code-index query` & `code-index affected --compact` | Incremental `(mtime_ns, size)` single-pass `git ls-files -z` graph across 9+ languages |
 
 - **Rule Precedence:** `Owner Hard Rules (AGENTS.md §1.0)` **>** `AGENTS.md §1` **>** `smort.md` **>** `task prompt`
@@ -271,54 +341,58 @@ Startup context tax compounds on every turn and compaction. `smort` gates hot-se
 
 ### 2. Zero-Trust Verification, Security & Anti-Slop
 
-- **Out-of-Band Cryptographic Attestation:** `smort-verify` blocks tampering & symlink/gitlink escapes *before* worktree creation, scrubs sensitive env vars (`SMORT_SIGN_KEY`, `SSH_AUTH_SOCK`, `GH_TOKEN`, `AWS_*`, `GIT_*`), enforces `base`-authoritative anti-self-verification, and writes SHA-256 `verified_code_hash` notes to `refs/notes/smort-verify` (concurrent retry-merge push; optional `ssh-keygen -Y sign` verified automatically against `base:verify/allowed_signers` with `*` wildcards banned).
-- **`base`-Authoritative Policies & Unconditional `M0` Guards:** `touch-set-check`, `smort-verify`, `smort-integrate`, and `slot-apply` read `touch_set`, `approval`, `DO_NOT_TOUCH`, additive `A1_SENSITIVE_PATHS` (acronym/digit/camelCase-aware), and `PROGRAM.md` freezes from the base ref — blocking branch `A1 → A0` downgrades, `touch_set` widening, and unauthorized `M0` control-plane edits.
-- **Anti-Bypass Diff & Formal Proof Defense:** LF-only nonce-framed `iter_unified_diff` defeats commit-msg spoofing, `\r`/`\u2028` desync, spaced paths, `diff.noprefix`, and `.gitattributes -diff`; `-m`/`%B`/`.env`/entropy scans catch buried secrets; single-pass lexers catch formal proof cheats (`assume`/`sorry`/`admit`/`{:verify false}`/`decreases *`) across Dafny, Lean 4, Coq, Verus, and Kani.
-- **Immutable Control Plane & Zero-Pollution Hygiene:** Locks `scripts/verify/*`, `.githooks/*`, `verify/*.json`, `verify/allowed_signers`, `verify/lessons/human.jsonl`, `.gitattributes`, `.gitmodules`, `160000` gitlinks, `120000` symlinks, and build-runner configs (`conftest.py`, `Makefile`, `setup.py`, `build.rs`, `.npmrc`, `vite.config.*`, `CMakeLists.txt`). All 21 Python files set `sys.dont_write_bytecode = True` and use atomic writes.
+- **Tier-Driven Gate Policy & Out-of-Band Cryptographic Attestation:** `resolve_gate_policy()` maps `PROGRAM.md`'s `MATURITY_TARGET` (`mvp`→`T1`, `production`→`T2`, `hardened`→`T3`) plus task attributes (`approval`, `contract_only`, `depends_on` `D-nnn` ADRs, `AC-*`, 13-manifest `new_runtime_deps`, matched `verify/review-rules.json`) into concrete gate requirements: `T2+` enforces Red→Green + `review_rules_checked` + `code-index verify-docs`; `T3` forces `--full`, external secret scanning, and OpenSSH-signed notes. `smort-verify` pre-blocks tampering & multi-hop symlink/gitlink escapes, scrubs sensitive/hijack env vars, runs verifier-owned `SCRIPT_DIR/gate` + base-authoritative `AC-*` checks inside an **isolated standalone clone** (`--no-local --no-shared`), verifies `--review-manifest` (100% reviewable coverage), anchors `--findings` verbatim against the review diff, and writes schema-v2 `refs/notes/smort-verify` (`verified_code_hash`, `policy_tier`, `ac_results`, `red_green`, `metrics`, `review_rules_checked`, `negative_control`, `coverage_rate`, `findings`) enforced end-to-end by `verify_attestation()` in `smort-integrate` & `slot-apply` (plus cross-task `base_sha` contract invalidation and committed `verify/events/<tid>.jsonl` & `## Log`).
+- **`base`-Authoritative Policies, Dep Escalation & Unconditional `M0` Guards:** `touch-set-check`, `smort-verify`, `smort-integrate`, and `slot-apply` read `touch_set`, `approval`, `AC-*`, `depends_on` (`T-nnn` and fail-closed `D-nnn` ADRs), `DO_NOT_TOUCH`, additive `A1_SENSITIVE_PATHS`, `verify/review-rules.json`, and `PROGRAM.md` freezes from the base ref — blocking branch `A1 → A0` downgrades, branch-only `A0` self-minting, `A0` new direct runtime deps without a dep-scoped accepted ADR, unmet `D-nnn` prerequisites, `touch_set` widening, unscoped `verify/events/` edits, and unauthorized `M0` control-plane/sensitive edits.
+- **Anti-Bypass Diff & Formal Proof Defense:** LF-only nonce-framed `iter_unified_diff` defeats commit-msg spoofing, `\r`/`\u2028` desync, spaced paths, `diff.noprefix`, and `.gitattributes -diff`; streaming `-m`/`%B`/`.env`/entropy scans catch buried secrets; single-pass multiline-aware lexers catch formal proof cheats (`assume`/`sorry`/`sorryAx`/`admit`/`{:verify false}`/`decreases *`) across Dafny, Lean 4, Coq, Verus, and Kani with accepted-ADR `D-nnn` validation.
+- **Immutable Control Plane & Zero-Pollution Hygiene:** Locks `scripts/verify/*` (exempting untouched Day-1 `project-checks.sh` stub during bootstrap), `.githooks/*`, all top-level `verify/*.json` (incl. `baseline.json`, `flaky.json`, `review-rules.json`), `verify/allowed_signers`, `verify/lessons/human.jsonl`, `AGENTS.md`, `PROGRAM.md`, `PRD.md`, `docs/decisions/**`, `.gitattributes` (any depth), `.gitmodules`, `160000` gitlinks, `120000` symlinks, and build-runner configs (`conftest.py`, `Makefile`, `setup.py`, `build.rs`, `.cargo/config*`, `.npmrc`, `vite.config.*`, `CMakeLists.txt`, `build.gradle*`, `pom.xml`, `deno.json*`, `bunfig.toml`, `requirements*.txt`, `Gemfile`, `composer.json`, `*.csproj`). All 22 Python files set `sys.dont_write_bytecode = True` and use atomic writes.
 
 ### 3. Polyglot Code Graph (`code-index` v4), Grading & Memory
 
 - **Incremental Polyglot Graph:** Indexes Python (`ast`), TypeScript/JavaScript (`.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts`), Rust, Go, Java/Kotlin, C/C++, C#, Terraform/HCL, and SQL plus nested manifests (depth 3) and `tsconfig.json` `paths`/`"extends"`/barrels.
 - **Fast & Sound Analysis:** Single-pass `git ls-files -z` + `os.stat()`, `O(1)` Go/Java import resolution (`~0.5 s` / 500 files), zero-copy Rust/C++ lexers, JS `${...}` templates & TSX `</div>`/`++` handling, Python decorators/default-args, iterative cycle DFS, exact `affected`, multi-hop runtime-only hub `bypass`, and strict 9-col `verify-docs`.
 - **Objective 8-Domain Grading (`AUDIT.md`):** Binary `T0–T3` tiers + `k/n` ratios across Correctness, Architecture, Security, Performance, Code Quality, Verifiability, Operational Readiness, and Delivery — paired with tightening `max_debt` ratchets and boundary-matched `D-nnn` ADR overrides.
-- **Bi-Temporal Self-Healing Memory (`lessons-reflect`):** Sharded `O_APPEND` logging, isolated immutable `verify/lessons/human.jsonl` 3× overrides, SHA-256 dedup & file-fingerprint staleness retirement, `ref-day=YYYY-MM-DD` immunity to midnight `00:00 UTC` CI drift, `O(log K)` `8 KB` auto-compaction, and batched `--as-of` time travel.
+- **Bi-Temporal Self-Healing Memory (`lessons-reflect`):** Sharded `O_APPEND` logging, isolated immutable `verify/lessons/human.jsonl` 3× overrides, SHA-256 dedup & file-fingerprint staleness retirement, `ref-day=YYYY-MM-DD` immunity to midnight `00:00 UTC` CI drift, no default byte ceiling (optional opt-in `O(log K)` `--max-bytes` compaction), and batched `--as-of` time travel.
 
 ---
 
 ## Day-to-Day CLI Reference
 
 ```bash
-# 1. Start session, check health & claim next ready task atomically
+# 1. Start session (or continue active smort/T-nnn), check health & claim atomically
 scripts/verify/smort-resume --lane backend --agent codex --compact
 scripts/verify/smort-doctor --strict
-scripts/verify/smort-claim --lane backend --agent codex --compact
+scripts/verify/smort-claim --lane backend --agent codex --compact       # or --resume / --park-stale
 
 # 2. Orient in code & cold manuals before grepping
 scripts/verify/code-index query "verify_token" --compact
 scripts/verify/code-index affected src/auth/guard.py --compact
 scripts/verify/project-map --section "docs/PLAYBOOK.md::§3.4"          # live cold read
 
-# 3. Run parallel gate, write bounded handoff & verify in env-scrubbed detached worktree
-scripts/verify/gate --fast --red-sha <red-sha> --verify-red-cmd "pytest tests/test_auth.py" --emit-pow
-scripts/verify/smort-handoff --agent codex --state "in-review" --next "verifier check" --compact
-scripts/verify/smort-verify T-014 --verifier reviewer-2 --execute --push --compact
-# With optional OpenSSH signing (enforced automatically when base:verify/allowed_signers exists):
-scripts/verify/smort-verify T-014 --verifier reviewer-2 --sign-key ~/.ssh/smort_ed25519 --execute --push --compact
+# 3. Run parallel gate (w/ base AC-* & --metrics-file), write checkpoint handoff & verify in isolated clone
+scripts/verify/gate --fast --red-sha <red-sha> --verify-red-cmd "pytest tests/test_auth.py" --emit-pow --emit-pr
+scripts/verify/smort-handoff --agent codex --auto --state "in-review" --next "verifier check" --compact
+scripts/verify/smort-verify T-014 --init-review-manifest verify/logs/review.json
+scripts/verify/smort-verify T-014 --verifier reviewer-2 --review-manifest verify/logs/review.json --red-sha <red-sha> --verify-red-cmd "pytest tests/test_auth.py" --negative-control "Missing authz fails" --execute --push --compact
+# With optional findings & OpenSSH signing (enforced automatically when base:verify/allowed_signers exists or MATURITY_TARGET=hardened):
+scripts/verify/smort-verify T-014 --verifier reviewer-2 --review-manifest verify/logs/review.json --red-sha <red-sha> --verify-red-cmd "pytest tests/test_auth.py" --findings verify/logs/findings.jsonl --sign-key ~/.ssh/smort_ed25519 --execute --push --compact
 
-# 4. Promote attested A0 work, check architecture/budgets & record experiential memory
+# 4. Promote attested A0 work, sync progress/audit, triage continuous backlog & record memory
 scripts/verify/smort-integrate T-014 --execute --push --delete-source --compact
+scripts/verify/project-map --progress --compact && scripts/verify/project-map --sync-status --dry-run
+scripts/verify/smort-doctor --sync-audit
+scripts/verify/smort-triage scan --execute && scripts/verify/smort-triage promote --dry-run
 scripts/verify/code-index --check-map --cycles && scripts/verify/code-index verify-docs --strict
 scripts/verify/code-index bypass src/auth/guard.py --pattern "jwt\.decode"
 scripts/verify/ratchet-check --verify-config --budgets verify/budgets.json --check-hot-set
 scripts/verify/lessons-reflect log --task T-014 --topic auth.guard --outcome useful --note "Check authz before existence" --files src/auth/guard.py
-scripts/verify/lessons-reflect build --if-stale --max-bytes 8192
+scripts/verify/lessons-reflect build --if-stale
 
 # 5. Pre-slot reconciliation, brief & deterministic owner-reply execution
 scripts/verify/conflict-matrix --worktree isolated
 scripts/verify/smort-handoff --rollup --prune-hours 24 --compact
-scripts/verify/gate-brief --slot "Evening 18:30" --max-prs 5 --json-out verify/logs/slot.json
-scripts/verify/slot-apply --manifest verify/logs/slot.json --reply "approve M0 M1; hold M2 (load test); D1 A" --dry-run --push
-scripts/verify/slot-apply --manifest verify/logs/slot.json --reply "approve M0 M1; hold M2 (load test); D1 A" --execute --push
+scripts/verify/gate-brief --slot "Evening 18:30" --max-prs 5 --json-out verify/logs/slot-manifest.json
+scripts/verify/slot-apply --manifest verify/logs/slot-manifest.json --reply "approve M0 M1; hold M2 (load test); D1 A" --dry-run --push
+scripts/verify/slot-apply --manifest verify/logs/slot-manifest.json --reply "approve M0 M1; hold M2 (load test); D1 A" --execute --push   # add --bookkeeping-pr for branch-protected main
 ```
 
 ### Owner Settings & Exit-Code Contract
@@ -345,95 +419,101 @@ scripts/verify/slot-apply --manifest verify/logs/slot.json --reply "approve M0 M
 ## Detailed Reference & Release Notes
 
 <details>
-<summary><strong>All 38 Self-Extracted Artifacts &amp; Script Flags Reference</strong> (12 Templates · 23 Scripts/Lib · 3 Configs)</summary>
+<summary><strong>All 39 Self-Extracted Artifacts &amp; Script Flags Reference</strong> (12 Templates · 24 Scripts/Lib · 3 Configs)</summary>
 
 #### Templates (12)
 
 | Path | Tier | Purpose |
 |---|---|---|
-| `AGENTS.md` | **Hot (`14.6 KB`, `≤ 20 KB`)** | Project facts, stale-prior table, hard rules `1.0–1.14`, active budgets, daily commands, security boundaries (`verify/allowed_signers` format), cold manual pointers, starter Known Mistakes (`M1–M3`) |
-| `PROGRAM.md` | **Hot (`4.2 KB`, `≤ 5 KB`)** | `§0` availability slots, `A0` flow, roster/solo fast-path, freezes, caps, trusted authors + `§1` compact `A0`/`A1`/`A2` matrix |
-| `HANDOFF.md` | **Hot (`2.3 KB`, `≤ 4 KB / 60 L`)** | Crash-safe resume rollup written/pruned by `smort-handoff` alongside per-agent `handoffs/<slug>.md` |
-| `docs/PLAYBOOK.md` | Cold (`21.0 KB`) | Stack presets, Reference-Coding + License Wall, SINE discipline, `smort-verify` & `refs/notes/smort-verify` protocol, 7-Question Benchmark Check, QA bar, slop list, DoD, PR checklist |
-| `docs/OPERATIONS.md` | Cold (`19.2 KB`) | Loop diagram, daily/nightly rhythm, reconciliation, `A0` promotion, rollback, `A2` hotfix, completion mode, 3-Outcome Triage, slot brief & `slot-apply` syntax |
-| `DEVELOPMENT-WORKFLOW.md` | Cold (`4.5 KB`) | One-page canonical map of artifacts and flow from idea to completion |
+| `AGENTS.md` | **Hot (`12.7 KB`, uncapped)** | Project facts, hard rules `1.0–1.14`, active budgets, daily commands, security boundaries (`verify/allowed_signers` format), cold manual pointers, starter Known Mistakes (`M1–M3`) |
+| `PROGRAM.md` | **Hot (`3.2 KB`, uncapped)** | `§0` availability slots, `A0` flow, roster/solo fast-path, freezes, caps, trusted authors + compact `A0`/`A1`/`A2` rules |
+| `HANDOFF.md` | **Hot (`1.3 KB`, uncapped)** | Crash-safe 3-section resume rollup written/pruned by `smort-handoff` alongside per-agent `handoffs/<slug>.md` (with `## Checkpoint` blocks & 7d gate health) |
+| `docs/PLAYBOOK.md` | Cold (`26.2 KB`) | Stack presets, Reference-Coding + License Wall, SINE discipline, isolated-clone `smort-verify` & schema-v2 `refs/notes/smort-verify` protocol, review manifests/findings/rules, 7-Question Benchmark Check, QA bar, slop list, DoD, PR checklist |
+| `docs/OPERATIONS.md` | Cold (`20.8 KB`) | Loop diagram, daily/nightly rhythm, reconciliation, `A0` promotion, rollback, `A2` hotfix, completion mode, 3-Outcome Triage, slot brief & `slot-apply` (`--bookkeeping-pr`) syntax |
+| `DEVELOPMENT-WORKFLOW.md` | Cold (`5.4 KB`) | One-page canonical map of artifacts and flow from idea to completion |
 | `PRD.md` | Cold (`3.4 KB`) | Owner-owned requirements, personas, JTBD, metrics, FR/NFR, MoSCoW, non-goals, compliance |
-| `PROJECT-MAP.md` | Cold (`9.2 KB`) | Feature Index (`F-nnn`), Constituents (`S*.C*`), generated TOC, Epistemic Dependencies, External Deps/Licenses, generated Build Order & Critical Path |
-| `ARCHITECTURE-TDD.md` | Cold (`8.0 KB`) | Topology, durable vs. invocation state, API contracts (`verify-docs`), Auth/Hub Bypass boundaries, STRIDE + abuse modeling, ADRs, task derivation |
-| `TASKS.md` | Cold (`16.8 KB`) | Task YAML schema, atomic `smort-claim` protocol, §5 delegation algorithm, 5 task-creation triggers, shrink-guarded generated index |
-| `AUDIT.md` | `§1` Hot (`12.4 KB`) | Completion dashboard, 8-domain scorecard (`T0–T3` + `k/n`), open findings, binary tier checklists |
+| `PROJECT-MAP.md` | Cold (`9.6 KB`) | Feature Index (`F-nnn`), Constituents (`S*.C*`), generated TOC, Epistemic Dependencies, External Deps/Licenses, generated Build Order & Critical Path |
+| `ARCHITECTURE-TDD.md` | Cold (`9.3 KB`) | Topology, durable vs. invocation state, API contracts (`verify-docs`), Auth/Hub Bypass boundaries, STRIDE + abuse modeling, ADRs (standalone `- Status:`), `$SMORT_METRICS_OUT` / `verify/flaky.json`, task derivation |
+| `TASKS.md` | Cold (`21.2 KB`) | Task YAML schema (incl. `## Findings`, `## Log`, `D-nnn` deps, `claimed_at`, `source_fingerprint`, `AC-*`), atomic `smort-claim` (`--resume`/`--park-stale`), §5 delegation algorithm, 5 triggers (`smort-triage`), dynamic 13-col §9 dashboard + colored Mermaid DAG |
+| `AUDIT.md` | `§1` Hot (`13.5 KB`) | Completion dashboard (`smort-doctor --sync-audit`), 8-domain scorecard (`T0–T3` + `k/n`), `## 3. Findings` (`smort-triage`), binary tier checklists |
 | `AUDIT-LOG.md` | Latest Hot (`1.5 KB`) | Append-only nightly audit history |
 
-#### Shared Core & Executable Scripts (23)
+#### Shared Core & Executable Scripts (24)
 
 | Path | Key Flags / Subcommands | Role |
 |---|---|---|
-| `scripts/verify/_smort_lib.py` | `--gate-meta`, `--resolve-base`, `--resolve-main`, `--a1-sensitive`, `--code-hash`, `--check-immutable`, `--code-lines` | Shared zero-dep core (non-exec, `dont_write_bytecode = True`): 1-call `for-each-ref` base resolution, atomic writes, LF-only nonce-framed `iter_unified_diff`, history secret scan, vendor+entropy redactor, deadlock-free `batch_git_cat_bytes`, `load_tasks_from_ref`, symlink/gitlink check, additive policies, regex `matches_glob`, CommonMark §4.5 `step_fence`, concurrent retry-merged Git Notes + OpenSSH `ssh-keygen -Y` helpers |
-| `scripts/verify/smort-resume` | `--lane`, `--agent`, `--topic`, `--max-chars`, `--compact`, `--json`, `--offline` | 1-call parallel startup packet (`@health`, `@progress`, `@dnt`, 512-byte `code-index` peek, `base:PROGRAM.md`, verifier hard rules, `<untrusted_source>` PR framing, `not_shown`) |
-| `scripts/verify/smort-claim` | `[T-nnn]`, `--lane`, `--approval`, `--agent`, `--base`, `--retries 3`, `--ignore-lifecycle`, `--dry-run`, `--offline`, `--compact`, `--json` | Atomic task claimer reading `base:tasks/` + `tasks/archive/`, enforcing `ready`/deps/freeze/`DO_NOT_TOUCH`, create-only CAS push, `--claim-check`, and `reset --hard` rollback + retry |
-| `scripts/verify/smort-verify` | `<T-nnn>`, `--verifier`, `--mode`, `--sign-key`, `--notes-only`, `--red-sha`, `--verify-red-cmd`, `--full`, `--dry-run`, `--execute`, `--push`, `--compact`, `--json` | Zero-trust clean-checkout verifier: upfront `--sign-key` fail-fast, pre-worktree tamper/symlink block, sensitive env scrubbing, verifier-owned `SCRIPT_DIR/gate`, `base`-auth anti-self-verify, concurrent retry-merged `refs/notes/smort-verify` pushed before branch, solo checkout FF |
-| `scripts/verify/smort-handoff` | `--agent`, `--rollup`, `--task`, `--state`, `--next`, `--blocker`, `--note`, `--prune-hours`, `--dry-run`, `--compact`, `--json` | Crash-safe, whole-block PEM/secret-redacted, budget-enforced (`≤ 4096 B / 60 L`) shard writer & `HANDOFF.md` rollup (`Updated:` header pruning, local-only fallback) |
-| `scripts/verify/smort-integrate` | `<T-nnn>`, `--branch`, `--target`, `--dry-run`, `--execute`, `--push`, `--delete-source`, `--allow-main`, `--allow-unverified`, `--offline`, `--ignore-freeze`, `--compact`, `--json` | Serialized `A0` promoter: fetches `origin --prune`, `base`-auth `approval == A0`, fail-closed Git Notes (+ OpenSSH sig; accepts `--notes-only`), pre-flight scope/sensitive/immutable/symlink/history scan, `git merge-tree` conflict check, diverged-target & rollback guards, atomic status + `TASKS.md` commit |
-| `scripts/verify/smort-upgrade` | `--from`, `--dry-run`, `--execute`, `--bump-version`, `--cleanup-new`, `--compact`, `--json` | CRLF-safe, path-safe in-place upgrader: atomically upgrades 22 engine scripts & SHA-256-tracked unmodified templates, preserves `project-checks.sh` & customized owner files (`*.smort-new`), syncs `.gitignore`, bumps `Template version` |
-| `scripts/verify/smort-doctor` | `--strict`, `--compact`, `--json` | Read-only health diagnostic: toolchain, 23 scripts + 3 configs, manifest integrity, `pycache_hygiene`, leftover `*.smort-new`, `.gitignore`, `project-checks.sh` stub check, `.githooks`, hot-set budgets, `Template version` parity, `code-index` freshness |
-| `scripts/verify/gate` | `-h\|--help`, `--fast`, `--full`, `--dry-run`, `--fail-fast`, `--sequential`, `--task`, `--no-task`, `--red-sha`, `--verify-red-cmd`, `--require-gitleaks`, `--max-lines`, `--allow-large`, `--emit-pow`, `--base` | Single-pass `--gate-meta` `SCRIPT_DIR`-pinned parallel static gate: immediate immutable abort, 15-line inline failure snippets, trusted `$SCRIPT_DIR/project-checks.sh`, unconditional `smort/T-nnn` auto-task, strict `MAX_PR_LINES`, red→green proof, allowlisted `SECRET_SCANNER_CMD`, Provenance Split PoW & final-line `smort-done` |
-| `scripts/verify/touch-set-check` | `<T-nnn>`, `--base`, `--do-not-touch`, `--sensitive` | `--no-renames -z`, symlink `120000` & gitlink `160000` guard, `base`-auth `touch_set`/`approval`, additive `DO_NOT_TOUCH` & acronym/digit/camelCase `A1_SENSITIVE_PATHS`, regex `matches_glob` |
-| `scripts/verify/fake-work-scan` | `--staged`, `--base`, `--lane`, `--task`, `--no-history`, `--redact` | LF-only nonce-framed diff + `-m`/`%B` history secret scan, `.env`/`.gitmodules`/`160000`/immutable/build-runner guards, single-pass 4-lang formal proof anti-cheat, blanket/protected suppressions, `except:`+comment+`pass`, slop, TS `any`, whole/partial test deletions, `--redact` |
-| `scripts/verify/ratchet-check` | `--verify-config`, `--budgets`, `--check-hot-set`, `--debt k=N`, `--tighten`, `--measure k=v`, `--baseline`, `--update`, `--allow-lower --decision D-nnn`, `--json` | Atomic config/schema validation, monotonic quality ratchets, tightening `max_debt` ceilings, hot-set budgets (`AGENTS.md ≤ 20 KB`, `PROGRAM.md ≤ 5 KB`, handoffs, lessons), perf + sanity floors, boundary-matched ADR `--allow-lower` |
-| `scripts/verify/tasks-index` | `--live`, `--next`, `--lane`, `--approval`, `--do-not-touch`, `--ignore-lifecycle`, `--claim-check`, `--validate`, `--check`, `--compact`, `--json`, `--force` | Authoritative `base:tasks/` loader, DAG validation, `--no-merged` parallel live branch overlay (local-only fallback, malformed-YAML isolation), sound overlap check, full §5 ranking, shrink-guarded index |
-| `scripts/verify/project-map` | `--check`, `--dry-run`, `--impact`, `--section`, `--file`, `--max-chars`, `--compact`, `--force` | Table validation (no bare `INFERRED`/`0.5`), natural sorting, atomic TOC/build order with shrink-guard, CommonMark §4.5 live redacted `--section` reader (`docs/PLAYBOOK.md::§3.4`, preserves `## 1. C#`) |
-| `scripts/verify/code-index` | `build`, `query`, `affected`, `hubs`, `bypass`, `verify-docs`, `--check-map`, `--cycles`, `--worktree`, `--no-rebuild`, `--max-age-days`, `--compact`, `--json` | Schema v4 single-pass `git ls-files -z` stat-cached polyglot/monorepo code graph (`O(1)` Go/Java, zero-copy Rust/C++, JS `${...}`/TSX, Python decorators, multiline TS class/`enum`, nested `tsconfig`, iterative DFS, multi-hop runtime-only `bypass`, 9-col `verify-docs`) |
-| `scripts/verify/conflict-matrix` | `--base`, `--branches`, `--worktree`, `--all-pairs`, `--report-only`, `--fail-on-semantic` | Parallel `--no-merged` disjoint-filtered `git merge-tree` textual + constituent/edge/hub semantic conflict matrix (local-only fallback, atomic reports) |
-| `scripts/verify/gate-brief` | `--slot`, `--base`, `--max-prs 5`, `--max-lines 0`, `--slice-lines 300`, `--json`, `--json-out` | Secret-redacted 1-screen plain-prose owner brief from `base:tasks/` with `M0`, Risk-Sliced `A1` PRs, `--notes-only` support, SHA-pinned JSON manifest & counted ROI |
-| `scripts/verify/slot-apply` | `--manifest`, `--reply`, `--dry-run`, `--execute`, `--push`, `--allow-unverified`, `--allow-head-moved`, `--allow-immutable`, `--merge-mode`, `--receipt`, `--compact`, `--json` | Deterministic TOCTOU-pinned reply executor: fetches `origin --prune`, unconditional `M0`+`A1` security guards, fail-closed Git Notes (+ OpenSSH sig), mixed `gh`+`M0` mode, sequential `D-nnn` ADRs & status updates committed on `main` before `--push`, receipt logging |
-| `scripts/verify/install-hooks` | `--protected`, `--check`, `--uninstall`, `--remove-files` | Opt-in `.githooks/pre-commit` (`HEAD`-diff scanner tamper + `SMORT_LANE=integration` block) & `.githooks/pre-push` (`main`/`master`, `smort/dev`, `refs/notes/smort-verify` protection) + SHA-256 `--check` |
-| `scripts/verify/lessons-reflect` | `log (--human --files --ts)`, `build (--now --as-of --if-stale --max-bytes 8192 --json)`, `--check`, `--worktree` | Bi-temporal memory with `O_APPEND` logging, immutable `human.jsonl` 3× overrides, `ref-day` midnight-safe `--check`, `--if-stale`, `O(log K)` compaction, batched `--as-of` |
-| `scripts/verify/ci-guard` | `--max-timeout`, `--allow-expr-timeout`, `--require-workflows`, `--self-test` | GitHub Actions job-level `timeout-minutes` linter (2/4-space, pre-`jobs:` block scalars, YAML 1.2 apostrophe-safe quotes, duplicate-key & multi-`jobs:` checks) |
-| `scripts/verify/claim-check` | `[files...]`, `--rules`, `--self-test`, `--json` | Precompiled-regex CommonMark §4.5 `step_fence` & HTML-comment-aware doc-claim linter |
-| `scripts/verify/project-checks.sh` | `--fast`, `--full` | Project-specific lint/type/unit/integration/build hook (invoked via trusted `$SCRIPT_DIR/project-checks.sh`; preserved across `smort-upgrade`) |
+| `scripts/verify/_smort_lib.py` | `--gate-meta`, `--gate-policy`, `--run-ac [--base]`, `--check-flaky`, `--log-event`, `--progress`, `--resolve-base`, `--resolve-main`, `--a1-sensitive`, `--code-hash`, `--check-immutable [--head]`, `--code-lines`, `--review-files`, `--review-diff` | Shared zero-dep core (non-exec, `dont_write_bytecode = True`): 1-call `for-each-ref` base resolution, `resolve_gate_policy()` (T1/T2/T3 tier matrix, fail-closed `D-nnn` ADR & 13-manifest new-dep guards), base-auth `AC-*` runner, `verify/flaky.json` validator, cross-task `check_contract_invalidation()`, full schema-v2 `verify_attestation()`, sharded `verify/events/*.jsonl` + usage telemetry + `## Log` appender, `compute_dynamic_progress()`, streaming history secret scan, multi-hop symlink/gitlink guard, review/findings/rules engines, concurrent retry-merged Git Notes + OpenSSH `ssh-keygen -Y` |
+| `scripts/verify/smort-resume` | `--lane`, `--agent`, `--topic`, `--max-chars`, `--compact`, `--json`, `--offline` | 1-call parallel startup + mid-task continuation packet (`@health`, `@progress`, `@dnt`, `@continue` on `smort/T-nnn` & detached HEAD, checkpoint-aware handoff highlights, `USAGE_CAP`/`SPEND_CAP` alerts, `base:verify/review-rules.json` for verifier lane, `code-index` peek, `base:PROGRAM.md`, defanged `<untrusted_source>` PR framing, `not_shown`) |
+| `scripts/verify/smort-claim` | `[T-nnn]`, `--lane`, `--approval`, `--agent`, `--base`, `--resume`, `--rebase`, `--park-stale`, `--stale-hours`, `--retries 3`, `--ignore-lifecycle`, `--dry-run`, `--execute`, `--push`, `--offline`, `--compact`, `--json` | Atomic task claimer reading `base:tasks/` + `tasks/archive/`, enforcing `ready`/task+`D-nnn`+constituent deps/freeze/`DO_NOT_TOUCH`, create-only CAS push, `--resume` (dry-run safe, divergence-checked), `--park-stale` WIP-preserving stale-claim recovery (pushes `refs/smort/parked/`, `--force-with-lease` delete, refreshes `TASKS.md`), `## Log` + `verify/events/` logging, rollback & retry |
+| `scripts/verify/smort-verify` | `<T-nnn>`, `--verifier`, `--review-manifest`, `--init-review-manifest`, `--findings`, `--mode`, `--lane`, `--sign-key`, `--notes-only`, `--red-sha`, `--verify-red-cmd`, `--allow-no-red`, `--allow-no-red-reason`, `--record-blocked`, `--negative-control`, `--full`, `--dry-run`, `--execute`, `--push`, `--compact`, `--json` | Zero-trust isolated-clone verifier (`git clone --no-local --no-shared`, safe Git config): tier-driven `resolve_gate_policy()`, `--init-review-manifest` scaffolding, upfront `--sign-key` fail-fast, pre-clone tamper/symlink block, 100%-coverage manifest verification, anchored findings (blocks `verified` on open P0/P1), `O_NOFOLLOW` out-of-tree `SMORT_METRICS_OUT`, base-authoritative `AC-*` runner, schema-v2 `refs/notes/smort-verify`, `## Log` + `verify/events/` recording |
+| `scripts/verify/smort-handoff` | `--agent`, `--rollup`, `--auto`, `--mode`, `--task`, `--state`, `--next`, `--blocker`, `--note`, `--red-sha`, `--resume-cmd`, `--prune-hours`, `--dry-run`, `--compact`, `--json` | Crash-safe, secret-redacted shard writer (with `--auto` structured `## Checkpoint`: base delta, stale-aware last gate, backward red SHA, AC count, open findings, dirty files, resume cmd) & 3-section `HANDOFF.md` rollup (dynamic progress, 7d gate health, ISO-8601 pruning, event logging; no byte or line ceiling) |
+| `scripts/verify/smort-integrate` | `<T-nnn>`, `--branch`, `--target`, `--dry-run`, `--execute`, `--push`, `--bookkeeping-pr`, `--allow-stale-base`, `--delete-source`, `--allow-main`, `--allow-unverified`, `--offline`, `--ignore-freeze`, `--compact`, `--json` | Serialized `A0` promoter: fetches `origin --prune`, `base`-auth `approval == A0` + new-dep & met `D-nnn` ADRs, full schema-v2 `verify_attestation()` + cross-task `base_sha` contract invalidation, non-overridable security invariants, `git merge-tree` conflict check, `--notes-only` sync, `--bookkeeping-pr` for protected `main`, atomic `## Log` + `verify/events/` + `TASKS.md` commit |
+| `scripts/verify/smort-triage` | `scan [--base --lane --max-drafts --flag-max-days --verify-code-flags --audit-json --dry-run --execute]`, `promote [--base --allow-branch --commit --push --dry-run --execute]`, `--compact`, `--json` | Automated `TASKS.md §8` continuous ticket engine: scans all 5 triggers (unbuilt Must/Should features, `AUDIT.md §2` below-target domains & `§3` Findings + `tasks/T-*.md` JSONL findings, base regressions, stale flags w/ `git grep`, `cargo`/`npm` v2/`pip-audit`/`govulncheck` CVEs), fingerprint+scope dedup, YAML/Markdown-escaped drafts, hardened `promote` (`DO_NOT_TOUCH`/immutables/branch/clean-tree/DAG/rollback guards) |
+| `scripts/verify/smort-upgrade` | `--from`, `--dry-run`, `--execute`, `--repair`, `--force`, `--bump-version`, `--cleanup-new`, `--compact`, `--json` | CRLF-safe, canonical path-safe in-place upgrader: atomically upgrades 23 engine scripts & SHA-256-tracked unmodified templates, `--repair` bypasses `mode=noop`, auto-refreshes `TASKS.md` & `.githooks`, ensures `verify/events/.gitkeep` & `.gitattributes` `merge=union`, preserves `project-checks.sh` & customized owner files (`*.smort-new`), syncs `.gitignore` |
+| `scripts/verify/smort-doctor` | `--strict`, `--sync-audit`, `--compact`, `--json` | Health diagnostic & `AUDIT.md §1` metric sync: toolchain, 24 scripts + 3 configs, read-first `§0–§6` size, manifest integrity, `{{MATURITY_TARGET}}`/`{{A0_FLOW}}` placeholders, T3 prereqs (`allowed_signers`/`ssh-keygen`/`gitleaks`), `verify/events/` + `.gitattributes`, `refs/smort/parked/*`, draft backlog, `verify/claims.json` & `review-rules.json` & `flaky.json` schemas, `TASKS.md §9` drift, SHA-256 `.githooks`, hot-set budgets, `code-index` freshness |
+| `scripts/verify/gate` | `-h\|--help`, `--fast`, `--full`, `--lane`, `--allow-dirty`, `--dry-run`, `--fail-fast`, `--sequential`, `--task`, `--no-task`, `--skip-ac`, `--record-event`, `--red-sha`, `--verify-red-cmd`, `--require-gitleaks`, `--max-lines`, `--allow-large`, `--emit-pow`, `--emit-pr`, `--base` | Single-pass `--gate-meta` + fail-closed `resolve_gate_policy()` `SCRIPT_DIR`-pinned parallel static gate: immediate immutable/policy abort, fail-closed `rc=2` security guard, base-auth `auto` `AC-*` checks, `verify/flaky.json` expiry guard + 3× retry, trusted `$SCRIPT_DIR/project-checks.sh` → `ratchet-check --metrics-file` (`--tighten` in `--full`/`T3`), `code-index verify-docs`, `$RED_FULL` immutable check + timed red→green proof, allowlisted `SECRET_SCANNER_CMD`, `--emit-pow`, `--emit-pr`, `gate_run` telemetry & `smort-done` |
+| `scripts/verify/touch-set-check` | `<T-nnn>`, `--base`, `--do-not-touch`, `--sensitive` | `--no-renames -z`, multi-hop symlink `120000` & gitlink `160000` guard, `base`-auth `touch_set`/`approval`/`AC-*`/`depends_on`/`contract_only` (blocks branch-only `A0` & AC weakening), scoped append-only `verify/events/{tid}.jsonl` & `verify/lessons/{tid}.jsonl`, `A0` new direct runtime dependency escalation (dep-scoped accepted ADR required), unmet `D-nnn` ADR block, additive `DO_NOT_TOUCH` & `A1_SENSITIVE_PATHS` |
+| `scripts/verify/fake-work-scan` | `--staged`, `--base`, `--lane`, `--task`, `--no-history`, `--redact` | LF-only nonce-framed diff (`--no-textconv`) + streaming `-m`/`%B` history secret scan, `.env`/`.gitmodules`/`160000`/policy+immutable/build-runner guards, multiline-aware 4-lang formal proof anti-cheat & accepted-ADR `D-nnn` waiver validation, `test_*.py` + Rust inline test checks, blanket/protected suppressions (`nosemgrep`, `pylint: disable`), `except:`+comment+`pass`, slop, TS `any`, test deletions, `--redact` |
+| `scripts/verify/ratchet-check` | `--verify-config`, `--metrics-file`, `--budgets`, `--check-hot-set`, `--debt k=N`, `--tighten`, `--measure k=v`, `--baseline`, `--base`, `--update`, `--allow-lower --decision D-nnn`, `--json` | Strict-JSON (no `NaN`/`Infinity`) config/schema validation, symlink-safe `--metrics-file`, monotonic quality ratchets, tightening `max_debt` ceilings, hot-set size reporting & path safety (no `.md` byte or line ceiling), perf + baseline validation, fail-closed base-ADR `--allow-lower` |
+| `scripts/verify/tasks-index` | `--live`, `--update-live`, `--next`, `--lane`, `--approval`, `--do-not-touch`, `--ignore-lifecycle`, `--claim-check`, `--validate`, `--check`, `--offline`, `--compact`, `--json`, `--force` | Authoritative `base:tasks/` & `base:PROJECT-MAP.md` loader, Tarjan SCC cycle + `D-nnn` ADR + constituent-dep validation, `--no-merged` parallel live branch overlay, sound overlap check, full §5 ranking, shrink-guarded dynamic 13-col `TASKS.md §9` dashboard (live summary + `Blockers` column + edge-scoped colored Mermaid DAG) |
+| `scripts/verify/project-map` | `--check`, `--dry-run`, `--base`, `--impact`, `--section`, `--progress`, `--sync-status`, `--offline`, `--file`, `--max-chars`, `--compact`, `--json`, `--force` | Strict table validation (no bare `INFERRED`/`0.5`), natural sorting, atomic TOC/build order with ID-set shrink-guard, bottom-up constituent/feature `--progress` & validate-before-write monotonic `--sync-status`, CommonMark §4.5 live repo-confined redacted `--section` reader (`docs/PLAYBOOK.md::§2.9`, `§3.4`) |
+| `scripts/verify/code-index` | `build`, `query`, `affected`, `hubs`, `bypass`, `verify-docs`, `--check-map`, `--cycles`, `--worktree`, `--no-rebuild`, `--max-age-days`, `--compact`, `--json` | Schema v4 single-pass `git ls-files -z` stat-cached polyglot/monorepo code graph (`O(1)` Go/Java/C#, zero-copy Rust/C++, string-blanked `bypass`/call scan, JS `${...}`/TSX, Python decorators, multiline TS class/`enum`, nested `tsconfig` `extends`+`references`, iterative DFS, 9-col `verify-docs` skipping planned providers & prose spans) |
+| `scripts/verify/conflict-matrix` | `--base`, `--branches`, `--offline`, `--worktree`, `--all-pairs`, `--report-only`, `--no-write`, `--fail-on-semantic`, `--compact`, `--json` | Parallel `--no-merged` (filtering merged/staged/archived tasks) disjoint-filtered NUL-exact `git merge-tree --name-only -z` textual + constituent/edge/distinct-importer-hub semantic conflict matrix (base-auth `PROJECT-MAP.md`, atomic reports) |
+| `scripts/verify/gate-brief` | `--slot`, `--base`, `--offline`, `--max-prs 5`, `--max-lines 0`, `--slice-lines 300`, `--json`, `--json-out` | Secret-redacted 1-screen plain-prose owner brief from `base:tasks/` with `M0`, Risk-Sliced `A1` PRs (`--notes-only` escalation aware, unattested/`D-nnn`/open P0–P1 blocker surfacing excluded from reply hint), schema-v2 note metadata, SHA-pinned JSON manifest, `draft_inbox`, weighted Must progress, 7d usage & event-backed ROI |
+| `scripts/verify/slot-apply` | `--manifest`, `--reply`, `--dry-run`, `--execute`, `--push`, `--bookkeeping-pr`, `--allow-stale-base`, `--offline`, `--allow-unverified`, `--allow-head-moved`, `--allow-immutable`, `--merge-mode`, `--receipt`, `--compact`, `--json` | Deterministic TOCTOU-pinned reply executor: pre-flight `merge-tree` + rollback, unconditional `M0`+`A1` security/dep/attestation/`base_sha` checks, full schema-v2 `verify_attestation()`, sequential `D-nnn` ADRs with explicit `- Status: accepted|rejected`, `M0` `staged→merged` & held/rejected/decided task sync, `--bookkeeping-pr` for protected `main`, receipt logging |
+| `scripts/verify/install-hooks` | `--protected`, `--check`, `--uninstall`, `--remove-files` | Opt-in `.githooks/pre-commit` (fail-closed `scripts/verify/` untracked/modified guard + canonical branch task lock + `python3 -P` fallback) & `.githooks/pre-push` (`main`/`master`, `smort/dev`, `refs/notes/smort-verify` protection) + strict protected-branch + SHA-256 `--check` |
+| `scripts/verify/lessons-reflect` | `log (--human --files --ts)`, `build (--now --as-of --if-stale --max-bytes N --json)`, `--check`, `--worktree` | Bi-temporal memory with `flock`-guarded `O_APPEND` logging, repo-confined fingerprints, immutable `human.jsonl` 3× overrides, `ref-day` midnight-safe `--check` (respecting `.lessons_overlay.json` `build_params` & parity), strict `<` same-day `--valid-until`, `(shard, task)` corroboration, opt-in `--max-bytes` compaction, batched `--as-of` |
+| `scripts/verify/ci-guard` | `--max-timeout`, `--allow-expr-timeout`, `--require-workflows`, `--self-test` | GitHub Actions job-level `timeout-minutes` linter (strict CRLF/LF/CR split rejecting `\u2028`/`\u2029`/`\x85`, plain `run: |`/`>` & `|2-` block scalars, YAML 1.2 apostrophe-safe quotes, quoted-key/flow-collection/duplicate-key/duplicate-job checks) |
+| `scripts/verify/claim-check` | `[files...]`, `--rules`, `--allow-dirty`, `--self-test`, `--json` | Precompiled-regex CommonMark §4.5 `step_fence` & backtick-aware HTML-comment doc-claim linter (`git ls-files -z`, strict bool `code` validation) |
+| `scripts/verify/project-checks.sh` | `--fast`, `--full` | Project-specific lint/type/unit/integration/build hook (invoked via trusted `$SCRIPT_DIR/project-checks.sh`; optionally writes `$SMORT_METRICS_OUT` JSON fed into `ratchet-check --metrics-file`; bootstrap-exempt while stub, preserved across `smort-upgrade`) |
 
-#### Starter Configs (3)
+#### Starter & Optional Configs (3 Starter + 4 Optional)
 
 | Path | Role |
 |---|---|
 | `verify/ratchet.json` | Monotonic quality floors (`test_count`, `coverage_pct`, `mutation_pct`) & tightening `max_debt` ceilings |
 | `verify/claims.json` | Declarative doc-truth lint rules (`SMORT-NO-LOCAL-EVIDENCE`, `SMORT-NO-FALSE-CI-GREEN`) |
-| `verify/budgets.json` | Hot-set ceilings (`AGENTS.md ≤ 20 KB`, `PROGRAM.md ≤ 5 KB`, `HANDOFF` ≤ 4 KB / 60 L, `LESSONS` ≤ 8 KB, combined `≤ 64 KB`) & perf regression ceilings |
+| `verify/budgets.json` | Hot-set tracked file list (no `.md` byte or line ceilings) & perf regression ceilings |
+| `verify/review-rules.json` *(optional)* | Immutable path-glob review checklists (optional `id`, string or list `checklist`, `merge_default: block|review`) loaded authoritatively from `base` |
+| `verify/allowed_signers` *(optional)* | Immutable OpenSSH verifier public keys (`<verifier-id> namespaces="smort-verify" <ssh-pubkey>`) enforced on `refs/notes/smort-verify` |
+| `verify/baseline.json` *(optional)* | Immutable measured performance baseline auto-loaded by `gate` into `ratchet-check --metrics-file` |
+| `verify/flaky.json` *(optional)* | Immutable time-boxed `T-nnn`-linked flaky-test quarantine validated by `gate` (3× retry while active; fails closed on expiry) |
 
 </details>
 
 <details>
 <summary><strong>Install Paths (New Repo, Spike, Existing Repo, Upgrade) &amp; Inside <code>smort.md</code></strong></summary>
 
-- **Path A — New Project (`smort.md §4.3`):** Auto-detects `§3` defaults, extracts all 38 files + `verify/smort-manifest.json` onto `smort/install`, runs `smort-doctor`, fills `PRD.md`/`PROJECT-MAP.md`/`ARCHITECTURE-TDD.md`, derives initial tasks (`project-checks.sh` + `smoke.sh` + contracts as `A0`; CI as `A1` into `awaiting-slot`), opens `smort/install` + queues `D-001`, and immediately branches `smort/dev` to start building.
+- **Path A — New Project (`smort.md §4.3`):** Auto-detects `§3` defaults, extracts all 39 files + `verify/smort-manifest.json` onto `smort/install`, runs `smort-doctor`, fills `PRD.md`/`PROJECT-MAP.md`/`ARCHITECTURE-TDD.md`, derives initial tasks (`project-checks.sh` + `smoke.sh` + contracts as `A0`; CI as `A1` into `awaiting-slot`), opens `smort/install` + queues `D-001`, and immediately branches `smort/dev` to start building.
 - **Spike Escape Hatch (`spike/<slug>`):** Timeboxed, **strictly non-mergeable** branch exempt from `PROJECT-MAP.md` and ratchets for validating high-uncertainty product/technical feasibility, then deleted cleanly before Path A.
 - **Path B — Existing Codebase (`smort.md §4.4`, non-destructive):** Preserves all existing files verbatim (collisions write to `*.smort-new`), runs `code-index build && code-index hubs --cycles` to map real dependencies with zero LLM tokens, reverse-engineers `PROJECT-MAP.md` and `ARCHITECTURE-TDD.md` read-only, opens `smort/install`, and immediately branches `smort/dev`.
-- **Inside [`smort.md`](./smort.md):** `§0` Turn-1 Token Guard & Execution Law · `§1` Resume Protocol · `§2` Core Invariants Map · `§3` Owner Settings & Thresholds · `§4` Install, Upgrade & Spikes · `§5` Execution Loop & Solo Fast-Path · `§6` 8-Domain Grading · `<!-- SMORT-STOP-READING-HERE -->` · `§7` 12 Repo Templates (`~~~~`) · `§8` 23 Scripts/Lib & 3 Configs (`~~~~`).
+- **Inside [`smort.md`](./smort.md):** `§0` Turn-1 Token Guard & Execution Law · `§1` Resume Protocol · `§2` Core Invariants Map · `§3` Owner Settings & Thresholds · `§4` Install, Upgrade & Spikes · `§5` Execution Loop & Solo Fast-Path · `§6` 8-Domain Grading · `<!-- SMORT-STOP-READING-HERE -->` · `§7` 12 Repo Templates (`~~~~`) · `§8` 24 Scripts/Lib & 3 Configs (`~~~~`).
 
 </details>
 
 <details>
-<summary><strong>What's New in <code>smort v13</code> (<code>2026-12-03.v17</code>) &amp; Measured Benchmarks</strong></summary>
+<summary><strong>What's New in <code>smort v13</code> (<code>2026-12-13.v26</code>) &amp; Measured Benchmarks</strong></summary>
+
+- **Closed-Loop SDLC, Review Stack & Holistic v26 Hardening (`v18–v26`):** Removed byte and handoff-line ceilings on all generated `.md` files (`AGENTS.md`, `PROGRAM.md`, `HANDOFF.md`, `handoffs/*.md`, `verify/LESSONS.md`, etc. — sizes reported, not enforced); unified `resolve_gate_policy()` tying `PROGRAM.md` `MATURITY_TARGET` (`T1`/`T2`/`T3`) + `D-nnn` ADR & new-dep `A1` escalation into `gate`, `touch-set-check`, `smort-verify`, `smort-claim`, `smort-integrate`, and `tasks-index`; executable `auto` `AC-*` checks & `$SMORT_METRICS_OUT` → `ratchet-check`; `--init-review-manifest` scaffolding & schema-v2 `refs/notes/smort-verify`; sharded `verify/events/*.jsonl` lifecycle telemetry + auto-synced `## Log` + event-backed `gate-brief` ROI; structured `smort-handoff --auto` checkpoints, `smort-resume` `@continue` Continuation Packets & `smort-claim --resume` / `--park-stale`; dynamic 13-col `TASKS.md §9` + color-coded Mermaid DAG & bottom-up `project-map --progress` / `--sync-status`; new `scripts/verify/smort-triage` (`scan` + `promote`) implementing all 5 `TASKS.md §8` triggers with `source_fingerprint` dedup & 3-Outcome Triage; plus mode router, `--no-textconv` review diffs, blob-line manifests, verbatim-anchored findings, multi-hop symlink checks, ReDoS-safe globs, and SHA-256 `install-hooks --check`.
 
 - **Day-1 Reliability Fixes:** YAML 1.2 apostrophe-safe `ci-guard`; `ref-day`-pinned `lessons-reflect` (immune to midnight `00:00 UTC` CI drift) + atomic `O_APPEND` logging; concurrent retry-merged `refs/notes/smort-verify`, solo checkout FF, `--notes-only` integration support, upfront `--sign-key` fail-fast, wildcard `*` signer ban, and `.githooks/pre-push` notes protection; `slot-apply` unconditional `M0` + `A1` security guards (`--allow-immutable` opt-in), fixed `gh` + `M0` bookkeeping, and sequential `D-nnn` ADRs; authoritative `base:tasks/` loading, offline/local-only fallback, CRLF `smort.md` normalization, and `Updated:` header-timestamp pruning.
 - **Zero-Trust & Ergonomics:** LF-only random-nonce-framed `iter_unified_diff`; single-pass 4-lang formal proof anti-cheat; `smort-verify` env scrubbing + trusted `$SCRIPT_DIR/project-checks.sh` + immediate `gate` immutable abort + 15-line inline failure snippets + `--help`; `.gitmodules`, `160000` gitlinks, build-runner configs, `HEAD`-diff `pre-commit`, allowlisted `SECRET_SCANNER_CMD`; acronym/digit `A1_SENSITIVE_PATHS` (`RBACPolicy.ts`, `AUTHService.ts`, `oauth2.py`); `project-map --section docs/PLAYBOOK.md::§3.4`; `smort-resume --compact` `@dnt` & freeze-safe `--lane integration`.
-- **`code-index` v4 Scaling & Lexer + SINE Subtraction:** `O(1)` Go/Java resolution, zero-copy Rust/C++ lexers, single `git ls-files -z` + `os.stat()`, iterative cycle DFS, JS `${...}` template stack & TSX `</div>`/`++` regex fix, Python decorators/default-arg calls, multiline TS class/`enum`, nested `tsconfig` `"extends"`, multi-hop barrel `bypass`, 9-col `verify-docs`; DRY lifts into `_smort_lib.py` (`0` new scripts) and `max_agents_bytes: 20480`.
+- **`code-index` v4 Scaling & Lexer + SINE Subtraction:** `O(1)` Go/Java resolution, zero-copy Rust/C++ lexers, single `git ls-files -z` + `os.stat()`, iterative cycle DFS, string-blanked `bypass`/call scanning, JS `${...}` template stack & TSX `</div>`/`++` regex fix, Python decorators/default-arg calls, multiline TS class/`enum`, nested `tsconfig` `"extends"` + `"references"`, multi-hop barrel `bypass`, 9-col `verify-docs`; DRY lifts into `_smort_lib.py`.
 
 *Measured on `Linux 6.18.57 x86_64`, Python `3.12.16`, `git 2.56.1` (idle CPU):*
 
 | Metric | `smort v12` | `smort v13` | Delta / Speedup |
 |---|---:|---:|---:|
 | **Turn-1 `§0–§6` Manual** (`smort.md`) | `28,932 B` (`5.1%`) | **`25,076 B` (`4.1%` · `95.9%` skipped)** | **`-13.3%`** |
-| **Hot `AGENTS.md`** (`max_agents_bytes: 20480`) | `16,938 B` (`154 L`) | **`14,931 B` (`138 L`)** | **`-11.8%`** |
+| **Hot `AGENTS.md`** | `16,938 B` (`154 L`) | **`14,931 B` (`138 L`)** | **`-11.8%`** |
 | **Day-1 Hot Set** (`AGENTS + PROGRAM + HANDOFF`) | `23,558 B` (`~5,890` tok) | **`21,551 B` (`~5,388` tok)** | **`-8.5%`** |
-| **Week-2 Hot-Set Headroom** (of `65,536 B`) | `49.2%` (`33,300 B`) | **`51.9%` (`31,512 B`)** | **`+2.7 pp`** |
 | `code-index build` (500-file Go stdlib-miss) | `27,607.2 ms` | **`597.2 ms`** | **`46.23×` faster** |
 | `code-index build` (500-file Java stdlib-miss) | `40,160.0 ms` | **`524.1 ms`** | **`76.62×` faster** |
 | `code-index` Rust 200 KB lexer | `283.3 ms` | **`189.6 ms`** | **`1.49×` faster** |
 | `smort-resume --offline --compact` (200-file repo) | `408.3 ms` | **`398.7 ms`** | **`1.02×` faster** |
 | `gate --fast` / `smort-verify --dry-run` (200-file repo) | `1,043.4` / `1,369.3 ms` | `1,052.1` / `1,453.0 ms` | Parity (+env-scrub, symlink/gitlink & proof guards) |
 
-The Turn-1 row is a v13 measurement. The read-first section (`§0–§6`) has no byte ceiling; the suite prints the current size.
+The Turn-1 and Hot Set rows are historical v13 baseline measurements. Neither the read-first section (`§0–§6`) nor any generated `.md` file (`AGENTS.md`, `PROGRAM.md`, `HANDOFF.md`, `handoffs/*.md`, `verify/LESSONS.md`, etc.) has a byte or line ceiling; sizes are reported informatively.
 
 </details>
 
@@ -443,7 +523,7 @@ The Turn-1 row is a v13 measurement. The read-first section (`§0–§6`) has no
 
 ### Running the Verification Suite Locally
 
-This repository ships a zero-dependency **23-suite** end-to-end & adversarial harness ([`tests/verify_smort.py`](./tests/verify_smort.py)) that extracts all 38 artifacts into isolated temporary Git repos and exercises every script, negative control, context budget, OpenSSH-signed Git Note, concurrent push-merge, env-scrub, parser edge case, and security PoC:
+This repository ships a zero-dependency **25-suite** end-to-end & adversarial harness ([`tests/verify_smort.py`](./tests/verify_smort.py)) that extracts all 39 artifacts into isolated temporary Git repos and exercises every script, negative control, context budget, OpenSSH-signed Git Note, concurrent push-merge, isolated verifier clone, fail-closed schema-v2 attestation, parser edge case, closed-loop SDLC flow (`resolve_gate_policy`, base-auth `AC-*`, `ratchet-check --metrics-file`, `verify/events/`, `verify/flaky.json`, `smort-triage`), and security PoC:
 
 ```bash
 python3 tests/verify_smort.py
@@ -457,8 +537,8 @@ The same suite — plus dogfooding extracted `ci-guard` on [`.github/workflows/c
 
 ### Repository Contents
 
-- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-10.v25`) control plane (Turn-1 manual, size reported and not capped, + 38 extracted artifacts).
+- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-13.v26`) control plane (Turn-1 manual, size reported and not capped, + 39 extracted artifacts).
 - [`README.md`](./README.md) — Overview, quickstart, architecture, CLI reference, and benchmarks.
-- [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 23-suite end-to-end & adversarial security verification harness.
+- [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 25-suite end-to-end & adversarial security verification harness.
 - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) — Cross-platform CI (`ubuntu-latest` + `macos-latest`, `timeout-minutes: 10`).
 - [`assets/smort_explainer.mp4`](./assets/smort_explainer.mp4), [`smort_explainer.srt`](./assets/smort_explainer.srt), [`smort_explainer_poster.jpg`](./assets/smort_explainer_poster.jpg) — 1080p (`04:31`) narrated explainer video, subtitles, and poster.
