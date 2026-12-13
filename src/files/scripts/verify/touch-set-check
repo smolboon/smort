@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Verify git diff stays inside authoritative task touch_set, preserves base task policy & Acceptance checks, scopes verify/events & verify/lessons shards, avoids DO_NOT_TOUCH (case-insensitive unioned with base:AGENTS.md), blocks symlink escapes, and enforces A0 sensitive-path & new-dependency escalations."""
+from __future__ import annotations
+import argparse, json, re, subprocess, sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+META_ALLOW = ("handoffs/",)
+_CANON_TASK_PATH_RE = re.compile(r"^tasks/(?:T-\d+|draft-)[^/]*\.md$")
+_DEFAULT_FORBIDDEN_EVENTS = frozenset({
+    "verify_attested", "task_merged", "task_staged", "slot_applied", "ticket_promoted", "claim_parked",
+})
+
+def _norm_ac_rows(txt: str) -> list[tuple[str, str, str, str, str]]:
+    return [
+        (
+            str(r.get("id", "")).strip(),
+            str(r.get("criterion", "")).strip(),
+            str(r.get("check", "")).strip(),
+            str(r.get("expected", "")).strip(),
+            str(r.get("type", "")).strip().lower(),
+        )
+        for r in S.parse_acceptance_checks(txt)
+    ]
+
+def _merge_base_or_base(base: str, head: str = "HEAD") -> str:
+    mb = subprocess.run(["git", "merge-base", base, head], capture_output=True, text=True)
+    return mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else base
+
+def _attested_event_shas(base_ref: str, task_id: str) -> set[str]:
+    """Return pre_attest_sha/source_sha values backed by an actual out-of-band refs/notes/smort-verify note on base..HEAD."""
+    out: set[str] = set()
+    rl = subprocess.run(["git", "rev-list", f"{base_ref}..HEAD"], capture_output=True, text=True)
+    if rl.returncode != 0:
+        return out
+    for sha in rl.stdout.splitlines():
+        s = sha.strip()
+        if not s:
+            continue
+        note = S.read_verify_note(s)
+        if not isinstance(note, dict):
+            continue
+        if task_id and str(note.get("task") or "").strip().upper() != task_id.upper():
+            continue
+        for k in ("pre_attest_sha", "source_sha"):
+            v = str(note.get(k) or "").strip()
+            if v:
+                out.add(v)
+    return out
+
+def _validate_builder_event_shard(base_ref: str, path: str, task_id: str) -> list[str]:
+    errs: list[str] = []
+    cmp_ref = _merge_base_or_base(base_ref, "HEAD")
+    base_txt = S.git_show_text(cmp_ref, path)
+    head_txt = S.git_show_text("HEAD", path)
+    base_lines = base_txt.splitlines()
+    head_lines = head_txt.splitlines()
+    if len(head_lines) < len(base_lines) or head_lines[: len(base_lines)] != base_lines:
+        errs.append(f"{path}: modified or deleted prior event lines vs {base_ref} (must be strictly append-only)")
+        return errs
+    forbidden = getattr(S, "BUILDER_FORBIDDEN_EVENT_TYPES", _DEFAULT_FORBIDDEN_EVENTS)
+    attested_shas: set[str] | None = None
+    for offset, raw in enumerate(head_lines[len(base_lines) :], len(base_lines) + 1):
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as exc:
+            errs.append(f"{path}:L{offset}: invalid JSONL event ({exc})")
+            continue
+        if not isinstance(obj, dict):
+            errs.append(f"{path}:L{offset}: event entry must be a JSON object")
+            continue
+        ev_type = str(obj.get("type") or "").strip()
+        if not ev_type:
+            errs.append(f"{path}:L{offset}: missing event 'type'")
+            continue
+        if ev_type in forbidden:
+            if ev_type == "verify_attested":
+                if attested_shas is None:
+                    attested_shas = _attested_event_shas(cmp_ref, task_id)
+                ev_sha = str(obj.get("sha") or "").strip()
+                if ev_sha and ev_sha in attested_shas:
+                    pass
+                else:
+                    errs.append(f"{path}:L{offset}: forbidden builder event type '{ev_type}' (no matching out-of-band Git Note)")
+            else:
+                errs.append(f"{path}:L{offset}: forbidden builder event type '{ev_type}'")
+        ev_task = str(obj.get("task") or "").strip()
+        if ev_task and task_id and ev_task.upper() != task_id.upper():
+            errs.append(f"{path}:L{offset}: event task '{ev_task}' does not match '{task_id}'")
+    return errs
+
+def _load_adr_texts_on_ref(ref: str, dids: list[str]) -> dict[str, str]:
+    if not ref or not dids:
+        return {}
+    ls = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-tree", "--name-only", ref, "docs/decisions/"],
+        capture_output=True, text=True,
+    )
+    if ls.returncode != 0:
+        return {}
+    files = [ln.strip() for ln in ls.stdout.splitlines() if ln.strip().lower().endswith(".md")]
+    spec_by_did: dict[str, list[str]] = {}
+    all_specs: list[str] = []
+    for did in dids:
+        pat = re.compile(rf"^docs/decisions/{re.escape(did)}(?:[-.]|$)", re.I)
+        matched = [f"{ref}:{p}" for p in files if pat.match(p)]
+        if matched:
+            spec_by_did[did] = matched
+            all_specs.extend(matched)
+    if not all_specs:
+        return {}
+    blobs = S.batch_git_cat_files(all_specs)
+    return {
+        did: "\n".join(blobs.get(sp, "") for sp in specs).lower()
+        for did, specs in spec_by_did.items()
+    }
+
+def resolve_task(ref: str) -> Path:
+    hits = S.find_task_files(ref)
+    if not hits:
+        print(f"ERROR: task '{ref}' not found in tasks/", file=sys.stderr)
+        sys.exit(4)
+    if len(hits) > 1:
+        print(f"ERROR: ambiguous task '{ref}', found {[h.as_posix() for h in hits]}", file=sys.stderr)
+        sys.exit(3)
+    return hits[0]
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("task", help="Task ID (T-001) or path to task file")
+    ap.add_argument("--base", default="", help="Git base ref (auto-resolves smort/dev vs main/master/local when omitted)")
+    ap.add_argument("--do-not-touch", default="", help="Comma-separated DO_NOT_TOUCH globs (always unioned with base:AGENTS.md §1.0)")
+    ap.add_argument("--sensitive", default="", help="Comma-separated A1 sensitive path patterns (unioned with base/AGENTS.md/PROGRAM.md)")
+    args = ap.parse_args()
+
+    try:
+        base = S.resolve_base_ref(args.base)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    cur_br = S.current_branch()
+    base_sha, head_sha = S.rev_sha(base), S.rev_sha("HEAD")
+    if base_sha and base_sha == head_sha:
+        print(f"ERROR: base '{base}' resolves to HEAD on '{cur_br}' (pass real integration base)", file=sys.stderr)
+        sys.exit(2)
+
+    task_path = resolve_task(args.task)
+    try:
+        task_rel = task_path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        task_rel = S.norm_rel_path(task_path.as_posix())
+    task_rel_norm = S.norm_rel_path(task_rel)
+    if not _CANON_TASK_PATH_RE.fullmatch(task_rel_norm):
+        print(f"ERROR: task file must be canonical tasks/T-<n>*.md or tasks/draft-*.md, got '{task_rel}'", file=sys.stderr)
+        sys.exit(2)
+    task_rel = task_rel_norm
+    head_txt = S.git_show_text("HEAD", task_rel)
+    if not head_txt:
+        head_txt = task_path.read_text(encoding="utf-8")
+    try:
+        head_fm = S.parse_fm(head_txt, task_rel, require=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    # Use authoritative base task policy whenever the task exists on base so builders cannot widen touch_set, tamper id/ACs/deps/contract_only, or downgrade approval
+    _, base_fm, base_txt = S.read_task_on_ref(base, task_rel)
+    policy_violations: list[str] = []
+    if base_fm:
+        base_patterns = S.as_list(base_fm.get("touch_set"))
+        head_patterns = S.as_list(head_fm.get("touch_set"))
+        if not base_patterns:
+            print(f"ERROR: empty authoritative touch_set in {base}:{task_rel}", file=sys.stderr)
+            sys.exit(2)
+        if set(head_patterns) != set(base_patterns):
+            extra = sorted(set(head_patterns) - set(base_patterns))
+            if extra:
+                policy_violations.append(f"{task_rel}: builder widened touch_set on branch ({extra})")
+        base_id = str(base_fm.get("id") or "").strip()
+        head_id = str(head_fm.get("id") or "").strip()
+        if base_id and head_id and head_id != base_id:
+            policy_violations.append(f"{task_rel}: builder tampered task id from '{base_id}' to '{head_id}'")
+        base_appr = str(base_fm.get("approval") or "A1").strip().upper()
+        head_appr = str(head_fm.get("approval") or "A1").strip().upper()
+        if head_appr not in {"A0", "A1"}:
+            policy_violations.append(f"{task_rel}: invalid approval value '{head_appr}' (must be A0 or A1)")
+        if base_appr == "A1" and head_appr == "A0":
+            policy_violations.append(f"{task_rel}: builder downgraded approval from A1 to A0")
+        base_claim = str(base_fm.get("claim") or "").split(",", 1)[0].strip()
+        head_claim = str(head_fm.get("claim") or "").split(",", 1)[0].strip()
+        if base_claim and base_claim.lower() != "none" and head_claim.lower() != base_claim.lower():
+            policy_violations.append(f"{task_rel}: builder tampered claim from '{base_claim}' to '{head_claim or 'none'}'")
+        base_deps = sorted(set(S.as_list(base_fm.get("depends_on"))))
+        head_deps = sorted(set(S.as_list(head_fm.get("depends_on"))))
+        if head_deps != base_deps:
+            policy_violations.append(f"{task_rel}: builder modified depends_on on branch (base={base_deps}, head={head_deps})")
+        base_req_dec = sorted(set(S.as_list(base_fm.get("requires_decisions"))))
+        head_req_dec = sorted(set(S.as_list(head_fm.get("requires_decisions"))))
+        if head_req_dec != base_req_dec:
+            policy_violations.append(f"{task_rel}: builder modified requires_decisions on branch (base={base_req_dec}, head={head_req_dec})")
+        base_co = str(base_fm.get("contract_only", "false")).strip().lower() == "true"
+        head_co = str(head_fm.get("contract_only", "false")).strip().lower() == "true"
+        if head_co != base_co:
+            policy_violations.append(f"{task_rel}: builder modified contract_only on branch (base={base_co}, head={head_co})")
+        base_acs = _norm_ac_rows(base_txt)
+        head_acs = _norm_ac_rows(head_txt)
+        if head_acs != base_acs:
+            policy_violations.append(
+                f"{task_rel}: builder modified/weakened/deleted ## Acceptance checks on branch "
+                f"(base={len(base_acs)} check(s), head={len(head_acs)} check(s))"
+            )
+        patterns = base_patterns
+        # Allow strict upward A0 -> A1 escalation (more conservative; routes to owner slot instead of auto-merge)
+        approval = "A1" if (base_appr == "A1" or head_appr == "A1") else "A0"
+    else:
+        patterns = S.as_list(head_fm.get("touch_set"))
+        raw_appr = str(head_fm.get("approval") or "A1").strip().upper()
+        if raw_appr not in {"A0", "A1"}:
+            policy_violations.append(f"{task_rel}: invalid approval value '{raw_appr}' (must be A0 or A1)")
+            approval = "A1"
+        elif raw_appr == "A0":
+            policy_violations.append(f"{task_rel}: branch-only task cannot claim approval: A0 (must exist authoritatively on {base}; forcing A1)")
+            approval = "A1"
+        else:
+            approval = "A1"
+
+    task_id = str((base_fm.get("id") if base_fm else "") or head_fm.get("id") or "").strip()
+    if not patterns:
+        print(f"ERROR: empty touch_set in {task_rel}", file=sys.stderr)
+        sys.exit(2)
+
+    diff, diff_err = S.git_diff_names(base, "HEAD")
+    if diff_err:
+        print(f"ERROR: git diff failed: {diff_err}", file=sys.stderr)
+        sys.exit(2)
+    dnt = S.load_do_not_touch(args.do_not_touch, base_ref=base)
+    sens = S.load_a1_sensitive_paths(args.sensitive, base_ref=base)
+    allowed_meta = {task_rel, f"changes/{task_id}.md"}
+    canon_tid = task_id if re.fullmatch(r"T-\d+", task_id) else ""
+    allowed_event_shard = f"verify/events/{canon_tid}.jsonl" if canon_tid else ""
+    allowed_lesson_shard = f"verify/lessons/{canon_tid}.jsonl" if canon_tid else ""
+    bad, dnt_hits, sens_hits, event_violations = [], [], [], []
+
+    for f in diff:
+        if any(S.matches_glob(f.lower(), pat.lower()) for pat in dnt):
+            dnt_hits.append(f)
+            continue
+        if f.startswith("verify/events/"):
+            if f != allowed_event_shard:
+                event_violations.append(
+                    f"{f}: builders may only append to {allowed_event_shard or 'verify/events/<T-nnn>.jsonl'}"
+                )
+            else:
+                event_violations.extend(_validate_builder_event_shard(base, f, task_id))
+            continue
+        if f.startswith("verify/lessons/"):
+            if f != allowed_lesson_shard:
+                event_violations.append(
+                    f"{f}: builders may only write to {allowed_lesson_shard or 'verify/lessons/<T-nnn>.jsonl'}"
+                )
+            continue
+        if f in allowed_meta or f.startswith(META_ALLOW) or (f.startswith("changes/") and S.task_file_matches(f, task_id)):
+            continue
+        if not any(S.matches_glob(f, pat) for pat in patterns):
+            bad.append(f)
+        if approval == "A0":
+            matched = S.hits_sensitive_path(f, sens)
+            if matched:
+                sens_hits.append(f"{f} (matched A1 rule '{matched}')")
+
+    sym_hits = S.check_symlinks_and_gitlinks(base, "HEAD", dnt=dnt, touch_set=patterns, sens=sens, approval=approval)
+    # Mechanical approval-criteria & ADR dependency checks (cached decision_status; dep-scoped ADR matching)
+    auth_fm = base_fm or head_fm
+    dep_adrs = S.parse_decision_deps(auth_fm)
+    adr_status_cache = {d: S.decision_status(d, ref=base) for d in dep_adrs}
+    unmet_adrs = [f"{d}({adr_status_cache[d]})" for d in dep_adrs if adr_status_cache[d] != "accepted"]
+    accepted_adrs = [d for d in dep_adrs if adr_status_cache[d] == "accepted"]
+    dep_hits: list[str] = []
+    if approval == "A0":
+        new_deps = S.detect_new_runtime_deps(base, "HEAD", changed_files=diff)
+        if new_deps:
+            accepted_texts = _load_adr_texts_on_ref(base, accepted_adrs) if accepted_adrs else {}
+            for nd in new_deps:
+                dep_name = nd.split(":", 1)[1].strip().lower() if ":" in nd else nd.strip().lower()
+                waived = bool(
+                    dep_name
+                    and not dep_name.startswith(("<", "parse_error", "error"))
+                    and any(dep_name in txt for txt in accepted_texts.values())
+                )
+                if not waived:
+                    dep_hits.append(
+                        f"{nd} (new direct runtime dependency requires approval: A1 or accepted D-nnn explicitly naming '{dep_name}')"
+                    )
+
+    if policy_violations:
+        print("TASK POLICY TAMPERING violations:\n  " + "\n  ".join(policy_violations))
+    if event_violations:
+        print("EVENT/LESSON SHARD violations:\n  " + "\n  ".join(event_violations))
+    if unmet_adrs:
+        print(f"UNMET ADR PREREQUISITE violations ({task_id} requires accepted decision(s)):\n  " + "\n  ".join(unmet_adrs))
+    if dnt_hits:
+        print("DO_NOT_TOUCH violations:\n  " + "\n  ".join(dnt_hits))
+    if bad:
+        print(f"Files outside {task_id} touch_set:\n  " + "\n  ".join(bad))
+    if sens_hits:
+        print(f"A0 SENSITIVE-PATH ESCALATION ({task_id} must be upgraded to approval: A1):\n  " + "\n  ".join(sens_hits))
+    if dep_hits:
+        print(f"A0 NEW-DEPENDENCY ESCALATION ({task_id} must be upgraded to approval: A1):\n  " + "\n  ".join(dep_hits))
+    if sym_hits:
+        print("SYMLINK/GITLINK ESCAPE violations:\n  " + "\n  ".join(sym_hits))
+    if policy_violations or event_violations or unmet_adrs or dnt_hits or bad or sens_hits or dep_hits or sym_hits:
+        print("fix: keep edits inside base touch_set (or park & queue A1/ADR via docs/OPERATIONS.md §8; see AGENTS.md §1.1, §1.7).", file=sys.stderr)
+        sys.exit(1)
+    print(f"OK: {len(diff)} changed file(s) within {task_id} touch_set (approval={approval}, base={base}).")
+
+if __name__ == "__main__":
+    main()

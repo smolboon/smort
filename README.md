@@ -3,8 +3,8 @@
 [![smort CI](https://github.com/smolboon/smort/actions/workflows/ci.yml/badge.svg)](https://github.com/smolboon/smort/actions/workflows/ci.yml)
 ![Release](https://img.shields.io/badge/release-v13%20%C2%B7%202026--12--13.v26-blue)
 ![Dependencies](https://img.shields.io/badge/runtime%20deps-0%20(Python%20stdlib%20%2B%20Bash%20%2B%20Git)-brightgreen)
-![Artifacts](https://img.shields.io/badge/self--extracted-42%20artifacts-informational)
-![Suites](https://img.shields.io/badge/CI%20harness-29%20suites%20(Linux%20%2B%20macOS)-success)
+![Artifacts](https://img.shields.io/badge/self--extracted-44%20artifacts-informational)
+![Suites](https://img.shields.io/badge/CI%20harness-30%20suites%20(Linux%20%2B%20macOS)-success)
 
 > **Single-file, zero-dependency operating system for autonomous, gated multi-agent software engineering — built to give developers their lives back.**
 
@@ -12,7 +12,7 @@
 
 | Footprint | Context Efficiency | Zero-Trust Verification | Speed & Cross-Platform CI |
 |---|---|---|---|
-| **1 file → 42 artifacts**<br>12 templates · 27 scripts/lib · 3 configs<br>**0 external deps** · 0 daemons · 0 telemetry | **Read-first & `.md` sizes reported** (no `.md` size ceiling)<br>**`17.7 KB` Day-1 Hot Set** (`~4.4K` tok)<br>**Dual Hot/Cold split** + `smort` CLI & read-only stdio `smort mcp` | Tier-driven `resolve_gate_policy()` + base-auth `AC-*` & `--metrics-file`<br>Isolated standalone clone + enforced schema-v2 `refs/notes/smort-verify` (+ SSH sig)<br>Living Appendix truth + zero-CDN Canvas explorer · 4-lang proof anti-cheat | SQLite WAL + FTS5 `code-index` v5 (LEANE, Louvain, Tarjan bridges, `path`/`explain`, `corpus`)<br>Parallel `gate` & `conflict-matrix`<br>**29/29 suites** (`ubuntu-latest` + `macos-latest`) |
+| **1 file → 44 artifacts**<br>12 templates · 29 scripts/lib · 3 configs<br>**`SMORT_PROFILE=lite\|standard\|full`** · **0 external deps** | **Read-first & `.md` sizes reported** (no `.md` size ceiling)<br>**`12.5 KB` Day-1 Hot Set** (`~3.1K` tok, JIT-lean `AGENTS.md`)<br>**Dual Hot/Cold split** + `smort` CLI & warm in-process `smort mcp` | Tier-driven `resolve_gate_policy()` + pure-Python `gate` & base-auth `AC-*`<br>Isolated standalone clone + enforced schema-v2 `refs/notes/smort-verify` (+ SSH sig)<br>Living Appendix truth + zero-CDN Canvas explorer & `smort dashboard` | SQLite WAL + FTS5 `code-index` v5 (LEANE, glossary expansion, FTS5 `callers`, Louvain, Tarjan bridges, `path`/`explain`, `corpus`)<br>Parallel `gate` & `conflict-matrix`<br>**30/30 suites** (`ubuntu-latest` + `macos-latest`) |
 
 ---
 
@@ -29,7 +29,7 @@ Follow smort.md for this repository.
 What happens automatically (zero Turn-1 questionnaire, `main` stays untouched):
 1. The agent hits the mode router at the top of `smort.md` before any install, and stops reading at `<!-- SMORT-STOP-READING-HERE -->`.
 2. If smort markers already exist, it compares the installed stamp with this file: the same version resumes from `HANDOFF.md` / `TASKS.md` / `AUDIT-LOG.md`; an older stamp upgrades in place; a newer stamp stops (never downgrade). Existing tasks, grades, decisions, and logs are not regenerated.
-3. Only a repo with zero markers bootstraps: the `§4.1` extractor materializes **42 files** + `verify/smort-manifest.json` (`edition` + `version`) onto `smort/install`, then branches protected staging **`smort/dev`**.
+3. Only a repo with zero markers bootstraps: the `§4.1` extractor materializes **44 files** (`SMORT_PROFILE=full` default, or `lite`/`standard` for low-footprint Day-0 adoption) + `verify/smort-manifest.json` + `.gitattributes` (`linguist-vendored` + `merge=union`) onto `smort/install`, then branches protected staging **`smort/dev`**.
 
 ### Option 2 — Self-Extract Locally (`< 0.2 s`)
 
@@ -37,7 +37,7 @@ What happens automatically (zero Turn-1 questionnaire, `main` stays untouched):
 # 1. Fetch smort.md into your repo root
 curl -fsSLO https://raw.githubusercontent.com/smolboon/smort/main/smort.md
 
-# 2. Extract all 42 files (mode-router-aware, path-safe, CRLF-safe, never overwrites existing state, seeds verify/smort-manifest.json)
+# 2. Extract files (SMORT_PROFILE=full [44 files, default] | standard | lite [low-footprint Day-0]; mode-router-aware, path-safe, CRLF-safe)
 SMORT_FILE="${SMORT_FILE:-smort.md}" python3 - <<'PY'
 import hashlib, json, os, re, subprocess
 from pathlib import Path
@@ -46,6 +46,15 @@ ver_m = re.search(r"Repo template version:\s*`?([0-9A-Za-z._-]+)`?", src)
 tpl = ver_m.group(1).rstrip(".") if ver_m else ""
 ed_m = re.search(r"Repo edition:\s*`?(v\d+)`?", src)
 edition = ed_m.group(1) if ed_m else ""
+profile = (os.environ.get("SMORT_PROFILE") or "full").strip().lower()
+if profile not in ("full", "standard", "lite"):
+    raise SystemExit(f"ERROR: invalid SMORT_PROFILE='{profile}' (expected full|standard|lite)")
+LITE_NON_SCRIPTS = {"AGENTS.md", "HANDOFF.md", "verify/budgets.json"}
+STD_NON_SCRIPTS = LITE_NON_SCRIPTS | {"PROGRAM.md", "PROJECT-MAP.md", "TASKS.md", "verify/ratchet.json", "verify/claims.json"}
+def _in_profile(rel):
+    if profile == "full" or rel.startswith("scripts/verify/"):
+        return True
+    return rel in (LITE_NON_SCRIPTS if profile == "lite" else STD_NON_SCRIPTS)
 def vt(s):
     m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})\.v(\d+)", (s or "").strip().rstrip("."))
     return tuple(map(int, m.groups())) if m else None
@@ -91,19 +100,23 @@ if hits and not fill:
     print(f"{mode}: installed={stamp or 'none'} latest={tpl} edition={edition}; refusing to bootstrap or overwrite project state")
     raise SystemExit(0)
 root = Path.cwd().resolve()
-for d in ("tasks/archive","changes","docs/decisions","handoffs","verify/conflicts","verify/logs","verify/lessons","verify/events","scripts/verify"):
+dirs = ("verify/logs","verify/events","scripts/verify") if profile == "lite" else ("tasks/archive","changes","docs/decisions","handoffs","verify/conflicts","verify/logs","verify/lessons","verify/events","scripts/verify")
+for d in dirs:
     Path(d).mkdir(parents=True, exist_ok=True)
 gk = Path("verify/events/.gitkeep")
 if not gk.exists() and not gk.is_symlink():
     gk.write_text("", encoding="utf-8", newline="\n")
 fence = chr(126) * 4
 pat = re.compile(rf"^### [78]\.\d+ `([^`]+)`[^\n]*\n\n{fence}[a-z]*\n(.*?)\n{fence}", re.M | re.S)
-count, manifest = 0, {}
+count, written, manifest = 0, 0, {}
 for m in pat.finditer(src):
     rel, body = m.group(1).strip(), m.group(2) + "\n"
     parts = rel.split("/")
     if not rel or "\\" in rel or rel.startswith("/") or ":" in parts[0] or any(p in ("",".","..") or p.lower()==".git" for p in parts):
         raise SystemExit(f"SECURITY BLOCK: unsafe extraction path '{rel}'")
+    count += 1
+    if not _in_profile(rel):
+        continue
     cur = root
     for seg in parts:
         cur = cur / seg
@@ -114,7 +127,6 @@ for m in pat.finditer(src):
         raise SystemExit(f"SECURITY BLOCK: path escapes repo root '{rel}'")
     existed = target.exists()
     if existed and fill:
-        count += 1
         continue
     out = target if not existed else target.with_name(target.name + ".smort-new")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -123,20 +135,29 @@ for m in pat.finditer(src):
         out.chmod(0o755)
     if not existed and (not rel.startswith("scripts/verify/") or rel == "scripts/verify/project-checks.sh"):
         manifest[rel] = hashlib.sha256(body.encode()).hexdigest()
-    count += 1
-assert count == 42, f"expected 42 blocks, wrote {count}"
-if manifest and not mf.exists() and not fill:
+    written += 1
+assert count == 44, f"expected 44 blocks, found {count}"
+if manifest and (not mf.exists() or fill):
+    prev_files = {}
+    if mf.is_file():
+        try:
+            prev_files = json.loads(mf.read_text(encoding="utf-8")).get("files") or {}
+        except Exception:
+            prev_files = {}
+    merged_files = {**prev_files, **manifest}
     mf.parent.mkdir(parents=True, exist_ok=True)
-    mf.write_text(json.dumps({"edition": edition, "version": tpl, "files": dict(sorted(manifest.items()))}, indent=2) + "\n", encoding="utf-8", newline="\n")
+    mf.write_text(json.dumps({"edition": edition, "version": tpl, "profile": profile, "files": dict(sorted(merged_files.items()))}, indent=2) + "\n", encoding="utf-8", newline="\n")
 ga = Path(".gitattributes")
-if not fill and not ga.is_symlink():
+if not ga.is_symlink():
     ga_txt = ga.read_text(encoding="utf-8", errors="replace") if ga.is_file() else ""
-    rule = "verify/events/*.jsonl merge=union"
-    if rule not in ga_txt.splitlines():
+    ga_lines = set(ga_txt.splitlines())
+    add_rules = [r for r in ("verify/events/*.jsonl merge=union", "scripts/verify/** linguist-vendored") if r not in ga_lines]
+    if add_rules:
         sep = "" if (not ga_txt or ga_txt.endswith("\n")) else "\n"
-        ga.write_text(ga_txt + sep + rule + "\n", encoding="utf-8", newline="\n")
-print(f"OK: extracted {count} smort {edition or 'v13'} files.")
-print(f"installed={tpl} latest={tpl} edition={edition}")
+        ga.write_text(ga_txt + sep + "\n".join(add_rules) + "\n", encoding="utf-8", newline="\n")
+suffix = "" if profile == "full" else f" (profile={profile})"
+print(f"OK: extracted {written} smort {edition or 'v13'} files{suffix}.")
+print(f"installed={tpl} latest={tpl} edition={edition} profile={profile}")
 PY
 
 # 3. Verify immediately (must exit 0)
@@ -309,7 +330,7 @@ flowchart TD
 
 ### The 6-Step Lifecycle
 
-1. **Zero-Question Install (`smort/install` → `smort/dev`):** Agents read `§0–§6` only, apply `ASSUMPTION:` defaults, extract all 42 files + `verify/smort-manifest.json`, map specs/code, queue async `D-001`, and immediately branch green-only `smort/dev` (`main` untouched).
+1. **Zero-Question Install (`smort/install` → `smort/dev`):** Agents read `§0–§6` only, apply `ASSUMPTION:` defaults, extract all 44 files (`SMORT_PROFILE=full`, or `lite`/`standard`) + `verify/smort-manifest.json`, map specs/code, queue async `D-001`, and immediately branch green-only `smort/dev` (`main` untouched).
 2. **1-Call Resume, Mid-Task Continuation & Atomic Claim:** Every session runs `smort-resume --lane <lane> --compact` (live `@health`, `@progress`, `@dnt`, `@continue` Continuation Packet when on `smort/T-nnn`, hot docs, and ready queue in one parallel call), then claims off authoritative `base:tasks/` via `smort-claim` (enforcing `D-nnn` ADR prerequisites, create-only Git CAS push + rollback/retry; `--resume` to pick up an in-flight branch; `--park-stale` to salvage abandoned claims safely).
 3. **Orient & Build Red→Green:** Builders orient with `code-index query`/`affected` and `project-map --section`, commit failing checks first (`Red` SHA strictly inside `BASE..HEAD`), build cohesively inside `base`-authoritative `touch_set` (no 400-line cap; new runtime deps automatically require `A1`), run a SINE subtraction pass, write structured `smort-handoff --auto` checkpoints, and log discoveries via `lessons-reflect log`.
 4. **Parallel Gate & Env-Scrubbed Verification:** `gate --fast --emit-pow` resolves `resolve_gate_policy()` from `PROGRAM.md`, aborts immediately on immutable tampering, runs static checks concurrently with inline failure snippets, executes `auto` `AC-*` checks, runs trusted `$SCRIPT_DIR/project-checks.sh` (piping emitted `$SMORT_METRICS_OUT` directly into `ratchet-check`), and ends with `smort-done`. An independent verifier runs `smort-verify T-nnn --verifier <id> --review-manifest <json> --execute --push` (scaffolding manifests with `--init-review-manifest`) in an env-scrubbed detached worktree, writing schema-v2 `refs/notes/smort-verify` (policy tier, AC results, metrics, red/green, review rules, negative control) + `verify/events/T-nnn.jsonl` + `## Log` before updating the branch.
@@ -331,7 +352,7 @@ Startup context stays lean by splitting Hot state from on-demand Cold manuals an
 | Tier | Loaded When | Files / Commands | Measured Footprint (`smort v13`) |
 |---|---|---|---|
 | **Tier 0: Turn-1 Guard** | Initial read of `smort.md` only | Top-of-file directive + `<!-- SMORT-STOP-READING-HERE -->` | **Reported, not capped.** `smort-doctor` and `tests/verify_smort.py` print the UTF-8 size; nothing fails on it. `§7–§8` stay unread. |
-| **Tier 1: Hot Set** | Every session start / resume (`smort resume --compact`) | `AGENTS.md` (**`13,137 B`**), `PROGRAM.md` (**`3,261 B`**), `HANDOFF.md` (**`1,331 B`**) + `handoffs/*.md`, `verify/LESSONS.md`, `AUDIT.md §1`, latest `AUDIT-LOG.md` | **Reported, not capped.** Starter Day-1 Hot Set: **`17,729 B`** (`~4,432` tok); no byte or line ceiling on `.md` files |
+| **Tier 1: Hot Set** | Every session start / resume (`smort resume --compact`) | `AGENTS.md` (**`7,894 B`**), `PROGRAM.md` (**`3,261 B`**), `HANDOFF.md` (**`1,331 B`**) + `handoffs/*.md`, `verify/LESSONS.md`, `AUDIT.md §1`, latest `AUDIT-LOG.md` | **Reported, not capped.** Starter Day-1 Hot Set: **`12,486 B`** (`~3,122` tok); JIT-lean `AGENTS.md` with no `.md` byte/line ceiling |
 | **Tier 2: Cold Manuals & Specs** | On demand per task / event | `project-map --appendix [--html]` (New-Hire Truth Appendix + Mermaid/Canvas) & `project-map --section "<heading>"` (`docs/PLAYBOOK.md::§3.4`, live redacted read + `not_shown`) | Keeps `docs/PLAYBOOK.md` (`27.6 KB`), `docs/OPERATIONS.md` (`20.8 KB`), `PRD.md`, `ARCHITECTURE-TDD.md`, and `tasks/archive/` out of startup context |
 | **Tier 3: SQLite FTS5 Knowledge Graph & Read-Only MCP** | Before grepping or editing | `smort search --format leane`, `def`, `callers`, `explain`, `path`, `affected`, `map --html`, `corpus`, or stdio `smort mcp` (`<=8` tools, `<5 KB` schema) | Incremental SQLite WAL+FTS5 store (`verify/logs/code-index*.db`) across 10+ languages + docs/ADRs/tasks/findings/lessons |
 
@@ -426,7 +447,7 @@ scripts/verify/slot-apply --manifest verify/logs/slot-manifest.json --reply "app
 ## Detailed Reference & Release Notes
 
 <details>
-<summary><strong>All 42 Self-Extracted Artifacts &amp; Script Flags Reference</strong> (12 Templates · 27 Scripts/Lib · 3 Configs)</summary>
+<summary><strong>All 44 Self-Extracted Artifacts &amp; Script Flags Reference</strong> (12 Templates · 29 Scripts/Lib · 3 Configs)</summary>
 
 #### Templates (12)
 
@@ -445,14 +466,16 @@ scripts/verify/slot-apply --manifest verify/logs/slot-manifest.json --reply "app
 | `AUDIT.md` | `§1` Hot (`13.5 KB`) | Completion dashboard (`smort-doctor --sync-audit`), 8-domain scorecard (`T0–T3` + `k/n`), `## 3. Findings` (`smort-triage`), binary tier checklists |
 | `AUDIT-LOG.md` | Latest Hot (`1.5 KB`) | Append-only nightly audit history |
 
-#### Shared Core & Executable Scripts (27)
+#### Shared Core & Executable Scripts (29)
 
 | Path | Key Flags / Subcommands | Role |
 |---|---|---|
-| `scripts/verify/smort` | `<verb> [...]`, `mcp` | Thin umbrella CLI (`resume\|search\|def\|callers\|affected\|explain\|path\|hubs\|map\|appendix\|bootstrap\|corpus\|verify\|gate\|claim\|doctor\|...`) + strictly read-only pure-stdlib stdio JSON-RPC MCP server (`smort mcp`, ≤8 tools, `<5 KB` schema, mtime auto-reload, mandatory `S.redact_secrets()`) |
-| `scripts/verify/_smort_graph.py` | *(internal non-exec module)* | SQLite WAL+FTS5 store (`verify/logs/code-index*.db`, `ENABLE_FTS5` fallback), entity-ID/`C++`-safe tokenizer, weighted BM25F, phrase/bool/`NEAR`/`prefix*`, pre-insert secret redaction, unified cross-artifact detectors (Code ↔ Tests ↔ Constituents ↔ Tasks ↔ ADRs ↔ Findings ↔ Lessons ↔ Docs), deterministic pure-Python Louvain clustering, Tarjan articulation/bridges, surprising edges, hub-penalized Dijkstra `path`, `explain`, LEANE formatter + `bytes/4` locator budget, live literal floor, 50ms staleness probe, incremental SQLite `corpus` |
-| `scripts/verify/_smort_viz.py` | *(internal non-exec module)* | Zero-CDN CSP-hardened offline HTML5 Canvas 2D explorer (precomputed community-packed layout, truth-badge node coloring, click-to-inspect drawer), Mermaid `flowchart TD` generator, and topological "Start Here" onboarding reading order |
-| `scripts/verify/_smort_lib.py` | `--gate-meta`, `--gate-policy`, `--run-ac [--base]`, `--check-flaky`, `--log-event`, `--progress`, `--appendix`, `--resolve-base`, `--resolve-main`, `--a1-sensitive`, `--code-hash`, `--check-immutable [--head]`, `--code-lines`, `--review-files`, `--review-diff` | Shared zero-dep core (non-exec, `dont_write_bytecode = True`): 1-call `for-each-ref` base resolution, `resolve_gate_policy()` (T1/T2/T3 tier matrix, fail-closed `D-nnn` ADR & 13-manifest new-dep guards), base-auth `AC-*` runner, `verify/flaky.json` validator, cross-task `check_contract_invalidation()`, full schema-v2 `verify_attestation()`, sharded `verify/events/*.jsonl` + usage telemetry + `## Log` appender, `compute_dynamic_progress()`, `detect_spdx_license()`, `compute_constituent_freshness()` + `build_codebase_appendix()`, streaming history secret scan, multi-hop symlink/gitlink guard, review/findings/rules engines, concurrent retry-merged Git Notes + OpenSSH `ssh-keygen -Y` |
+| `scripts/verify/smort` | `<verb> [...]`, `mcp`, `dashboard` | Thin umbrella CLI (`resume\|search\|def\|callers\|affected\|explain\|path\|hubs\|bypass\|map\|appendix\|bootstrap\|dashboard\|corpus\|verify\|gate\|claim\|doctor\|...`) + warm in-process strictly read-only pure-stdlib stdio JSON-RPC MCP server (`smort mcp`, ≤8 tools, `<5 KB` schema, mandatory `S.redact_secrets()`) |
+| `scripts/verify/_smort_graph.py` | *(internal non-exec module)* | SQLite WAL+FTS5 store (`verify/logs/code-index*.db`, `ENABLE_FTS5` fallback), entity-ID/`C++`-safe tokenizer, weighted BM25F, zero-dep glossary synonym expansion, phrase/bool/`NEAR`/`prefix*`, pre-insert secret redaction, FTS5-prefiltered `query_callers`, unified cross-artifact detectors (Code ↔ Tests ↔ Constituents ↔ Tasks ↔ ADRs ↔ Findings ↔ Lessons ↔ Docs), deterministic pure-Python Louvain clustering, Tarjan articulation/bridges, surprising edges, hub-penalized Dijkstra `path`, `explain`, LEANE formatter + `bytes/4` locator budget, live literal floor, 50ms staleness probe, incremental SQLite `corpus` |
+| `scripts/verify/_smort_viz.py` | *(internal non-exec module)* | Zero-CDN CSP-hardened offline HTML5 Canvas 2D explorer (`map --html`, `appendix --html`), unified 4-tab `smort dashboard` cockpit (Living Appendix + Canvas Graph + Task Board + Findings/Lessons), Mermaid `flowchart TD` generator, and topological "Start Here" onboarding reading order |
+| `scripts/verify/_smort_deps.py` | *(internal non-exec module)* | Zero-dep 13-manifest runtime dependency parser & `detect_new_runtime_deps()` (re-exported via `_smort_lib.py`) |
+| `scripts/verify/_smort_truth.py` | *(internal non-exec module)* | Dynamic progress rollup, O(1) batched `compute_constituent_freshness()`, Living Codebase Appendix builder/renderer, flaky quarantine, contract invalidation & SPDX License Wall (re-exported via `_smort_lib.py`) |
+| `scripts/verify/_smort_lib.py` | `--gate-meta`, `--gate-policy`, `--run-ac [--base]`, `--check-flaky`, `--log-event`, `--progress`, `--appendix`, `--resolve-base`, `--resolve-main`, `--a1-sensitive`, `--code-hash`, `--check-immutable [--head]`, `--code-lines`, `--review-files`, `--review-diff` | Shared zero-dep core facade (non-exec, `dont_write_bytecode = True`, re-exports `_smort_deps` & `_smort_truth`): 1-call `for-each-ref` base resolution, `resolve_gate_policy()` (T1/T2/T3 tier matrix, fail-closed `D-nnn` ADR & new-dep guards), base-auth `AC-*` runner, full schema-v2 `verify_attestation()`, sharded `verify/events/*.jsonl` + usage telemetry + `## Log` appender, streaming history secret scan, multi-hop symlink/gitlink guard, review/findings/rules engines, concurrent retry-merged Git Notes + OpenSSH `ssh-keygen -Y` |
 | `scripts/verify/smort-resume` | `--lane`, `--agent`, `--topic`, `--max-chars`, `--compact`, `--json`, `--offline` | 1-call parallel startup + mid-task continuation packet (`@health`, `@progress`, `@appendix` codebase truth, `@dnt`, `@continue` on `smort/T-nnn` & detached HEAD, checkpoint-aware handoff highlights, `USAGE_CAP`/`SPEND_CAP` alerts, `base:verify/review-rules.json` for verifier lane, `code-index` peek, `base:PROGRAM.md`, defanged `<untrusted_source>` PR framing, `not_shown`) |
 | `scripts/verify/smort-claim` | `[T-nnn]`, `--lane`, `--approval`, `--agent`, `--base`, `--resume`, `--rebase`, `--park-stale`, `--stale-hours`, `--retries 3`, `--ignore-lifecycle`, `--dry-run`, `--execute`, `--push`, `--offline`, `--compact`, `--json` | Atomic task claimer reading `base:tasks/` + `tasks/archive/`, enforcing `ready`/task+`D-nnn`+constituent deps/freeze/`DO_NOT_TOUCH`, create-only CAS push, `--resume` (dry-run safe, divergence-checked), `--park-stale` WIP-preserving stale-claim recovery (pushes `refs/smort/parked/`, `--force-with-lease` delete, refreshes `TASKS.md`), `## Log` + `verify/events/` logging, rollback & retry |
 | `scripts/verify/smort-verify` | `<T-nnn>`, `--verifier`, `--review-manifest`, `--init-review-manifest`, `--findings`, `--mode`, `--lane`, `--sign-key`, `--notes-only`, `--red-sha`, `--verify-red-cmd`, `--allow-no-red`, `--allow-no-red-reason`, `--record-blocked`, `--negative-control`, `--full`, `--dry-run`, `--execute`, `--push`, `--compact`, `--json` | Zero-trust isolated-clone verifier (`git clone --no-local --no-shared`, safe Git config): tier-driven `resolve_gate_policy()`, `--init-review-manifest` scaffolding, upfront `--sign-key` fail-fast, pre-clone tamper/symlink block, 100%-coverage manifest verification, anchored findings (blocks `verified` on open P0/P1), `O_NOFOLLOW` out-of-tree `SMORT_METRICS_OUT`, base-authoritative `AC-*` runner, schema-v2 `refs/notes/smort-verify`, `## Log` + `verify/events/` recording |
@@ -494,10 +517,10 @@ scripts/verify/slot-apply --manifest verify/logs/slot-manifest.json --reply "app
 <details>
 <summary><strong>Install Paths (New Repo, Spike, Existing Repo, Upgrade) &amp; Inside <code>smort.md</code></strong></summary>
 
-- **Path A — New Project (`smort.md §4.3`):** Auto-detects `§3` defaults, extracts all 42 files + `verify/smort-manifest.json` onto `smort/install`, runs `smort-doctor`, fills `PRD.md`/`PROJECT-MAP.md`/`ARCHITECTURE-TDD.md`, derives initial tasks (`project-checks.sh` + `smoke.sh` + contracts as `A0`; CI as `A1` into `awaiting-slot`), opens `smort/install` + queues `D-001`, and immediately branches `smort/dev` to start building.
+- **Path A — New Project (`smort.md §4.3`):** Auto-detects `§3` defaults, extracts all 44 files (`SMORT_PROFILE=full`, or `lite`/`standard`) + `verify/smort-manifest.json` onto `smort/install`, runs `smort-doctor`, fills `PRD.md`/`PROJECT-MAP.md`/`ARCHITECTURE-TDD.md`, derives initial tasks (`project-checks.sh` + `smoke.sh` + contracts as `A0`; CI as `A1` into `awaiting-slot`), opens `smort/install` + queues `D-001`, and immediately branches `smort/dev` to start building.
 - **Spike Escape Hatch (`spike/<slug>`):** Timeboxed, **strictly non-mergeable** branch exempt from `PROJECT-MAP.md` and ratchets for validating high-uncertainty product/technical feasibility, then deleted cleanly before Path A.
 - **Path B — Existing Codebase (`smort.md §4.4`, non-destructive):** Preserves all existing files verbatim (collisions write to `*.smort-new`), runs `code-index build && code-index map --html --out verify/logs/map.html && project-map --bootstrap` to map real dependencies and communities with zero LLM tokens, reverse-engineers `PROJECT-MAP.md` and `ARCHITECTURE-TDD.md` read-only, opens `smort/install`, and immediately branches `smort/dev`.
-- **Inside [`smort.md`](./smort.md):** `§0` Turn-1 Token Guard & Execution Law · `§1` Resume Protocol · `§2` Core Invariants Map · `§3` Owner Settings & Thresholds · `§4` Install, Upgrade & Spikes · `§5` Execution Loop & Solo Fast-Path · `§6` 8-Domain Grading · `<!-- SMORT-STOP-READING-HERE -->` · `§7` 12 Repo Templates (`~~~~`) · `§8` 27 Scripts/Lib & 3 Configs (`~~~~`).
+- **Inside [`smort.md`](./smort.md):** `§0` Turn-1 Token Guard & Execution Law · `§1` Resume Protocol · `§2` Core Invariants Map · `§3` Owner Settings & Thresholds · `§4` Install, Upgrade & Spikes · `§5` Execution Loop & Solo Fast-Path · `§6` 8-Domain Grading · `<!-- SMORT-STOP-READING-HERE -->` · `§7` 12 Repo Templates (`~~~~`) · `§8` 29 Scripts/Lib & 3 Configs (`~~~~`).
 
 </details>
 
@@ -533,13 +556,13 @@ The Turn-1 and Hot Set rows are historical v13 baseline measurements. Neither th
 
 ### Running the Verification Suite Locally
 
-This repository ships a zero-dependency **29-suite** end-to-end & adversarial harness ([`tests/verify_smort.py`](./tests/verify_smort.py)) that extracts all 42 artifacts into isolated temporary Git repos and exercises every script, negative control, context budget, OpenSSH-signed Git Note, concurrent push-merge, isolated verifier clone, fail-closed schema-v2 attestation, parser edge case, closed-loop SDLC flow, SQLite WAL+FTS5 cross-artifact knowledge graph, deterministic Louvain clustering, Tarjan bridges, hub-penalized `path`/`explain`, Day-0 `--bootstrap`, zero-CDN CSP-hardened HTML5 Canvas explorer, read-only stdio `smort mcp`, `install-hooks --refresh-index`/`--agents`, and security PoC:
+This repository ships a zero-dependency **30-suite** end-to-end & adversarial harness ([`tests/verify_smort.py`](./tests/verify_smort.py)) that extracts all 44 artifacts into isolated temporary Git repos and exercises every script, negative control, context budget, OpenSSH-signed Git Note, concurrent push-merge, isolated verifier clone, fail-closed schema-v2 attestation, parser edge case, closed-loop SDLC flow, SQLite WAL+FTS5 cross-artifact knowledge graph, glossary synonym expansion, FTS5-prefiltered `callers`, deterministic Louvain clustering, Tarjan bridges, hub-penalized `path`/`explain`, Day-0 `--bootstrap`, `SMORT_PROFILE=lite|standard|full`, pure-Python `gate`, zero-CDN CSP-hardened HTML5 Canvas explorer & `smort dashboard`, warm in-process read-only stdio `smort mcp`, `install-hooks --refresh-index`/`--agents`, 1,000-file scale benchmark, and security PoC:
 
 ```bash
-python3 tests/verify_smort.py
+python3 -B scripts/build_smort.py --check && python3 -B tests/verify_smort.py
 ```
 
-The same suite — plus dogfooding extracted `ci-guard` on [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) and `claim-check` on this `README.md` — runs automatically on `ubuntu-latest` and `macos-latest`.
+The same suite — plus `scripts/build_smort.py --check` and dogfooding extracted `ci-guard` on [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) and `claim-check` on this `README.md` — runs automatically on `ubuntu-latest` and `macos-latest`.
 
 ### When NOT to Use `smort`
 
@@ -547,8 +570,9 @@ The same suite — plus dogfooding extracted `ci-guard` on [`.github/workflows/c
 
 ### Repository Contents
 
-- [`smort.md`](./smort.md) — Self-extracting `smort v13` (`2026-12-13.v26`) control plane (Turn-1 manual, size reported and not capped, + 42 extracted artifacts).
+- [`smort.md`](./smort.md) — Compiled single-file drop-in `smort v13` (`2026-12-13.v26`) control plane (Turn-1 manual + 44 self-extracted artifacts; always usable standalone).
+- [`src/`](./src) & [`scripts/build_smort.py`](./scripts/build_smort.py) — Canonical editable source tree (`src/preamble.md`, `src/manifest.json`, `src/files/**`) and zero-dep compiler (`--check` enforced in CI) so maintainers edit real files with full IDE/diff/blame ergonomics while `smort.md` remains a 1-file drop-in artifact.
 - [`README.md`](./README.md) — Overview, quickstart, architecture, CLI reference, and benchmarks.
-- [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 29-suite end-to-end & adversarial security verification harness.
+- [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 30-suite end-to-end, scale & adversarial security verification harness.
 - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) — Cross-platform CI (`ubuntu-latest` + `macos-latest`, `timeout-minutes: 10`).
 - [`assets/smort_explainer.mp4`](./assets/smort_explainer.mp4), [`smort_explainer.srt`](./assets/smort_explainer.srt), [`smort_explainer_poster.jpg`](./assets/smort_explainer_poster.jpg) — 1080p (`04:31`) narrated explainer video, subtitles, and poster.

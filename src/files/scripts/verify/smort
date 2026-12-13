@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
+Usage:
+  scripts/verify/smort <verb> [args...]   (routes cleanly to scripts/verify/*)
+  scripts/verify/smort mcp                (pure-stdlib stdio MCP server, <=8 read-only tools, <5 KB schema)"""
+from __future__ import annotations
+import json, re, subprocess, sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+import _smort_lib as S
+import _smort_graph as G
+import _smort_viz as V
+
+VERB_MAP: dict[str, tuple[str, list[str]]] = {
+    "resume": ("smort-resume", []),
+    "claim": ("smort-claim", []),
+    "verify": ("smort-verify", []),
+    "handoff": ("smort-handoff", []),
+    "integrate": ("smort-integrate", []),
+    "triage": ("smort-triage", []),
+    "doctor": ("smort-doctor", []),
+    "upgrade": ("smort-upgrade", []),
+    "gate": ("gate", []),
+    "brief": ("gate-brief", []),
+    "slot": ("slot-apply", []),
+    "hooks": ("install-hooks", []),
+    "lessons": ("lessons-reflect", []),
+    "conflicts": ("conflict-matrix", []),
+    "tasks": ("tasks-index", []),
+    "map": ("code-index", ["map"]),
+    "search": ("code-index", ["search"]),
+    "query": ("code-index", ["query"]),
+    "def": ("code-index", ["def"]),
+    "callers": ("code-index", ["callers"]),
+    "affected": ("code-index", ["affected"]),
+    "path": ("code-index", ["path"]),
+    "explain": ("code-index", ["explain"]),
+    "hubs": ("code-index", ["hubs"]),
+    "bypass": ("code-index", ["bypass"]),
+    "corpus": ("code-index", ["corpus"]),
+    "index": ("code-index", ["build"]),
+    "appendix": ("project-map", ["--appendix"]),
+    "section": ("project-map", ["--section"]),
+    "bootstrap": ("project-map", ["--bootstrap"]),
+}
+
+# Strictly read-only MCP tool catalog (<=8 tools, compact <5 KB schema, zero mutating tools!)
+MCP_TOOLS: list[dict] = [
+    {
+        "name": "smort_resume",
+        "description": "1-call role startup packet (health, progress, @appendix truth, @continue, ready tasks).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lane": {"type": "string", "description": "solo|builder|integration|verifier|<lane>"},
+                "agent": {"type": "string", "description": "Optional agent slug"},
+                "offline": {"type": "boolean", "description": "Skip remote gh pr list"},
+            },
+        },
+    },
+    {
+        "name": "smort_search",
+        "description": "SQLite FTS5 BM25F search across code, docs, ADRs, tasks, events, lessons, configs.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "kind": {"type": "string", "description": "all|code|doc|adr|task|event|lesson|config"},
+                "file": {"type": "string", "description": "Optional path glob"},
+                "top": {"type": "integer"},
+                "budget": {"type": "integer"},
+                "graph": {"type": "boolean", "description": "Include 1-hop graph neighbors"},
+            },
+        },
+    },
+    {
+        "name": "smort_def",
+        "description": "Fast go-to-definition lookup (file:line-end, signature, docstring).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["symbol"],
+            "properties": {"symbol": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_affected",
+        "description": "Code & cross-artifact blast radius (importers, tests, ADRs, tasks, findings, lessons).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {"target": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_explain",
+        "description": "Unified dossier for a file, symbol, constituent, task, or ADR with live verification truth.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {"target": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_path",
+        "description": "Hub-penalized shortest dependency path between two files, symbols, or artifacts.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["source", "target"],
+            "properties": {"source": {"type": "string"}, "target": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_appendix",
+        "description": "Living Codebase Appendix: What Works (WORKING), Needs Attention (STALE/DEGRADED), Lacking.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"offline": {"type": "boolean"}, "compact": {"type": "boolean"}},
+        },
+    },
+    {
+        "name": "smort_section",
+        "description": "Read a live secret-redacted Markdown heading section from repo docs on disk.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["heading"],
+            "properties": {"heading": {"type": "string"}, "file": {"type": "string"}},
+        },
+    },
+]
+ALLOWED_MCP_TOOLS = {t["name"] for t in MCP_TOOLS}
+
+def _run_readonly_script(script_name: str, extra_args: list[str]) -> tuple[int, str]:
+    target = SCRIPT_DIR / script_name
+    if not target.is_file():
+        return 1, f"ERROR: missing script {script_name}"
+    cmd = [sys.executable, "-B", str(target)] + extra_args
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 1, f"ERROR: {script_name} timed out after 60s"
+    out = S.redact_secrets((res.stdout or "").strip())
+    err = S.redact_secrets((res.stderr or "").strip())
+    combined = out if out else err
+    if res.returncode != 0 and err and out:
+        combined = f"{out}\n{err}"
+    return res.returncode, combined or f"(exit {res.returncode})"
+
+def _ensure_warm_db() -> Path | None:
+    """Return existing SQLite code-index DB without spawning a subprocess; build lazily only if absent."""
+    db_path = S.resolve_code_index_db_path()
+    if db_path.is_file():
+        return db_path
+    _run_readonly_script("code-index", ["build", "--quiet"])
+    return db_path if db_path.is_file() else None
+
+def _inproc_section(heading: str, file_opt: str = "", max_chars: int = 8000) -> tuple[int, str]:
+    """Warm in-process Markdown heading reader (zero subprocess spawn, safe_repo_path + redact_secrets)."""
+    root = Path.cwd().resolve()
+    query = heading.strip()
+    if "::" in query and not file_opt:
+        file_opt, query = query.split("::", 1)
+        file_opt, query = file_opt.strip(), query.strip()
+    if file_opt:
+        sp = S.safe_repo_path(file_opt, root, allow_secret=False)
+        if sp is None or not sp.is_file():
+            return 4, f"NOT FOUND: unreadable or unsafe file '{file_opt}'"
+        cands = [(S.norm_rel_path(file_opt), sp)]
+    else:
+        cands = []
+        for fn in ("AGENTS.md", "PROGRAM.md", "PROJECT-MAP.md", "PRD.md", "ARCHITECTURE-TDD.md", "AUDIT.md", "DEVELOPMENT-WORKFLOW.md", "HANDOFF.md", "docs/PLAYBOOK.md", "docs/OPERATIONS.md"):
+            sp = S.safe_repo_path(fn, root, allow_secret=False)
+            if sp is not None and sp.is_file():
+                cands.append((fn, sp))
+    ql = query.lower()
+    hits: list[tuple[int, str, str, int, str]] = []
+    for rel, fp in cands:
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        fence_ch, fence_len = "", 0
+        sec_starts: list[tuple[int, int, str]] = []
+        for idx, ln in enumerate(lines):
+            fence_ch, fence_len, toggled = S.step_fence(ln, fence_ch, fence_len)
+            if fence_ch or toggled:
+                continue
+            hm = re.match(r"^(#{1,6})\s+(.+?)\s*$", ln)
+            if hm:
+                sec_starts.append((idx, len(hm.group(1)), hm.group(2).strip()))
+        for si, (start_i, lvl, title) in enumerate(sec_starts):
+            tl = title.lower()
+            score = 2 if tl == ql else (1 if ql in tl else 0)
+            if not score:
+                continue
+            end_i = len(lines)
+            for nxt_i, nxt_lvl, _ in sec_starts[si + 1 :]:
+                if nxt_lvl <= lvl:
+                    end_i = nxt_i
+                    break
+            body = S.redact_secrets("\n".join(lines[start_i:end_i]).strip())
+            hits.append((score, rel, title, start_i + 1, body))
+    if not hits:
+        return 4, f"NOT FOUND: section '{heading}' not found."
+    exact = [h for h in hits if h[0] == 2]
+    chosen = exact if exact else hits
+    if len(chosen) > 1:
+        lines_out = [f"AMBIGUOUS: '{heading}' matched {len(chosen)} sections:"]
+        for _, rel, title, lno, _ in chosen[:8]:
+            lines_out.append(f"  {rel}:L{lno}  {title}")
+        return 3, "\n".join(lines_out)
+    _, rel, title, lno, body = chosen[0]
+    if len(body) > max_chars:
+        body = body[:max_chars] + f"\n[truncated at {max_chars} chars]"
+    return 0, f"# {rel}:L{lno} ({title})\n{body}"
+
+def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
+    if name not in ALLOWED_MCP_TOOLS:
+        return True, f"Refused: unknown or non-read-only tool '{name}'."
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == "smort_resume":
+        cli = ["--lane", str(args.get("lane") or "solo"), "--compact"]
+        if args.get("agent"):
+            cli += ["--agent", str(args["agent"])]
+        if args.get("offline", True):
+            cli.append("--offline")
+        rc, out = _run_readonly_script("smort-resume", cli)
+        return rc != 0, out
+    if name == "smort_search":
+        q = str(args.get("query") or "").strip()
+        if not q:
+            return True, "Missing required argument 'query'."
+        dbp = _ensure_warm_db()
+        if dbp is None:
+            return True, "ERROR: code-index SQLite DB unavailable."
+        kind = str(args.get("kind") or "all")
+        if kind not in G.CORPUS_KINDS:
+            return True, f"Invalid kind '{kind}'."
+        top_n = max(1, int(args.get("top") or 10))
+        budget = max(256, int(args.get("budget") or 4000))
+        inc_g = bool(args.get("graph", False))
+        payload = G.search_db(
+            dbp, q, kind=kind, file_glob=str(args.get("file") or ""),
+            top_n=top_n, context_lines=2, root_dir=Path.cwd(),
+            enable_literal_floor=True, include_graph=inc_g,
+        )
+        out = G.format_leane(payload, max_bytes=budget)
+        if inc_g and payload.get("graph_edges"):
+            out += "\n".join(
+                f"@edge from={e['from']} rel={e['rel']} to={e['to']} at={e['source_file']}:L{e['line']}"
+                for e in payload["graph_edges"][:12]
+            ) + "\n"
+        return False, out.strip()
+    if name == "smort_def":
+        sym = str(args.get("symbol") or "").strip()
+        if not sym:
+            return True, "Missing required argument 'symbol'."
+        dbp = _ensure_warm_db()
+        if dbp is None:
+            return True, "ERROR: code-index SQLite DB unavailable."
+        conn = G.open_db(dbp, create=False)
+        rc, defs = G.query_def(conn, sym)
+        conn.close()
+        if rc != 0:
+            return False, f'@no sym="{S.compact_escape(sym)}" why=not-found'
+        lines = [
+            f'@def f={d["file"]}:L{d["line"]}-L{d["end_line"]} kind={d["kind"]} sym={d["qualname"]} sig="{S.compact_escape(d["signature"][:100])}"'
+            for d in defs[:15]
+        ]
+        return False, "\n".join(lines)
+    if name == "smort_affected":
+        tgt = str(args.get("target") or "").strip()
+        if not tgt:
+            return True, "Missing required argument 'target'."
+        dbp = _ensure_warm_db()
+        if dbp is not None:
+            conn = G.open_db(dbp, create=False)
+            rc, res = G.explain_target(conn, tgt)
+            conn.close()
+            if rc == 0 and res["node"]["id"].startswith("file:"):
+                fp = res["node"]["path"]
+                down = res.get("downstream") or []
+                lines = [f"@ok root={fp} downstream={','.join(down[:20]) or 'none'} const={res['node'].get('constituent') or 'none'}"]
+                for bkt, key in (("adr", "adrs"), ("task", "tasks"), ("finding", "findings"), ("lesson", "lessons"), ("test", "tests")):
+                    items = res.get(key) or []
+                    if items:
+                        lines.append(f"@{bkt}s {','.join(it['id'] for it in items[:8])}")
+                return False, "\n".join(lines)
+        rc, out = _run_readonly_script("code-index", ["affected", tgt, "--compact"])
+        return rc not in (0, 3, 4), out
+    if name == "smort_explain":
+        tgt = str(args.get("target") or "").strip()
+        if not tgt:
+            return True, "Missing required argument 'target'."
+        dbp = _ensure_warm_db()
+        if dbp is None:
+            return True, "ERROR: code-index SQLite DB unavailable."
+        conn = G.open_db(dbp, create=False)
+        rc, res = G.explain_target(conn, tgt)
+        conn.close()
+        if rc != 0:
+            return False, res.get("error", f"NOT FOUND: '{tgt}'")
+        nd = res["node"]
+        tr = res.get("truth") or {}
+        cm = res.get("community") or {}
+        out_ls = [f"Explain {nd['id']} ({nd['type']}, constituent={nd.get('constituent') or 'unowned'}):"]
+        if tr:
+            out_ls.append(f"  Truth:      {tr.get('truth_badge')} — {tr.get('reason')}")
+        if cm:
+            out_ls.append(f"  Community:  C{cm['id']} {cm['label']} ({cm['node_count']} files, cohesion={cm['cohesion']})")
+        if res["symbols"]:
+            out_ls.append("  Symbols:    " + ", ".join(f"{s['name']}:L{s['line']}" for s in res["symbols"][:12]))
+        if res["upstream"]:
+            out_ls.append("  Imports:    " + ", ".join(res["upstream"][:12]))
+        if res["downstream"]:
+            out_ls.append("  Imported by: " + ", ".join(res["downstream"][:12]))
+        for lbl, key in (("Tests", "tests"), ("ADRs", "adrs"), ("Tasks", "tasks"), ("Findings", "findings"), ("Lessons", "lessons")):
+            if res.get(key):
+                out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:70] for x in res[key][:6]))
+        return False, "\n".join(out_ls)
+    if name == "smort_path":
+        src = str(args.get("source") or "").strip()
+        dst = str(args.get("target") or "").strip()
+        if not src or not dst:
+            return True, "Missing required arguments 'source' and 'target'."
+        dbp = _ensure_warm_db()
+        if dbp is None:
+            return True, "ERROR: code-index SQLite DB unavailable."
+        conn = G.open_db(dbp, create=False)
+        rc, res = G.find_shortest_path(conn, src, dst)
+        conn.close()
+        if rc != 0:
+            return False, res.get("error", "NOT FOUND")
+        out_ls = [f"Path {res['source']} -> {res['target']} ({len(res['hops'])} hop(s), weakest={res['weakest_confidence']}, cost={res['cost']}):"]
+        for h in res["hops"]:
+            out_ls.append(f"  {h['from']} --[{h['rel']} | {h['confidence']}]--> {h['to']}  ({h['source_file']}:L{h['line']})")
+        return False, "\n".join(out_ls)
+    if name == "smort_appendix":
+        offline = bool(args.get("offline", True))
+        compact = bool(args.get("compact", False))
+        app = S.build_codebase_appendix("", offline=offline, include_symbols=not compact)
+        s = app["summary"]
+        if compact:
+            consts = app.get("constituents") or {}
+            att = ",".join(
+                f"{cid}:{info['truth_badge']}"
+                for cid, info in sorted(consts.items())
+                if info.get("truth_badge") in ("STALE", "DEGRADED")
+            ) or "none"
+            return False, (
+                f"@ok working={s['working']}/{s['constituents_total']} stale={s['stale']} degraded={s['degraded']} "
+                f"in_progress={s['in_progress']} lacking={s['lacking']} attention={att}"
+            )
+        return False, S.render_codebase_appendix_md(app).strip()
+    if name == "smort_section":
+        hd = str(args.get("heading") or "").strip()
+        if not hd:
+            return True, "Missing required argument 'heading'."
+        rc, out = _inproc_section(hd, str(args.get("file") or ""))
+        return rc not in (0, 3, 4), out
+    return True, f"Unhandled tool '{name}'."
+
+def _read_jsonrpc_message(stream) -> tuple[dict | None, bool]:
+    """Read either newline-delimited JSON-RPC or Content-Length framed JSON-RPC from stdin."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, False
+        s = line.strip()
+        if not s:
+            continue
+        if s.lower().startswith("content-length:"):
+            try:
+                clen = int(s.split(":", 1)[1].strip())
+            except ValueError:
+                return None, True
+            while True:
+                hdr = stream.readline()
+                if not hdr or not hdr.strip():
+                    break
+            body = stream.read(clen)
+            try:
+                return json.loads(body), True
+            except Exception:
+                return None, True
+        try:
+            return json.loads(s), False
+        except Exception:
+            return None, False
+
+def _write_jsonrpc_message(obj: dict, framed: bool) -> None:
+    raw = json.dumps(obj, separators=(",", ":"))
+    if framed:
+        b = raw.encode("utf-8")
+        sys.stdout.write(f"Content-Length: {len(b)}\r\n\r\n")
+        sys.stdout.write(raw)
+    else:
+        sys.stdout.write(raw + "\n")
+    sys.stdout.flush()
+
+def run_mcp_server() -> None:
+    """Strictly read-only stdio JSON-RPC 2.0 MCP server (zero external deps)."""
+    while True:
+        msg, framed = _read_jsonrpc_message(sys.stdin)
+        if msg is None:
+            break
+        if not isinstance(msg, dict):
+            continue
+        req_id = msg.get("id")
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        # Notifications have no id -> never reply
+        if req_id is None and method.startswith("notifications/"):
+            continue
+        if method == "initialize":
+            _write_jsonrpc_message({
+                "jsonrpc": "2.0", "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "smort", "version": "13.0"},
+                },
+            }, framed)
+        elif method == "ping":
+            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {}}, framed)
+        elif method == "tools/list":
+            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}, framed)
+        elif method == "tools/call":
+            tname = str(params.get("name") or "")
+            targs = params.get("arguments") or {}
+            if tname not in ALLOWED_MCP_TOOLS:
+                _write_jsonrpc_message({
+                    "jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown or non-read-only tool: {tname}"},
+                }, framed)
+                continue
+            is_err, text = _dispatch_mcp_tool(tname, targs)
+            _write_jsonrpc_message({
+                "jsonrpc": "2.0", "id": req_id,
+                "result": {"content": [{"type": "text", "text": S.redact_secrets(text)}], "isError": bool(is_err)},
+            }, framed)
+        else:
+            if req_id is not None:
+                _write_jsonrpc_message({
+                    "jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }, framed)
+
+def run_dashboard_cli(args: list[str]) -> int:
+    out_path = "verify/logs/dashboard.html"
+    offline = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--out", "--write") and i + 1 < len(args):
+            out_path = args[i + 1]
+            i += 2
+        elif a == "--offline":
+            offline = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort dashboard [--out verify/logs/dashboard.html] [--offline]")
+            return 0
+        else:
+            print(f"USAGE: unknown dashboard flag '{a}'", file=sys.stderr)
+            return 2
+    safe_out = S.safe_repo_path(out_path, Path.cwd().resolve(), allow_secret=False)
+    if safe_out is None:
+        print(f"ERROR: refusing to write dashboard to '{out_path}' (outside repo root or secret path).", file=sys.stderr)
+        return 2
+    dbp = _ensure_warm_db()
+    conn = G.open_db(dbp, create=False) if (dbp is not None and dbp.is_file()) else None
+    app = S.build_codebase_appendix("", offline=offline, include_symbols=False)
+    html_out = V.render_unified_dashboard(conn, title="smort Cockpit Dashboard", appendix_data=app, root_dir=Path.cwd())
+    if conn is not None:
+        conn.close()
+    S.atomic_write_text(safe_out, html_out)
+    print(f"OK: wrote unified offline smort dashboard to {out_path} ({len(html_out.encode('utf-8')):,} B).")
+    return 0
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard"]))
+        print("smort — unified zero-dependency CLI & read-only stdio MCP server")
+        print(f"Verbs: {verbs}")
+        print("Examples:")
+        print("  scripts/verify/smort resume --lane solo --compact")
+        print("  scripts/verify/smort search 'token verification' --format leane --graph")
+        print("  scripts/verify/smort explain src/auth/guard.py")
+        print("  scripts/verify/smort path src/api/routes.py src/db/repo.py")
+        print("  scripts/verify/smort dashboard --out verify/logs/dashboard.html")
+        print("  scripts/verify/smort mcp")
+        sys.exit(0)
+    verb = args[0].lower()
+    if verb == "mcp":
+        run_mcp_server()
+        return
+    if verb == "dashboard":
+        sys.exit(run_dashboard_cli(args[1:]))
+    if verb not in VERB_MAP:
+        print(f"USAGE: unknown smort verb '{verb}'. Run 'scripts/verify/smort --help' for available verbs.", file=sys.stderr)
+        sys.exit(2)
+    script_name, prefix = VERB_MAP[verb]
+    target = SCRIPT_DIR / script_name
+    if not target.is_file():
+        print(f"ERROR: missing target script {target}", file=sys.stderr)
+        sys.exit(1)
+    if script_name.endswith(".sh"):
+        cmd = [str(target)] + prefix + args[1:]
+    else:
+        cmd = [sys.executable, "-B", str(target)] + prefix + args[1:]
+    res = subprocess.run(cmd)
+    sys.exit(res.returncode)
+
+if __name__ == "__main__":
+    main()

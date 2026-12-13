@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""1-command read-only health, installation & environment diagnostic for smort repos.
+Checks Python/Git/Bash versions, optional gh/gitleaks, all 24 shipped scripts & 3 JSON configs, verify/smort-manifest.json
+validity, pycache hygiene, leftover *.smort-new files, .gitignore cache entries, project-checks.sh wiring, .githooks status,
+hot-set size checks, Template version parity, and code-index freshness. Exit codes: 0 healthy, 1 errors, 2 warnings under --strict."""
+from __future__ import annotations
+import argparse, datetime, json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+import _smort_graph as G
+
+EXPECTED_SCRIPTS = (
+    "_smort_lib.py", "_smort_deps.py", "_smort_truth.py", "_smort_graph.py", "_smort_viz.py", "smort",
+    "gate", "touch-set-check", "fake-work-scan", "ratchet-check",
+    "tasks-index", "project-map", "code-index", "conflict-matrix", "gate-brief",
+    "lessons-reflect", "ci-guard", "claim-check", "project-checks.sh",
+    "smort-resume", "slot-apply", "install-hooks", "smort-claim", "smort-doctor",
+    "smort-handoff", "smort-integrate", "smort-verify", "smort-upgrade", "smort-triage",
+)
+EXPECTED_CONFIGS = ("verify/ratchet.json", "verify/claims.json", "verify/budgets.json")
+
+def parse_git_version() -> tuple[int, int, str]:
+    try:
+        res = subprocess.run(["git", "--version"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return 0, 0, "missing"
+    if res.returncode != 0:
+        return 0, 0, "missing"
+    s = res.stdout.strip()
+    m = re.search(r"(\d+)\.(\d+)", s)
+    return (int(m.group(1)), int(m.group(2)), s) if m else (0, 0, s)
+
+def sync_audit_metrics() -> dict:
+    """Auto-populate AUDIT.md §1 metrics from _smort_lib, refs/notes/smort-verify, and verify/events/."""
+    audit_path = Path("AUDIT.md")
+    if not audit_path.is_file():
+        raise FileNotFoundError("AUDIT.md not found in repo root")
+    dyn = S.compute_dynamic_progress("", live=True, offline=True)
+    ms = dyn["must_summary"]
+    feat_str = (
+        f"{ms['verified']}/{ms['total']} Must ({ms['strict_pct']}% strict, {ms['weighted_pct']}% weighted)"
+        if ms.get("total", 0) > 0
+        else "0/0 Must (n/a)"
+    )
+
+    # Scan refs/notes/smort-verify notes for attestation %, findings precision & review coverage rate
+    notes: list[dict] = []
+    nl = subprocess.run(["git", "notes", f"--ref={S.ATTEST_NOTES_REF}", "list"], capture_output=True, text=True)
+    if nl.returncode == 0:
+        for line in nl.stdout.splitlines()[:250]:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                note = S.read_verify_note(parts[1])
+                if isinstance(note, dict):
+                    notes.append(note)
+    all_findings: list[dict] = []
+    cov_rates: list[float] = []
+    attested_tasks: set[str] = set()
+    for n in notes:
+        if n.get("task") and n.get("verified_code_hash"):
+            attested_tasks.add(str(n["task"]))
+        if isinstance(n.get("findings"), list):
+            all_findings.extend(f for f in n["findings"] if isinstance(f, dict))
+        if isinstance(n.get("coverage_rate"), (int, float)) and not isinstance(n.get("coverage_rate"), bool):
+            cov_rates.append(float(n["coverage_rate"]))
+    fp = S.findings_precision(all_findings)
+    fp_str = f"{fp:.2f}" if fp is not None else "n/a"
+    cov_str = f"{(sum(cov_rates) / len(cov_rates)):.2f}" if cov_rates else "n/a"
+    bs = dyn["tasks"]["by_stage"]
+    shipped_total = bs.get("staged", 0) + bs.get("merged", 0) + dyn["tasks"]["archived_total"]
+    if shipped_total > 0:
+        att_pct = min(100.0, (len(attested_tasks) / shipped_total) * 100.0)
+        att_str = f"{att_pct:.0f}% ({len(attested_tasks)}/{shipped_total})"
+    else:
+        att_str = f"{len(attested_tasks)} attested" if attested_tasks else "n/a"
+
+    vel = dyn["velocity_7d"]
+    a0_shipped = int(vel.get("a0_shipped", 0))
+    gate_catches = int(vel.get("gate_catches", 0))
+    gate_runs = int(vel.get("gate_runs", 0))
+    hot_parts = {name: Path(name).stat().st_size for name in ("AGENTS.md", "PROGRAM.md", "HANDOFF.md") if Path(name).is_file()}
+    hot_bytes = sum(hot_parts.values())
+    rev_res = subprocess.run(["git", "log", "--since=7 days ago", "--grep=^revert", "-i", "--oneline"], capture_output=True, text=True)
+    reverts = len([l for l in rev_res.stdout.splitlines() if l.strip()]) if rev_res.returncode == 0 else 0
+
+    raw = audit_path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    out_lines: list[str] = []
+    in_s1 = False
+    updated_rows = 0
+    for ln in lines:
+        if re.match(r"^##\s+1\.", ln):
+            in_s1 = True
+        elif in_s1 and re.match(r"^##\s+", ln):
+            in_s1 = False
+        if in_s1 and ln.startswith("|"):
+            cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+            if len(cells) >= 4:
+                dim = cells[0].lower()
+                if "feature completion" in dim:
+                    cells[2] = feat_str
+                    ln = "| " + " | ".join(cells) + " |"
+                    updated_rows += 1
+                elif "verification confidence" in dim:
+                    cells[2] = f"{att_str} · {fp_str} · {cov_str} · held · 0"
+                    ln = "| " + " | ".join(cells) + " |"
+                    updated_rows += 1
+                elif "autonomy health" in dim:
+                    cells[2] = f"{a0_shipped} · {gate_catches}/{gate_runs} · {hot_bytes} B · {reverts}"
+                    ln = "| " + " | ".join(cells) + " |"
+                    updated_rows += 1
+        out_lines.append(ln)
+    S.atomic_write_text(audit_path, "\n".join(out_lines) + "\n")
+    return {
+        "updated_rows": updated_rows,
+        "feature_completion": feat_str,
+        "attestation": att_str,
+        "findings_precision": fp_str,
+        "review_coverage_rate": cov_str,
+        "a0_shipped_7d": a0_shipped,
+        "gate_catches_7d": f"{gate_catches}/{gate_runs}",
+        "hot_set_bytes": hot_bytes,
+        "reverts_7d": reverts,
+    }
+
+def main():
+    ap = argparse.ArgumentParser(description="1-command smort environment & repo health diagnostic")
+    ap.add_argument("--strict", action="store_true", help="Exit 2 if any warnings exist (in addition to exit 1 on errors)")
+    ap.add_argument("--sync-audit", action="store_true", help="Auto-populate AUDIT.md §1 metrics from _smort_lib, refs/notes/smort-verify, and verify/events/")
+    ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
+    ap.add_argument("--json", action="store_true", help="Emit diagnostic report as JSON")
+    args = ap.parse_args()
+
+    if args.sync_audit:
+        try:
+            synced = sync_audit_metrics()
+        except Exception as exc:
+            print(f"ERROR: --sync-audit failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.json:
+            print(json.dumps({"ok": True, "synced_audit": synced}, indent=2))
+        elif args.compact:
+            print(
+                f"@ok synced_audit=1 rows={synced['updated_rows']} feat=\"{S.compact_escape(synced['feature_completion'])}\" "
+                f"att=\"{S.compact_escape(synced['attestation'])}\" fp={synced['findings_precision']} cov={synced['review_coverage_rate']} "
+                f"a0={synced['a0_shipped_7d']} catches={synced['gate_catches_7d']} hot_bytes={synced['hot_set_bytes']}"
+            )
+        else:
+            print(
+                f"OK: synced AUDIT.md §1 ({synced['updated_rows']} row(s)): features={synced['feature_completion']}, "
+                f"attestation={synced['attestation']}, precision={synced['findings_precision']}, coverage={synced['review_coverage_rate']}, "
+                f"a0_7d={synced['a0_shipped_7d']}, catches={synced['gate_catches_7d']}, hot_set={synced['hot_set_bytes']} B."
+            )
+        return
+
+    checks: list[dict] = []
+    def add(name: str, status: str, detail: str):
+        checks.append({"check": name, "status": status, "detail": detail})
+
+    maturity_target = S.detect_maturity_target()
+    a0_flow = S.detect_a0_flow()
+    install_profile = "full"
+    _mf_probe = Path("verify/smort-manifest.json")
+    if _mf_probe.is_file():
+        try:
+            _p = str(json.loads(_mf_probe.read_text(encoding="utf-8")).get("profile") or "full").strip().lower()
+            if _p in ("full", "standard", "lite"):
+                install_profile = _p
+        except Exception:
+            install_profile = "full"
+
+    # 1. Toolchain & T3 hardened prerequisites
+    pv = sys.version_info
+    add("python", "ok" if (pv.major, pv.minor) >= (3, 10) else "error", f"{pv.major}.{pv.minor}.{pv.micro}")
+    gmaj, gmin, graw = parse_git_version()
+    if gmaj == 0:
+        add("git", "error", "git not found")
+    elif (gmaj, gmin) < (2, 38):
+        add("git", "warn", f"{graw} (< 2.38; conflict-matrix merge-tree --write-tree requires >= 2.38)")
+    else:
+        add("git", "ok", graw)
+    add("bash", "ok" if shutil.which("bash") else "error", shutil.which("bash") or "missing")
+    has_gh = bool(shutil.which("gh"))
+    has_gitleaks = bool(shutil.which("gitleaks") or os.environ.get("SECRET_SCANNER_CMD", "").strip())
+    if maturity_target == "hardened" and not has_gitleaks:
+        add("optional_tools", "error", "MATURITY_TARGET=hardened (T3) requires gitleaks (or SECRET_SCANNER_CMD) installed")
+    else:
+        opt_miss = [t for t, ok in (("gh", has_gh), ("gitleaks", has_gitleaks)) if not ok]
+        add("optional_tools", "ok" if not opt_miss else "info", "gh + gitleaks installed" if not opt_miss else f"optional missing: {', '.join(opt_miss)}")
+    has_xerj = bool(shutil.which("xerj"))
+    fts_lbl = "builtin SQLite FTS5 + Okapi BM25 ready" if G.has_fts5() else "builtin Okapi BM25 ready"
+    add("search_backend", "ok", fts_lbl + (" + xerj on PATH" if has_xerj else " (zero external deps)"))
+
+    # 1b. PROGRAM.md unconfigured placeholders ({{MATURITY_TARGET}}, {{A0_FLOW}})
+    prog_p = Path("PROGRAM.md")
+    if prog_p.is_file():
+        prog_txt = prog_p.read_text(encoding="utf-8", errors="replace")
+        unconf = [ph for ph in ("{{MATURITY_TARGET}}", "{{A0_FLOW}}") if ph in prog_txt]
+        if unconf:
+            add("program_placeholders", "warn", f"unconfigured PROGRAM.md placeholder(s): {', '.join(unconf)} (falls back to {maturity_target}/{a0_flow})")
+        else:
+            add("program_placeholders", "ok", f"maturity_target={maturity_target}, a0_flow={a0_flow}")
+    elif install_profile == "lite":
+        add("program_placeholders", "info", "lite profile (PROGRAM.md optional)")
+    else:
+        add("program_placeholders", "warn", "PROGRAM.md missing")
+
+    # 1c. T3 (hardened) prerequisites: verify/allowed_signers (non-empty, no wildcards), ssh-keygen, gitleaks
+    if maturity_target == "hardened":
+        t3_errs: list[str] = []
+        if not shutil.which("ssh-keygen"):
+            t3_errs.append("ssh-keygen missing in PATH")
+        if not has_gitleaks:
+            t3_errs.append("gitleaks missing in PATH")
+        as_p = Path("verify/allowed_signers")
+        if not as_p.is_file():
+            t3_errs.append("verify/allowed_signers missing")
+        else:
+            as_txt = as_p.read_text(encoding="utf-8", errors="replace")
+            if not S.has_active_allowed_signers(as_txt):
+                t3_errs.append("verify/allowed_signers has no active signer entries")
+            else:
+                for raw_ln in as_txt.splitlines():
+                    s_ln = raw_ln.strip()
+                    if s_ln and not s_ln.startswith("#"):
+                        principal = s_ln.split()[0]
+                        if "*" in principal or "?" in principal:
+                            t3_errs.append(f"wildcard principal '{principal}' forbidden in verify/allowed_signers")
+        add("t3_hardened", "error" if t3_errs else "ok", "; ".join(t3_errs) if t3_errs else "verify/allowed_signers, ssh-keygen, and gitleaks ready")
+
+    # 2. Shipped scripts, configs, manifest, claims.json & review-rules.json
+    miss_sc = [s for s in EXPECTED_SCRIPTS if not (Path("scripts/verify") / s).is_file()]
+    non_exec = [s for s in EXPECTED_SCRIPTS if not s.endswith(".py") and (Path("scripts/verify") / s).is_file() and not os.access(Path("scripts/verify") / s, os.X_OK)]
+    if miss_sc or non_exec:
+        parts = ([f"missing={','.join(miss_sc)}"] if miss_sc else []) + ([f"not_executable={','.join(non_exec)}"] if non_exec else [])
+        add("scripts", "error", "; ".join(parts))
+    else:
+        add("scripts", "ok", f"{len(EXPECTED_SCRIPTS)}/{len(EXPECTED_SCRIPTS)} present & executable")
+
+    req_configs = ("verify/budgets.json",) if install_profile == "lite" else EXPECTED_CONFIGS
+    miss_cfg = [c for c in req_configs if not Path(c).is_file()]
+    add("configs", "error" if miss_cfg else "ok", f"missing={','.join(miss_cfg)}" if miss_cfg else f"{len(req_configs)}/{len(req_configs)} present (profile={install_profile})")
+
+    claims_p = Path("verify/claims.json")
+    if claims_p.is_file():
+        try:
+            cd = json.loads(claims_p.read_text(encoding="utf-8"))
+            if not isinstance(cd, dict):
+                add("claims_json", "error", "verify/claims.json root must be a JSON object")
+            else:
+                rules_c = cd.get("rules", [])
+                if not isinstance(rules_c, list):
+                    add("claims_json", "error", "verify/claims.json 'rules' must be a JSON array")
+                else:
+                    bad_r = []
+                    for idx_r, r in enumerate(rules_c):
+                        if not isinstance(r, dict):
+                            bad_r.append(f"rule[{idx_r}] not object")
+                        elif "code" in r and not isinstance(r["code"], bool):
+                            bad_r.append(f"rule[{idx_r}].code must be boolean")
+                    if bad_r:
+                        add("claims_json", "error", "; ".join(bad_r[:3]))
+                    else:
+                        add("claims_json", "ok", f"valid ({len(rules_c)} rule(s))")
+        except Exception as exc:
+            add("claims_json", "error", f"corrupt verify/claims.json ({exc})")
+
+    mf = Path("verify/smort-manifest.json")
+    agents_ver = S.read_template_version(Path("AGENTS.md"))
+    if mf.is_file():
+        try:
+            md = json.loads(mf.read_text(encoding="utf-8"))
+            if not (isinstance(md, dict) and isinstance(md.get("files"), dict)):
+                add("manifest", "error", "corrupt verify/smort-manifest.json (expected object with 'files' map)")
+            else:
+                bad_hashes = [k for k, v in md["files"].items() if not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v))]
+                m_ver = str(md.get("version") or "")
+                if bad_hashes:
+                    add("manifest", "error", f"invalid SHA-256 hash(es) in verify/smort-manifest.json: {', '.join(bad_hashes[:3])}")
+                elif agents_ver and m_ver and m_ver != agents_ver:
+                    add("manifest", "warn", f"version mismatch manifest={m_ver} vs AGENTS.md={agents_ver}")
+                else:
+                    add("manifest", "ok", f"valid ({len(md['files'])} tracked templates, edition={md.get('edition') or 'n/a'}, ver={m_ver or 'n/a'})")
+        except Exception as exc:
+            add("manifest", "error", f"corrupt verify/smort-manifest.json ({exc})")
+    else:
+        add("manifest", "info", "verify/smort-manifest.json not yet seeded (created on extract/smort-upgrade)")
+
+    base_ref = ""
+    if gmaj > 0:
+        try:
+            base_ref = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True)
+        except ValueError:
+            base_ref = ""
+    rr_path = Path("verify/review-rules.json")
+    if rr_path.is_file():
+        rr_base = ""
+        if base_ref and subprocess.run(["git", "cat-file", "-e", f"{base_ref}:verify/review-rules.json"], capture_output=True).returncode == 0:
+            rr_base = base_ref
+        rr_rules, rr_err = S.load_review_rules(rr_path.as_posix(), base_ref=rr_base)
+        if rr_err:
+            add("review_rules", "error", rr_err)
+        else:
+            seen_g: set[str] = set()
+            dup_g: list[str] = []
+            for r in rr_rules:
+                g = str(r.get("glob") or "").strip()
+                if g in seen_g and g not in dup_g:
+                    dup_g.append(g)
+                seen_g.add(g)
+            if dup_g:
+                add("review_rules", "warn", f"duplicate glob(s) in verify/review-rules.json: {', '.join(dup_g[:5])}")
+            else:
+                add("review_rules", "ok", f"valid ({len(rr_rules)} rule(s))")
+
+    # 2b. verify/events/ health & .gitattributes merge=union
+    ev_dir = Path("verify/events")
+    if not ev_dir.is_dir():
+        add("events_health", "warn", "verify/events/ directory missing")
+    else:
+        ev_files = sorted(p for p in ev_dir.glob("*.jsonl") if p.is_file())
+        ev_total_lines, ev_corrupt, ev_bytes = 0, 0, 0
+        for ef in ev_files:
+            try:
+                ev_bytes += ef.stat().st_size
+                for raw_ln in ef.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s_ln = raw_ln.strip()
+                    if not s_ln:
+                        continue
+                    ev_total_lines += 1
+                    try:
+                        obj = json.loads(s_ln)
+                        if not isinstance(obj, dict):
+                            ev_corrupt += 1
+                    except json.JSONDecodeError:
+                        ev_corrupt += 1
+            except OSError:
+                ev_corrupt += 1
+        ga_p = Path(".gitattributes")
+        has_union = False
+        if ga_p.is_file():
+            ga_txt = ga_p.read_text(encoding="utf-8", errors="replace")
+            has_union = bool(re.search(r"verify/events/\*\.jsonl\s+.*\bmerge=union\b", ga_txt))
+        if ev_corrupt > 0:
+            add("events_health", "error", f"{ev_corrupt} corrupt JSONL line(s) across {len(ev_files)} shard(s) in verify/events/")
+        elif ev_bytes > 10 * 1024 * 1024:
+            add("events_health", "warn", f"verify/events/ bloated ({ev_bytes // 1024} KiB across {len(ev_files)} shard(s))")
+        elif not has_union and ev_files:
+            add("events_health", "warn", f"{len(ev_files)} shard(s) ({ev_total_lines} events) without .gitattributes 'verify/events/*.jsonl merge=union'")
+        elif not has_union:
+            add("events_health", "info", "0 shards; add 'verify/events/*.jsonl merge=union' to .gitattributes")
+        else:
+            add("events_health", "ok", f"{len(ev_files)} shard(s), {ev_total_lines} event(s), merge=union active")
+
+    # 2c. refs/smort/parked/* count & tasks/draft-*.md backlog
+    if gmaj > 0:
+        pk_res = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/smort/parked/"], capture_output=True, text=True)
+        pk_refs = [l.strip() for l in pk_res.stdout.splitlines() if l.strip()] if pk_res.returncode == 0 else []
+        if len(pk_refs) >= 10:
+            add("parked_refs", "warn", f"{len(pk_refs)} accumulated refs/smort/parked/* WIP refs (prune after recovery)")
+        elif pk_refs:
+            add("parked_refs", "info", f"{len(pk_refs)} parked WIP ref(s) under refs/smort/parked/")
+        else:
+            add("parked_refs", "ok", "0 parked WIP refs")
+
+    draft_files = sorted(Path("tasks").glob("draft-*.md")) if Path("tasks").is_dir() else []
+    malformed_drafts = 0
+    for df in draft_files:
+        dfm = S.parse_fm(df.read_text(encoding="utf-8", errors="replace"), require=False)
+        if not dfm or not str(dfm.get("title", "")).strip():
+            malformed_drafts += 1
+    if malformed_drafts > 0:
+        add("draft_backlog", "warn", f"{malformed_drafts}/{len(draft_files)} malformed draft(s) in tasks/draft-*.md")
+    elif len(draft_files) >= 10:
+        add("draft_backlog", "warn", f"{len(draft_files)} pending draft(s) in tasks/draft-*.md (run smort-triage promote)")
+    elif draft_files:
+        add("draft_backlog", "info", f"{len(draft_files)} pending draft(s) in tasks/draft-*.md")
+    else:
+        add("draft_backlog", "ok", "0 pending drafts")
+
+    # 2d. TASKS.md §9 schema/drift & verify/flaky.json expiry
+    tasks_md_p = Path("TASKS.md")
+    if tasks_md_p.is_file():
+        tmd_txt = tasks_md_p.read_text(encoding="utf-8", errors="replace")
+        has_blockers_col = "| Blockers |" in tmd_txt
+        real_task_files = [
+            p for p in (Path("tasks").glob("T-*.md") if Path("tasks").is_dir() else [])
+            if p.is_file() and S.parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False).get("id")
+        ]
+        if not has_blockers_col:
+            add("tasks_index", "warn", "TASKS.md §9 missing v26 'Blockers' column (run scripts/verify/tasks-index)")
+        elif real_task_files and Path("scripts/verify/tasks-index").is_file():
+            ti_chk = subprocess.run([sys.executable, "scripts/verify/tasks-index", "--check"], capture_output=True, text=True)
+            if ti_chk.returncode != 0:
+                add("tasks_index", "warn", "TASKS.md §9 drift detected (run scripts/verify/tasks-index)")
+            else:
+                add("tasks_index", "ok", f"in sync ({len(real_task_files)} active task(s))")
+        else:
+            add("tasks_index", "ok", "v26 13-col schema")
+
+    flaky_p = Path("verify/flaky.json")
+    if flaky_p.is_file():
+        flaky_base = ""
+        if base_ref and subprocess.run(["git", "cat-file", "-e", f"{base_ref}:verify/flaky.json"], capture_output=True).returncode == 0:
+            flaky_base = base_ref
+        active_flaky, flaky_errs = S.check_flaky_quarantine(flaky_p.as_posix(), base_ref=flaky_base)
+        if flaky_errs:
+            add("flaky_quarantine", "error", "; ".join(flaky_errs[:3]))
+        elif active_flaky:
+            add("flaky_quarantine", "info", f"{len(active_flaky)} active quarantined test(s)")
+        else:
+            add("flaky_quarantine", "ok", "0 quarantined tests")
+
+    pyc_dir = Path("scripts/verify/__pycache__")
+    add("pycache_hygiene", "warn" if pyc_dir.exists() else "ok", "remove scripts/verify/__pycache__" if pyc_dir.exists() else "clean (0 bytecode dirs)")
+
+    # 3. Leftover *.smort-new upgrade files
+    leftovers = [p.as_posix() for p in S.find_smort_new()]
+    add("upgrade_leftovers", "error" if leftovers else "ok", f"{len(leftovers)} *.smort-new file(s): {', '.join(leftovers[:5])}" if leftovers else "0 leftover *.smort-new files")
+
+    # 4. .gitignore cache hygiene
+    gi_miss = S.gitignore_missing_entries()
+    add("gitignore", "warn" if gi_miss else "ok", f"add to .gitignore: {', '.join(gi_miss)}" if gi_miss else "verify/logs/ and verify/code-index*.json ignored")
+
+    # 5. project-checks.sh wired?
+    pc = Path("scripts/verify/project-checks.sh")
+    if not pc.is_file():
+        add("project_checks", "error", "scripts/verify/project-checks.sh missing")
+    else:
+        pct = pc.read_text(encoding="utf-8", errors="replace")
+        active_lines = [l.strip() for l in pct.splitlines() if l.strip() and not l.strip().startswith("#")]
+        is_stub = (
+            len(active_lines) <= 4
+            and any("UNVERIFIABLE" in l for l in active_lines)
+            and any(re.search(r"\bexit\s+2\b", l) for l in active_lines)
+        )
+        if is_stub:
+            add("project_checks", "warn", "Day-1 stub still active (wire repo lint/test/build commands in Task 1)")
+        else:
+            add("project_checks", "ok", "wired")
+
+    # 6. .githooks status (SHA-256 verified via install-hooks --check when active)
+    hp = ""
+    if gmaj > 0:
+        hp = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True).stdout.strip()
+    if hp == ".githooks":
+        ih_script = Path("scripts/verify/install-hooks")
+        if ih_script.is_file():
+            ih_res = subprocess.run([sys.executable, str(ih_script), "--check"], capture_output=True, text=True)
+            if ih_res.returncode == 0:
+                add("githooks", "ok", "active & SHA-256 verified (.githooks)")
+            else:
+                detail = "; ".join(ln.strip() for ln in (ih_res.stderr or ih_res.stdout).splitlines() if ln.strip())
+                add("githooks", "error", detail or "install-hooks --check failed")
+        else:
+            hooks_ok = Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file()
+            add("githooks", "ok" if hooks_ok else "error", "active (.githooks)" if hooks_ok else ".githooks missing pre-commit/pre-push")
+    else:
+        add("githooks", "info", "inactive (opt-in via scripts/verify/install-hooks)")
+
+    # 7. Hot-set context budgets
+    rc_script = Path("scripts/verify/ratchet-check")
+    if rc_script.is_file() and Path("verify/budgets.json").is_file():
+        if Path("verify/ratchet.json").is_file():
+            rc_args = [sys.executable, str(rc_script), "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
+        elif install_profile == "lite":
+            rc_args = [sys.executable, str(rc_script), "--budgets", "verify/budgets.json", "--check-hot-set"]
+        else:
+            rc_args = [sys.executable, str(rc_script), "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
+        rr = subprocess.run(rc_args, capture_output=True, text=True)
+        msg_lines = (rr.stdout.strip() or rr.stderr.strip() or f"exit={rr.returncode}").splitlines()
+        add("hot_set_budgets", "ok" if rr.returncode == 0 else "error", msg_lines[0])
+    else:
+        add("hot_set_budgets", "error", "ratchet-check or verify/budgets.json missing")
+
+    # 8. Template version parity
+    av, hv = agents_ver, S.read_template_version(Path("HANDOFF.md"))
+    if av and hv and av != hv:
+        add("template_version", "warn", f"mismatch AGENTS.md={av} vs HANDOFF.md={hv}")
+    elif av:
+        add("template_version", "ok", av)
+    else:
+        add("template_version", "warn", "Template version missing in AGENTS.md")
+
+    # Read-first size is informational. A missing file or a large manual is not a failure.
+    smort_src = Path("smort.md")
+    if not smort_src.is_file():
+        add("read_first", "info", "smort.md not in this checkout")
+    else:
+        n = S.read_first_bytes(smort_src)
+        add("read_first", "info", f"{n} B (§0–§6, reported, not capped)")
+
+    # 9. Code-index cache & SQLite FTS5 status (worktree-aware)
+    ci = S.find_existing_code_index_path()
+    if ci is None:
+        add("code_index", "info", "not built yet (run scripts/verify/code-index build)")
+    else:
+        try:
+            d = json.loads(ci.read_text(encoding="utf-8"))
+            ts = d.get("built_at_utc", "")
+            age_d = 0.0
+            if ts:
+                dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                age_d = max(0.0, (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 86400.0)
+            csum = d.get("corpus_summary") or {}
+            corpus_chunks = int(csum.get("chunks") or 0)
+            ref_corpora = len(list(Path("verify/logs").glob("code-index-corpus-*.db"))) if Path("verify/logs").is_dir() else 0
+            add("code_index", "warn" if age_d > 7.0 else "ok", f"schema=v{d.get('schema_version')} files={len(d.get('files', {}))} fts5={int(bool(csum.get('fts5', True)))} corpus_chunks={corpus_chunks} ref_corpora={ref_corpora} age={age_d:.1f}d")
+        except Exception as exc:
+            add("code_index", "error", f"corrupt {ci.as_posix()} ({exc})")
+
+    # 10. Living Codebase Freshness (STALE / DEGRADED constituent check)
+    if Path("PROJECT-MAP.md").is_file() and gmaj > 0:
+        try:
+            app = S.build_codebase_appendix(base_ref, offline=True, include_symbols=False)
+            asum = app["summary"]
+            bad_c = [
+                f"{cid}({c['truth_badge']})"
+                for cid, c in sorted((app.get("constituents") or {}).items())
+                if c.get("truth_badge") in ("DEGRADED", "STALE")
+            ]
+            if bad_c:
+                add("codebase_freshness", "warn", f"{len(bad_c)} stale/degraded constituent(s): {', '.join(bad_c[:6])} (run scripts/verify/project-map --appendix)")
+            else:
+                add("codebase_freshness", "ok", f"working={asum['working']}/{asum['constituents_total']} stale=0 degraded=0 lacking={asum['lacking']}")
+        except Exception as exc:
+            add("codebase_freshness", "warn", f"could not compute codebase freshness ({exc})")
+
+    n_err = sum(1 for c in checks if c["status"] == "error")
+    n_warn = sum(1 for c in checks if c["status"] == "warn")
+    n_info = sum(1 for c in checks if c["status"] == "info")
+    rc = 1 if n_err else (2 if (args.strict and n_warn) else 0)
+
+    if args.json:
+        print(json.dumps({"ok": rc == 0, "errors": n_err, "warnings": n_warn, "info": n_info, "checks": checks}, indent=2))
+    elif args.compact:
+        print(f"@ok healthy={int(rc == 0)} errors={n_err} warnings={n_warn} info={n_info}")
+        for c in checks:
+            if c["status"] != "ok":
+                print(f'@{c["status"]} check={c["check"]} detail="{S.compact_escape(c["detail"])}"')
+    else:
+        print(f"smort-doctor: {'HEALTHY' if rc == 0 else 'ISSUES FOUND'} (errors={n_err}, warnings={n_warn}, info={n_info})")
+        for c in checks:
+            print(f"  [{c['status'].upper():5s}] {c['check']:18s} {c['detail']}")
+    sys.exit(rc)
+
+if __name__ == "__main__":
+    main()

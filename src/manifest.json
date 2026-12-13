@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "artifact_count": 44,
+  "default_after": "\n\n",
+  "blocks": [
+    {
+      "heading": "### 7.1 `AGENTS.md`",
+      "path": "AGENTS.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.2 `PROGRAM.md`",
+      "path": "PROGRAM.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.3 `PROJECT-MAP.md`",
+      "path": "PROJECT-MAP.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.4 `TASKS.md`",
+      "path": "TASKS.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.5 `PRD.md`",
+      "path": "PRD.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.6 `ARCHITECTURE-TDD.md`",
+      "path": "ARCHITECTURE-TDD.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.7 `AUDIT.md`",
+      "path": "AUDIT.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.8 `AUDIT-LOG.md`",
+      "path": "AUDIT-LOG.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.9 `DEVELOPMENT-WORKFLOW.md`",
+      "path": "DEVELOPMENT-WORKFLOW.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.10 `HANDOFF.md` (and `handoffs/<agent-slug>.md`)",
+      "path": "HANDOFF.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.11 `docs/PLAYBOOK.md`",
+      "path": "docs/PLAYBOOK.md",
+      "lang": "markdown"
+    },
+    {
+      "heading": "### 7.12 `docs/OPERATIONS.md`",
+      "path": "docs/OPERATIONS.md",
+      "lang": "markdown",
+      "after": "\n\n---\n\n## 8. Shipped starter verification & coordination scripts (ready on Day 1)\n\nExtracted automatically via \u00a74.1 (`chmod +x` applied). Zero third-party dependencies (`bash`, `git`, `python3` stdlib only). Standardized exit codes: `0` ok, `1` fail/drift/bypass, `2` usage/unverifiable, `3` ambiguous, `4` not found or `NEEDS_DECISION` confirmation gate.\n\n"
+    },
+    {
+      "heading": "### 8.1 `scripts/verify/_smort_lib.py`",
+      "path": "scripts/verify/_smort_lib.py",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.2 `scripts/verify/gate`",
+      "path": "scripts/verify/gate",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.3 `scripts/verify/touch-set-check`",
+      "path": "scripts/verify/touch-set-check",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.4 `scripts/verify/fake-work-scan`",
+      "path": "scripts/verify/fake-work-scan",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.5 `scripts/verify/ratchet-check`",
+      "path": "scripts/verify/ratchet-check",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.6 `scripts/verify/tasks-index`",
+      "path": "scripts/verify/tasks-index",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.7 `scripts/verify/project-map`",
+      "path": "scripts/verify/project-map",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.8 `scripts/verify/code-index`",
+      "path": "scripts/verify/code-index",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.9 `scripts/verify/conflict-matrix`",
+      "path": "scripts/verify/conflict-matrix",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.10 `scripts/verify/gate-brief`",
+      "path": "scripts/verify/gate-brief",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.11 `scripts/verify/lessons-reflect`",
+      "path": "scripts/verify/lessons-reflect",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.12 `verify/ratchet.json`",
+      "path": "verify/ratchet.json",
+      "lang": "json"
+    },
+    {
+      "heading": "### 8.13 `scripts/verify/project-checks.sh`",
+      "path": "scripts/verify/project-checks.sh",
+      "lang": "bash"
+    },
+    {
+      "heading": "### 8.14 `scripts/verify/ci-guard`",
+      "path": "scripts/verify/ci-guard",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.15 `scripts/verify/claim-check`",
+      "path": "scripts/verify/claim-check",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.16 `verify/claims.json`",
+      "path": "verify/claims.json",
+      "lang": "json"
+    },
+    {
+      "heading": "### 8.17 `verify/budgets.json`",
+      "path": "verify/budgets.json",
+      "lang": "json"
+    },
+    {
+      "heading": "### 8.18 `scripts/verify/smort-resume`",
+      "path": "scripts/verify/smort-resume",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.19 `scripts/verify/slot-apply`",
+      "path": "scripts/verify/slot-apply",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.20 `scripts/verify/install-hooks`",
+      "path": "scripts/verify/install-hooks",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.21 `scripts/verify/smort-claim`",
+      "path": "scripts/verify/smort-claim",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.22 `scripts/verify/smort-doctor`",
+      "path": "scripts/verify/smort-doctor",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.23 `scripts/verify/smort-handoff`",
+      "path": "scripts/verify/smort-handoff",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.24 `scripts/verify/smort-integrate`",
+      "path": "scripts/verify/smort-integrate",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.25 `scripts/verify/smort-verify`",
+      "path": "scripts/verify/smort-verify",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.26 `scripts/verify/smort-upgrade`",
+      "path": "scripts/verify/smort-upgrade",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.27 `scripts/verify/smort-triage`",
+      "path": "scripts/verify/smort-triage",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.28 `scripts/verify/_smort_graph.py`",
+      "path": "scripts/verify/_smort_graph.py",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.29 `scripts/verify/_smort_viz.py`",
+      "path": "scripts/verify/_smort_viz.py",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.30 `scripts/verify/smort`",
+      "path": "scripts/verify/smort",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.31 `scripts/verify/_smort_deps.py`",
+      "path": "scripts/verify/_smort_deps.py",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.32 `scripts/verify/_smort_truth.py`",
+      "path": "scripts/verify/_smort_truth.py",
+      "lang": "python",
+      "after": "\n"
+    }
+  ]
+}

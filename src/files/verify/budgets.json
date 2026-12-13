@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "hot_set": {
+    "files": [
+      "AGENTS.md",
+      "PROGRAM.md",
+      "HANDOFF.md",
+      "verify/LESSONS.md"
+    ],
+    "tool_catalog_path": "",
+    "max_tool_catalog_bytes": 32768
+  },
+  "perf": {
+    "max_regression_pct": 5.0
+  }
+}

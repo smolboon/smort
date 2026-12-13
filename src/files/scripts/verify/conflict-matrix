@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Run parallel disjoint-filtered git merge-tree textual conflict checks plus Constituent/Dependency-Edge/Code-Hub semantic overlap analysis across open task branches."""
+from __future__ import annotations
+import argparse, datetime, itertools, json, os, re, subprocess, sys
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+def parse_conflict_files(stdout: str) -> list[str]:
+    """Parse exact NUL-delimited conflicted filenames from `git merge-tree --write-tree --name-only --no-messages -z`."""
+    header = stdout.split("\x00\x00", 1)[0]
+    parts = header.split("\x00")
+    return sorted({p for p in parts[1:] if p})
+
+def merge_check(a: str, b: str) -> tuple[bool, list[str]]:
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a, b],
+        capture_output=True, text=True, errors="replace",
+    )
+    if res.returncode == 0:
+        return True, []
+    if res.returncode != 1:
+        raise RuntimeError(f"git merge-tree --write-tree failed (requires git >= 2.38): {res.stderr.strip()}")
+    files = parse_conflict_files(res.stdout)
+    return False, files or ["(see git merge-tree output)"]
+
+def load_map_and_hubs(cache_path: Path, base_ref: str = ""):
+    leaves, pm_edges, _, _ = S.load_constituent_leaves(ref=base_ref)
+    edge_pairs = {(e["From"], e["To"]) for e in pm_edges if e.get("From") and e.get("To")}
+    hubs, file_imports = set(), defaultdict(set)
+    cache_warn = ""
+    if not cache_path.is_file():
+        cache_warn = f"code-index missing ({cache_path.as_posix()}; hub overlap disabled)"
+    else:
+        age_d = S.code_index_age_days(cache_path)
+        if age_d is not None and age_d > 7.0:
+            cache_warn = f"code-index stale ({age_d:.1f}d old; run scripts/verify/code-index build)"
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            # Count distinct non-test runtime importers per target (exact parity with `code-index hubs`)
+            importers: dict[str, set[str]] = defaultdict(set)
+            for e in data.get("edges", []):
+                if str(e.get("kind") or "").lower() in S.NON_RUNTIME_EDGE_TYPES:
+                    continue
+                src, tgt = e.get("source"), e.get("target")
+                if not src or not tgt:
+                    continue
+                if S.is_test_path(src) or S.is_test_path(tgt):
+                    continue
+                importers[tgt].add(src)
+                file_imports[src].add(tgt)
+            hubs = {f for f, srcs in importers.items() if len(srcs) >= 2}
+        except Exception:
+            cache_warn = f"code-index unreadable/corrupt ({cache_path.as_posix()}; hub overlap disabled)"
+    return leaves, edge_pairs, hubs, file_imports, cache_warn
+
+def paths_may_conflict(files_a: list[str], files_b: list[str]) -> bool:
+    if not files_a or not files_b:
+        return False
+    sa, sb = set(files_a), set(files_b)
+    if sa & sb:
+        return True
+    dirs_a = {Path(f).parent.as_posix() for f in sa if Path(f).parent.as_posix() not in ("", ".")}
+    dirs_b = {Path(f).parent.as_posix() for f in sb if Path(f).parent.as_posix() not in ("", ".")}
+    if dirs_a & dirs_b:
+        return True
+    anc_a = {p.as_posix() for f in sa for p in Path(f).parents if p.as_posix() not in ("", ".")}
+    anc_b = {p.as_posix() for f in sb for p in Path(f).parents if p.as_posix() not in ("", ".")}
+    return bool((sa & anc_b) or (sb & anc_a))
+
+def _md_cell(text: str) -> str:
+    return re.sub(r"[\r\n]+", " ", str(text or "")).replace("|", "\\|")
+
+def _branch_meta(base: str, branch: str) -> tuple[str, list[str], str, str]:
+    files, err = S.git_diff_names(base, branch)
+    if err:
+        return branch, [], "", err
+    mb_res = subprocess.run(["git", "merge-base", base, branch], capture_output=True, text=True)
+    mb = mb_res.stdout.strip() if mb_res.returncode == 0 else ""
+    return branch, files, mb, ""
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default="", help="Git base ref (auto-resolves smort/dev vs main/master/local when omitted)")
+    ap.add_argument("--branches", default="", help="Comma-separated refs; defaults to unmerged origin/smort/T-* (or local smort/T-* offline)")
+    ap.add_argument("--offline", action="store_true", help="Inspect local refs/heads/smort/T-* instead of origin/smort/T-*")
+    ap.add_argument("--cache", default="verify/code-index.json")
+    ap.add_argument("--worktree", choices=("", "shared", "isolated"), default="", help="Code-index worktree policy (shared|isolated)")
+    ap.add_argument("--all-pairs", action="store_true", help="Disable disjoint-path pre-filter and run merge-tree on every branch pair")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--no-write", action="store_true", help="Do not write verify/conflicts/<ts>.md report file to disk")
+    ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--fail-on-semantic", action="store_true")
+    ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
+    ap.add_argument("--json", action="store_true", help="Emit structured conflict matrix summary as JSON")
+    args = ap.parse_args()
+
+    try:
+        base = S.resolve_base_ref(args.base, for_new_task=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    stale_merged_skipped = 0
+    if args.branches:
+        branches = list(dict.fromkeys(b.strip() for b in args.branches.split(",") if b.strip()))
+    else:
+        ref_glob = "refs/remotes/origin/smort/T-*" if (S.has_origin() and not args.offline) else "refs/heads/smort/T-*"
+        raw = subprocess.check_output(
+            ["git", "for-each-ref", f"--no-merged={base}", "--format=%(refname:short)", ref_glob], text=True
+        ).splitlines()
+        base_tasks, base_archived, _ = S.load_tasks_from_ref(base, include_archive=True)
+        branches = []
+        for b in dict.fromkeys(x.strip() for x in raw if x.strip()):
+            tid = b.split("/")[-1]
+            bt = base_tasks.get(tid)
+            bt_st = str(bt.get("status") or "").strip().lower() if isinstance(bt, dict) else ""
+            if tid in base_archived or bt_st in ("staged", "merged", "archived"):
+                stale_merged_skipped += 1
+                continue
+            branches.append(b)
+
+    b_all_files: dict[str, list[str]] = {}
+    b_mbs: dict[str, str] = {}
+    if branches:
+        meta_workers = max(1, min(8, os.cpu_count() or 4, len(branches)))
+        with ThreadPoolExecutor(max_workers=meta_workers) as ex:
+            for br, files, mb, err in ex.map(lambda br: _branch_meta(base, br), branches):
+                if err:
+                    print(f"UNVERIFIABLE: unable to diff {base}...{br}: {err}", file=sys.stderr)
+                    sys.exit(2)
+                b_all_files[br] = files
+                b_mbs[br] = mb
+    b_files = {b: [f for f in fs if not f.startswith(S.META_PREFIXES)] for b, fs in b_all_files.items()}
+
+    pairs_to_run = [(b, base) for b in branches]
+    disjoint_skipped = 0
+    for a, b in itertools.combinations(branches, 2):
+        same_mb = bool(b_mbs.get(a) and b_mbs.get(a) == b_mbs.get(b))
+        if args.all_pairs or not same_mb or paths_may_conflict(b_all_files[a], b_all_files[b]):
+            pairs_to_run.append((a, b))
+        else:
+            disjoint_skipped += 1
+
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H%M%S")
+    out_path = Path(args.out or f"verify/conflicts/{now}.md")
+    rows = [f"# Conflict matrix ({now} UTC, base=`{base}`)", "", "## Textual merge conflicts (`git merge-tree`)", "", "| Ref A | Ref B | Result | Files |", "|---|---|---|---|"]
+    conflicts = 0
+    textual_list: list[dict] = []
+
+    workers = max(1, min(8, os.cpu_count() or 4, len(pairs_to_run) or 1))
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(lambda ab: (ab[0], ab[1], *merge_check(ab[0], ab[1])), pairs_to_run))
+    except RuntimeError as exc:
+        print(f"UNVERIFIABLE: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    for a, b, ok, files in results:
+        if not ok:
+            conflicts += 1
+            textual_list.append({"a": a, "b": b, "files": files})
+        rows.append(f"| `{_md_cell(a)}` | `{_md_cell(b)}` | {'clean' if ok else 'CONFLICT'} | {_md_cell(', '.join(files) or '—')} |")
+
+    cache_path = S.resolve_code_index_path(args.cache, args.worktree)
+    leaves, edge_pairs, hubs, file_imports, cache_warn = load_map_and_hubs(cache_path, base_ref=base)
+    b_consts = {b: {c for f in fs if (c := S.file_to_leaf(f, leaves))} for b, fs in b_files.items()}
+    b_hubs = {b: ({f for f in fs if f in hubs} | {t for f in fs for t in file_imports.get(f, ()) if t in hubs}) for b, fs in b_files.items()}
+
+    sem_rows = ["", "## Semantic overlap risks (constituent / dependency edge / hub)", "", "| Ref A | Ref B | Signal | Details |", "|---|---|---|---|"]
+    sem_risks = 0
+    sem_list: list[dict] = []
+    for a, b in itertools.combinations(branches, 2):
+        reasons = []
+        shared_c = sorted(b_consts[a] & b_consts[b])
+        if shared_c:
+            reasons.append(f"same constituent: {', '.join(shared_c)}")
+        adj = sorted(
+            {f"{ca}->{cb}" for ca in b_consts[a] for cb in b_consts[b] if (ca, cb) in edge_pairs}
+            | {f"{cb}->{ca}" for ca in b_consts[a] for cb in b_consts[b] if (cb, ca) in edge_pairs}
+        )
+        if adj:
+            reasons.append(f"adjacent edge: {', '.join(adj)}")
+        shared_h = sorted(b_hubs[a] & b_hubs[b])
+        if shared_h:
+            reasons.append(f"shared hub: {', '.join(shared_h)}")
+        if reasons:
+            sem_risks += 1
+            sem_list.append({"a": a, "b": b, "reasons": reasons})
+            sem_rows.append(f"| `{_md_cell(a)}` | `{_md_cell(b)}` | SEMANTIC-RISK | {_md_cell('; '.join(reasons))} |")
+    if sem_risks == 0:
+        sem_rows.append("| _none_ | | clean | — |")
+
+    ns_dict: dict = {"disjoint_pairs_skipped": disjoint_skipped}
+    ns_parts = [f"disjoint_pairs_skipped={disjoint_skipped}"]
+    if stale_merged_skipped:
+        ns_dict["stale_merged_branches_skipped"] = stale_merged_skipped
+        ns_parts.append(f"stale_merged_branches_skipped={stale_merged_skipped}")
+    if cache_warn:
+        ns_dict["code_index_warning"] = cache_warn
+        ns_parts.append(f"code_index_warning={cache_warn}")
+    ns_str = ", ".join(ns_parts)
+    sem_rows.append(f"\n_not_shown: {ns_str}_")
+
+    if not args.no_write:
+        S.atomic_write_text(out_path, "\n".join(rows + sem_rows) + "\n")
+    failed = (conflicts or (sem_risks and args.fail_on_semantic)) and not args.report_only
+    if args.json:
+        print(json.dumps({
+            "ok": not failed, "base": base, "report": None if args.no_write else out_path.as_posix(),
+            "branches": len(branches), "checks": len(pairs_to_run),
+            "conflicts": conflicts, "semantic_risks": sem_risks,
+            "textual_conflicts": textual_list, "semantic_overlaps": sem_list,
+            "not_shown": ns_dict,
+        }, indent=2))
+    elif args.compact:
+        rep_s = "none" if args.no_write else out_path.as_posix()
+        print(f"@{'err' if failed else 'ok'} base={base} branches={len(branches)} checks={len(pairs_to_run)} conflicts={conflicts} semantic={sem_risks} skipped={disjoint_skipped} report={rep_s}")
+        if cache_warn:
+            print(f'@not_shown code_index_warning="{S.compact_escape(cache_warn)}"')
+    else:
+        hdr = "Conflict matrix (no-write)" if args.no_write else f"Wrote {out_path}"
+        print(f"{hdr} ({len(pairs_to_run)} checks, {conflicts} textual conflict(s), {sem_risks} semantic overlap risk(s); not_shown: {ns_str}).")
+    if failed:
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

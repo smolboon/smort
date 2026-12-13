@@ -1,0 +1,1100 @@
+#!/usr/bin/env python3
+"""Zero-dependency cross-platform verification gate for smort repositories.
+Pure Python port (eliminates Bash/shell-quoting surface, runs natively on macOS/Linux/Windows).
+Exit codes: 0 pass, 1 fail/tamper, 2 usage/invalid-base/unverifiable, 4 NEEDS_DECISION."""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+import _smort_lib as S
+
+USAGE_TEXT = (
+    "Usage: scripts/verify/gate [--fast|--full] [--task T-nnn|--no-task] [--base REF] [--lane builder|integration]\n"
+    "                           [--red-sha SHA [--verify-red-cmd CMD]] [--max-lines N] [--allow-large] [--allow-dirty]\n"
+    "                           [--skip-ac] [--record-event] [--emit-pow] [--emit-pr] [--dry-run] [--sequential]\n"
+    "                           [--fail-fast] [--require-gitleaks] [-h|--help]"
+)
+
+INTEGRATION_BRANCHES = frozenset({"main", "master", "smort/dev", "smort/install", "smort/ops-audit"})
+INTEGRATION_REFS = INTEGRATION_BRANCHES | {f"origin/{b}" for b in INTEGRATION_BRANCHES}
+ALLOWED_SCANNERS = frozenset({"gitleaks", "trufflehog", "detect-secrets", "ggshield", "semgrep", "trivy"})
+
+
+def _safe_token(raw: str, default: str = "none") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._/-]+", "", raw or "")
+    return cleaned or default
+
+
+def _parse_args(argv: list[str]) -> dict:
+    cfg = {
+        "mode": "fast",
+        "task": "",
+        "no_task": False,
+        "base": "",
+        "lane": "builder",
+        "red_sha": "",
+        "verify_red_cmd": "",
+        "max_lines_raw": os.environ.get("MAX_PR_LINES", "0"),
+        "allow_large": False,
+        "allow_dirty": False,
+        "emit_pow": False,
+        "emit_pr": False,
+        "dry_run": False,
+        "sequential": False,
+        "fail_fast": False,
+        "require_gitleaks": False,
+        "skip_ac": False,
+        "record_event": os.environ.get("SMORT_RECORD_EVENTS", "0") == "1",
+    }
+    i = 0
+    n = len(argv)
+
+    def need_val(flag: str) -> str:
+        nonlocal i
+        if i + 1 >= n:
+            print(f"Missing value for {flag}", file=sys.stderr)
+            sys.exit(2)
+        i += 1
+        return argv[i]
+
+    while i < n:
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(USAGE_TEXT)
+            sys.exit(0)
+        elif a == "--fast":
+            cfg["mode"] = "fast"
+        elif a == "--full":
+            cfg["mode"] = "full"
+        elif a == "--task":
+            cfg["task"] = need_val(a)
+        elif a == "--no-task":
+            cfg["no_task"] = True
+        elif a == "--base":
+            cfg["base"] = need_val(a)
+        elif a == "--lane":
+            cfg["lane"] = need_val(a)
+        elif a == "--red-sha":
+            cfg["red_sha"] = need_val(a)
+        elif a == "--verify-red-cmd":
+            cfg["verify_red_cmd"] = need_val(a)
+        elif a == "--max-lines":
+            cfg["max_lines_raw"] = need_val(a)
+        elif a == "--allow-large":
+            cfg["allow_large"] = True
+        elif a == "--allow-dirty":
+            cfg["allow_dirty"] = True
+        elif a == "--emit-pow":
+            cfg["emit_pow"] = True
+        elif a == "--emit-pr":
+            cfg["emit_pr"] = True
+        elif a == "--dry-run":
+            cfg["dry_run"] = True
+        elif a == "--sequential":
+            cfg["sequential"] = True
+        elif a == "--fail-fast":
+            cfg["fail_fast"] = True
+        elif a == "--require-gitleaks":
+            cfg["require_gitleaks"] = True
+        elif a == "--skip-ac":
+            cfg["skip_ac"] = True
+        elif a == "--record-event":
+            cfg["record_event"] = True
+        else:
+            print(f"Unknown arg: {a}", file=sys.stderr)
+            sys.exit(2)
+        i += 1
+
+    raw_ml = str(cfg["max_lines_raw"]).strip()
+    if not re.fullmatch(r"[0-9]+", raw_ml):
+        print(f"Invalid --max-lines: {cfg['max_lines_raw']}", file=sys.stderr)
+        sys.exit(2)
+    cfg["max_lines"] = int(raw_ml, 10)
+    if cfg["lane"] not in ("builder", "integration"):
+        print(f"Invalid --lane: {cfg['lane']}", file=sys.stderr)
+        sys.exit(2)
+    return cfg
+
+
+def _validate_secret_scanner_args(bin_name: str, args: list[str]) -> bool:
+    """Strict per-scanner allowlist preventing no-op/bypass flags in SECRET_SCANNER_CMD."""
+    if not args:
+        return False
+    it = list(args)
+    if bin_name == "gitleaks":
+        sub = it.pop(0)
+        if sub not in ("detect", "git"):
+            return False
+        while it:
+            a = it.pop(0)
+            if a in ("--no-banner", "--redact", "-v", "--verbose", "--follow-symlinks", "--ignore-gitleaks-allow"):
+                continue
+            if re.fullmatch(r"--redact=[0-9]+", a) or re.fullmatch(r"--max-target-megabytes=[0-9]+", a):
+                continue
+            if a.startswith(("--report-format=", "--report-path=", "--enable-rule=")):
+                continue
+            if a in ("--max-target-megabytes", "--report-format", "--report-path", "--enable-rule"):
+                if not it or it[0].startswith("-"):
+                    return False
+                it.pop(0)
+                continue
+            return False
+        return True
+
+    if bin_name == "trufflehog":
+        if len(it) < 2:
+            return False
+        sub = it.pop(0)
+        if sub not in ("git", "filesystem"):
+            return False
+        has_req = False
+        while it:
+            a = it.pop(0)
+            if a == "--fail":
+                has_req = True
+            elif a in ("--no-update", "--only-verified", "--json", "--no-verification", "file://.", "."):
+                continue
+            elif re.fullmatch(r"--concurrency=[0-9]+", a) or a.startswith(("--since-commit=", "--branch=")):
+                continue
+            elif a in ("--concurrency", "--since-commit", "--branch"):
+                if not it or it[0].startswith("-"):
+                    return False
+                it.pop(0)
+            else:
+                return False
+        return has_req
+
+    if bin_name == "trivy":
+        if len(it) < 2:
+            return False
+        sub = it.pop(0)
+        if sub not in ("fs", "repo"):
+            return False
+        has_req = False
+        while it:
+            a = it.pop(0)
+            if re.fullmatch(r"--exit-code=[1-9][0-9]*", a):
+                has_req = True
+            elif a == "--exit-code":
+                if not it or not re.fullmatch(r"[1-9][0-9]*", it[0]):
+                    return False
+                has_req = True
+                it.pop(0)
+            elif a in ("--scanners=secret", "--scanners=vuln,secret", "--scanners=secret,vuln", "--quiet", "-q", "--no-progress", "."):
+                continue
+            elif a == "--scanners":
+                if not it or it[0] not in ("secret", "vuln,secret", "secret,vuln"):
+                    return False
+                it.pop(0)
+            elif a.startswith(("--severity=", "--format=")):
+                continue
+            elif a in ("--severity", "--format"):
+                if not it or it[0].startswith("-"):
+                    return False
+                it.pop(0)
+            else:
+                return False
+        return has_req
+
+    if bin_name == "semgrep":
+        if it and it[0] in ("scan", "ci"):
+            it.pop(0)
+        has_req = False
+        while it:
+            a = it.pop(0)
+            if a == "--error":
+                has_req = True
+            elif a in ("--quiet", "-q", "--no-git-ignore", "--metrics=off", "."):
+                continue
+            elif a == "--metrics":
+                if not it or it[0] != "off":
+                    return False
+                it.pop(0)
+            elif a == "--config=auto" or a.startswith(("--config=p/", "--config=r/")):
+                continue
+            elif a == "--config":
+                if not it or not (it[0] == "auto" or it[0].startswith(("p/", "r/"))):
+                    return False
+                it.pop(0)
+            else:
+                return False
+        return has_req
+
+    if bin_name == "ggshield":
+        if len(it) < 3 or it[0] != "secret" or it[1] != "scan" or it[2] not in ("repo", "path", "commit-range"):
+            return False
+        for a in it[3:]:
+            if a not in ("--recursive", "-r", "--yes", "-y", "--show-secrets", "--json", "-v", "--verbose", "."):
+                return False
+        return True
+
+    if bin_name == "detect-secrets":
+        if it.pop(0) != "scan":
+            return False
+        for a in it:
+            if a not in ("--all-files", "--force-use-all-plugins", "--slim", "--no-verify", "."):
+                return False
+        return True
+
+    return False
+
+
+def _run_detect_secrets_checked(cmd: list[str]) -> tuple[int, str]:
+    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    out_parts: list[str] = []
+    if p.stderr:
+        out_parts.append(p.stderr)
+    if p.returncode != 0:
+        if p.stdout:
+            out_parts.append(p.stdout)
+        return p.returncode, "\n".join(out_parts)
+    try:
+        data = json.loads(p.stdout or "{}")
+    except Exception as exc:
+        out_parts.append(f"ERROR: detect-secrets returned invalid JSON: {exc}")
+        return 1, "\n".join(out_parts)
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, dict):
+        out_parts.append("ERROR: detect-secrets JSON missing results object")
+        return 1, "\n".join(out_parts)
+    hits = {k: v for k, v in results.items() if v}
+    if hits:
+        out_parts.append(json.dumps({"results": hits}, indent=2))
+        return 1, "\n".join(out_parts)
+    out_parts.append("OK: detect-secrets clean (0 findings).")
+    return 0, "\n".join(out_parts)
+
+
+def _run_shell_cmd(workdir: Path, cmd: str, timeout_s: int) -> tuple[int, str]:
+    if not workdir.is_dir():
+        return 125, f"ERROR: verify-red-cmd workdir not found: {workdir}\n"
+    bash_bin = shutil.which("bash")
+    try:
+        if bash_bin:
+            proc = subprocess.run(
+                [bash_bin, "-c", cmd],
+                cwd=str(workdir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        else:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=str(workdir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, f"ERROR: verify-red-cmd timed out after {timeout_s}s\n"
+    except OSError as exc:
+        return 125, f"ERROR: verify-red-cmd launch failed: {exc}\n"
+
+
+def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False) -> dict:
+    base = S.resolve_base_ref(requested_base)
+    base_sha = S.rev_sha(base)
+    res = subprocess.run(
+        ["git", *S.GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--numstat", "-z", f"{base}...HEAD"],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(err or f"git diff --numstat failed for {base}...HEAD")
+    changed: list[str] = []
+    code_lines = 0
+    for rec in res.stdout.split(b"\0"):
+        if not rec:
+            continue
+        parts = rec.decode("utf-8", errors="replace").split("\t", 2)
+        if len(parts) == 3:
+            add_s, del_s, path = parts
+            changed.append(path)
+            if add_s.isdigit() and del_s.isdigit() and not S._is_code_line_excluded(path):
+                code_lines += int(add_s) + int(del_s)
+    wf_touched = any(p.startswith(".github/workflows/") for p in changed)
+    immut = [p for p in changed if S.is_policy_or_immutable(p, base_ref=base)]
+    sens_cnt = 0
+    if compute_sens and changed:
+        toks = S.load_a1_sensitive_paths(base_ref=base)
+        sens_cnt = sum(1 for p in changed if S.hits_sensitive_path(p, toks))
+    return {
+        "base": base,
+        "base_sha": base_sha,
+        "code_lines": code_lines,
+        "file_cnt": len(changed),
+        "workflow_touched": wf_touched,
+        "sens_cnt": sens_cnt,
+        "immut": immut,
+    }
+
+
+def _invoke_tool(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra_env:
+        env.update(extra_env)
+    if tool_path.suffix == ".sh":
+        bash_bin = shutil.which("bash")
+        cmd = [bash_bin, str(tool_path)] + args if bash_bin else [str(tool_path)] + args
+    else:
+        cmd = [sys.executable, "-B", str(tool_path)] + args
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+    except OSError as exc:
+        return 126, f"ERROR launching {tool_path}: {exc}\n"
+
+
+def _is_tool_ready(tool_path: Path) -> bool:
+    if not tool_path.is_file():
+        return False
+    if os.name == "nt":
+        return True
+    return os.access(tool_path, os.X_OK)
+
+
+def main() -> int:
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode == 0 and top.stdout.strip() and Path(top.stdout.strip()).is_dir():
+        os.chdir(top.stdout.strip())
+
+    cfg = _parse_args(sys.argv[1:])
+    mode: str = cfg["mode"]
+    task: str = cfg["task"]
+    lane: str = cfg["lane"]
+    red_sha: str = cfg["red_sha"]
+    verify_red_cmd: str = cfg["verify_red_cmd"]
+    max_lines: int = cfg["max_lines"]
+    allow_large: bool = cfg["allow_large"]
+    allow_dirty: bool = cfg["allow_dirty"]
+    dry_run: bool = cfg["dry_run"]
+    sequential: bool = cfg["sequential"]
+    fail_fast: bool = cfg["fail_fast"]
+    require_gitleaks: bool = cfg["require_gitleaks"]
+    skip_ac: bool = cfg["skip_ac"]
+    record_event: bool = cfg["record_event"]
+
+    start_epoch = time.time()
+    r_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    full_sha = r_head.stdout.strip() if r_head.returncode == 0 and r_head.stdout.strip() else "no-git"
+    sha = full_sha[:7]
+    r_br = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
+    if r_br.returncode == 0 and r_br.stdout.strip():
+        branch = r_br.stdout.strip()
+    else:
+        r_ab = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
+        branch = r_ab.stdout.strip() if r_ab.returncode == 0 and r_ab.stdout.strip() else "unknown"
+    safe_branch = _safe_token(branch, "unknown")
+
+    if lane == "integration":
+        integration_ok = branch in INTEGRATION_BRANCHES
+        if not integration_ok and branch == "HEAD":
+            if os.environ.get("SMORT_VERIFIER_INTEGRATION_OK") == "1":
+                integration_ok = True
+            else:
+                r_refs = subprocess.run(
+                    ["git", "for-each-ref", "--points-at", "HEAD", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"],
+                    capture_output=True, text=True,
+                )
+                if r_refs.returncode == 0:
+                    integration_ok = any(ln.strip() in INTEGRATION_REFS for ln in r_refs.stdout.splitlines())
+        if not integration_ok:
+            print(
+                f"BLOCKED: --lane integration is forbidden on task branch / non-integration branch '{safe_branch}' "
+                "(allowed: main, master, smort/dev, smort/install, smort/ops-audit)",
+                file=sys.stderr,
+            )
+            return 2
+
+    # Auto-infer TASK unconditionally from canonical smort/T-nnn branch
+    if not task and not cfg["no_task"]:
+        m_br = re.match(r"^smort/(T-[0-9]+)", branch)
+        if m_br:
+            task = m_br.group(1)
+    safe_task = _safe_token(task or "none", "none")
+
+    def emit_done(rc: int, reason: str, fails: int, unv: int, logf: Path | None = None) -> None:
+        ok = 1 if rc == 0 else 0
+        wall = max(0, int(time.time() - start_epoch))
+        line = (
+            f"smort-done ok={ok} exit={rc} reason={reason} mode={mode} lane={lane} "
+            f"dirty={1 if allow_dirty else 0} branch={safe_branch} sha={sha} task={safe_task} "
+            f"fails={fails} unverifiable={unv} wall={wall}s"
+        )
+        print(line)
+        if logf and logf.is_file():
+            with logf.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+    try:
+        meta = _compute_gate_meta_inproc(cfg["base"], compute_sens=dry_run)
+    except ValueError as exc:
+        print(f"[FAIL] base-resolve: unable to resolve base ref '{cfg['base'] or 'auto'}' ({exc})", file=sys.stderr)
+        emit_done(2, "invalid-base", 1, 0)
+        return 2
+
+    base: str = meta["base"]
+    base_sha: str = meta["base_sha"]
+    code_lines: int = meta["code_lines"]
+    file_cnt: int = meta["file_cnt"]
+    workflow_touched: bool = meta["workflow_touched"]
+    sens_cnt: int = meta["sens_cnt"]
+    immut_hits: list[str] = meta["immut"]
+
+    if lane != "integration" and base_sha and base_sha == full_sha:
+        if task or branch.startswith("smort/T-") or branch not in ("main", "master", "smort/dev"):
+            print(f"[FAIL] base-resolve: base '{base}' equals HEAD on '{safe_branch}' (pass real integration base)", file=sys.stderr)
+            emit_done(2, "invalid-base", 1, 0)
+            return 2
+
+    r_st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], capture_output=True, text=True)
+    dirty_pre = r_st.stdout.rstrip("\n") if r_st.returncode == 0 else ""
+
+    if dry_run:
+        dirty_cnt = len([ln for ln in dirty_pre.splitlines() if ln.strip()])
+        cap_label = str(max_lines) if max_lines > 0 else "unlimited"
+        print(f"DRY-RUN gate estimate: mode={mode} lane={lane} branch={safe_branch} sha={sha} base={base} task={safe_task}")
+        print(f"  changed_files={file_cnt} code_lines={code_lines}/{cap_label} dirty_files={dirty_cnt} workflow_touched={1 if workflow_touched else 0} sensitive_touched={sens_cnt}")
+        if max_lines > 0 and not allow_large and code_lines > max_lines:
+            print(f"NEEDS_DECISION: code_lines={code_lines} exceeds opt-in cap={max_lines} (split PR or re-run with --allow-large)", file=sys.stderr)
+            emit_done(4, "needs-decision", 0, 0)
+            return 4
+        emit_done(0, "dry-run-ok", 0, 0)
+        return 0
+
+    if Path("verify").is_symlink() or Path("verify/logs").is_symlink():
+        print("[FAIL] symlink-escape: verify or verify/logs must not be a symlink", file=sys.stderr)
+        emit_done(1, "symlink-escape", 1, 0)
+        return 1
+    try:
+        Path("verify/logs").mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"[FAIL] unable to create verify/logs: {exc}", file=sys.stderr)
+        emit_done(2, "invalid-env", 1, 0)
+        return 2
+
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    log_path = Path(f"verify/logs/gate-{mode}-{ts}-{sha}-{os.getpid()}.log")
+    fails = 0
+    unverifiable = 0
+    steps_summary: list[str] = []
+    red_verified_note = "ancestry-only"
+    security_guard_failed = False
+
+    def log_append(text: str) -> None:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def tee_print(msg: str) -> None:
+        print(msg)
+        log_append(msg + "\n")
+
+    hdr_line = f"smort gate mode={mode} lane={lane} branch={safe_branch} sha={sha} base={base} task={safe_task} log={log_path.as_posix()}"
+    log_path.write_text(hdr_line + "\n", encoding="utf-8")
+    print(hdr_line)
+
+    def record_step_result(name: str, cmd_str: str, rc: int, output: str) -> None:
+        nonlocal fails, unverifiable, security_guard_failed
+        log_append(f"\n=== [{name}] {cmd_str} ===\n")
+        if output:
+            log_append(output if output.endswith("\n") else output + "\n")
+        log_append(f"EXIT_CODE={rc}\n")
+        steps_summary.append(f"`{cmd_str}` → {rc}")
+        if rc == 0:
+            print(f"[PASS] {name}")
+        elif rc == 2:
+            print(f"[UNVERIFIABLE rc=2] {name}")
+            if output.strip():
+                for ln in output.splitlines()[-15:]:
+                    print(f"  | {ln}")
+            unverifiable += 1
+            if name in ("fake-work-scan", "touch-set-check"):
+                security_guard_failed = True
+        else:
+            print(f"[FAIL rc={rc}] {name}")
+            if output.strip():
+                for ln in output.splitlines()[-15:]:
+                    print(f"  | {ln}")
+            fails += 1
+            if name in ("fake-work-scan", "touch-set-check"):
+                security_guard_failed = True
+
+    def run_step(name: str, tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+        cmd_str = " ".join([str(tool_path)] + args)
+        rc, out = _invoke_tool(tool_path, args, extra_env=extra_env)
+        record_step_result(name, cmd_str, rc, out)
+        return rc, out
+
+    # 1. Clean working tree check
+    if not allow_dirty:
+        if dirty_pre:
+            tee_print("[FAIL] dirty working tree (commit or .gitignore files before running gate, or pass --allow-dirty for WIP)")
+            log_append(dirty_pre + "\n")
+            fails += 1
+        else:
+            print("[PASS] clean-tree")
+
+    # 1a. Direct immutable-control-plane guard (aborts IMMEDIATELY before executing untrusted code!)
+    if lane != "integration" and immut_hits:
+        tee_print("[FAIL] immutable-verify: control-plane files modified outside integration lane:")
+        for ih in immut_hits:
+            tee_print(ih)
+        fails += 1
+        print(f"Log saved: {log_path.as_posix()} (fails={fails} unverifiable={unverifiable})")
+        emit_done(1, "immutable-tamper", fails, unverifiable, log_path)
+        return 1
+
+    # 1b. Optional committer-identity guard
+    allowed_ident_raw = os.environ.get("SMORT_ALLOWED_IDENT", "").strip()
+    if allowed_ident_raw:
+        allowed_set = {x.strip() for x in allowed_ident_raw.split(",") if x.strip()}
+
+        def _git_ident(var_name: str) -> str:
+            r = subprocess.run(["git", "var", var_name], capture_output=True, text=True)
+            return re.sub(r" [0-9]+ [+-][0-9]+$", "", r.stdout.strip()) if r.returncode == 0 else ""
+
+        author_id = _git_ident("GIT_AUTHOR_IDENT")
+        committer_id = _git_ident("GIT_COMMITTER_IDENT")
+        bad_ident = ""
+        for cand in (author_id, committer_id):
+            if not cand or cand not in allowed_set:
+                bad_ident = cand or "<empty>"
+                break
+        if not bad_ident:
+            r_idlog = subprocess.run(["git", "log", "--format=%an <%ae>%n%cn <%ce>", f"{base}..HEAD"], capture_output=True, text=True)
+            if r_idlog.returncode != 0:
+                bad_ident = f"<git log failed for {base}..HEAD>"
+            else:
+                for cid in r_idlog.stdout.splitlines():
+                    cid_s = cid.strip()
+                    if cid_s and cid_s not in allowed_set:
+                        bad_ident = cid_s
+                        break
+        if not bad_ident:
+            print(f"[PASS] ident-guard ({author_id})")
+        else:
+            tee_print(f"[FAIL] ident-guard: identity '{bad_ident}' not in SMORT_ALLOWED_IDENT")
+            fails += 1
+
+    # 2. Code diff size telemetry
+    if max_lines > 0 and not allow_large and code_lines > max_lines:
+        tee_print(f"[FAIL] code-size: {code_lines} changed code lines > opt-in cap {max_lines} (split PR or pass --allow-large)")
+        fails += 1
+    elif max_lines > 0:
+        print(f"[PASS] code-size ({code_lines}/{max_lines} lines)")
+    else:
+        print(f"[PASS] code-size ({code_lines} lines; unlimited)")
+
+    # 3. Strict Red-SHA ancestry validation
+    red_ok = False
+    red_full = ""
+    if verify_red_cmd and not red_sha:
+        tee_print("[FAIL] verify-red-cmd requires --red-sha <sha>")
+        fails += 1
+    elif red_sha:
+        r_rf = subprocess.run(["git", "rev-parse", "--verify", f"{red_sha}^{{commit}}"], capture_output=True, text=True)
+        red_full = r_rf.stdout.strip() if r_rf.returncode == 0 else ""
+        r_mb = subprocess.run(["git", "merge-base", base, "HEAD"], capture_output=True, text=True)
+        merge_base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+        if not red_full:
+            tee_print(f"[FAIL] red-sha: '{red_sha}' is not a valid commit")
+            fails += 1
+        elif not merge_base:
+            tee_print(f"[FAIL] red-sha: unable to compute merge-base({base}, HEAD)")
+            fails += 1
+        elif red_full == full_sha:
+            tee_print(f"[FAIL] red-sha: {red_sha} equals HEAD ({sha}); red failing-test commit must strictly precede green fix")
+            fails += 1
+        elif subprocess.run(["git", "merge-base", "--is-ancestor", red_full, "HEAD"], capture_output=True).returncode != 0:
+            tee_print(f"[FAIL] red-sha: {red_sha} is not an ancestor of HEAD ({sha})")
+            fails += 1
+        elif red_full == merge_base or subprocess.run(["git", "merge-base", "--is-ancestor", red_full, base], capture_output=True).returncode == 0:
+            tee_print(f"[FAIL] red-sha: {red_sha} is not strictly after {base} (merge-base {merge_base[:7]}); commit failing check on task branch")
+            fails += 1
+        else:
+            print(f"[PASS] red-sha ({red_full[:7]} in {base}..HEAD)")
+            red_ok = True
+
+    # 4. Core mechanical static checks (parallel via ThreadPoolExecutor unless --sequential)
+    static_jobs: list[tuple[str, Path, list[str]]] = []
+
+    def queue_static(name: str, tool_name: str, t_args: list[str]) -> None:
+        nonlocal fails, security_guard_failed
+        if fail_fast and (fails > 0 or unverifiable > 0):
+            if name in ("fake-work-scan", "touch-set-check"):
+                security_guard_failed = True
+            return
+        tp = SCRIPT_DIR / tool_name
+        if not _is_tool_ready(tp):
+            tee_print(f"[FAIL] missing or non-executable verifier script: {tp}")
+            fails += 1
+            if name in ("fake-work-scan", "touch-set-check"):
+                security_guard_failed = True
+            return
+        if sequential:
+            run_step(name, tp, t_args)
+        else:
+            static_jobs.append((name, tp, t_args))
+
+    if task:
+        queue_static("touch-set-check", "touch-set-check", [task, "--base", base])
+    fws_args = ["--base", base, "--lane", lane] + (["--task", task] if task else [])
+    queue_static("fake-work-scan", "fake-work-scan", fws_args)
+    if Path("tasks").is_dir():
+        queue_static("tasks-index", "tasks-index", ["--check"] if lane == "integration" else ["--validate"])
+    if Path("PROJECT-MAP.md").is_file():
+        queue_static("project-map", "project-map", ["--check", "--base", base])
+    if Path("verify/claims.json").is_file():
+        queue_static("claim-check", "claim-check", ["--allow-dirty"] if allow_dirty else [])
+    r_args = ["--verify-config"] + (["--budgets", "verify/budgets.json", "--check-hot-set"] if Path("verify/budgets.json").is_file() else [])
+    queue_static("ratchet-and-budgets", "ratchet-check", r_args)
+    if mode == "full" or workflow_touched:
+        queue_static("ci-guard", "ci-guard", [])
+    if lane == "integration" and any(Path("verify/lessons").glob("*.jsonl")):
+        queue_static("lessons-reflect", "lessons-reflect", ["--check"])
+
+    if static_jobs:
+        with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
+            futs = [
+                (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
+                for name, tp, t_args in static_jobs
+            ]
+            for name, cmd_str, fut in futs:
+                rc_j, out_j = fut.result()
+                record_step_result(name, cmd_str, rc_j, out_j)
+
+    # 4a. Detached-worktree red->green mechanical proof
+    try:
+        red_timeout = max(1, int(os.environ.get("SMORT_RED_CMD_TIMEOUT", "120")))
+    except ValueError:
+        red_timeout = 120
+
+    if red_ok and verify_red_cmd:
+        if security_guard_failed:
+            tee_print("[FAIL] verify-red-cmd: skipped because static security guards (fake-work-scan/touch-set-check) failed")
+        elif fails > 0 or unverifiable > 0:
+            tee_print(f"[FAIL] verify-red-cmd: skipped because earlier gate checks failed/unverifiable (fails={fails} unverifiable={unverifiable})")
+        else:
+            red_imm_ok = True
+            if lane != "integration":
+                h_names, h_err = S.git_diff_names(base, "HEAD")
+                if h_err:
+                    tee_print("[FAIL] verify-red-cmd: immutable check failed for HEAD; refusing to execute red command")
+                    log_append(h_err + "\n")
+                    fails += 1
+                    red_imm_ok = False
+                else:
+                    h_imm = [p for p in h_names if S.is_policy_or_immutable(p, base_ref=base)]
+                    if h_imm:
+                        tee_print("[FAIL] verify-red-cmd: immutable files touched at HEAD; refusing to execute red command")
+                        log_append("\n".join(h_imm) + "\n")
+                        fails += 1
+                        red_imm_ok = False
+                if red_imm_ok:
+                    r_names, r_err = S.git_diff_names(base, red_full, three_dot=True)
+                    if r_err:
+                        tee_print(f"[FAIL] verify-red-cmd: immutable/symlink check failed at red commit {red_full[:7]}; refusing to execute red command")
+                        log_append(r_err + "\n")
+                        fails += 1
+                        red_imm_ok = False
+                    else:
+                        pc_boot = S.is_project_checks_bootstrap(base)
+                        r_hits = [
+                            p for p in r_names
+                            if not (S.norm_rel_path(p).lower() == "scripts/verify/project-checks.sh" and pc_boot)
+                            and S.is_policy_or_immutable(p)
+                        ]
+                        r_hits.extend(S.check_symlinks_and_gitlinks(base, red_full))
+                        if r_hits:
+                            tee_print(f"[FAIL] verify-red-cmd: immutable/policy/symlink files touched at red commit {red_full[:7]}; refusing to execute red command")
+                            for rh in r_hits:
+                                tee_print(rh)
+                            fails += 1
+                            red_imm_ok = False
+            if red_imm_ok:
+                wt_base = Path(tempfile.mkdtemp(prefix="smort-red-wt."))
+                wt_dir = wt_base / "wt"
+                try:
+                    wt_add = subprocess.run(["git", "worktree", "add", "--detach", str(wt_dir), red_full], capture_output=True, text=True)
+                    log_append((wt_add.stdout or "") + (wt_add.stderr or ""))
+                    if wt_add.returncode != 0:
+                        tee_print(f"[FAIL] verify-red-cmd: unable to create detached git worktree at {red_full[:7]}")
+                        fails += 1
+                    else:
+                        log_append(f"\n=== [verify-red-cmd @ {red_full[:7]}] {verify_red_cmd} ===\n")
+                        red_rc, red_out = _run_shell_cmd(wt_dir, verify_red_cmd, red_timeout)
+                        log_append(red_out + f"RED_CMD_EXIT_CODE={red_rc}\n")
+                        subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
+                        shutil.rmtree(wt_base, ignore_errors=True)
+                        subprocess.run(["git", "worktree", "prune"], capture_output=True)
+                        if red_rc == 0:
+                            tee_print(f"[FAIL] verify-red-cmd: command exited 0 at {red_full[:7]} (check did NOT fail before fix!)")
+                            fails += 1
+                            steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → 0 (FAIL: must fail red)")
+                        elif red_rc == 124:
+                            tee_print(f"[FAIL] verify-red-cmd: command timed out ({red_timeout}s) at {red_full[:7]}")
+                            fails += 1
+                            steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → 124 (FAIL: timeout)")
+                        elif red_rc in (125, 126, 127):
+                            tee_print(f"[FAIL] verify-red-cmd: command not executable/found or workdir failed (rc={red_rc}) at {red_full[:7]}")
+                            fails += 1
+                            steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → {red_rc} (FAIL: missing/non-exec/workdir)")
+                        else:
+                            log_append(f"\n=== [verify-red-cmd @ HEAD {sha}] {verify_red_cmd} ===\n")
+                            head_rc, head_out = _run_shell_cmd(Path.cwd(), verify_red_cmd, red_timeout)
+                            log_append(head_out + f"HEAD_CMD_EXIT_CODE={head_rc}\n")
+                            if head_rc == 0:
+                                print(f"[PASS] verify-red-cmd (red rc={red_rc} @ {red_full[:7]} -> green rc=0 @ {sha})")
+                                red_verified_note = f"mechanically-proved-failing (red rc={red_rc} @ {red_full[:7]} -> green rc=0 @ {sha})"
+                                steps_summary.append(f"`verify-red-cmd` → red:{red_rc} green:0")
+                            else:
+                                tee_print(f"[FAIL] verify-red-cmd: failed at HEAD ({sha}) with rc={head_rc} (must pass green after fix!)")
+                                fails += 1
+                                steps_summary.append(f"`verify-red-cmd @ HEAD` → {head_rc} (FAIL: must pass green)")
+                finally:
+                    if wt_dir.exists():
+                        subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
+                    if wt_base.exists():
+                        shutil.rmtree(wt_base, ignore_errors=True)
+                    subprocess.run(["git", "worktree", "prune"], capture_output=True)
+
+    # Resolve policy directly in-process (fail closed on error/invalid policy!)
+    policy_tier = "T1"
+    policy_verify_docs = False
+    policy_ext_secret = False
+    policy_tighten = False
+    policy_auto_ac = 0
+    try:
+        fm_p, txt_p = {}, ""
+        if task:
+            _, fm_p, txt_p = S.read_task_on_ref(base, task) if base else ("", {}, "")
+            if not txt_p:
+                tf = S.find_task_file(task)
+                if tf and tf.is_file():
+                    txt_p = tf.read_text(encoding="utf-8", errors="replace")
+                    if not fm_p:
+                        fm_p = S.parse_fm(txt_p)
+        pol = S.resolve_gate_policy(fm_p, base_ref=base, head_ref="HEAD", task_text=txt_p)
+        if not isinstance(pol, dict) or not pol.get("tier"):
+            raise ValueError("invalid gate-policy object")
+        if pol.get("review_rules_error"):
+            raise ValueError(f"review-rules error: {pol['review_rules_error']}")
+        policy_tier = str(pol["tier"])
+        policy_verify_docs = bool(pol.get("requires_verify_docs"))
+        policy_ext_secret = bool(pol.get("requires_external_secret_scan"))
+        policy_tighten = bool(pol.get("requires_tighten_ratchet"))
+        policy_auto_ac = int(pol.get("auto_ac_count", 0))
+    except Exception as exc:
+        tee_print(f"[FAIL] gate-policy: policy resolution failed (refusing silent T1 downgrade): {exc}")
+        fails += 1
+
+    if policy_ext_secret:
+        require_gitleaks = True
+
+    # 4b. Code-index
+    if not fail_fast or (fails == 0 and unverifiable == 0):
+        ci_tool = SCRIPT_DIR / "code-index"
+        if _is_tool_ready(ci_tool):
+            run_step("code-index", ci_tool, ["--check-map", "--cycles"])
+            if (mode == "full" or policy_verify_docs) and (not fail_fast or (fails == 0 and unverifiable == 0)):
+                run_step("code-index-docs", ci_tool, ["verify-docs"])
+        else:
+            tee_print(f"[FAIL] missing or non-executable verifier script: {ci_tool}")
+            fails += 1
+
+    # 4c. Executable Acceptance Checks (authoritative base Type=auto AC-* rows)
+    ac_results_data: dict | None = None
+    if not security_guard_failed and not skip_ac and task and policy_auto_ac > 0 and (not fail_fast or (fails == 0 and unverifiable == 0)):
+        cmd_str = f"{SCRIPT_DIR / '_smort_lib.py'} --run-ac {task} --base {base}"
+        if not S.ref_exists(base):
+            ac_out = json.dumps({"ok": False, "error": f"invalid base ref '{base}'", "results": []}, indent=2)
+            record_step_result(f"acceptance-checks ({task})", cmd_str, 2, ac_out)
+        else:
+            _, _, b_txt = S.read_task_on_ref(base, task)
+            if not b_txt:
+                ac_out = json.dumps({"ok": False, "error": f"task '{task}' not found on authoritative base '{base}'", "results": []}, indent=2)
+                record_step_result(f"acceptance-checks ({task})", cmd_str, 2, ac_out)
+            else:
+                res_ac = S.run_acceptance_checks(b_txt)
+                ok_ac = all(r.get("passed", False) for r in res_ac)
+                ac_results_data = {"ok": ok_ac, "results": res_ac}
+                record_step_result(f"acceptance-checks ({task})", cmd_str, 0 if ok_ac else 1, json.dumps(ac_results_data, indent=2))
+
+    # 5. External secret scanner
+    if not fail_fast or (fails == 0 and unverifiable == 0):
+        secret_cmd_raw = os.environ.get("SECRET_SCANNER_CMD") or "gitleaks detect --no-banner --redact"
+        try:
+            secret_arr = shlex.split(secret_cmd_raw)
+        except ValueError:
+            secret_arr = secret_cmd_raw.split()
+        if not secret_arr:
+            secret_arr = ["gitleaks", "detect", "--no-banner", "--redact"]
+        secret_bin = secret_arr[0]
+        secret_base = Path(secret_bin).name
+        secret_allowed = secret_base in ALLOWED_SCANNERS
+        allowlist_bad = secret_allowed and not _validate_secret_scanner_args(secret_base, secret_arr[1:])
+        if secret_base in ("true", ":", "echo") or allowlist_bad:
+            tee_print(f"[FAIL] secret-scan: no-op SECRET_SCANNER_CMD '{secret_cmd_raw}' is forbidden (violates per-scanner allowlist)")
+            fails += 1
+        elif "/" in secret_bin or "\\" in secret_bin:
+            tee_print(f"[FAIL] secret-scan: explicit path SECRET_SCANNER_CMD '{secret_bin}' is forbidden (use allowlisted binary name on PATH)")
+            fails += 1
+        elif shutil.which(secret_bin):
+            if not secret_allowed:
+                tee_print(f"[FAIL] secret-scan: untrusted/no-op SECRET_SCANNER_CMD '{secret_bin}' (allowed: gitleaks, trufflehog, detect-secrets, ggshield, semgrep, trivy)")
+                fails += 1
+            elif secret_base == "detect-secrets":
+                rc_ds, out_ds = _run_detect_secrets_checked(secret_arr)
+                record_step_result(f"secret-scan ({secret_base})", " ".join(secret_arr), rc_ds, out_ds)
+            else:
+                p_sc = subprocess.run(secret_arr, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                record_step_result(f"secret-scan ({secret_base})", " ".join(secret_arr), p_sc.returncode, (p_sc.stdout or "") + (p_sc.stderr or ""))
+        elif mode == "full" or require_gitleaks:
+            tee_print(f"[UNVERIFIABLE] {secret_bin} missing — install gitleaks or set SECRET_SCANNER_CMD (required in --full / --require-gitleaks)")
+            unverifiable += 1
+        else:
+            tee_print(f"[INFO] {secret_bin} not installed — covered by built-in fake-work-scan BASE..HEAD history+entropy scan (--full or --require-gitleaks enforces external scanner)")
+
+    # 5b. Flaky test quarantine ledger validation
+    flaky_active = 0
+    flaky_p = Path("verify/flaky.json")
+    if flaky_p.exists() or flaky_p.is_symlink():
+        if flaky_p.is_symlink():
+            tee_print("[FAIL] flaky-quarantine: verify/flaky.json must not be a symlink")
+            fails += 1
+            steps_summary.append("`flaky-quarantine` → 1 (symlink)")
+        else:
+            active_q, q_errs = S.check_flaky_quarantine("verify/flaky.json", base_ref=base)
+            flaky_rc = 1 if q_errs else 0
+            flaky_out = json.dumps({"ok": not q_errs, "active": len(active_q), "entries": active_q, "errors": q_errs}, indent=2)
+            log_append(f"\n=== [flaky-quarantine] _smort_lib.py --check-flaky --base {base} ===\n{flaky_out}\nEXIT_CODE={flaky_rc}\n")
+            if flaky_rc != 0:
+                tee_print("[FAIL] flaky-quarantine: expired or invalid entries in verify/flaky.json")
+                for ln in flaky_out.splitlines()[-15:]:
+                    print(f"  | {ln}")
+                fails += 1
+                steps_summary.append(f"`flaky-quarantine` → {flaky_rc}")
+            else:
+                flaky_active = len(active_q)
+                print(f"[PASS] flaky-quarantine (active={flaky_active})")
+                steps_summary.append(f"`flaky-quarantine` → 0 (active={flaky_active})")
+
+    # 6. Project-specific checks (project-checks.sh)
+    metrics_file = Path(os.environ["SMORT_METRICS_OUT"]) if os.environ.get("SMORT_METRICS_OUT") else (Path.cwd() / f"verify/logs/project-metrics-{ts}-{sha}-{os.getpid()}.json")
+    default_metrics = Path("verify/logs/project-metrics.json")
+    metrics_symlink_err = False
+    if metrics_file.is_symlink():
+        tee_print(f"[FAIL] ratchet-metrics: metrics path '{metrics_file}' must not be a symlink")
+        fails += 1
+        metrics_symlink_err = True
+    else:
+        metrics_file.unlink(missing_ok=True)
+    if metrics_file.resolve() != (Path.cwd() / default_metrics).resolve():
+        if default_metrics.is_symlink():
+            tee_print("[FAIL] ratchet-metrics: verify/logs/project-metrics.json must not be a symlink")
+            fails += 1
+            metrics_symlink_err = True
+        else:
+            default_metrics.unlink(missing_ok=True)
+
+    if fail_fast and (fails > 0 or unverifiable > 0):
+        pass
+    elif security_guard_failed:
+        tee_print("[FAIL] project-checks: skipped because static security guards (fake-work-scan/touch-set-check) failed")
+    elif not metrics_symlink_err:
+        pc_tool = SCRIPT_DIR / "project-checks.sh"
+        if _is_tool_ready(pc_tool):
+            pc_rc, pc_out = _invoke_tool(pc_tool, [f"--{mode}"], extra_env={"SMORT_METRICS_OUT": str(metrics_file)})
+            if pc_rc == 1 and flaky_active > 0:
+                for retry_i in (1, 2):
+                    if pc_rc != 1:
+                        break
+                    tee_print(f"[WARN] flaky-quarantine retry {retry_i}/2: project-checks ({mode}) exited 1 ({flaky_active} active quarantined test(s))")
+                    if not metrics_file.is_symlink():
+                        metrics_file.unlink(missing_ok=True)
+                    if not default_metrics.is_symlink():
+                        default_metrics.unlink(missing_ok=True)
+                    pc_rc, pc_out = _invoke_tool(pc_tool, [f"--{mode}"], extra_env={"SMORT_METRICS_OUT": str(metrics_file)})
+            record_step_result(f"project-checks ({mode})", f"{pc_tool} --{mode}", pc_rc, pc_out)
+        else:
+            tee_print(f"[UNVERIFIABLE] {pc_tool} missing (wire repo build/lint/test)")
+            unverifiable += 1
+
+    # 7. Metric-fed ratchet & perf-budget enforcement
+    active_metrics: Path | None = None
+    if metrics_file.is_symlink():
+        tee_print(f"[FAIL] ratchet-metrics: metrics file '{metrics_file}' is a symlink (forbidden)")
+        fails += 1
+    elif metrics_file.exists():
+        active_metrics = metrics_file
+    elif default_metrics.is_symlink():
+        tee_print("[FAIL] ratchet-metrics: verify/logs/project-metrics.json is a symlink (forbidden)")
+        fails += 1
+    elif default_metrics.exists():
+        active_metrics = default_metrics
+
+    rc_tool = SCRIPT_DIR / "ratchet-check"
+    if not security_guard_failed and active_metrics is not None and _is_tool_ready(rc_tool) and (not fail_fast or (fails == 0 and unverifiable == 0)):
+        mr_args = ["--metrics-file", str(active_metrics)]
+        if mode == "full" or policy_tighten:
+            mr_args.append("--tighten")
+        if Path("verify/budgets.json").is_file():
+            mr_args += ["--budgets", "verify/budgets.json"]
+        if Path("verify/baseline.json").is_file():
+            mr_args += ["--baseline", "verify/baseline.json"]
+        run_step("ratchet-metrics", rc_tool, mr_args)
+
+    rc_final = 0
+    reason = "pass"
+    if fails > 0:
+        rc_final, reason = 1, "fail"
+    elif unverifiable > 0:
+        rc_final, reason = 2, "unverifiable"
+    elif allow_dirty:
+        reason = "pass-wip-dirty"
+
+    # Emit structured gate_run event directly in-process
+    if os.environ.get("SMORT_NO_EVENTS") != "1":
+        ev_shard = (task or "repo") if record_event else "events"
+        try:
+            S.append_event(
+                "gate_run",
+                task=task,
+                lane=lane,
+                branch=safe_branch,
+                sha=full_sha,
+                ok=(rc_final == 0),
+                rc=rc_final,
+                reason=reason,
+                ref=log_path.as_posix(),
+                metrics={"code_lines": code_lines, "fails": fails, "unverifiable": unverifiable, "mode": mode, "tier": policy_tier},
+                extra={"red_sha": red_sha, "red_note": red_verified_note},
+                shard=ev_shard,
+                events_dir=Path("verify/events") if record_event else Path("verify/logs"),
+            )
+        except Exception:
+            reason = reason
+
+    print(f"Log saved: {log_path.as_posix()} (fails={fails} unverifiable={unverifiable})")
+
+    if cfg["emit_pow"]:
+        cmds_joined = "; ".join(steps_summary)
+        un_str = f"{platform.system()} {platform.release()} {platform.machine()}"
+        print(
+            f"\n### Proof of work: {safe_task}\n"
+            f"- Commit SHA: `{full_sha}`   Branch: `{safe_branch}`   Code diff: {code_lines} lines\n"
+            f"- Gate run: local `{log_path.as_posix()}` → exit {rc_final} (mode={mode}, lane={lane}, dirty={1 if allow_dirty else 0}, reason={reason})\n"
+            f"- Red run (strict {base}..HEAD; {red_verified_note}): {red_sha or 'unknown — pass --red-sha <sha>'}\n"
+            f"- Negative control / mutation proof: {{{{what revert/mutation was tested → exact failure observed}}}}\n"
+            f"- **Verified (commands run → observed output):** {cmds_joined}\n"
+            f"- **Assumed — NOT tested (with falsifier):** {{{{item + falsifier, or \"none\"}}}}\n"
+            f"- **Not run / N/A (reason):** {{{{skipped check + why, or \"none\"}}}}\n"
+            f"- Tests: before {{{{n/n}}}} → after {{{{n/n}}}}; skipped {{{{0}}}}\n"
+            f"- Measurements: {{{{metric: before → after (budget + sanity floor)}}}} · Measured on: {un_str}\n"
+            f"- UI evidence: {{{{before/after screenshots or \"no UI change\"}}}}\n"
+            f"- Acceptance checks: {{{{AC-1 pass (log link)}}}}"
+        )
+
+    if cfg["emit_pr"]:
+        title, feature, approval, touch_set = "", "", "A1", []
+        if safe_task and safe_task != "none":
+            tf = S.find_task_file(safe_task)
+            if tf and tf.is_file():
+                fm = S.parse_fm(tf.read_text(encoding="utf-8", errors="replace"))
+                title = str(fm.get("title") or "").strip()
+                feature = str(fm.get("feature") or "").strip()
+                approval = str(fm.get("approval") or "A1").strip().upper()
+                touch_set = S.as_list(fm.get("touch_set"))
+        changes_excerpt, owner_choice = "", "none"
+        if safe_task and safe_task != "none":
+            cpath = Path(f"changes/{safe_task}.md")
+            if cpath.is_file():
+                raw_c = S.redact_secrets(cpath.read_text(encoding="utf-8", errors="replace")).strip()
+                lines_c = raw_c.splitlines()
+                changes_excerpt = "\n".join(lines_c[:30])
+                if len(lines_c) > 30:
+                    changes_excerpt += f"\n... ({len(lines_c) - 30} more line(s) in changes/{safe_task}.md)"
+                m_oc = re.search(r"(?mi)^-\s*\*\*Owner choice:\*\*\s*(.+)$", raw_c)
+                if m_oc and m_oc.group(1).strip():
+                    owner_choice = m_oc.group(1).strip()
+        ac_summary = "none / not run"
+        if ac_results_data and isinstance(ac_results_data.get("results"), list) and ac_results_data["results"]:
+            parts_ac = []
+            for r in ac_results_data["results"]:
+                aid = r.get("id", "AC")
+                parts_ac.append(f"{aid}: manual" if r.get("skipped") else f"{aid}: {'pass' if r.get('passed') else 'FAIL'} (rc={r.get('rc')})")
+            ac_summary = "; ".join(parts_ac)
+        blast_lines: list[str] = []
+        ci_bin = SCRIPT_DIR / "code-index"
+        if Path("verify/code-index.json").is_file() and ci_bin.is_file():
+            diff_files, _ = S.git_diff_names(base, "HEAD")
+            c_files = [p for p in diff_files if not p.startswith(S.META_PREFIXES) and not p.lower().endswith(".md")]
+            for cf in c_files[:8]:
+                prc, pout = _invoke_tool(ci_bin, ["affected", cf, "--compact"])
+                out_l = pout.strip().splitlines()
+                if prc == 0 and out_l:
+                    blast_lines.append(f"- `{cf}`: {out_l[0]}")
+            if len(c_files) > 8:
+                blast_lines.append(f"- ... (+{len(c_files) - 8} more changed code file(s))")
+        cmds_joined = "; ".join(steps_summary) if steps_summary else "none"
+        touch_str = ", ".join(f"`{p}`" for p in touch_set) if touch_set else "n/a"
+        what_hdr = f"**{safe_task}**" + (f": {title}" if title else "")
+        if feature:
+            what_hdr += f" (Feature: `{feature}`, Approval: `{approval}`)"
+        elif safe_task and safe_task != "none":
+            what_hdr += f" (Approval: `{approval}`)"
+        print("\n## What and why")
+        print(what_hdr)
+        print(f"Branch: `{safe_branch}` → Base: `{base}` · Commit: `{full_sha}` · Touch-set: {touch_str} · Code diff: {code_lines} lines ({file_cnt} file(s))")
+        print("\n## Risky changes / owner review focus")
+        print(changes_excerpt if changes_excerpt else f"none recorded (add `changes/{safe_task if safe_task != 'none' else 'T-nnn'}.md` for behaviour/decision details)")
+        if blast_lines:
+            print("\n## Blast radius (`code-index affected`)")
+            for bl in blast_lines:
+                print(bl)
+        print("\n## Proof of work")
+        print(f"### Proof of work: {safe_task} (Approval: {approval}, Tier: {policy_tier})")
+        print(f"- Commit SHA: `{full_sha}`   Branch: `{safe_branch}`   Base: `{base}`   Code diff: {code_lines} lines")
+        print(f"- Gate run: local `{log_path.as_posix()}` → exit {rc_final} (mode={mode}, lane={lane}, dirty={1 if allow_dirty else 0}, reason={reason})")
+        print(f"- Red run (strict {base}..HEAD; {red_verified_note}): {red_sha or 'unknown — pass --red-sha <sha>'}")
+        print(f"- **Verified (commands run → exit code):** {cmds_joined}")
+        print(f"- **Acceptance checks:** {ac_summary}")
+        print("- **Assumed — NOT tested (with falsifier):** none")
+        print("- **Not run / N/A (reason):** none")
+        print("\n## Checklist")
+        print(f"- [{'x' if safe_branch.startswith('smort/T-') else ' '}] Canonical branch `{safe_branch}`; targets integration base `{base}`; effective `{base}...HEAD` inspected")
+        print(f"- [{'x' if rc_final == 0 else ' '}] Cohesive single-scope PR inside `touch_set`; gate exit {rc_final}")
+        print(f"- [{'x' if red_sha else ' '}] Red→green + negative-control PoW & gate log linked; no secrets")
+        print('- [ ] `ARCHITECTURE-TDD.md` / `PROJECT-MAP.md` updated (or "no change needed"); `claim-check` clean; `PRD.md` untouched')
+        print("\n## Needs the owner (for next availability slot)")
+        print(owner_choice)
+
+    emit_done(rc_final, reason, fails, unverifiable, log_path)
+    return rc_final
+
+
+if __name__ == "__main__":
+    sys.exit(main())
