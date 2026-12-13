@@ -11,9 +11,9 @@ Repo template version: 2026-12-13.v26
 > - **BOOTSTRAP** — zero markers: §3 → §4.1 (optional non-mergeable `spike/<slug>`, §4.3).
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 39`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
+> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 42`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
 
-Single-file, zero-dependency OS (39 artifacts, 24 scripts) for gated multi-agent engineering. `main` stays untouched between slots.
+Single-file, zero-dependency OS (42 artifacts, 27 scripts/lib) for gated multi-agent engineering. `main` stays untouched between slots.
 
 > **EXECUTION LAW — AUTONOMOUS-FIRST, ZERO-WAIT:**
 > 1. **Never pause in chat** to ask for approval, settings, or *"Should I proceed?"*.
@@ -29,8 +29,8 @@ Run at every session start (incl. compaction, crash, timeout). Never re-read `sm
 
 ### 1.1 Detect & 1.2 Read state (1-call Hot Set + `@continue`)
 Follow the mode router (one marker suffices; a missing doc never triggers bootstrap). `git fetch --all --prune` when remote exists; if PR host is unreachable, note once and mark remote PR facts `unknown`. Hot-set `.md` files (`AGENTS.md`, `PROGRAM.md`, `HANDOFF.md`, `handoffs/*.md`, `verify/LESSONS.md`) have no byte/line cap (`ratchet-check --check-hot-set` reports sizes).
-- **1-call fast-path:** `scripts/verify/smort-resume --lane <builder|integration|verifier|solo> [--agent <slug>] [--topic <kw>] [--offline] [--compact]`. Mid-task sessions emit **`@continue`** (task, base delta, last gate, red SHA, AC progress, open findings, next cmd).
-- **Manual / cold reads (never read `tasks/archive/`):** Hot Set + `AUDIT.md §1` + latest `AUDIT-LOG.md` + `tasks-index --live --next --lane <lane> --compact`; active `tasks/T-*.md`, `project-map --section` / `--impact`, `code-index query|affected --compact`.
+- **1-call fast-path:** `scripts/verify/smort-resume --lane <builder|integration|verifier|solo> [--agent <slug>] [--topic <kw>] [--offline] [--compact]`. Emits **`@appendix`** (live codebase truth) and, mid-task, **`@continue`** (task, base delta, last gate, red SHA, AC progress, open findings, next cmd).
+- **Manual / cold reads (never read `tasks/archive/`):** Hot Set + `AUDIT.md §1` + latest `AUDIT-LOG.md` + `tasks-index --live --next --lane <lane> --compact`; active `tasks/T-*.md`, `smort appendix|section|search|def|explain|path|affected|map` (or read-only stdio `smort mcp`).
 
 ### 1.3 Reconcile
 1. **Precedence:** `live code & test output` > `PROJECT-MAP.md` > `ARCHITECTURE-TDD.md` > `PRD.md` > `HANDOFF.md` > `verify/LESSONS.md`. Git & tasks beat handoffs.
@@ -93,7 +93,7 @@ Replace per-entry `{{…}}` once real rows exist; delete inapplicable preset pro
 ## 4. Install, upgrade, and spikes
 
 ### 4.1 Self-extracting bootstrap & file layout
-**BOOTSTRAP only.** Extracts 39 files + `verify/smort-manifest.json`, `verify/events/.gitkeep`, and `.gitattributes` (`verify/events/*.jsonl merge=union`). Exits cleanly on existing markers (`RESUME`/`UPGRADE`, or `STOP` exit 1 if newer). Collisions write `<file>.smort-new`. `SMORT_UPGRADE_FILL=1` creates only missing paths.
+**BOOTSTRAP only.** Extracts 42 files + `verify/smort-manifest.json`, `verify/events/.gitkeep`, and `.gitattributes` (`verify/events/*.jsonl merge=union`). Exits cleanly on existing markers (`RESUME`/`UPGRADE`, or `STOP` exit 1 if newer). Collisions write `<file>.smort-new`. `SMORT_UPGRADE_FILL=1` creates only missing paths.
 
 ```bash
 SMORT_FILE="${SMORT_FILE:-smort.md}" python3 - <<'PY'
@@ -177,12 +177,12 @@ for m in pat.finditer(src):
     out = target if not existed else target.with_name(target.name + ".smort-new")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body, encoding="utf-8", newline="\n")
-    if rel.startswith("scripts/verify/") and rel != "scripts/verify/_smort_lib.py":
+    if rel.startswith("scripts/verify/") and not rel.endswith(".py"):
         out.chmod(0o755)
     if not existed and (not rel.startswith("scripts/verify/") or rel == "scripts/verify/project-checks.sh"):
         manifest[rel] = hashlib.sha256(body.encode()).hexdigest()
     count += 1
-assert count == 39, f"expected 39 blocks, wrote {count}"
+assert count == 42, f"expected 42 blocks, wrote {count}"
 if manifest and not mf.exists() and not fill:
     mf.parent.mkdir(parents=True, exist_ok=True)
     mf.write_text(json.dumps({"edition": edition, "version": tpl, "files": dict(sorted(manifest.items()))}, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -198,19 +198,19 @@ print(f"installed={tpl} latest={tpl} edition={edition}")
 PY
 ```
 
-**Verify immediately:** `ci-guard --self-test && claim-check --self-test && smort-doctor` (under `scripts/verify/`). Add `verify/logs/` & `verify/code-index*.json` to `.gitignore`; optionally run `install-hooks`.
+**Verify immediately:** `ci-guard --self-test && claim-check --self-test && smort-doctor` (under `scripts/verify/`). Add `verify/logs/` & `verify/code-index*.json` to `.gitignore`; optionally run `install-hooks [--refresh-index] [--agents]`. Remove or `.cursorignore`/`.claudeignore` `smort.md` after extraction (`verify/smort-manifest.json` present) so IDEs never index embedded payload.
 - **Layout:** **Hot** (`AGENTS.md`, `PROGRAM.md`, `HANDOFF.md` + `handoffs/`, `verify/lessons/` + `LESSONS.md`) · **Cold/Owner** (`docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, `DEVELOPMENT-WORKFLOW.md`, `PRD.md`) · **Cold/Integration** (`PROJECT-MAP.md`, `ARCHITECTURE-TDD.md`, `TASKS.md`, `AUDIT*.md` [`§1` hot]) · **Immutable Tooling** (`scripts/verify/*`, `verify/*.json` [incl. optional `baseline.json`, `flaky.json`, `review-rules.json`], `verify/allowed_signers`, `verify/events/`, `.gitattributes`).
 
 ### 4.2 Upgrade (older `YYYY-MM-DD.vN` → current)
 Run `smort-upgrade --from <smort.md> --dry-run` then `--execute --bump-version` (updates scripts, auto-upgrades unmodified templates matching manifest hash, stages customized templates as `*.smort-new`, refreshes `TASKS.md` + active `.githooks`, seeds `verify/events/.gitkeep` & `.gitattributes`). Use `--repair` to restore missing scripts/dirs after a `noop` (`--force` to bump with `*.smort-new` pending). Newer install → stop; never downgrade. Missing `smort-upgrade`: §4.1 `SMORT_UPGRADE_FILL=1`, upgrade, `--cleanup-new --execute`, `smort-doctor`.
 
 **Upgrade notes** (`YYYY-MM-DD.vN`; `v18–v25` in `README.md`):
-- **2026-12-13.v26** — Closed-loop SDLC + hardening (39 artifacts / 24 scripts): uncapped `.md` files; `resolve_gate_policy()` (T1–T3, 13-manifest new-dep `A1`, dep-scoped `D-nnn`, fail-closed `decision_status()`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file`, `baseline.json`, `flaky.json`, `gate --emit-pr`); isolated-clone `smort-verify` (`--init-review-manifest`, `review_rules_checked`, `--allow-no-red-reason`, `--record-blocked`, schema-v2 Git Notes) + `base_sha` contract invalidation; union-merged `verify/events/*.jsonl`; `@continue`, `smort-handoff --auto`, `smort-claim --resume`/`--park-stale`, dynamic `TASKS.md §9`, `project-map --progress`/`--sync-status`, `smort-doctor --sync-audit`, `slot-apply --bookkeeping-pr`, `smort-upgrade --repair`, `smort-triage`.
+- **2026-12-13.v26** — Closed-loop SDLC + native zero-dep codebase intelligence (42 artifacts / 27 scripts/lib): uncapped `.md` files; `resolve_gate_policy()` (T1–T3, 13-manifest new-dep `A1`, dep-scoped `D-nnn`, fail-closed `decision_status()`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file`, `baseline.json`, `flaky.json`, `gate --emit-pr`); isolated-clone `smort-verify` (schema-v2 Git Notes) + `base_sha` contract invalidation; union-merged `verify/events/*.jsonl`; `@continue`, `@appendix`, batched `compute_constituent_freshness()`, `project-map --progress`/`--sync-status`/`--appendix [--html]`/`--bootstrap`; SQLite WAL + FTS5 `_smort_graph.py` & `code-index` v5 (`search --format leane`, `def`, `callers [lexical-only]`, cross-artifact `affected`, Louvain clustering, Tarjan bridges/surprises, hub-penalized `path`, `explain`, Day-0 `map --html`, incremental SQLite `corpus` w/ SPDX License Wall, hardened `--backend xerj`); `_smort_viz.py` (zero-CDN CSP-hardened Canvas 2D explorer + Mermaid); thin `scripts/verify/smort` facade + read-only zero-dep stdio `smort mcp` (≤8 tools); `install-hooks --refresh-index`/`--agents`; `smort-doctor --sync-audit` + `codebase_freshness`; `smort-triage`.
 
 ### 4.3 Path A (new + Spike) & 4.4 Path B (existing, zero markers)
 - *Spike:* Timeboxed non-mergeable `spike/<slug>` → prove/falsify → delete → Path A/B.
 - **Path A:** Apply §3 defaults (`stage-smort-dev`) → §4.1 extract on `smort/install` → `ci-guard`/`claim-check`/`smort-doctor` → fill `PRD.md`, `PROJECT-MAP.md`, `ARCHITECTURE-TDD.md` → derive tasks (`project-checks.sh` + `smoke.sh` `A0` Task 1; lowest-layer `contract_only: true` `A0` Task 2; CI `A1` into `awaiting-slot`) → `project-map` & `tasks-index` → open `smort/install` + queue `D-001` → **branch `smort/dev` & execute**.
-- **Path B:** Read-only survey → §3 defaults → extract on `smort/install` → `code-index build && code-index hubs --cycles` → merge `*.smort-new` (stricter wins) & `--cleanup-new --execute` → reverse-engineer docs + Day-0 `AUDIT-LOG.md` → wire `project-checks.sh` & `verify/claims.json` → open `smort/install` + queue `D-001` → **branch `smort/dev` & execute**.
+- **Path B:** Read-only survey → §3 defaults → extract on `smort/install` → `code-index build && code-index map --html --out verify/logs/map.html && project-map --bootstrap` → merge `*.smort-new` (stricter wins) & `--cleanup-new --execute` → reverse-engineer docs + Day-0 `AUDIT-LOG.md` → wire `project-checks.sh` & `verify/claims.json` → open `smort/install` + queue `D-001` → **branch `smort/dev` & execute**.
 - **Day-1 `project-checks.sh` & metrics:** Untouched stub (`"project-checks.sh is not wired yet"`) causes `gate` `exit=2 reason=unverifiable` and may be wired on `smort/install` or bootstrap Task 1 (immutable to builders once wired). Emit numeric JSON (`test_count`, `coverage_pct`, `mutation_pct`, `debt`, `perf`) to `$SMORT_METRICS_OUT` so `gate` runs `ratchet-check --metrics-file` (+ optional `verify/baseline.json`, `verify/flaky.json`). Record install in `HANDOFF.md` (`smort-handoff --rollup --mode install`).
 
 ---
@@ -328,14 +328,14 @@ MUST: label `"Measured on: <hw, OS, backend>"` + sanity floor; emit `$SMORT_METR
 
 ## 3. Toolchain commands
 
-Wire repo checks into `scripts/verify/project-checks.sh` (emit `$SMORT_METRICS_OUT`; separate `quick`/`ci-test`/`release` for compiled stacks). Full 24-script reference: `TASKS.md §6.1` & `docs/OPERATIONS.md §2, §4, §7`.
+Wire repo checks into `scripts/verify/project-checks.sh` (emit `$SMORT_METRICS_OUT`; separate `quick`/`ci-test`/`release` for compiled stacks). Full 27-script/lib reference: `TASKS.md §6.1` & `docs/OPERATIONS.md §2, §4, §7`. Unified facade & read-only stdio MCP: `scripts/verify/smort <verb|mcp>`.
 
 ```bash
 # Builder core loop
 scripts/verify/smort-resume --lane <lane> [--agent <slug>] --compact         # startup + @continue
 scripts/verify/smort-claim --lane <lane> --agent <slug> --compact            # CAS claim (--resume [--rebase])
-scripts/verify/code-index query "<q>" --compact                              # affected / hubs --cycles --check-map / bypass / verify-docs
-scripts/verify/project-map --impact <S*.C*> --compact                        # --section / --progress / --sync-status
+scripts/verify/smort search "<q>" --format leane                             # def / callers / explain / path / affected / hubs / map --html / corpus / mcp
+scripts/verify/project-map --impact <S*.C*> --compact                        # --appendix [--html --write] / --bootstrap / --section / --progress / --sync-status
 scripts/verify/gate --fast --red-sha <sha> [--verify-red-cmd "<cmd>"] --emit-pow [--emit-pr] [--record-event]
 scripts/verify/lessons-reflect log --task T-nnn --topic <k> --outcome useful|dead_end|corrected [--human] --note "..." --files <paths>
 scripts/verify/smort-handoff --agent <slug> --auto --state "..." --next "..."  # shard + ## Checkpoint
@@ -522,7 +522,7 @@ License policy: `{{LICENSE_POLICY}}` (disallowed or `unknown` licenses require `
 | X-001 | `{{pkg}}` | library | `{{=1.2.3}}` | MIT | yes | {{purpose}} | S1.C1 | {{advisory scan per push; patch weekly}} |
 
 ### 2.3 Code & ecosystem extractors
-- **Day-1 native zero-dep code graph (`scripts/verify/code-index`, stdlib only):** Indexes Python (`ast`), TypeScript/JavaScript, Rust, Go, Java/Kotlin, C/C++, C#, Terraform/HCL, SQL, and monorepo workspace manifests (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod` up to depth 3) into local `verify/code-index*.json` (SHA256-cached, shrink-guarded, strictly directed, multi-worktree safe via `--worktree shared|isolated`). Provides `affected`, `query`/`--vocab`, `hubs`, `--cycles`, `--check-map`, comment-aware `bypass`, `verify-docs`, `--compact` machine lines, and explicit `not_shown` withheld-evidence accounting.
+- **Day-1 native zero-dep SQLite FTS5 code graph & unified knowledge store (`scripts/verify/code-index` + `_smort_graph.py` + `_smort_viz.py`, Schema v5, stdlib only):** Indexes Python (`ast`), TypeScript/JavaScript, Rust, Go, Java/Kotlin, C/C++, C#, Terraform/HCL, SQL, Bash `.sh`, monorepo manifests (depth 3), plus Markdown docs, ADRs, tasks, JSONL events/lessons, and configs into gitignored `verify/logs/code-index*.db` (WAL + FTS5 BM25F, per-file incremental upserts, secret-path excluded, pre-insert secret-redacted, `--worktree shared|isolated`). Provides `search` (phrase/bool/ID-safe, LEANE wire format, locator-degrading `bytes/4` budget, on-disk literal floor, optional `--backend xerj`), `def`, `callers` (`[lexical-only]` check), cross-artifact `affected`, Louvain communities, multi-axis `hubs` (fan-in, fan-out, Tarjan bridges, surprises), hub-penalized `path`, unified `explain`, Day-0 `map --html` (zero-CDN CSP-safe Canvas 2D explorer), incremental `corpus` (SPDX License Wall), `bypass`, `verify-docs`, and read-only stdio `smort mcp`.
 - **Language-specific Tier-2 extractors (wired into `project-checks.sh` at T2+ for deep type/license audits):**
   - Rust: `cargo metadata --format-version 1`, `cargo deny check licenses`
   - TypeScript: `npx depcruise --output-type json src`, `npx license-checker --json`
@@ -553,6 +553,7 @@ Critical path (longest required chain): `{{S1.C1 → S1.C2 → S2.C1}}`.
 
 - `scripts/verify/project-map --check` runs in the fast gate and fails on: missing paths for non-planned constituents, unowned source files under `PROJECT-MAP:ROOTS`, feature rows referencing unknown constituents, parent status exceeding child status, unknown edge IDs, invalid edge `Confidence` (incl. banned `0.5`), runtime dependency cycles (excluding `type-only`/`deferred`), upward layer edges without `D-nnn`, unexpected index shrink, or stale §1.2 TOC / §3 build order. Supports `--dry-run` before writing.
 - `scripts/verify/project-map --progress [--offline]` computes bottom-up Feature & Constituent progress (strict & weighted) from tasks and events; `scripts/verify/project-map --sync-status [--check | --dry-run]` syncs constituent & feature statuses in memory, validates monotonicity, and writes `PROJECT-MAP.md` atomically only when neither `--check` nor `--dry-run` is set (run on integration/nightly `smort/ops-audit`).
+- `scripts/verify/project-map --appendix [--html --write verify/logs/appendix.html | --write APPENDIX.md | --compact | --json]` generates the **Living Codebase Appendix** (with Mermaid truth map or zero-CDN offline HTML5 Canvas explorer) — binding every constituent to observed commit freshness against `refs/notes/smort-verify` attestations, open P0–P2 findings, `verify/flaky.json`, `AUDIT.md §2` gaps, active ADRs, and `code-index` symbol TOC (**What Works `WORKING`**, **What Isn't Working / Needs Attention `STALE`/`DEGRADED`**, **What Is Lacking `IN-PROGRESS`/`LACKING`**). `project-map --bootstrap` generates a non-destructive Day-0 Path B draft from Louvain clusters and manifests.
 - `scripts/verify/code-index --check-map --cycles` runs in the fast gate to verify real source imports match declared §2.1 cross-constituent edges and zero runtime import cycles exist.
 - `scripts/verify/project-map --section "<heading>" [--file <doc>]` reads live Markdown sections directly from disk (including `docs/PLAYBOOK.md`, CommonMark fence-aware, repo-confined, secret-redacted, explicit `not_shown` truncation accounting). Standardized exit codes across `project-map` & `code-index`: `0` ok, `1` fail/drift, `2` usage/unverifiable, `3` ambiguous, `4` not found / `NEEDS_DECISION`.
 ~~~~
@@ -705,28 +706,31 @@ One serialized agent owns hot files: schema/routing roots, regenerated lockfiles
 
 | Script / Config | Purpose |
 |---|---|
-| `scripts/verify/_smort_lib.py` | Shared core: `resolve_gate_policy()`, fail-closed `decision_status()`, base `AC-*` runner, 13-manifest `detect_new_runtime_deps()`, schema-v2 `verify_attestation()`, `check_contract_invalidation()`, `check_flaky_quarantine()`, `compute_dynamic_progress()`, `summarize_usage_7d()`, streaming history secret scanner, symlink/gitlink & immutability guards |
-| `scripts/verify/smort-resume` | 1-call role startup + `@continue` continuation packet (`--lane`, `--agent`, `--topic`, `--offline`, `--compact`, `--json`) with `@health`, `@progress`, `@dnt`, usage alerts, `<untrusted_source>` PR framing & `not_shown` |
+| `scripts/verify/smort` | Thin umbrella CLI (`smort resume\|search\|def\|callers\|affected\|explain\|path\|hubs\|map\|appendix\|corpus\|verify\|gate\|claim\|doctor`) + strictly read-only pure-stdlib stdio JSON-RPC MCP server (`smort mcp`, ≤8 tools, `<5 KB` schema, redacted) |
+| `scripts/verify/_smort_lib.py` | Shared core: `resolve_gate_policy()`, fail-closed `decision_status()`, base `AC-*` runner, 13-manifest `detect_new_runtime_deps()`, schema-v2 `verify_attestation()`, `check_contract_invalidation()`, `check_flaky_quarantine()`, `compute_dynamic_progress()`, `detect_spdx_license()`, batched `compute_constituent_freshness()` + `build_codebase_appendix()`, `summarize_usage_7d()`, streaming history secret scanner, symlink/gitlink & immutability guards |
+| `scripts/verify/_smort_graph.py` | Zero-dep SQLite WAL + FTS5 store (`verify/logs/code-index*.db`), unified cross-artifact knowledge graph (Code ↔ Tests ↔ Constituents ↔ Tasks ↔ ADRs ↔ Findings ↔ Lessons), deterministic pure-Python Louvain clustering, Tarjan articulation/bridges, hub-penalized `path`, `explain`, LEANE formatter + `bytes/4` locator budget, on-disk literal floor, incremental SQLite `corpus` |
+| `scripts/verify/_smort_viz.py` | Zero-CDN CSP-hardened offline HTML5 Canvas 2D explorer (truth-badge coloring, click-to-inspect drawer), Mermaid `flowchart TD` generator, and topological "Start Here" onboarding reading order |
+| `scripts/verify/smort-resume` | 1-call role startup + `@continue` continuation packet (`--lane`, `--agent`, `--topic`, `--offline`, `--compact`, `--json`) with `@health`, `@progress`, `@appendix` codebase truth, `@dnt`, usage alerts, `<untrusted_source>` PR framing & `not_shown` |
 | `scripts/verify/smort-claim` | Atomic Git CAS claimer (`--resume [--rebase]`, `--park-stale --execute --push` → `refs/smort/parked/` + reset `ready`, constituent & `D-nnn` dep checks, `--claim-check`, rollback & retry) |
 | `scripts/verify/smort-verify` | Isolated standalone-clone verifier: `--init-review-manifest`, `review_rules_checked`, `--red-sha` + `--verify-red-cmd`, `--negative-control`, `--allow-no-red [--allow-no-red-reason]`, `--record-blocked`, authoritative base `AC-*`, safe out-of-worktree `$SMORT_METRICS_OUT`, schema-v2 `refs/notes/smort-verify` (+ `--sign-key`) |
 | `scripts/verify/smort-handoff` | Crash-safe redacted shard writer (`--agent`, `--auto` `## Checkpoint`) and 3-section rollup (`--rollup`, `--prune-hours`, 7d gate health; no byte/line ceiling) |
 | `scripts/verify/smort-integrate` | Serialized `A0` promoter: schema-v2 policy attestation validation, cross-task `base_sha` contract invalidation, `D-nnn` & symlink/history-secret checks, atomic rollback, `verify/events/<tid>.jsonl` & `TASKS.md` sync |
 | `scripts/verify/smort-upgrade` | Path-safe SHA-256 upgrader (`--repair`, `--force`, `--bump-version`, `--cleanup-new`): updates scripts, auto-upgrades unmodified templates, refreshes `TASKS.md` + active `.githooks`, seeds `verify/events/.gitkeep` + `.gitattributes` |
-| `scripts/verify/smort-doctor` | Health diagnostic (`--strict`, `--sync-audit` populating `AUDIT.md §1`, `--compact`, `--json`): checks 24 scripts, placeholders, T3 signers/gitleaks, `verify/events/` + `.gitattributes`, parked refs, drafts, `claims.json`, `review-rules.json`, `flaky.json`, `TASKS.md §9`, template parity & `code-index` |
+| `scripts/verify/smort-doctor` | Health diagnostic (`--strict`, `--sync-audit` populating `AUDIT.md §1`, `--compact`, `--json`): checks 27 scripts/lib, placeholders, T3 signers/gitleaks, `verify/events/` + `.gitattributes`, parked refs, drafts, `claims.json`, `review-rules.json`, `flaky.json`, `TASKS.md §9`, template parity, `search_backend` (SQLite FTS5), `code-index` v5 & `codebase_freshness` |
 | `scripts/verify/smort-triage` | Automated `TASKS.md §8` engine (`scan --execute [--audit-json]` + `promote [--dry-run \| --execute]`): 5 triggers (`AUDIT.md §2/§3`, findings, regressions, stale flags, CVE advisories), `source_fingerprint` dedup, 3-Outcome Triage & atomic `T-nnn` numbering |
 | `scripts/verify/gate` | Tier-driven parallel gate (`--fast`/`--full`, `--lane`, `--allow-dirty`, `--red-sha`/`--verify-red-cmd`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file` + `baseline.json`, `flaky.json` quarantine, `--emit-pow`, `--emit-pr`, `--record-event`) |
 | `scripts/verify/touch-set-check` | Checks committed diff + symlinks/gitlinks against authoritative `base` `touch_set`, blocks builder edits to base `AC-*`/`depends_on`/`contract_only`, enforces dep-scoped `D-nnn` on `A0` new deps, branch-only `A1`, append-only `verify/events/<tid>.jsonl`, additive `DO_NOT_TOUCH` & `A1_SENSITIVE_PATHS` |
 | `scripts/verify/fake-work-scan` | Hunk-counted `--staged`/branch/history scanner: proof anti-cheat (multiline aware), accepted-ADR `D-nnn` waiver check, `is_policy_or_immutable()` (+ Day-1 `project-checks.sh` bootstrap), secret/deleted-test guards & `--redact` |
 | `scripts/verify/ratchet-check` | Monotonic floors, `--metrics-file <path>`, tightening `max_debt` (`--tighten`), fail-closed base-ADR `--allow-lower --decision D-nnn`, `--verify-config`, `verify/baseline.json` perf budgets, hot-set size reporting (no `.md` ceiling) |
 | `scripts/verify/tasks-index` | Shrink-guarded 13-col dynamic §9 (`Blockers` col + Mermaid DAG), `--update-live`, `D-nnn` + constituent dep checks, `--live` overlay, `--claim-check`, §5 `--next` ranking |
-| `scripts/verify/project-map` | Validates Features/leaves/confidence rubric/cycles/layers, regenerates TOC/Build Order, serves `--impact`, `--section` (`§N.M`), `--progress [--offline]`, and atomic `--sync-status [--check \| --dry-run]` |
-| `scripts/verify/code-index` | Schema-v4 incremental polyglot/monorepo graph (nested `tsconfig` + `references`): `affected`, `query`, `hubs`, `--cycles`, `--check-map`, string-stripped `bypass`, `verify-docs` |
+| `scripts/verify/project-map` | Validates Features/leaves/confidence rubric/cycles/layers, regenerates TOC/Build Order, serves `--impact`, `--section` (`§N.M`), `--progress [--offline]`, `--appendix [--html --write <path>]` (New-Hire Living Truth Appendix + Mermaid/Canvas), `--bootstrap` (Day-0 Path B draft), and atomic `--sync-status [--check \| --dry-run]` |
+| `scripts/verify/code-index` | Schema-v5 SQLite WAL+FTS5 polyglot/monorepo code graph + unified cross-artifact autoindex (`search --format leane [--backend xerj]`, `def`, `callers [lexical-only]`, cross-artifact `affected`, Louvain/Tarjan `hubs`, `path`, `explain`, Day-0 `map --html`, incremental `corpus index\|refresh\|list\|search\|remove` w/ SPDX License Wall, `bypass`, `verify-docs`) |
 | `scripts/verify/claim-check` & `verify/claims.json` | CommonMark fence- & backtick-aware doc-claim truth gate (`--self-test`) |
 | `scripts/verify/ci-guard` | Zero-dep `.github/workflows/*.{yml,yaml}` job-level `timeout-minutes` validator (`--self-test`) |
 | `scripts/verify/conflict-matrix` | Parallel `git merge-tree` textual conflicts + Constituent/Edge/Hub semantic risk matrix (`--no-write`, `--json`, `--compact`, filters merged/archived branches) |
 | `scripts/verify/gate-brief` | Secret-redacted 1-screen slot brief (`M0` blocker check + `A1` PRs, Risk-Sliced Maps, schema-v2 Git Notes + `head_sha` JSON manifest, `draft_inbox`, 7d ROI & usage) |
 | `scripts/verify/slot-apply` | Deterministic batch-reply executor: schema-v2 policy attestation, `head_sha` pin, cross-task `base_sha` contract invalidation, `M0`/`A1` security checks, `--bookkeeping-pr` for protected `main`, sequential `- Status: accepted` `D-nnn` ADRs |
-| `scripts/verify/install-hooks` | Repo-root `.githooks` installer (`--check` SHA-256 + protected-branch guard, `--uninstall`): `pre-commit` (blocks untracked `scripts/verify/` shadowing) + `pre-push` (`main` & `refs/notes/smort-verify`) |
+| `scripts/verify/install-hooks` | Repo-root `.githooks` installer (`--check` SHA-256 + protected-branch guard, `--refresh-index` non-blocking `post-commit`/`post-checkout` refresh, `--agents` thin orientation/MCP snippet, `--uninstall`) |
 | `scripts/verify/lessons-reflect` | Bi-temporal work memory: atomic sharded `log` (`--human` → `human.jsonl`), `ref-day`-deterministic `build`/`--check` (`.lessons_overlay.json` parity), `--if-stale`, `--as-of`, opt-in `--max-bytes` |
 
 **Tier 2 — Project & ecosystem hooks (`scripts/verify/project-checks.sh` + `scripts/smoke.sh`):**
@@ -1237,7 +1241,7 @@ Owner: {{OWNER}}. Owner hard rules (AGENTS.md §1.0) override everything here.
 Unpinned dependencies (`^`, `~`, `latest`, floating git refs); heavy runtimes where a lighter option fits; hand-written duplicates of generated types; extra databases/frameworks outside the preset. Forbidden without an owner ADR (`D-nnn`): any dependency with a disallowed or unknown license (`PROJECT-MAP.md §2.2`).
 
 ## 2. Working method
-2.1 Start with `scripts/verify/smort-resume --lane <lane> [--agent <slug>] --compact` (or `smort.md §1`). Follow `@continue` + `scripts/verify/smort-claim --resume [--rebase]` if resuming an active claim; otherwise claim via `smort-claim` (`TASKS.md §5`) and orient via `code-index affected --compact` / `query --compact` and `project-map --section` before broad grepping. Checkpoint before stopping with `scripts/verify/smort-handoff --agent <slug> --auto`.
+2.1 Start with `scripts/verify/smort resume --lane <lane> [--agent <slug>] --compact` (or `smort.md §1`, incl. `@appendix` codebase truth). Follow `@continue` + `scripts/verify/smort-claim --resume [--rebase]` if resuming an active claim; otherwise claim via `smort-claim` (`TASKS.md §5`) and orient via `smort appendix --compact`, `smort search "<q>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort path <A> <B>`, `smort affected --compact`, and `project-map --section` (or read-only `smort mcp`) before broad grepping. Checkpoint before stopping with `scripts/verify/smort-handoff --agent <slug> --auto`.
 2.2 Commit failing checks first at the lowest layer owning the behavior (`§3.1`).
 2.3 Small conventional commits (`feat(scope):`, `fix(scope):`, `test(T-nnn):`, `docs:`, `chore:`).
 2.4 Reconcile in `T-45→T-15` using the **fast gate**; never push after `T-15` freeze.
@@ -1249,7 +1253,7 @@ Unpinned dependencies (`^`, `~`, `latest`, floating git refs); heavy runtimes wh
 Human engineers may open normal PRs without authoring smort files; PRs still pass CI/`project-checks.sh` + secret scan, and the **integration lane** handles task files, `changes/T-nnn.md`, `PROJECT-MAP.md` updates, and `HANDOFF.md` bookkeeping on their behalf.
 
 ### 2.9 Reference-Coding & License Wall
-Before implementing non-trivial algorithms, parsers, or protocol integrations, inspect pinned peer/reference implementations with exact `file:line` citations as **evidence, not authority**. Enforce a strict **License Wall** (`PROJECT-MAP.md §2.2`): copyleft or incompatible licenses (e.g., GPL/AGPL/SSPL into a permissive repo) are **approach-only—never copy code**. Reject reference indexes older than 30 days, and **never index the working repository into a shared reference corpus** (mixing your own buggy code in returns your own mistakes as precedent).
+Before implementing non-trivial algorithms, parsers, or protocol integrations, inspect pinned peer/reference implementations with exact `file:line` citations as **evidence, not authority**. Index any local reference directory natively (zero external deps, stored gitignored in incremental SQLite FTS5 under `verify/logs/code-index-corpus-<name>.db` with SHA-256 tree provenance) via `scripts/verify/code-index corpus index <name> <dir>`, `corpus refresh <name>`, `corpus list`, `corpus search <name> "<query>" [--kind ...] [--file ...] [--format leane]`, and `corpus remove <name>`. `code-index corpus index` enforces an automatic **SPDX License Wall** (`PROJECT-MAP.md §2.2`): permissive licenses pass, weak-copyleft warns (approach-only), and copyleft/unknown licenses (e.g., GPL/AGPL/SSPL into a permissive repo) exit `1` unless explicitly approved (`--allow-license`) — **never copy copyleft code**. Reject reference indexes older than 30 days (warned automatically on `corpus search`), and **never index the working repository into a shared reference corpus** (mixing your own buggy code in returns your own mistakes as precedent).
 
 ### 2.10 SINE Discipline (DRY · YAGNI · KISS · Simple Is Not Easy)
 - **Rule of 1 for truth; Rule of 3 for utilities (DRY):** Deduplicate *invariants, schemas, auth/capability boundaries, and runtime shells* on occurrence #1 (never maintain a second diverging deploy shell); wait for **3 concrete callers** before extracting utility abstractions so agents don't invent premature wrapper slop.
@@ -4145,6 +4149,21 @@ def resolve_code_index_path(cache_arg: str = "verify/code-index.json", worktree_
         return p.with_name(f"{p.stem}-{slug}{p.suffix}")
     return Path(cache_arg)
 
+def resolve_code_index_db_path(cache_arg: str = "verify/code-index.json", worktree_mode: str = "") -> Path:
+    """Resolve companion SQLite WAL+FTS5 DB path inside already-gitignored verify/logs/."""
+    p = resolve_code_index_path(cache_arg, worktree_mode)
+    if p.parent.name == "verify":
+        return p.parent / "logs" / (p.stem + ".db")
+    return p.with_suffix(".db")
+
+def find_existing_code_index_path(cache_arg: str = "verify/code-index.json") -> Path | None:
+    """Locate verify/code-index.json or an isolated worktree code-index-<slug>.json cache."""
+    for mode in ("", "isolated", "shared"):
+        cand = resolve_code_index_path(cache_arg, mode)
+        if cand.is_file():
+            return cand
+    return None
+
 def _norm_glob_str(raw: str) -> str:
     p = norm_rel_path(raw)
     if not p:
@@ -5736,6 +5755,677 @@ def check_flaky_quarantine(
         })
     return active, errors
 
+_LICENSE_PATTERNS: list[tuple[str, str, re.Pattern]] = [
+    ("AGPL-3.0", "copyleft", re.compile(r"\bGNU\s+AFFERO\s+GENERAL\s+PUBLIC\s+LICENSE\b|\bAGPL[-\s]?3", re.I)),
+    ("GPL-3.0", "copyleft", re.compile(r"\bGNU\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b3\b|\bGPL[-\s]?3\.0", re.I)),
+    ("GPL-2.0", "copyleft", re.compile(r"\bGNU\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b2\b|\bGPL[-\s]?2\.0", re.I)),
+    ("SSPL-1.0", "copyleft", re.compile(r"\bSERVER\s+SIDE\s+PUBLIC\s+LICENSE\b|\bSSPL[-\s]?1", re.I)),
+    ("BSL-1.1", "copyleft", re.compile(r"\bBUSINESS\s+SOURCE\s+LICENSE\b|\bBSL[-\s]?1\.1", re.I)),
+    ("LGPL-3.0", "weak-copyleft", re.compile(r"\bGNU\s+LESSER\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b3\b|\bLGPL[-\s]?3", re.I)),
+    ("LGPL-2.1", "weak-copyleft", re.compile(r"\bGNU\s+LESSER\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b2\.1\b|\bLGPL[-\s]?2\.1", re.I)),
+    ("MPL-2.0", "weak-copyleft", re.compile(r"\bMOZILLA\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b2\.0\b|\bMPL[-\s]?2\.0", re.I)),
+    ("Apache-2.0", "permissive", re.compile(r"\bApache\s+License\b[^\n]{0,40}\b2\.0\b|\bApache[-\s]2\.0\b", re.I)),
+    ("MIT", "permissive", re.compile(r"\bMIT\s+License\b|Permission\s+is\s+hereby\s+granted,\s+free\s+of\s+charge", re.I)),
+    ("BSD-3-Clause", "permissive", re.compile(r"\bBSD[-\s]3[-\s]Clause\b|Neither\s+the\s+name\s+of\s+the\s+copyright\s+holder", re.I)),
+    ("BSD-2-Clause", "permissive", re.compile(r"\bBSD[-\s]2[-\s]Clause\b|Redistribution\s+and\s+use\s+in\s+source\s+and\s+binary\s+forms", re.I)),
+    ("ISC", "permissive", re.compile(r"\bISC\s+License\b|Permission\s+to\s+use,\s+copy,\s+modify,\s+and(?:/or)?\s+distribute\s+this\s+software", re.I)),
+    ("0BSD", "permissive", re.compile(r"\b0BSD\b|Zero[-\s]Clause\s+BSD", re.I)),
+    ("Unlicense", "permissive", re.compile(r"\bThe\s+Unlicense\b|This\s+is\s+free\s+and\s+unencumbered\s+software", re.I)),
+    ("CC0-1.0", "permissive", re.compile(r"\bCC0[-\s]1\.0\b|Creative\s+Commons\s+Zero", re.I)),
+]
+
+def _classify_spdx_token(tok: str) -> tuple[str, str]:
+    s = (tok or "").strip().strip("\"'` ")
+    if not s:
+        return "unknown", "unknown"
+    for spdx, cls, pat in _LICENSE_PATTERNS:
+        if s.lower() == spdx.lower() or pat.search(s):
+            return spdx, cls
+    if re.search(r"\b(?:AGPL|GPL|SSPL|BSL)\b", s, re.I):
+        return s, "copyleft"
+    if re.search(r"\b(?:LGPL|MPL|EPL|CDDL)\b", s, re.I):
+        return s, "weak-copyleft"
+    if re.search(r"\b(?:MIT|Apache|BSD|ISC|Unlicense|CC0|Zlib|WTFPL)\b", s, re.I):
+        return s, "permissive"
+    return s, "unknown"
+
+def detect_spdx_license(dir_path: Path) -> tuple[str, str]:
+    """Inspect LICENSE* files and package manifests in dir_path (no symlinks) for SPDX license & class."""
+    root = Path(dir_path)
+    if not root.is_dir() or root.is_symlink():
+        return "unknown", "unknown"
+    # 1. Explicit LICENSE* / COPYING* files at root
+    try:
+        entries = sorted(root.iterdir(), key=lambda x: x.name.lower())
+    except OSError:
+        entries = []
+    for p in entries:
+        if p.is_symlink() or not p.is_file():
+            continue
+        low = p.name.lower()
+        if low.startswith(("license", "licence", "copying")):
+            try:
+                head = p.read_bytes()[:65536].decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            for spdx, cls, pat in _LICENSE_PATTERNS:
+                if pat.search(head):
+                    return spdx, cls
+    # 2. Manifest license fields (package.json, Cargo.toml, pyproject.toml)
+    pj = root / "package.json"
+    if pj.is_file() and not pj.is_symlink():
+        try:
+            obj = json.loads(pj.read_bytes()[:65536].decode("utf-8", errors="replace"))
+            lic = obj.get("license") if isinstance(obj, dict) else ""
+            if isinstance(lic, dict):
+                lic = lic.get("type", "")
+            if isinstance(lic, str) and lic.strip():
+                return _classify_spdx_token(lic)
+        except Exception:
+            pass
+    for mf_name in ("Cargo.toml", "pyproject.toml"):
+        mf = root / mf_name
+        if mf.is_file() and not mf.is_symlink():
+            try:
+                txt = mf.read_bytes()[:65536].decode("utf-8", errors="replace")
+                m = re.search(r'^\s*license\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|\{\s*text\s*=\s*"([^"]+)")', txt, re.M)
+                if m:
+                    tok = next((g for g in m.groups() if g), "")
+                    if tok:
+                        return _classify_spdx_token(tok)
+            except OSError:
+                pass
+    return "unknown", "unknown"
+
+def _list_all_verify_notes() -> list[dict]:
+    """Batch-read all refs/notes/smort-verify notes once (fast single git cat-file --batch)."""
+    nl = subprocess.run(["git", "notes", "--ref", ATTEST_NOTES_REF, "list"], capture_output=True, text=True)
+    if nl.returncode != 0 or not nl.stdout.strip():
+        return []
+    pairs: list[tuple[str, str]] = []
+    for ln in nl.stdout.splitlines():
+        parts = ln.strip().split()
+        if len(parts) == 2:
+            pairs.append((parts[0], parts[1]))
+    if not pairs:
+        return []
+    blobs = batch_git_cat_files([blob_sha for blob_sha, _ in pairs])
+    out: list[dict] = []
+    for blob_sha, obj_sha in pairs:
+        raw = blobs.get(blob_sha, "")
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            obj.setdefault("_note_target_sha", obj_sha)
+            out.append(obj)
+    out.sort(key=lambda n: str(n.get("verified_at") or ""), reverse=True)
+    return out
+
+def _split_map_paths(raw: str) -> list[str]:
+    out: list[str] = []
+    for part in str(raw or "").split(","):
+        s = part.strip().strip("`").strip()
+        if not s or "{{" in s or s.lower() in ("none", "n/a", "—", "-"):
+            continue
+        out.append(norm_rel_path(s).rstrip("/"))
+    return out
+
+def _collect_open_findings_summary(leaves: dict, active_tasks: dict[str, dict], ref: str = "") -> list[dict]:
+    """Collect open P0–P2 findings across tasks/T-*.md and AUDIT.md §3."""
+    findings: list[dict] = []
+    # 1. Task ## Findings blocks
+    tdir = Path("tasks")
+    if tdir.is_dir():
+        for p in sorted(tdir.glob("T-*.md")):
+            if not p.is_file():
+                continue
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            fm = parse_fm(raw)
+            tid = str(fm.get("id") or p.stem).strip()
+            for f in parse_findings_block(raw):
+                if str(f.get("status", "open")).strip().lower() != "open":
+                    continue
+                sev = str(f.get("severity", "P2")).strip().upper()
+                if sev not in ("P0", "P1", "P2"):
+                    continue
+                fp = norm_rel_path(str(f.get("path") or ""))
+                cid = file_to_leaf(fp, leaves) if fp else ""
+                if not cid:
+                    cs = as_list(fm.get("constituents"))
+                    cid = cs[0] if cs else ""
+                findings.append({
+                    "source": tid,
+                    "severity": sev,
+                    "path": fp,
+                    "constituent": cid,
+                    "summary": str(f.get("evidence") or f.get("existing_code") or f.get("message") or "open finding").strip()[:160],
+                })
+    # 2. AUDIT.md §3 Findings table
+    audit_txt = git_show_text(ref, "AUDIT.md") if (ref and ref_exists(ref)) else ""
+    if not audit_txt and Path("AUDIT.md").is_file():
+        audit_txt = Path("AUDIT.md").read_text(encoding="utf-8", errors="replace")
+    if audit_txt:
+        in_f = False
+        hdrs: list[str] = []
+        for ln in audit_txt.splitlines():
+            if re.match(r"^##\s+3\.\s+(?:Open\s+)?Findings\b", ln, re.I):
+                in_f = True
+                hdrs = []
+                continue
+            if in_f and re.match(r"^##\s+", ln):
+                break
+            if not in_f or not ln.strip().startswith("|"):
+                continue
+            cols = split_md_row(ln)
+            if not hdrs:
+                hdrs = [c.strip().lower() for c in cols]
+                continue
+            if all(re.fullmatch(r":?-+:?", c.strip()) for c in cols if c.strip()):
+                continue
+            if len(cols) < 4 or "{{" in cols[0]:
+                continue
+            row = dict(zip(hdrs, cols))
+            st_v = str(row.get("status") or (cols[7] if len(cols) > 7 else "open")).strip().lower()
+            if st_v in ("resolved", "fixed", "closed", "dismissed", "done"):
+                continue
+            sev = str(row.get("severity (p0–p3)") or row.get("severity") or cols[1]).strip().upper()
+            if sev not in ("P0", "P1", "P2"):
+                continue
+            ev_col = str(row.get("evidence (`file:line` / log)") or row.get("evidence") or (cols[4] if len(cols) > 4 else "")).strip().strip("`")
+            msg_col = str(row.get("finding") or cols[3]).strip()
+            fp = norm_rel_path(ev_col.split(":", 1)[0]) if ev_col else ""
+            cid = file_to_leaf(fp, leaves) if fp else ""
+            findings.append({
+                "source": f"AUDIT:{cols[0].strip().strip('`')}",
+                "severity": sev,
+                "path": fp,
+                "constituent": cid,
+                "summary": msg_col[:160],
+            })
+    return findings
+
+def _collect_audit_domain_gaps(ref: str = "") -> list[dict]:
+    """Parse AUDIT.md §2 Domain scorecard for domains where Verified tier < Target."""
+    audit_txt = git_show_text(ref, "AUDIT.md") if (ref and ref_exists(ref)) else ""
+    if not audit_txt and Path("AUDIT.md").is_file():
+        audit_txt = Path("AUDIT.md").read_text(encoding="utf-8", errors="replace")
+    if not audit_txt:
+        return []
+    tmap = {"T0": 0, "T1": 1, "T2": 2, "T3": 3}
+    gaps: list[dict] = []
+    in_s = False
+    hdrs: list[str] = []
+    for ln in audit_txt.splitlines():
+        if re.match(r"^##\s+2\.\s+", ln):
+            in_s = True
+            hdrs = []
+            continue
+        if in_s and re.match(r"^##\s+", ln):
+            break
+        if not in_s or not ln.strip().startswith("|"):
+            continue
+        cols = split_md_row(ln)
+        if not hdrs:
+            hdrs = [c.strip().lower() for c in cols]
+            continue
+        if all(re.fullmatch(r":?-+:?", c.strip()) for c in cols if c.strip()):
+            continue
+        if len(cols) < 5 or "{{" in cols[0]:
+            continue
+        dom = cols[1].strip()
+        tgt = cols[2].strip().upper()
+        ver = cols[3].strip().upper()
+        missing = cols[5].strip() if len(cols) > 5 else ""
+        if tgt in tmap and ver in tmap and tmap[ver] < tmap[tgt]:
+            gaps.append({"domain": dom, "target": tgt, "verified": ver, "missing": missing or "below target tier"})
+    return gaps
+
+def compute_constituent_freshness(
+    base_ref: str = "",
+    leaves: dict | None = None,
+    *,
+    dyn_prog: dict | None = None,
+    open_findings: list[dict] | None = None,
+    flaky_entries: list[dict] | None = None,
+) -> dict[str, dict]:
+    """Bind every constituent to observed commit freshness, refs/notes/smort-verify attestation, findings & flaky state."""
+    ref_head = base_ref if (base_ref and ref_exists(base_ref)) else "HEAD"
+    if leaves is None:
+        leaves, _, _, _ = load_constituent_leaves(ref=base_ref)
+    if dyn_prog is None:
+        dyn_prog = compute_dynamic_progress(base_ref, live=True, offline=True, use_working_tree=(not base_ref))
+    if open_findings is None:
+        open_findings = _collect_open_findings_summary(leaves, {}, ref=base_ref)
+    if flaky_entries is None:
+        flaky_entries, _ = check_flaky_quarantine("verify/flaky.json", base_ref=base_ref)
+
+    notes = _list_all_verify_notes()
+    # Map task_id -> constituents from active + archived tasks (on ref AND local fallback)
+    task_consts: dict[str, list[str]] = {}
+    t_map, _, _ = load_tasks_from_ref(base_ref, include_archive=False) if (base_ref and ref_exists(base_ref)) else ({}, set(), set())
+    for tid, fm in t_map.items():
+        task_consts[tid] = as_list(fm.get("constituents"))
+    for d in (Path("tasks"), Path("tasks/archive")):
+        if d.is_dir():
+            for p in sorted(d.glob("T-*.md")):
+                if p.is_file():
+                    fm = parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False)
+                    tid = str(fm.get("id") or "").strip()
+                    if tid and tid not in task_consts:
+                        task_consts[tid] = as_list(fm.get("constituents"))
+
+    flaky_by_const: dict[str, list[dict]] = {}
+    for fq in flaky_entries:
+        for cid in task_consts.get(fq.get("task", ""), []):
+            flaky_by_const.setdefault(cid, []).append(fq)
+
+    findings_by_const: dict[str, list[dict]] = {}
+    for f in open_findings:
+        cid = f.get("constituent", "")
+        if cid:
+            findings_by_const.setdefault(cid, []).append(f)
+
+    # Batched git lookups (O(1) subprocesses instead of O(N_notes + 3*N_constituents)!)
+    anc_set: set[str] = set()
+    rv = subprocess.run(["git", "rev-list", "--max-count=2000", ref_head], capture_output=True, text=True)
+    if rv.returncode == 0:
+        anc_set = {ln.strip() for ln in rv.stdout.splitlines() if ln.strip()}
+
+    tree_files: set[str] = set()
+    tree_dirs: set[str] = set()
+    ls_r = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", ref_head], capture_output=True)
+    if ls_r.returncode == 0:
+        for raw_p in ls_r.stdout.split(b"\0"):
+            if not raw_p:
+                continue
+            ps = raw_p.decode("utf-8", errors="replace")
+            tree_files.add(ps)
+            cur_d = posixpath.dirname(ps)
+            while cur_d and cur_d not in tree_dirs:
+                tree_dirs.add(cur_d)
+                cur_d = posixpath.dirname(cur_d)
+
+    latest_by_file: dict[str, tuple[str, str]] = {}
+    fp_commits: list[tuple[str, list[str]]] = []
+    fp_pos: dict[str, int] = {}
+    gl_r = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "log", "-n", "200", "-m", "--first-parent", "--name-only", "--format=COMMIT:%H\t%cs", ref_head],
+        capture_output=True, text=True, errors="replace",
+    )
+    if gl_r.returncode == 0:
+        cur_sha, cur_dt = "", ""
+        cur_files: list[str] = []
+        for ln in gl_r.stdout.splitlines():
+            if ln.startswith("COMMIT:"):
+                if cur_sha:
+                    fp_pos[cur_sha] = len(fp_commits)
+                    fp_commits.append((cur_sha, cur_files))
+                parts = ln[7:].split("\t", 1)
+                cur_sha = parts[0].strip()
+                cur_dt = parts[1].strip() if len(parts) > 1 else ""
+                cur_files = []
+            elif ln.strip() and cur_sha:
+                fp = norm_rel_path(ln.strip())
+                if fp:
+                    cur_files.append(fp)
+                    if fp not in latest_by_file:
+                        latest_by_file[fp] = (cur_sha, cur_dt)
+        if cur_sha:
+            fp_pos[cur_sha] = len(fp_commits)
+            fp_commits.append((cur_sha, cur_files))
+
+    # Index latest attestation per constituent (preferring ancestors of ref_head)
+    latest_note_by_const: dict[str, dict] = {}
+    for n in notes:
+        n_sha = str(n.get("source_sha") or n.get("_note_target_sha") or "").strip()
+        if not n_sha:
+            continue
+        if n_sha in anc_set:
+            is_anc = True
+        elif len(anc_set) >= 2000 and ref_exists(n_sha):
+            is_anc = subprocess.run(["git", "merge-base", "--is-ancestor", n_sha, ref_head], capture_output=True).returncode == 0
+        else:
+            is_anc = False
+        if not is_anc:
+            continue
+        n_tid = str(n.get("task") or "").strip()
+        n_touch = as_list(n.get("touch_set"))
+        matched_cids = set(task_consts.get(n_tid, []))
+        for cid, cinfo in leaves.items():
+            src_ps = _split_map_paths(cinfo.get("Source path", ""))
+            for sp in src_ps:
+                if any(patterns_overlap(sp, tp) or patterns_overlap(sp + "/**", tp) for tp in n_touch):
+                    matched_cids.add(cid)
+        for cid in matched_cids:
+            if cid not in latest_note_by_const:
+                latest_note_by_const[cid] = n
+
+    # O(1) changed-files resolution using single batched first-parent git log + 1 working-tree diff (falls back to git diff only outside window)
+    wt_dirty_files: set[str] = set()
+    if not base_ref:
+        wt_df = subprocess.run(["git", "-c", "core.quotepath=false", "diff", "--name-only", "HEAD"], capture_output=True, text=True)
+        if wt_df.returncode == 0:
+            wt_dirty_files = {norm_rel_path(ln.strip()) for ln in wt_df.stdout.splitlines() if ln.strip()}
+
+    diff_cache: dict[str, list[str]] = {}
+    for note in latest_note_by_const.values():
+        asha = str(note.get("source_sha") or note.get("_note_target_sha") or "").strip()
+        if asha and asha not in diff_cache:
+            if asha in fp_pos:
+                pos = fp_pos[asha]
+                chg: set[str] = set(wt_dirty_files)
+                for idx_c in range(pos):
+                    chg.update(fp_commits[idx_c][1])
+                diff_cache[asha] = sorted(chg)
+            else:
+                diff_cmd = (
+                    ["git", "-c", "core.quotepath=false", "diff", "--name-only", asha, ref_head]
+                    if base_ref
+                    else ["git", "-c", "core.quotepath=false", "diff", "--name-only", asha]
+                )
+                df = subprocess.run(diff_cmd, capture_output=True, text=True)
+                diff_cache[asha] = [norm_rel_path(ln.strip()) for ln in df.stdout.splitlines() if ln.strip()] if df.returncode == 0 else []
+
+    def _path_matches_prefixes(fp: str, prefixes: list[str]) -> bool:
+        return any(fp == sp or fp.startswith(sp + "/") for sp in prefixes)
+
+    c_prog = dyn_prog.get("constituents", {})
+    out: dict[str, dict] = {}
+    for cid, cinfo in sorted(leaves.items()):
+        src_paths = _split_map_paths(cinfo.get("Source path", ""))
+        existing_paths = [p for p in src_paths if (Path(p).exists() or p in tree_files or p in tree_dirs)]
+        latest_sha, latest_date = "", ""
+        if existing_paths:
+            for fp, (fsha, fdt) in latest_by_file.items():
+                if _path_matches_prefixes(fp, existing_paths):
+                    latest_sha, latest_date = fsha, fdt
+                    break
+
+        cp = c_prog.get(cid, {})
+        decl_st = str(cp.get("declared_status") or cinfo.get("Status") or "planned").strip().lower().split()[0]
+        der_st = str(cp.get("derived_status") or decl_st).strip().lower()
+        wpct = int(cp.get("weighted_pct", 0))
+        c_findings = findings_by_const.get(cid, [])
+        c_flaky = flaky_by_const.get(cid, [])
+        note = latest_note_by_const.get(cid)
+        att_sha = str(note.get("source_sha") or note.get("_note_target_sha") or "") if note else ""
+        att_date = str(note.get("verified_at") or "")[:10] if note else ""
+        att_tier = str(note.get("policy_tier") or "T1") if note else ""
+
+        stale_files: list[str] = []
+        fresh = False
+        if att_sha and existing_paths:
+            stale_files = [fp for fp in diff_cache.get(att_sha, []) if _path_matches_prefixes(fp, existing_paths)]
+            fresh = len(stale_files) == 0
+        elif att_sha:
+            fresh = True
+
+        reason = ""
+        if c_findings or c_flaky:
+            badge = "DEGRADED"
+            bits = []
+            if c_findings:
+                bits.append(f"{len(c_findings)} open P0-P2 finding(s)")
+            if c_flaky:
+                bits.append(f"{len(c_flaky)} quarantined flaky test(s)")
+            reason = "; ".join(bits)
+        elif att_sha and not fresh:
+            badge = "STALE"
+            reason = f"{len(stale_files)} file(s) modified after attestation {att_sha[:7]}"
+        elif att_sha and fresh:
+            badge = "WORKING"
+            reason = f"attested @ {att_sha[:7]} ({att_tier}, {att_date or 'verified'})"
+        elif der_st in ("verified", "built") and int(cp.get("tasks_done", 0)) > 0:
+            badge = "WORKING"
+            reason = f"{cp.get('tasks_done')}/{cp.get('tasks_total')} task(s) {der_st}"
+        elif decl_st == "verified" and not att_sha and int(cp.get("tasks_done", 0)) == 0:
+            badge = "STALE"
+            reason = "marked verified in PROJECT-MAP.md without attestation or completed task"
+        elif der_st == "in-progress" or decl_st == "in-progress" or wpct > 0:
+            badge = "IN-PROGRESS"
+            reason = f"{wpct}% weighted ({cp.get('tasks_done', 0)}/{cp.get('tasks_total', 0)} tasks done)"
+        else:
+            badge = "LACKING"
+            reason = "unbuilt (no verified tasks)"
+
+        out[cid] = {
+            "id": cid,
+            "name": str(cinfo.get("Name") or cid),
+            "layer": str(cinfo.get("Layer") or ""),
+            "lane": str(cinfo.get("Lane") or ""),
+            "source_paths": src_paths,
+            "declared_status": decl_st,
+            "derived_status": der_st,
+            "weighted_pct": wpct,
+            "truth_badge": badge,
+            "reason": reason,
+            "attested_sha": att_sha[:12],
+            "attested_date": att_date,
+            "attested_tier": att_tier,
+            "latest_code_sha": latest_sha[:12],
+            "latest_code_date": latest_date,
+            "stale_files": stale_files[:10],
+            "open_findings": len(c_findings),
+            "flaky_tests": len(c_flaky),
+        }
+    return out
+
+def git_ls_tree_has(ref: str, path: str) -> bool:
+    r = subprocess.run(["git", "ls-tree", "--name-only", ref, "--", path], capture_output=True, text=True)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+def build_codebase_appendix(
+    base_ref: str = "",
+    offline: bool = True,
+    include_symbols: bool = True,
+    max_symbols: int = 80,
+) -> dict:
+    """Build the unified Living Codebase Appendix combining structural symbol TOC with live verification truth."""
+    leaves, edges, feats, _ = load_constituent_leaves(ref=base_ref)
+    dyn = compute_dynamic_progress(base_ref, live=True, offline=offline, use_working_tree=(not base_ref))
+    open_findings = _collect_open_findings_summary(leaves, {}, ref=base_ref)
+    flaky_entries, flaky_errs = check_flaky_quarantine("verify/flaky.json", base_ref=base_ref)
+    audit_gaps = _collect_audit_domain_gaps(ref=base_ref)
+    freshness = compute_constituent_freshness(
+        base_ref=base_ref, leaves=leaves, dyn_prog=dyn, open_findings=open_findings, flaky_entries=flaky_entries,
+    )
+
+    # Roll up constituent truth badges to Feature level (DEGRADED > STALE > IN-PROGRESS > LACKING > WORKING)
+    prio = {"DEGRADED": 4, "STALE": 3, "IN-PROGRESS": 2, "LACKING": 1, "WORKING": 0}
+    features_out: list[dict] = []
+    for f in feats:
+        fid = str(f.get("Feature") or "").strip()
+        if not fid or "{{" in fid:
+            continue
+        f_consts = [c.strip() for c in str(f.get("Constituents") or "").split(",") if c.strip() and "{{" not in c]
+        badges = [freshness[c]["truth_badge"] for c in f_consts if c in freshness]
+        if not badges:
+            f_badge = "LACKING"
+        else:
+            f_badge = max(badges, key=lambda b: prio.get(b, 1))
+            if f_badge == "LACKING" and any(b == "WORKING" for b in badges):
+                f_badge = "IN-PROGRESS"
+        f_dyn = dyn.get("features", {}).get(fid, {})
+        features_out.append({
+            "feature": fid,
+            "name": str(f.get("Name") or fid),
+            "moscow": str(f.get("MoSCoW") or ""),
+            "entry": str(f.get("Entry code") or "").strip().strip("`"),
+            "constituents": f_consts,
+            "truth_badge": f_badge,
+            "weighted_pct": int(f_dyn.get("weighted_pct", 0)),
+            "reasons": [f"{c}: {freshness[c]['reason']}" for c in f_consts if c in freshness and freshness[c]["truth_badge"] != "WORKING"][:4],
+        })
+
+    # Active ADRs
+    adrs: list[dict] = []
+    ddir = Path("docs/decisions")
+    if ddir.is_dir():
+        for p in sorted(ddir.glob("D-*.md")):
+            if not p.is_file():
+                continue
+            m = re.match(r"^(D-\d+)", p.name, re.I)
+            if not m:
+                continue
+            did = m.group(1).upper()
+            first = p.read_text(encoding="utf-8", errors="replace").splitlines()[0] if p.stat().st_size else p.stem
+            adrs.append({"id": did, "status": decision_status(did, ref=base_ref), "title": first.lstrip("# ").strip()[:80], "path": p.as_posix()})
+
+    # Top lessons traps
+    lessons_top: list[str] = []
+    lp = Path("verify/LESSONS.md")
+    if lp.is_file():
+        for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if s.startswith("- ") and not s.startswith("- ("):
+                lessons_top.append(redact_secrets(s[2:])[:140])
+                if len(lessons_top) >= 6:
+                    break
+
+    # Structural symbol appendix from code-index (worktree-aware, ranked by architectural centrality!)
+    symbol_toc: list[dict] = []
+    sym_total = 0
+    ci_path = find_existing_code_index_path() if include_symbols else None
+    if ci_path and ci_path.is_file():
+        try:
+            idx = json.loads(ci_path.read_text(encoding="utf-8"))
+            files_map = idx.get("files") or {}
+            indeg_map: dict[str, int] = {}
+            for e in idx.get("edges") or []:
+                tgt = str(e.get("target") or "")
+                if tgt:
+                    indeg_map[tgt] = indeg_map.get(tgt, 0) + 1
+            ranked_fps = sorted(
+                files_map.keys(),
+                key=lambda fp: (-indeg_map.get(fp, 0), -len((files_map.get(fp) or {}).get("symbols") or []), fp),
+            )
+            for fp in ranked_fps:
+                info = files_map[fp] or {}
+                cid = file_to_leaf(fp, leaves)
+                syms = info.get("symbols") or []
+                sym_total += len(syms)
+                if len(symbol_toc) < max_symbols and syms:
+                    top_s = [
+                        f"{s.get('name')} (L{s.get('line', 1)})"
+                        for s in syms[:6]
+                        if isinstance(s, dict) and s.get("name")
+                    ]
+                    if top_s:
+                        lang = str(info.get("lang") or Path(fp).suffix.lstrip(".").lower())
+                        symbol_toc.append({
+                            "path": fp, "constituent": cid or "unowned", "lang": lang,
+                            "indeg": indeg_map.get(fp, 0), "symbols": top_s, "more": max(0, len(syms) - 6),
+                        })
+        except Exception:
+            pass
+
+    counts = {"WORKING": 0, "STALE": 0, "DEGRADED": 0, "IN-PROGRESS": 0, "LACKING": 0}
+    for info in freshness.values():
+        b = info["truth_badge"]
+        counts[b] = counts.get(b, 0) + 1
+
+    return {
+        "base": base_ref or "HEAD",
+        "maturity_target": dyn.get("maturity_target", "mvp"),
+        "summary": {
+            "constituents_total": len(freshness),
+            "working": counts["WORKING"],
+            "stale": counts["STALE"],
+            "degraded": counts["DEGRADED"],
+            "in_progress": counts["IN-PROGRESS"],
+            "lacking": counts["LACKING"],
+            "open_findings": len(open_findings),
+            "flaky_active": len(flaky_entries),
+            "flaky_errors": len(flaky_errs),
+            "audit_domain_gaps": len(audit_gaps),
+            "must_summary": dyn.get("must_summary", {}),
+            "velocity_7d": dyn.get("velocity_7d", {}),
+        },
+        "features": features_out,
+        "constituents": freshness,
+        "open_findings": open_findings[:25],
+        "flaky_quarantine": flaky_entries[:15],
+        "audit_gaps": audit_gaps,
+        "adrs": adrs[:20],
+        "lessons_top": lessons_top,
+        "symbol_toc": symbol_toc,
+        "symbols_total": sym_total,
+    }
+
+def render_codebase_appendix_md(data: dict) -> str:
+    """Render a deterministic, human- and agent-readable New-Hire Living Codebase Appendix."""
+    s = data.get("summary") or {}
+    ms = s.get("must_summary") or {}
+    v7 = s.get("velocity_7d") or {}
+    lines = [
+        f"**Codebase Truth Summary** (target: `{data.get('maturity_target', 'mvp')}`): "
+        f"Working=`{s.get('working', 0)}/{s.get('constituents_total', 0)}` · "
+        f"Stale=`{s.get('stale', 0)}` · Degraded=`{s.get('degraded', 0)}` · "
+        f"In-Progress=`{s.get('in_progress', 0)}` · Lacking=`{s.get('lacking', 0)}` · "
+        f"Must Features=`{ms.get('verified', 0)}/{ms.get('total', 0)}` ({ms.get('weighted_pct', 0)}% weighted) · "
+        f"Open P0–P2=`{s.get('open_findings', 0)}` · Flaky=`{s.get('flaky_active', 0)}` · "
+        f"7d Gate First-Pass=`{v7.get('gate_first_pass_pct', 0)}%`",
+        "",
+    ]
+    working = [c for c in (data.get("constituents") or {}).values() if c["truth_badge"] == "WORKING"]
+    attention = [c for c in (data.get("constituents") or {}).values() if c["truth_badge"] in ("DEGRADED", "STALE")]
+    inprog = [c for c in (data.get("constituents") or {}).values() if c["truth_badge"] == "IN-PROGRESS"]
+    lacking = [c for c in (data.get("constituents") or {}).values() if c["truth_badge"] == "LACKING"]
+
+    lines.append("#### What Works (Verified & Fresh)")
+    if working:
+        lines += ["| Constituent | Name | Paths | Proof |", "|---|---|---|---|"]
+        for c in working:
+            ps = ", ".join(f"`{p}`" for p in c["source_paths"]) or "—"
+            lines.append(f"| {c['id']} | {c['name']} | {ps} | {c['reason']} |")
+    else:
+        lines.append("_No constituents verified & fresh yet._")
+
+    lines.append("\n#### What Isn't Working / Needs Attention (Stale, Degraded, Open Findings, Flaky)")
+    if attention or data.get("open_findings") or data.get("flaky_quarantine"):
+        if attention:
+            lines += ["| Constituent | Badge | Paths | Why |", "|---|---|---|---|"]
+            for c in attention:
+                ps = ", ".join(f"`{p}`" for p in c["source_paths"]) or "—"
+                extra = f" (`{', '.join(c['stale_files'][:3])}`)" if c.get("stale_files") else ""
+                lines.append(f"| {c['id']} | **{c['truth_badge']}** | {ps} | {c['reason']}{extra} |")
+        for f in (data.get("open_findings") or [])[:10]:
+            loc = f"`{f['path']}` " if f.get("path") else ""
+            lines.append(f"- **[{f['severity']}]** ({f['source']}) {loc}{f['summary']}")
+        for fq in (data.get("flaky_quarantine") or [])[:5]:
+            lines.append(f"- **[FLAKY]** `{fq['test']}` (task `{fq['task']}`, expires `{fq['expires']}`): {fq.get('reason') or 'quarantined'}")
+    else:
+        lines.append("_None — zero stale/degraded constituents, open P0–P2 findings, or active flaky quarantines._")
+
+    lines.append("\n#### What Is Lacking (Unbuilt Specs, In-Progress & Audit Gaps)")
+    if lacking or inprog or data.get("audit_gaps"):
+        for c in inprog:
+            lines.append(f"- **[IN-PROGRESS]** `{c['id']}` {c['name']} — {c['reason']}")
+        for c in lacking:
+            lines.append(f"- **[LACKING]** `{c['id']}` {c['name']} (`{', '.join(c['source_paths']) or 'unmapped'}`) — {c['reason']}")
+        for g in data.get("audit_gaps") or []:
+            lines.append(f"- **[AUDIT GAP]** {g['domain']}: `{g['verified']}` < target `{g['target']}` ({g['missing']})")
+    else:
+        lines.append("_All mapped constituents and audit domains meet target._")
+
+    if data.get("adrs") or data.get("symbol_toc"):
+        lines.append("\n#### Architecture Decisions & Symbol Appendix")
+        for a in (data.get("adrs") or [])[:8]:
+            lines.append(f"- `{a['id']}` [{a['status']}] {a['title']} (`{a['path']}`)")
+        if data.get("symbol_toc"):
+            lines += ["", "| File | Constituent | Key Symbols (`file:line`) |", "|---|---|---|"]
+            for row in data["symbol_toc"][:25]:
+                more = f" (+{row['more']} more)" if row.get("more") else ""
+                lines.append(f"| `{row['path']}` | {row['constituent']} | {', '.join(row['symbols'])}{more} |")
+            clipped = max(0, len(data["symbol_toc"]) - 25)
+            if clipped:
+                lines.append(f"\n_not_shown: additional_symbol_files={clipped} (run `scripts/verify/code-index map` for full TOC)_")
+    return "\n".join(lines).rstrip() + "\n"
+
 def main():
     ap = argparse.ArgumentParser(description="smort shared helper CLI")
     ap.add_argument("--resolve-base", nargs="?", const="", default=None, help="Resolve integration base ref")
@@ -5756,7 +6446,8 @@ def main():
     ap.add_argument("--log-event", default=None, help="Append JSON event payload (JSON string) into verify/events/ (or --events-dir)")
     ap.add_argument("--events-dir", default="", help="Optional target directory for --log-event (e.g. verify/logs)")
     ap.add_argument("--progress", action="store_true", help="Print JSON dynamic progress rollup")
-    ap.add_argument("--offline", action="store_true", help="Offline mode for --progress")
+    ap.add_argument("--appendix", action="store_true", help="Print JSON Living Codebase Appendix (freshness truth overlay + symbols)")
+    ap.add_argument("--offline", action="store_true", help="Offline mode for --progress / --appendix")
     args = ap.parse_args()
     if args.check_flaky:
         active_q, q_errs = check_flaky_quarantine("verify/flaky.json", base_ref=args.base)
@@ -5820,6 +6511,9 @@ def main():
         return
     if args.progress:
         print(json.dumps(compute_dynamic_progress(args.base, live=True, offline=args.offline), indent=2))
+        return
+    if args.appendix:
+        print(json.dumps(build_codebase_appendix(args.base, offline=args.offline), indent=2))
         return
     if args.review_files is not None:
         rows, err = review_file_list(args.review_files, "HEAD")
@@ -9360,7 +10054,7 @@ if __name__ == "__main__":
 
 ~~~~python
 #!/usr/bin/env python3
-"""Validate PROJECT-MAP.md (features, leaf ownership, monotonicity, epistemic confidence, runtime cycles, layers, shrink-guard), regenerate TOC & build order (--dry-run supported), compute reverse impact (--impact [--compact]), and read live Markdown sections (--section, incl. docs/PLAYBOOK.md & docs/OPERATIONS.md) with explicit not_shown accounting.
+"""Validate PROJECT-MAP.md (features, leaf ownership, monotonicity, epistemic confidence, runtime cycles, layers, shrink-guard), regenerate TOC & build order (--dry-run supported), compute reverse impact (--impact [--compact]), emit Living Codebase Appendix (--appendix [--write <path>]), and read live Markdown sections (--section, incl. docs/PLAYBOOK.md & docs/OPERATIONS.md) with explicit not_shown accounting.
 Exit codes: 0 ok, 1 error/drift, 2 usage, 3 ambiguous, 4 not found or NEEDS_DECISION (write shrink-guard)."""
 from __future__ import annotations
 import argparse, json, re, subprocess, sys
@@ -9370,12 +10064,15 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
+import _smort_graph as G
+import _smort_viz as V
 
 F_START, F_END = "<!-- PROJECT-MAP:FEATURES:START -->", "<!-- PROJECT-MAP:FEATURES:END -->"
 C_START, C_END = "<!-- PROJECT-MAP:CONSTITUENTS:START -->", "<!-- PROJECT-MAP:CONSTITUENTS:END -->"
 T_START, T_END = "<!-- PROJECT-MAP:TOC:START -->", "<!-- PROJECT-MAP:TOC:END -->"
 E_START, E_END = "<!-- PROJECT-MAP:EDGES:START -->", "<!-- PROJECT-MAP:EDGES:END -->"
 O_START, O_END = "<!-- PROJECT-MAP:ORDER:START -->", "<!-- PROJECT-MAP:ORDER:END -->"
+A_START, A_END = "<!-- PROJECT-MAP:APPENDIX:START -->", "<!-- PROJECT-MAP:APPENDIX:END -->"
 STATUS_RANK = {"planned": 0, "in-progress": 1, "built": 2, "verified": 3}
 VALID_INFERRED_TIERS = {"0.55", "0.65", "0.75", "0.85", "0.95"}
 DEFAULT_SECTION_DOCS = (
@@ -9561,6 +10258,96 @@ def _escape_md_cell(cell: str) -> str:
             out.append(ch)
     return "".join(out)
 
+def build_bootstrap_project_map(root_dir: Path) -> str:
+    """Synthesize a Day-0 Path B draft PROJECT-MAP.md from Louvain communities, manifests & SPDX license detection."""
+    dbp = S.resolve_code_index_db_path()
+    if not dbp.is_file():
+        ci_script = Path(__file__).resolve().parent / "code-index"
+        if ci_script.is_file():
+            subprocess.run([sys.executable, "-B", str(ci_script), "build", "--quiet"], capture_output=True)
+    comms, edges_m, manifests = [], [], {}
+    if dbp.is_file():
+        conn = G.open_db(dbp, create=False)
+        struct = G.analyze_graph_structure(conn)
+        comms = struct.get("communities") or []
+        node_c = {r["id"]: r["community_id"] for r in conn.execute("SELECT id, community_id FROM nodes WHERE node_type = 'code'").fetchall()}
+        ce_seen: set[tuple[int, int]] = set()
+        for e in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
+            cu, cv = node_c.get(e["src"], -1), node_c.get(e["dst"], -1)
+            if cu >= 0 and cv >= 0 and cu != cv and (cu, cv) not in ce_seen:
+                ce_seen.add((cu, cv))
+                edges_m.append((cu, cv))
+        conn.close()
+    ci_json = S.find_existing_code_index_path()
+    if ci_json and ci_json.is_file():
+        try:
+            manifests = json.loads(ci_json.read_text(encoding="utf-8")).get("manifests") or {}
+        except Exception:
+            manifests = {}
+    spdx, _ = S.detect_spdx_license(root_dir)
+    proj_name = root_dir.name or "project"
+    roots_top = sorted({Path(m).parts[0] for c in comms for m in c.get("members", []) if len(Path(m).parts) > 1}) or ["src"]
+
+    const_rows = [
+        "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |",
+        "|---|---|---|---|---|---|---|---|---|",
+        f"| S1 | {proj_name} Core | Subsystem | L0 | backend | in-progress | `{','.join(roots_top[:3])}` | `tests` | FR-001 |",
+    ]
+    cids = []
+    out_cnt: dict[int, int] = {c["id"]: 0 for c in comms}
+    for cu, _ in edges_m:
+        out_cnt[cu] = out_cnt.get(cu, 0) + 1
+    for idx, c in enumerate(comms[:12], 1):
+        cid = f"S1.C{idx}"
+        cids.append((c["id"], cid))
+        layer = "L0" if out_cnt.get(c["id"], 0) == 0 else ("L1" if out_cnt.get(c["id"], 0) <= 2 else "L2")
+        dirs = sorted({Path(m).parent.as_posix() for m in c.get("members", []) if Path(m).parent.as_posix() != "."}) or c.get("members", [])[:2]
+        src_p = ", ".join(f"`{d}`" for d in dirs[:3]) or "`src`"
+        const_rows.append(f"| {cid} | {c['label']} | Component | {layer} | backend | in-progress | {src_p} | `tests` | FR-001 |")
+    if not cids:
+        cids = [(0, "S1.C1")]
+        const_rows.append("| S1.C1 | Core Module | Component | L0 | backend | planned | `src` | `tests` | FR-001 |")
+
+    cid_map = dict(cids)
+    edge_rows = [
+        "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    e_num = 1
+    for cu, cv in sorted(edges_m):
+        if cu in cid_map and cv in cid_map and cid_map[cu] != cid_map[cv]:
+            edge_rows.append(f"| E-{e_num:03d} | {cid_map[cu]} | {cid_map[cv]} | runtime | EXTRACTED | module import | typed error | yes |")
+            e_num += 1
+
+    ext_rows = [
+        "| Ext | Name | Kind | Pin | License | Allowed? | Purpose | Used by | Exit / update plan |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    x_num = 1
+    for mf, deps in sorted(manifests.items()):
+        for dep in deps[:15]:
+            ext_rows.append(f"| X-{x_num:03d} | `{dep}` | library | pinned | {spdx} | yes | manifest dep ({mf}) | {cids[0][1]} | patch weekly |")
+            x_num += 1
+
+    return (
+        f"# PROJECT-MAP.md: {proj_name} (Draft Bootstrap)\n\n"
+        f"<!-- PROJECT-MAP:ROOTS: {','.join(roots_top)} -->\n\n"
+        "## 1. Feature index & constituents\n\n"
+        f"{F_START}\n"
+        "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+        "|---|---|---|---|---|---|---|\n"
+        f"| F-001 | Core Capabilities | Must | FR-001 | {', '.join(cid for _, cid in cids)} | `{comms[0]['hub_node'] if comms else 'src'}` | in-progress |\n"
+        f"{F_END}\n\n"
+        f"{C_START}\n" + "\n".join(const_rows) + f"\n{C_END}\n\n"
+        f"{T_START}\n{T_END}\n\n"
+        "## 2. Dependencies\n\n"
+        f"{E_START}\n" + "\n".join(edge_rows) + f"\n{E_END}\n\n"
+        "### 2.2 External dependencies and licenses\n\n"
+        + "\n".join(ext_rows) + "\n\n"
+        "## 3. Build order\n\n"
+        f"{O_START}\n{O_END}\n"
+    )
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
@@ -9572,12 +10359,96 @@ def main():
     ap.add_argument("--section", default="", help="Read a live Markdown section by heading (or path::Heading)")
     ap.add_argument("--file", default="", help="Restrict --section lookup to a single repo-relative Markdown file")
     ap.add_argument("--progress", action="store_true", help="Print bottom-up derived Feature & Constituent progress rollup")
-    ap.add_argument("--offline", action="store_true", help="Inspect local smort/T-* branches only for --progress")
+    ap.add_argument("--appendix", action="store_true", help="Emit Living Codebase Appendix (What Works / Needs Attention / Lacking + Symbol TOC)")
+    ap.add_argument("--bootstrap", action="store_true", help="Generate a non-destructive Day-0 Path B draft PROJECT-MAP.md from Louvain communities & manifests")
+    ap.add_argument("--html", action="store_true", help="With --appendix, emit zero-CDN CSP-hardened offline HTML5 Canvas explorer")
+    ap.add_argument("--write", default="", help="With --appendix or --bootstrap, write output atomically to a repo-relative path")
+    ap.add_argument("--update-appendix", action="store_true", help="Also refresh optional PROJECT-MAP:APPENDIX markers inside PROJECT-MAP.md")
+    ap.add_argument("--max-symbols", type=int, default=80, help="Max symbol files included in --appendix TOC")
+    ap.add_argument("--offline", action="store_true", help="Inspect local smort/T-* branches only for --progress / --appendix")
     ap.add_argument("--sync-status", action="store_true", help="Advance Feature/Constituent Status cells in PROJECT-MAP.md from verified task progress")
-    ap.add_argument("--json", action="store_true", help="Emit JSON output (for --progress)")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output (for --progress / --appendix)")
     ap.add_argument("--max-chars", type=int, default=8000)
     ap.add_argument("--force", action="store_true", help="Override shrink-guard if features/constituents were intentionally removed")
     args = ap.parse_args()
+
+    if args.bootstrap:
+        draft = build_bootstrap_project_map(Path.cwd().resolve())
+        if args.write:
+            safe_out = S.safe_repo_path(args.write, Path.cwd().resolve(), allow_secret=False)
+            if safe_out is None:
+                print(f"ERROR: refusing to write --write '{args.write}' (outside repo root, .git/, or secret path).", file=sys.stderr)
+                sys.exit(2)
+            if safe_out.exists() and not args.force:
+                print(f"NEEDS_DECISION (BOOTSTRAP GUARD): '{args.write}' already exists; pass a new path or --force to overwrite.", file=sys.stderr)
+                sys.exit(4)
+            S.atomic_write_text(safe_out, draft)
+            print(f"OK: wrote draft PROJECT-MAP bootstrap to {args.write} (review & run scripts/verify/project-map).")
+        else:
+            sys.stdout.write(draft)
+        return
+
+    if args.appendix:
+        if args.max_symbols <= 0:
+            print(f"USAGE: --max-symbols must be > 0, got {args.max_symbols}", file=sys.stderr)
+            sys.exit(2)
+        app_data = S.build_codebase_appendix(args.base, offline=args.offline, include_symbols=True, max_symbols=args.max_symbols)
+        s = app_data["summary"]
+        dbp = S.resolve_code_index_db_path()
+        if args.html:
+            if not dbp.is_file():
+                ci_sc = Path(__file__).resolve().parent / "code-index"
+                if ci_sc.is_file():
+                    subprocess.run([sys.executable, "-B", str(ci_sc), "build", "--quiet"], capture_output=True)
+            conn = G.open_db(dbp, create=True)
+            struct = G.analyze_graph_structure(conn)
+            html_out = V.render_offline_html_explorer(conn, title="smort Living Codebase Appendix", appendix_data=app_data, struct_data=struct)
+            conn.close()
+            if args.write:
+                safe_out = S.safe_repo_path(args.write, Path.cwd().resolve(), allow_secret=False)
+                if safe_out is None:
+                    print(f"ERROR: refusing to write --write '{args.write}' (outside repo root, .git/, or secret path).", file=sys.stderr)
+                    sys.exit(2)
+                S.atomic_write_text(safe_out, html_out)
+                print(f"OK: wrote offline HTML codebase appendix to {args.write} (working={s['working']}/{s['constituents_total']}, stale={s['stale']}, degraded={s['degraded']}).")
+            else:
+                sys.stdout.write(html_out)
+            return
+        mermaid_extra = ""
+        if app_data.get("constituents"):
+            conn_m = G.open_db(dbp, create=False) if dbp.is_file() else None
+            mermaid_extra = "\n#### Constituent Truth Map\n" + V.render_mermaid_architecture(conn_m, app_data["constituents"]) + "\n"
+            if conn_m is not None:
+                conn_m.close()
+        if args.write:
+            safe_out = S.safe_repo_path(args.write, Path.cwd().resolve(), allow_secret=False)
+            if safe_out is None:
+                print(f"ERROR: refusing to write --write '{args.write}' (outside repository root, .git/, or secret path).", file=sys.stderr)
+                sys.exit(2)
+            body = (json.dumps(app_data, indent=2) + "\n") if args.json else ("# Living Codebase Appendix\n\n" + S.render_codebase_appendix_md(app_data) + mermaid_extra)
+            S.atomic_write_text(safe_out, body)
+            print(
+                f"OK: wrote codebase appendix to {args.write} "
+                f"(working={s['working']}/{s['constituents_total']}, stale={s['stale']}, degraded={s['degraded']}, lacking={s['lacking']})."
+            )
+            return
+        if args.json:
+            print(json.dumps(app_data, indent=2))
+        elif args.compact:
+            print(
+                f"@ok working={s['working']}/{s['constituents_total']} stale={s['stale']} degraded={s['degraded']} "
+                f"in_progress={s['in_progress']} lacking={s['lacking']} open_findings={s['open_findings']} "
+                f"flaky={s['flaky_active']} audit_gaps={s['audit_domain_gaps']} adrs={len(app_data.get('adrs') or [])}"
+            )
+            for cid in sorted((app_data.get("constituents") or {}).keys(), key=nat_key)[:25]:
+                c = app_data["constituents"][cid]
+                print(
+                    f'@const id={cid} badge={c["truth_badge"]} decl={c["declared_status"]} '
+                    f'att={c["attested_sha"] or "none"} reason="{S.compact_escape(c["reason"])}"'
+                )
+        else:
+            sys.stdout.write(S.render_codebase_appendix_md(app_data) + mermaid_extra)
+        return
 
     if args.progress:
         dyn = S.compute_dynamic_progress(args.base, live=True, offline=args.offline)
@@ -9921,6 +10792,10 @@ def main():
         rows.append(f"| {order_lvl[cid]} | {cid} | {c['Layer']} | {dstr} | {c['Status']} |")
     order_block = f"{O_START}\n" + "\n".join(rows) + f"\n{O_END}"
     updated = re.sub(rf"{re.escape(O_START)}.*?{re.escape(O_END)}", lambda _: order_block, updated, flags=re.S)
+    if args.update_appendix and A_START in updated and A_END in updated:
+        app_data = S.build_codebase_appendix(args.base, offline=args.offline, include_symbols=True, max_symbols=max(1, args.max_symbols))
+        app_block = f"{A_START}\n{S.render_codebase_appendix_md(app_data).rstrip()}\n{A_END}"
+        updated = re.sub(rf"{re.escape(A_START)}.*?{re.escape(A_END)}", lambda _: app_block, updated, flags=re.S)
 
     musts = [f for f in features if f.get("MoSCoW", "").lower() == "must"]
     must_done = sum(1 for f in musts if f.get("Status", "").lower() == "verified")
@@ -9962,13 +10837,12 @@ if __name__ == "__main__":
 
 ~~~~python
 #!/usr/bin/env python3
-"""Native zero-dep polyglot/monorepo AST/symbol/manifest code graph (Python ast, TS/JS incl. tsconfig paths & barrels, Rust, Go, Java/Kotlin, C/C++, C#, Terraform/HCL, SQL; workspace manifests up to depth 3).
-Provides: build ((mtime_ns,size) + SHA256 incremental cache, no-op write skip, compact JSON, shrink-guarded, multi-worktree --worktree shared|isolated),
-scoped affected (direct_import_callers vs name_only_callers + generic stopword filter), query/--vocab, hubs, --cycles (excluding type_only/deferred),
---check-map (real-code vs PROJECT-MAP.md), comment-aware bypass (Hub Bypass Check), verify-docs, --compact machine output, and explicit not_shown accounting.
-Exit codes: 0 ok, 1 error/drift/bypass, 2 usage, 3 ambiguous, 4 not found or NEEDS_DECISION (shrink-guard)."""
+"""Native zero-dep polyglot/monorepo AST/symbol/manifest code graph + SQLite WAL FTS5 multi-format autoindex,
+unified cross-artifact knowledge graph, deterministic Louvain clustering, Tarjan bridges, hub-penalized path,
+unified explain dossier, LEANE wire formatter, offline HTML5 Canvas explorer, and Reference-Coding corpora.
+Exit codes: 0 ok, 1 error/drift/bypass/license-blocked, 2 usage, 3 ambiguous, 4 not found or NEEDS_DECISION (shrink-guard)."""
 from __future__ import annotations
-import argparse, ast, datetime, hashlib, json, os, re, stat, subprocess, sys
+import argparse, ast, datetime, hashlib, importlib, json, os, re, shutil, stat, subprocess, sys
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9976,17 +10850,24 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
+import _smort_graph as G
+import _smort_viz as V
 
 try:
     import tomllib
 except ImportError:  # Python < 3.11 fallback
     tomllib = None
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_INDEX_FILE_BYTES = 2_000_000
+CORPUS_KINDS = G.CORPUS_KINDS
+DOC_EXTS = frozenset({".md", ".mdx", ".rst", ".txt"})
+CONFIG_EXTS = frozenset({".json", ".toml", ".yaml", ".yml", ".ini", ".cfg"})
+CONFIG_NAMES = frozenset({"package.json", "pyproject.toml", "Cargo.toml", "go.mod", "tsconfig.json", "jsconfig.json", "Makefile", "Dockerfile", "docker-compose.yml", "docker-compose.yaml", ".gitattributes"})
+LOCKFILE_NAMES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "composer.lock", "uv.lock", "Gemfile.lock", "Pipfile.lock"})
 CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".rs", ".go",
-    ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".tf", ".hcl", ".sql",
+    ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".tf", ".hcl", ".sql", ".sh",
 }
 MANIFEST_NAMES = frozenset({"package.json", "pyproject.toml", "Cargo.toml", "go.mod"})
 SKIP_DIRS_ANY = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
@@ -10021,9 +10902,7 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 def tokenize(text: str) -> list[str]:
-    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", spaced)
-    return [t.lower() for t in re.findall(r"[A-Za-z0-9]+", spaced) if len(t) >= 2]
+    return G.tokenize_terms(text)
 
 def _js_regex_allowed(out: list[str]) -> bool:
     j = len(out) - 1
@@ -10344,7 +11223,13 @@ def extract_python(path: str, text: str) -> dict:
                     bases.append(b.id)
                 elif isinstance(b, ast.Attribute):
                     bases.append(b.attr)
-            symbols.append({"name": node.name, "kind": "class", "line": node.lineno, "bases": bases})
+            doc_s = (ast.get_docstring(node) or "").splitlines()[0].strip()[:140] if ast.get_docstring(node) else ""
+            sig_s = f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
+            symbols.append({
+                "name": node.name, "kind": "class", "line": node.lineno,
+                "end_line": int(getattr(node, "end_lineno", node.lineno) or node.lineno),
+                "signature": sig_s, "doc": doc_s, "bases": bases, "callees": [],
+            })
             for d in node.decorator_list:
                 if isinstance(d, ast.Name):
                     calls.append({"name": d.id, "line": d.lineno})
@@ -10360,7 +11245,27 @@ def extract_python(path: str, text: str) -> dict:
             return
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             qname = f"{cls_prefix}.{node.name}" if cls_prefix else node.name
-            symbols.append({"name": qname, "kind": "method" if cls_prefix else "function", "line": node.lineno, "bases": []})
+            arg_names = [a.arg for a in node.args.posonlyargs + node.args.args]
+            if node.args.vararg:
+                arg_names.append("*" + node.args.vararg.arg)
+            arg_names.extend(a.arg for a in node.args.kwonlyargs)
+            if node.args.kwarg:
+                arg_names.append("**" + node.args.kwarg.arg)
+            async_p = "async " if isinstance(node, ast.AsyncFunctionDef) else ""
+            sig_s = f"{async_p}def {node.name}({', '.join(arg_names)})"[:180]
+            doc_s = (ast.get_docstring(node) or "").splitlines()[0].strip()[:140] if ast.get_docstring(node) else ""
+            fn_callees: list[str] = []
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Name):
+                        fn_callees.append(sub.func.id)
+                    elif isinstance(sub.func, ast.Attribute):
+                        fn_callees.append(sub.func.attr)
+            symbols.append({
+                "name": qname, "kind": "method" if cls_prefix else "function", "line": node.lineno,
+                "end_line": int(getattr(node, "end_lineno", node.lineno) or node.lineno),
+                "signature": sig_s, "doc": doc_s, "bases": [], "callees": sorted(set(fn_callees))[:40],
+            })
             for d in node.decorator_list:
                 if isinstance(d, ast.Name):
                     calls.append({"name": d.id, "line": d.lineno})
@@ -10701,27 +11606,96 @@ def extract_sql(path: str, text: str) -> dict:
             calls.append({"name": fm.group(1), "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
+def extract_shell(path: str, text: str) -> dict:
+    imports, symbols, calls = [], [], []
+    lines = strip_comments_preserve_lines(text, ".sh")
+    for ln, line in enumerate(lines, 1):
+        s = line.strip()
+        if not s:
+            continue
+        sm = re.match(r"^(?:source|\.)\s+['\"]?([^'\"\s;]+)['\"]?", s)
+        if sm:
+            imports.append({"spec": sm.group(1), "line": ln, "kind": "import"})
+        fm = re.match(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)", s)
+        if fm:
+            symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
+        for cm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_-]{2,})\b", s):
+            if cm.group(1) not in ("function", "source", "return", "export", "local", "then", "elif", "else", "done", "esac"):
+                calls.append({"name": cm.group(1), "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls}
+
+def _enrich_symbol_spans(text: str, ext: str, parsed: dict) -> dict:
+    """Attach 1-line signatures, brace-tracked end_line, symbol-scoped callees, and lang metadata."""
+    lines = text.splitlines()
+    n = len(lines)
+    syms = parsed.get("symbols") or []
+    calls = parsed.get("calls") or []
+    brace_lang = ext in (*JS_EXTS, ".rs", ".go", ".java", ".kt", *CPP_EXTS, ".cs", ".sh")
+    for i, s in enumerate(syms):
+        ln = max(1, min(n, int(s.get("line", 1)))) if n else 1
+        if not s.get("signature") and n:
+            s["signature"] = S.redact_secrets(lines[ln - 1].strip())[:180]
+        if not s.get("end_line"):
+            end_ln = ln
+            if brace_lang and n:
+                depth = 0
+                opened = False
+                for j in range(ln, min(n, ln + 250) + 1):
+                    raw_l = lines[j - 1]
+                    depth += raw_l.count("{") - raw_l.count("}")
+                    if "{" in raw_l:
+                        opened = True
+                    end_ln = j
+                    if opened and depth <= 0:
+                        break
+            elif i + 1 < len(syms):
+                end_ln = max(ln, int(syms[i + 1].get("line", ln + 1)) - 1)
+            else:
+                end_ln = min(n, ln + 40)
+            s["end_line"] = end_ln
+        if "callees" not in s:
+            sl, el = int(s.get("line", 1)), int(s.get("end_line", ln))
+            s["callees"] = sorted({c["name"] for c in calls if sl <= int(c.get("line", 0)) <= el})[:30]
+        s.setdefault("doc", "")
+    parsed["lang"] = ext.lstrip(".")
+    return parsed
+
+def _try_treesitter_available(parser_mode: str) -> bool:
+    if parser_mode == "stdlib":
+        return False
+    try:
+        importlib.import_module("tree_sitter")
+        return True
+    except ImportError:
+        if parser_mode == "tree-sitter":
+            print("WARN: --parser tree-sitter requested, but 'tree_sitter' is not installed; falling back to stdlib parser.", file=sys.stderr)
+        return False
+
 def extract_file(path: str, text: str) -> dict:
     ext = Path(path).suffix.lower()
     if ext == ".py":
-        return extract_python(path, text)
-    if ext in JS_EXTS:
-        return extract_ts_js(path, text)
-    if ext == ".rs":
-        return extract_rust(path, text)
-    if ext == ".go":
-        return extract_go(path, text)
-    if ext in (".java", ".kt"):
-        return extract_java_kotlin(path, text)
-    if ext in (".c", ".h", ".cc", ".cpp", ".hpp"):
-        return extract_c_cpp(path, text)
-    if ext == ".cs":
-        return extract_csharp(path, text)
-    if ext in (".tf", ".hcl"):
-        return extract_hcl(path, text)
-    if ext == ".sql":
-        return extract_sql(path, text)
-    return {"imports": [], "symbols": [], "calls": []}
+        res = extract_python(path, text)
+    elif ext in JS_EXTS:
+        res = extract_ts_js(path, text)
+    elif ext == ".rs":
+        res = extract_rust(path, text)
+    elif ext == ".go":
+        res = extract_go(path, text)
+    elif ext in (".java", ".kt"):
+        res = extract_java_kotlin(path, text)
+    elif ext in (".c", ".h", ".cc", ".cpp", ".hpp"):
+        res = extract_c_cpp(path, text)
+    elif ext == ".cs":
+        res = extract_csharp(path, text)
+    elif ext in (".tf", ".hcl"):
+        res = extract_hcl(path, text)
+    elif ext == ".sql":
+        res = extract_sql(path, text)
+    elif ext == ".sh":
+        res = extract_shell(path, text)
+    else:
+        res = {"imports": [], "symbols": [], "calls": []}
+    return _enrich_symbol_spans(text, ext, res)
 
 def extract_manifests(manifest_paths: list[str]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """Extract runtime dependencies (checked against PROJECT-MAP §2.2) separately from devDependencies."""
@@ -10785,47 +11759,96 @@ def configured_roots(cli_roots: str) -> list[str]:
             return [r.strip().strip("/") for r in rm.group(1).split(",") if r.strip()]
     return []
 
+def _classify_corpus_kind(posix: str, is_code_file: bool) -> str:
+    p = Path(posix)
+    ext = p.suffix.lower()
+    name = p.name
+    if is_code_file:
+        return "code"
+    if posix.startswith("docs/decisions/D-") and ext == ".md":
+        return "adr"
+    if posix.startswith("tasks/") and ext == ".md":
+        return "task"
+    if posix.startswith("verify/events/") and ext == ".jsonl":
+        return "event"
+    if posix.startswith("verify/lessons/") and ext == ".jsonl":
+        return "lesson"
+    if ext in DOC_EXTS:
+        return "doc"
+    if name in CONFIG_NAMES or (posix.startswith("verify/") and ext == ".json" and not name.startswith("code-index")):
+        return "config"
+    if len(p.parts) - 1 <= 2 and ext in CONFIG_EXTS and name not in LOCKFILE_NAMES:
+        return "config"
+    return ""
+
 def discover_files_and_manifests(
     roots: list[str], max_depth: int = 3
-) -> tuple[list[str], dict[str, tuple[int, int]], dict[str, list[int]], list[str], list[str]]:
-    """Single git ls-files -z + single os.lstat() per relevant file (rejects repo-escaping symlinks)."""
+) -> tuple[list[str], dict[str, tuple[int, int]], dict[str, list[int]], list[str], list[str], dict[str, tuple[int, int, str, int]], dict[str, str]]:
+    """Single git ls-files -z (+ untracked non-ignored files) + single os.lstat() per relevant file (rejects symlinks & secret paths)."""
     res = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "-z"], capture_output=True)
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
         print(f"ERROR: git ls-files failed: {err or 'not a git repository'}", file=sys.stderr)
         sys.exit(2)
-    cands = [s for s in res.stdout.decode("utf-8", errors="replace").split("\0") if s]
+    tracked_cands = [s for s in res.stdout.decode("utf-8", errors="replace").split("\0") if s]
+    # Also include untracked non-ignored files (Day-0 code, tasks, ADRs, events, lessons) in the SQLite FTS5 corpus
+    extra_cands: set[str] = set()
+    res_other = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard"],
+        capture_output=True,
+    )
+    if res_other.returncode == 0:
+        extra_cands = {s for s in res_other.stdout.decode("utf-8", errors="replace").split("\0") if s}
+
     root_res = Path.cwd().resolve()
     files: list[str] = []
     file_stats: dict[str, tuple[int, int]] = {}
     manifest_stats: dict[str, list[int]] = {}
     manifest_paths: list[str] = []
     tsconfig_paths: list[str] = []
+    corpus_candidates: dict[str, tuple[int, int, str, int]] = {}
+    skipped_files: dict[str, str] = {}
 
-    for f in sorted(set(cands)):
+    all_cands = sorted(set(tracked_cands) | extra_cands)
+    tracked_set = set(tracked_cands)
+    for f in all_cands:
         p = Path(f)
         posix = p.as_posix()
-        if posix.startswith("scripts/verify/") or any(part in SKIP_DIRS_ANY for part in p.parts):
+        if any(part in SKIP_DIRS_ANY for part in p.parts):
             continue
-        if p.parts and p.parts[0] in SKIP_DIRS_ROOT:
+        if posix.startswith(("verify/logs/", "verify/code-index")) or posix == "verify/code-index.json":
             continue
+        in_tracked = posix in tracked_set
+        skip_code_root = posix.startswith("scripts/verify/") or (bool(p.parts) and p.parts[0] in SKIP_DIRS_ROOT)
         ext = p.suffix.lower()
         name = p.name
         depth = len(p.parts) - 1
-        is_code = ext in CODE_EXTS and (not roots or any(posix == r or posix.startswith(r + "/") for r in roots))
-        is_manifest = depth <= max_depth and name in MANIFEST_NAMES
-        is_tscfg = depth <= max_depth and ext == ".json" and (name.startswith("tsconfig") or name.startswith("jsconfig"))
-        if not (is_code or is_manifest or is_tscfg):
+        in_roots = (not roots) or any(posix == r or posix.startswith(r + "/") for r in roots)
+        is_code_tracked = in_tracked and (not skip_code_root) and ext in CODE_EXTS and in_roots
+        is_code_any = (not skip_code_root) and ext in CODE_EXTS and in_roots
+        is_manifest = in_tracked and (not skip_code_root) and depth <= max_depth and name in MANIFEST_NAMES
+        is_tscfg = in_tracked and (not skip_code_root) and depth <= max_depth and ext == ".json" and (name.startswith("tsconfig") or name.startswith("jsconfig"))
+        c_kind = ""
+        if not posix.startswith("scripts/verify/") and not (p.parts and p.parts[0] in {"target", "dist", "build"}) and name not in LOCKFILE_NAMES:
+            if S.is_secret_review_path(posix):
+                skipped_files[posix] = "secret_path"
+                continue
+            c_kind = _classify_corpus_kind(posix, is_code_any)
+        if not (is_code_tracked or is_manifest or is_tscfg or c_kind):
             continue
         try:
             st = os.lstat(posix)
         except OSError:
             continue
         if stat.S_ISLNK(st.st_mode):
+            skipped_files[posix] = "symlink"
             continue
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_INDEX_FILE_BYTES:
+        if not stat.S_ISREG(st.st_mode):
             continue
-        if is_code:
+        if st.st_size > MAX_INDEX_FILE_BYTES:
+            skipped_files[posix] = "too_large"
+            continue
+        if is_code_tracked:
             files.append(posix)
             file_stats[posix] = (st.st_mtime_ns, st.st_size)
         if is_manifest or is_tscfg:
@@ -10834,6 +11857,8 @@ def discover_files_and_manifests(
                 manifest_paths.append(posix)
             if name in ("tsconfig.json", "jsconfig.json"):
                 tsconfig_paths.append(posix)
+        if c_kind:
+            corpus_candidates[posix] = (st.st_mtime_ns, st.st_size, c_kind, 1 if in_tracked else 0)
 
     # O(1) root fallback for untracked manifests/tsconfigs at repo root
     for fn in sorted(MANIFEST_NAMES | {"tsconfig.json", "jsconfig.json"}):
@@ -10843,7 +11868,7 @@ def discover_files_and_manifests(
             st = os.lstat(fn)
         except OSError:
             continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_INDEX_FILE_BYTES:
             continue
         if not (root_res / fn).resolve().is_relative_to(root_res):
             continue
@@ -10852,8 +11877,10 @@ def discover_files_and_manifests(
             manifest_paths.append(fn)
         else:
             tsconfig_paths.append(fn)
+        if fn not in corpus_candidates and not S.is_secret_review_path(fn):
+            corpus_candidates[fn] = (st.st_mtime_ns, st.st_size, "config", 0)
 
-    return files, file_stats, manifest_stats, sorted(set(manifest_paths)), sorted(set(tsconfig_paths))
+    return files, file_stats, manifest_stats, sorted(set(manifest_paths)), sorted(set(tsconfig_paths)), corpus_candidates, skipped_files
 
 def build_resolver(files: list[str], manifest_paths: list[str], file_infos: dict[str, dict] | None = None) -> dict:
     lookup: dict[str, str] = {}
@@ -11252,7 +12279,7 @@ def cache_staleness_warning(data: dict, max_age_days: int) -> str:
         pass
     return ""
 
-def load_or_build(cache_path: Path, roots: list[str], force: bool = False, no_rebuild: bool = False) -> dict:
+def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool = False, no_rebuild: bool = False) -> dict:
     prev = {}
     if cache_path.is_file():
         try:
@@ -11264,18 +12291,21 @@ def load_or_build(cache_path: Path, roots: list[str], force: bool = False, no_re
     if no_rebuild and prev:
         return prev
 
-    files, file_stats, cur_manifest_stats, manifest_paths, tsconfig_paths = discover_files_and_manifests(roots)
+    files, file_stats, cur_manifest_stats, manifest_paths, tsconfig_paths, corpus_cands, skipped_files = discover_files_and_manifests(roots)
+    cur_corpus_stats = {p: [st[0], st[1], st[2], st[3]] for p, st in sorted(corpus_cands.items())}
     old_files = prev.get("files", {})
     if not force and len(old_files) >= 4 and len(files) < len(old_files) * 0.5:
         print(f"NEEDS_DECISION (SHRINK-GUARD): indexed source files shrank ({len(old_files)} -> {len(files)}); check CWD/roots or pass --force", file=sys.stderr)
         sys.exit(4)
 
-    # Zero-read / zero-write fast-path when file set, file (mtime_ns, size), and manifest stats are all identical
+    # Zero-read / zero-write fast-path when file set, file (mtime_ns, size), manifest stats, corpus stats, and SQLite DB all exist & match
     if (
         prev
         and not force
+        and db_path.is_file()
         and set(files) == set(old_files.keys())
         and prev.get("manifest_stats") == cur_manifest_stats
+        and prev.get("corpus_stats") == cur_corpus_stats
         and all(
             old_files[f].get("mtime_ns") == file_stats[f][0] and old_files[f].get("size") == file_stats[f][1]
             for f in files
@@ -11293,24 +12323,43 @@ def load_or_build(cache_path: Path, roots: list[str], force: bool = False, no_re
             continue
         dirty_items.append((f, mtime_ns, size, old_entry))
 
+    decoded_cache: dict[str, str] = {}
     def process_dirty(item):
         f, mtime_ns, size, old_entry = item
         raw = Path(f).read_bytes()
         h = sha256_bytes(raw)
         if not force and old_entry and old_entry.get("sha256") == h:
-            return f, {**old_entry, "mtime_ns": mtime_ns, "size": size}
-        parsed = extract_file(f, raw.decode("utf-8", errors="replace"))
-        return f, {"sha256": h, "mtime_ns": mtime_ns, "size": size, **parsed}
+            return f, {**old_entry, "mtime_ns": mtime_ns, "size": size}, None
+        txt = raw.decode("utf-8", errors="replace")
+        parsed = extract_file(f, txt)
+        return f, {"sha256": h, "mtime_ns": mtime_ns, "size": size, "loc": len(txt.splitlines()), **parsed}, txt
 
     if len(dirty_items) >= 32:
         workers = max(2, min(8, os.cpu_count() or 4))
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for f, entry in ex.map(process_dirty, dirty_items):
+            for f, entry, txt in ex.map(process_dirty, dirty_items):
                 new_files[f] = entry
+                if txt is not None:
+                    decoded_cache[f] = txt
     else:
         for item in dirty_items:
-            f, entry = process_dirty(item)
+            f, entry, txt = process_dirty(item)
             new_files[f] = entry
+            if txt is not None:
+                decoded_cache[f] = txt
+
+    # Also parse untracked Day-0 code files for DB symbol/chunk extraction (kept out of tracked `files` for --check-map)
+    db_code_files = dict(new_files)
+    for cf, (mns, sz, ck, tracked) in sorted(corpus_cands.items()):
+        if ck == "code" and tracked == 0 and cf not in db_code_files:
+            try:
+                raw_u = Path(cf).read_bytes()
+                txt_u = raw_u.decode("utf-8", errors="replace")
+                decoded_cache[cf] = txt_u
+                parsed_u = extract_file(cf, txt_u)
+                db_code_files[cf] = {"sha256": sha256_bytes(raw_u), "mtime_ns": mns, "size": sz, "loc": len(txt_u.splitlines()), **parsed_u}
+            except OSError:
+                pass
 
     ts_aliases = load_ts_aliases(Path.cwd(), tsconfig_paths)
     resolver = build_resolver(files, manifest_paths, file_infos=new_files)
@@ -11325,12 +12374,40 @@ def load_or_build(cache_path: Path, roots: list[str], force: bool = False, no_re
                         seen_e.add(key)
                         edges.append({"source": f, "target": tgt, "line": imp["line"], "kind": imp["kind"], "confidence": "EXTRACTED"})
 
+    leaves, pm_edges, feats, _ = load_project_map_meta()
+    db_stats = G.sync_repo_db(
+        db_path,
+        code_files=db_code_files,
+        code_edges=edges,
+        corpus_candidates=corpus_cands,
+        skipped_files=skipped_files,
+        decoded_cache=decoded_cache,
+        leaves=leaves,
+        pm_edges=pm_edges,
+        feats=feats,
+        root_dir=Path.cwd(),
+        force=force,
+    )
+    kind_counts: dict[str, int] = defaultdict(int)
+    for _, (_, _, ck, _) in corpus_cands.items():
+        kind_counts[ck] += 1
+
     manifests, dev_manifests = extract_manifests(manifest_paths)
     data = {
         "schema_version": SCHEMA_VERSION,
         "directed": True,
         "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "manifest_stats": cur_manifest_stats,
+        "corpus_stats": cur_corpus_stats,
+        "corpus_summary": {
+            "db": db_path.as_posix(),
+            "fts5": db_stats["fts5"],
+            "chunks": db_stats["total_chunks"],
+            "nodes": db_stats["total_nodes"],
+            "edges": db_stats["total_edges"],
+            "skipped_files": db_stats["skipped_files"],
+            "kinds": dict(sorted(kind_counts.items())),
+        },
         "files": new_files,
         "edges": edges,
         "manifests": manifests,
@@ -11422,7 +12499,7 @@ def check_map_drift(data: dict) -> tuple[list[str], list[str]]:
                     warns.append(f"manifest {mf} dep '{dep}' not listed in PROJECT-MAP.md §2.2")
     return sorted(set(errs)), sorted(set(warns))
 
-def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_warn: str):
+def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_warn: str, db_path: Path | None = None):
     files = data["files"]
     target = S.norm_rel_path(target) if target.startswith("./") else target
     matches = []
@@ -11526,6 +12603,14 @@ def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_wa
         "name_only_generic_skipped": name_only_generic_skipped,
         "note": "static_index_only_excludes_dynamic_dispatch",
     }
+    cross_ctx = {"tests": [], "adrs": [], "tasks": [], "findings": [], "lessons": []}
+    if db_path and db_path.is_file():
+        try:
+            conn = G.open_db(db_path, create=False)
+            cross_ctx = G.query_cross_artifact_context(conn, sorted(affected_files), aff_consts)
+            conn.close()
+        except Exception:
+            pass
     if as_json:
         print(json.dumps({
             "root": f"{root_file}:L{sym_line} ({sym_name})",
@@ -11535,6 +12620,7 @@ def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_wa
             "constituents": aff_consts,
             "features": aff_feats,
             "vias": [{"file": f, "line": l, "via": k, "target": t} for f, l, k, t in dedup_vias],
+            "cross_artifact": cross_ctx,
             "not_shown": not_shown,
             "staleness_warning": stale_warn or None,
         }, indent=2))
@@ -11543,6 +12629,10 @@ def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_wa
         print(f"@ok root={root_file}:L{sym_line} sym={sym_name} direct={','.join(sorted(direct_files))} name_only={','.join(sorted(name_only_files)) or 'none'} consts={','.join(aff_consts) or 'none'}")
         for f, l, k, t in dedup_vias[:25]:
             print(f"@via f={f}:L{l} kind={k} target={t}")
+        for bucket, key in (("adr", "adrs"), ("task", "tasks"), ("finding", "findings"), ("lesson", "lessons"), ("test", "tests")):
+            items = cross_ctx.get(key) or []
+            if items:
+                print(f"@{bucket}s {','.join(it['id'] for it in items[:8])}")
         print(f"@not_shown vias_clipped={vias_clipped} name_only_generic_skipped={name_only_generic_skipped} note=static_only")
         if stale_warn:
             print(stale_warn, file=sys.stderr)
@@ -11553,6 +12643,10 @@ def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_wa
         print("  Name-only:   ", ", ".join(sorted(name_only_files)))
     print("  Constituents:", ", ".join(aff_consts) or "none")
     print("  Features:    ", ", ".join(aff_feats) or "none")
+    for label, key in (("Tests", "tests"), ("Governing ADRs", "adrs"), ("Active tasks", "tasks"), ("Open findings", "findings"), ("Lessons", "lessons")):
+        items = cross_ctx.get(key) or []
+        if items:
+            print(f"  {label + ':':14s}", ", ".join(it["label"][:60] for it in items[:6]))
     if dedup_vias:
         print("  Call/import sites:")
         for f, l, k, t in dedup_vias[:25]:
@@ -11561,7 +12655,7 @@ def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_wa
     if stale_warn:
         print(stale_warn, file=sys.stderr)
 
-def cmd_query(data: dict, question: str, vocab_only: bool, budget: int, hops: int, compact: bool, stale_warn: str):
+def cmd_query(data: dict, question: str, vocab_only: bool, budget: int, hops: int, compact: bool, stale_warn: str, db_path: Path | None = None):
     if budget <= 0:
         print(f"USAGE: --budget must be > 0, got {budget}", file=sys.stderr)
         sys.exit(2)
@@ -11575,6 +12669,16 @@ def cmd_query(data: dict, question: str, vocab_only: bool, budget: int, hops: in
         return
     q_norm = question.strip().lower()
     terms = [t for t in tokenize(question) if t not in STOPWORDS] or tokenize(question)
+    bm25_by_file: dict[str, tuple[float, int]] = {}
+    if db_path and db_path.is_file():
+        try:
+            fres = G.search_db(db_path, question, kind="code", top_n=25, context_lines=0, enable_literal_floor=False)
+            for hit in fres.get("results") or []:
+                fp = hit["file"]
+                if fp not in bm25_by_file or hit["score"] > bm25_by_file[fp][0]:
+                    bm25_by_file[fp] = (float(hit["score"]), int(hit["start_line"]))
+        except Exception:
+            pass
     scored = []
     for f, info in data["files"].items():
         path_toks = set(tokenize(f))
@@ -11582,6 +12686,9 @@ def cmd_query(data: dict, question: str, vocab_only: bool, budget: int, hops: in
         for t in terms:
             if t in path_toks:
                 best += 0.5
+        bm_sc, bm_ln = bm25_by_file.get(f, (0.0, 1))
+        bm_bonus = min(50.0, bm_sc)
+        file_has_sym = False
         for s in info["symbols"]:
             sl = s["name"].lower()
             stoks = set(tokenize(s["name"]))
@@ -11596,9 +12703,10 @@ def cmd_query(data: dict, question: str, vocab_only: bool, budget: int, hops: in
                 elif t in sl:
                     sc += 1.0
             if sc > 0:
-                scored.append((sc + best, f"{f}:L{s['line']} [{s['kind']}] {s['name']}", f, s["line"], s["kind"], s["name"]))
-        if best > 0:
-            scored.append((best, f"{f} [file]", f, 1, "file", Path(f).name))
+                file_has_sym = True
+                scored.append((sc + best + bm_bonus, f"{f}:L{s['line']} [{s['kind']}] {s['name']}", f, s["line"], s["kind"], s["name"]))
+        if best > 0 or (bm_bonus > 0 and not file_has_sym):
+            scored.append((best + bm_bonus, f"{f}:L{bm_ln} [file]" if bm_ln > 1 else f"{f} [file]", f, bm_ln, "file", Path(f).name))
     if not scored:
         if compact:
             print(f'@no q="{S.compact_escape(question)}" why=no-match-in-code-index')
@@ -11656,7 +12764,7 @@ def cmd_query(data: dict, question: str, vocab_only: bool, budget: int, hops: in
     if stale_warn:
         print(stale_warn, file=sys.stderr)
 
-def cmd_hubs(data: dict, top_n: int, compact: bool, stale_warn: str):
+def cmd_hubs(data: dict, top_n: int, compact: bool, stale_warn: str, db_path: Path | None = None, as_json: bool = False):
     if top_n < 0:
         print(f"USAGE: --top must be >= 0, got {top_n}", file=sys.stderr)
         sys.exit(2)
@@ -11672,9 +12780,38 @@ def cmd_hubs(data: dict, top_n: int, compact: bool, stale_warn: str):
     all_ranked = sorted(((t, len(srcs)) for t, srcs in importers.items()), key=lambda x: (-x[1], x[0]))
     ranked = all_ranked[:top_n]
     clipped = max(0, len(all_ranked) - len(ranked))
+    struct = None
+    if db_path and db_path.is_file():
+        try:
+            conn = G.open_db(db_path, create=False)
+            struct = G.analyze_graph_structure(conn)
+            conn.close()
+        except Exception:
+            struct = None
+    if as_json:
+        out = {
+            "fan_in": [{"file": f, "indeg": d} for f, d in ranked],
+            "fan_out": (struct.get("fan_out") or [])[:top_n] if struct else [],
+            "articulation_points": struct.get("articulation_points") or [] if struct else [],
+            "bridges": (struct.get("bridges") or [])[:top_n] if struct else [],
+            "surprising_edges": (struct.get("surprising_edges") or [])[:top_n] if struct else [],
+            "orphans": (struct.get("orphans") or [])[:top_n] if struct else [],
+            "communities": struct.get("communities") or [] if struct else [],
+            "not_shown": {"hubs_clipped": clipped, "test_edges_excluded": test_edges_skipped},
+        }
+        print(json.dumps(out, indent=2))
+        return
     if compact:
         for f, deg in ranked:
             print(f"@ok f={f} indeg={deg}")
+        if struct:
+            for fo in (struct.get("fan_out") or [])[:5]:
+                if fo["outdeg"] >= 2:
+                    print(f"@fanout f={fo['file']} outdeg={fo['outdeg']}")
+            for ap in (struct.get("articulation_points") or [])[:5]:
+                print(f"@bridge_node f={ap}")
+            for se in (struct.get("surprising_edges") or [])[:5]:
+                print(f"@surprise src={se['source']} dst={se['target']} score={se['score']} why={','.join(se['reasons'])}")
         print(f"@not_shown hubs_clipped={clipped} test_edges_excluded={test_edges_skipped}")
     else:
         print(f"Top hubs (distinct non-test runtime importers, total files={len(data['files'])}, edges={len(data['edges'])}):")
@@ -11682,6 +12819,24 @@ def cmd_hubs(data: dict, top_n: int, compact: bool, stale_warn: str):
             print(f"  {deg:3d}  {f}")
         if not ranked:
             print("  (none)")
+        if struct:
+            fo_top = [x for x in (struct.get("fan_out") or [])[:top_n] if x["outdeg"] >= 2]
+            if fo_top:
+                print("Top fan-out orchestrators (outgoing runtime imports):")
+                for x in fo_top[:5]:
+                    print(f"  {x['outdeg']:3d}  {x['file']}")
+            if struct.get("articulation_points"):
+                print("Articulation points (cut vertices):", ", ".join(struct["articulation_points"][:10]))
+            if struct.get("bridges"):
+                print("Bridge edges:", ", ".join(f"{b['a']} <-> {b['b']}" for b in struct["bridges"][:8]))
+            if struct.get("surprising_edges"):
+                print("Surprising cross-community/layer edges:")
+                for se in struct["surprising_edges"][:8]:
+                    print(f"  ({se['score']:.1f}) {se['source']} -> {se['target']} [{', '.join(se['reasons'])}]")
+            if struct.get("communities"):
+                print(f"Louvain communities ({len(struct['communities'])}):")
+                for c in struct["communities"][:8]:
+                    print(f"  C{c['id']} {c['label']} ({c['node_count']} files, cohesion={c['cohesion']})")
         print(f"not_shown: hubs_clipped={clipped}, test_edges_excluded={test_edges_skipped}")
     if stale_warn:
         print(stale_warn, file=sys.stderr)
@@ -11900,10 +13055,544 @@ def cmd_verify_docs(data: dict, strict: bool):
         sys.exit(1)
     print(f"OK: verify-docs clean ({checked} documented symbol/path reference(s) verified live; not_shown: skipped_planned={skipped_planned}, skipped_placeholders_or_routes={skipped_non_syms}).")
 
+def _run_xerj_backend(query: str, *, kind: str, file_glob: str, top_n: int, budget: int, as_json: bool, compact: bool):
+    xerj_bin = shutil.which("xerj")
+    if not xerj_bin:
+        print("ERROR: --backend xerj requested, but 'xerj' was not found in PATH; omit --backend or use --backend builtin.", file=sys.stderr)
+        sys.exit(2)
+    cmd = [xerj_bin, "search", query, "-k", str(max(1, top_n))]
+    if file_glob:
+        cmd += ["--prefix", file_glob.rstrip("*")]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        print("ERROR: xerj search timed out after 30s.", file=sys.stderr)
+        sys.exit(1)
+    # Mandatory smort secret redaction around xerj output (closes xerj's default unredacted indexing gap!)
+    out = S.redact_secrets((res.stdout or "").strip())
+    err = S.redact_secrets((res.stderr or "").strip())
+    if res.returncode != 0:
+        print(err or out or f"ERROR: xerj exited {res.returncode}", file=sys.stderr)
+        sys.exit(res.returncode if res.returncode in (1, 2, 3, 4) else 1)
+    if budget > 0 and len(out) > budget:
+        out = out[:budget]
+    if as_json:
+        print(json.dumps({"query": query, "backend": "xerj", "kind": kind, "file_glob": file_glob or None, "raw_output": out}, indent=2))
+    elif compact:
+        for idx, ln in enumerate([l for l in out.splitlines() if l.strip()][:top_n], 1):
+            print(f'@hit rank={idx} backend=xerj text="{S.compact_escape(ln[:200])}"')
+        print("@not_shown backend=xerj")
+    else:
+        print(out)
+
+def cmd_search(
+    db_path: Path,
+    query: str,
+    *,
+    kind: str,
+    file_glob: str,
+    top_n: int,
+    context_lines: int,
+    budget: int,
+    backend: str,
+    fmt: str,
+    compact: bool,
+    as_json: bool,
+    stale_warn: str,
+):
+    if top_n <= 0 or context_lines < 0 or budget <= 0:
+        print("USAGE: --top > 0, --context >= 0, --budget > 0 required", file=sys.stderr)
+        sys.exit(2)
+    if kind not in CORPUS_KINDS:
+        print(f"USAGE: --kind must be one of {', '.join(CORPUS_KINDS)}, got '{kind}'", file=sys.stderr)
+        sys.exit(2)
+    if backend == "xerj" or (backend == "auto" and shutil.which("xerj")):
+        _run_xerj_backend(query, kind=kind, file_glob=file_glob, top_n=top_n, budget=budget, as_json=as_json, compact=compact)
+        return
+
+    payload = G.search_db(
+        db_path, query, kind=kind, file_glob=file_glob, top_n=top_n,
+        context_lines=context_lines, root_dir=Path.cwd(), enable_literal_floor=True,
+    )
+    payload["staleness_warning"] = stale_warn or None
+    results = payload["results"]
+    if not results:
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        elif fmt == "leane":
+            sys.stdout.write(G.format_leane(payload, max_bytes=budget))
+        elif compact:
+            print(f'@no q="{S.compact_escape(query)}" kind={kind} why=no-match-in-corpus')
+        else:
+            print(f"NOT FOUND: no indexed corpus chunks matched '{query}' (kind={kind}).", file=sys.stderr)
+        sys.exit(4)
+
+    if as_json or fmt == "json":
+        print(json.dumps(payload, indent=2))
+        return
+    if fmt == "leane":
+        sys.stdout.write(G.format_leane(payload, max_bytes=budget))
+        if stale_warn:
+            print(stale_warn, file=sys.stderr)
+        return
+    ns = payload["not_shown"]
+    if compact:
+        used, degraded = 0, 0
+        for r in results:
+            one_snip = re.sub(r"\s+", " ", r["snippet"]).strip()[:140]
+            full_l = (
+                f'@hit rank={r["rank"]} score={r["score"]:.2f} kind={r["kind"]} f={r["snippet_range"]} '
+                f'title="{S.compact_escape(r["title"][:60])}" snip="{S.compact_escape(one_snip)}"'
+            )
+            loc_l = f'@hit rank={r["rank"]} score={r["score"]:.2f} kind={r["kind"]} f={r["snippet_range"]} locator_only=1'
+            if used + len(full_l) + 1 <= budget:
+                print(full_l)
+                used += len(full_l) + 1
+            elif used + len(loc_l) + 1 <= budget:
+                print(loc_l)
+                used += len(loc_l) + 1
+                degraded += 1
+            else:
+                degraded += 1
+        if payload.get("stale_files"):
+            print(f"weak index-stale ({len(payload['stale_files'])}) | fix: scripts/verify/code-index build")
+        print(f"@not_shown hits_clipped={ns['hits_clipped']} locator_only={degraded} corpus_chunks={ns['corpus_chunks']} backend={payload['backend']}")
+        if stale_warn:
+            print(stale_warn, file=sys.stderr)
+        return
+
+    out_lines = [f"Search: {query} (backend={payload['backend']}, kind={kind}, terms={', '.join(payload['terms'])}, hits={payload['total_hits']})"]
+    if payload.get("stale_files"):
+        out_lines.append(f"  weak index-stale ({len(payload['stale_files'])} modified file(s); run scripts/verify/code-index build)")
+    used, degraded = sum(len(l) + 1 for l in out_lines), 0
+    for r in results:
+        hdr = f"  {r['rank']}. ({r['score']:.2f}) [{r['kind']}] {r['file']}:L{r['start_line']}-L{r['end_line']}  {r['title']}"
+        snip_ls = [f"     | {s_ln[:140]}" for s_ln in r["snippet"].splitlines()[:6]]
+        blk_len = len(hdr) + 1 + sum(len(x) + 1 for x in snip_ls)
+        if used + blk_len <= budget:
+            out_lines.append(hdr)
+            out_lines.extend(snip_ls)
+            used += blk_len
+        elif used + len(hdr) + 1 <= budget:
+            out_lines.append(hdr + " [locator-only]")
+            used += len(hdr) + 16
+            degraded += 1
+        else:
+            degraded += 1
+    print("\n".join(out_lines))
+    print(f"not_shown: hits_clipped={ns['hits_clipped']}, locator_only={degraded}, corpus_chunks={ns['corpus_chunks']}, backend={payload['backend']}")
+    if stale_warn:
+        print(stale_warn, file=sys.stderr)
+
+def cmd_def(db_path: Path, symbol: str, as_json: bool, compact: bool):
+    conn = G.open_db(db_path, create=False)
+    rc, defs = G.query_def(conn, symbol)
+    conn.close()
+    if rc != 0:
+        if compact:
+            print(f'@no sym="{S.compact_escape(symbol)}" why=not-found')
+        else:
+            print(f"NOT FOUND: symbol '{symbol}' not defined in code index.", file=sys.stderr)
+        sys.exit(rc)
+    if as_json:
+        print(json.dumps({"symbol": symbol, "definitions": defs}, indent=2))
+        return
+    if compact:
+        for d in defs[:15]:
+            print(f'@def f={d["file"]}:L{d["line"]}-L{d["end_line"]} kind={d["kind"]} sym={d["qualname"]} sig="{S.compact_escape(d["signature"][:100])}"')
+        return
+    for d in defs[:15]:
+        print(f"{d['file']}:L{d['line']}-L{d['end_line']} [{d['kind']}] {d['signature'] or d['qualname']}")
+        if d.get("doc"):
+            print(f"  {d['doc']}")
+
+def cmd_callers(db_path: Path, symbol: str, as_json: bool, compact: bool):
+    conn = G.open_db(db_path, create=False)
+    rc, res = G.query_callers(conn, symbol, Path.cwd())
+    conn.close()
+    if rc != 0:
+        print(res.get("error", f"NOT FOUND: '{symbol}'"), file=sys.stderr)
+        sys.exit(rc)
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return
+    if compact:
+        for g in res["graph_callers"]:
+            print(f"@caller f={g['file']}:L{g['line']} sym={g['caller']} src=graph")
+        for lx in res["lexical_only_callers"]:
+            print(f"@caller f={lx['file']}:L{lx['line']} src=lexical-only")
+        print(f"@not_shown graph={len(res['graph_callers'])} lexical_only={len(res['lexical_only_callers'])}")
+        return
+    print(f"Callers of {symbol}:")
+    for g in res["graph_callers"]:
+        print(f"  [graph]        {g['file']}:L{g['line']} ({g['caller']})")
+    for lx in res["lexical_only_callers"]:
+        print(f"  [lexical-only] {lx['file']}:L{lx['line']}  {lx['snippet']}")
+    if not res["graph_callers"] and not res["lexical_only_callers"]:
+        print("  (none)")
+
+def cmd_path(db_path: Path, src_q: str, dst_q: str, as_json: bool, compact: bool):
+    conn = G.open_db(db_path, create=False)
+    rc, res = G.find_shortest_path(conn, src_q, dst_q)
+    conn.close()
+    if rc != 0:
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(res.get("error", "NOT FOUND"), file=sys.stderr)
+            for c in res.get("candidates") or []:
+                print(f"  {c}", file=sys.stderr)
+        sys.exit(rc)
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return
+    if compact:
+        print(f"@ok src={res['source']} dst={res['target']} hops={res.get('hop_count', len(res['hops']))} weakest={res['weakest_confidence']} cost={res['cost']}")
+        for h in res["hops"]:
+            print(f"@hop from={h['from']} rel={h['rel']} to={h['to']} conf={h['confidence']} at={h['source_file']}:L{h['line']}")
+        return
+    print(f"Path {res['source']} -> {res['target']} ({len(res['hops'])} hop(s), weakest={res['weakest_confidence']}, cost={res['cost']}):")
+    for h in res["hops"]:
+        print(f"  {h['from']} --[{h['rel']} | {h['confidence']}]--> {h['to']}  ({h['source_file']}:L{h['line']})")
+
+def cmd_explain(db_path: Path, target: str, as_json: bool, compact: bool):
+    conn = G.open_db(db_path, create=False)
+    rc, res = G.explain_target(conn, target)
+    conn.close()
+    if rc != 0:
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(res.get("error", "NOT FOUND"), file=sys.stderr)
+            for c in res.get("candidates") or []:
+                print(f"  {c}", file=sys.stderr)
+        sys.exit(rc)
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return
+    nd = res["node"]
+    tr = res.get("truth") or {}
+    cm = res.get("community") or {}
+    if compact:
+        print(
+            f"@ok id={nd['id']} type={nd['type']} const={nd.get('constituent') or 'none'} "
+            f"badge={tr.get('truth_badge', 'UNMAPPED')} comm={cm.get('id', -1)} "
+            f"syms={len(res['symbols'])} up={len(res['upstream'])} down={len(res['downstream'])} "
+            f"adrs={len(res['adrs'])} tasks={len(res['tasks'])} findings={len(res['findings'])} lessons={len(res['lessons'])}"
+        )
+        return
+    print(f"Explain {nd['id']} ({nd['type']}, constituent={nd.get('constituent') or 'unowned'}):")
+    if tr:
+        print(f"  Truth:      {tr.get('truth_badge')} — {tr.get('reason')}")
+    if cm:
+        print(f"  Community:  C{cm['id']} {cm['label']} ({cm['node_count']} files, cohesion={cm['cohesion']})")
+    if res["symbols"]:
+        print("  Symbols:    " + ", ".join(f"{s['name']}:L{s['line']}" for s in res["symbols"][:12]))
+    if res["upstream"]:
+        print("  Imports:    " + ", ".join(res["upstream"][:12]))
+    if res["downstream"]:
+        print("  Imported by:" + " " + ", ".join(res["downstream"][:12]))
+    for lbl, key in (("Tests", "tests"), ("ADRs", "adrs"), ("Tasks", "tasks"), ("Findings", "findings"), ("Lessons", "lessons")):
+        if res.get(key):
+            print(f"  {lbl + ':':11s} " + ", ".join(x["label"][:70] for x in res[key][:6]))
+
+def cmd_map(data: dict, db_path: Path, *, out_path: str, fmt: str, want_html: bool, max_symbols: int, compact: bool, as_json: bool, stale_warn: str):
+    if max_symbols <= 0:
+        print(f"USAGE: --max-symbols must be > 0, got {max_symbols}", file=sys.stderr)
+        sys.exit(2)
+    files = data.get("files") or {}
+    edges = data.get("edges") or []
+    manifests = data.get("manifests") or {}
+    csum = data.get("corpus_summary") or {}
+
+    conn = G.open_db(db_path, create=False) if db_path.is_file() else None
+    struct = G.analyze_graph_structure(conn) if conn else {}
+    app_data = S.build_codebase_appendix("", offline=True, include_symbols=False) if Path("PROJECT-MAP.md").is_file() else None
+    freshness = (app_data or {}).get("constituents") or {}
+
+    if want_html or fmt == "html":
+        if conn is None:
+            print("ERROR: SQLite code-index DB not found; run code-index build first.", file=sys.stderr)
+            sys.exit(1)
+        rendered = V.render_offline_html_explorer(conn, title="smort Codebase Explorer", appendix_data=app_data, struct_data=struct)
+        conn.close()
+        if out_path:
+            safe_out = S.safe_repo_path(out_path, Path.cwd().resolve(), allow_secret=False)
+            if safe_out is None:
+                print(f"ERROR: refusing to write --out '{out_path}' (outside repository root, .git/, or secret path).", file=sys.stderr)
+                sys.exit(2)
+            S.atomic_write_text(safe_out, rendered)
+            print(f"OK: wrote offline HTML codebase explorer to {out_path} ({len(files)} code files).")
+        else:
+            sys.stdout.write(rendered)
+        return
+
+    lang_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"files": 0, "loc": 0, "symbols": 0})
+    dir_stats: dict[str, dict] = defaultdict(lambda: {"files": 0, "loc": 0, "symbols": []})
+    total_loc, total_syms = 0, 0
+    for fp, info in sorted(files.items()):
+        ext = Path(fp).suffix.lower() or "(none)"
+        loc = int(info.get("loc") or 0)
+        syms = info.get("symbols") or []
+        total_loc += loc
+        total_syms += len(syms)
+        lang_stats[ext]["files"] += 1
+        lang_stats[ext]["loc"] += loc
+        lang_stats[ext]["symbols"] += len(syms)
+        dkey = Path(fp).parent.as_posix()
+        dir_stats[dkey]["files"] += 1
+        dir_stats[dkey]["loc"] += loc
+        for s in syms:
+            dir_stats[dkey]["symbols"].append({"file": fp, "line": int(s.get("line", 1)), "kind": s.get("kind", "sym"), "name": s.get("name", "")})
+
+    corpus_by_kind: dict[str, dict[str, int]] = {}
+    total_chunks = int(csum.get("chunks") or 0)
+    total_cfiles = sum((csum.get("kinds") or {}).values())
+    if conn is not None:
+        for r in conn.execute("SELECT kind, COUNT(*) AS fc FROM files WHERE skipped_reason = '' GROUP BY kind ORDER BY kind").fetchall():
+            cc = conn.execute("SELECT COUNT(*) FROM chunks WHERE kind = ?", (r["kind"],)).fetchone()[0]
+            corpus_by_kind[r["kind"]] = {"files": int(r["fc"]), "chunks": int(cc)}
+        total_chunks = sum(v["chunks"] for v in corpus_by_kind.values())
+        total_cfiles = sum(v["files"] for v in corpus_by_kind.values())
+
+    top_hubs = (struct.get("fan_in") or [])[:10]
+    cycles = find_runtime_cycles(data)
+    start_here = V.compute_start_here_order(conn, freshness, limit=10) if conn else []
+    mermaid_blk = V.render_mermaid_architecture(conn, freshness) if conn else ""
+    if conn is not None:
+        conn.close()
+
+    sym_toc: list[dict] = []
+    for dkey in sorted(dir_stats):
+        for s in dir_stats[dkey]["symbols"]:
+            if len(sym_toc) < max_symbols:
+                sym_toc.append(s)
+    syms_clipped = max(0, total_syms - len(sym_toc))
+
+    payload = {
+        "schema_version": data.get("schema_version", SCHEMA_VERSION),
+        "built_at_utc": data.get("built_at_utc", ""),
+        "summary": {
+            "code_files": len(files), "total_loc": total_loc, "total_symbols": total_syms,
+            "directed_edges": len(edges), "runtime_cycles": len(cycles),
+            "corpus_files": total_cfiles, "corpus_chunks": total_chunks, "manifests": len(manifests),
+            "communities": len(struct.get("communities") or []),
+            "skipped_files": int(csum.get("skipped_files") or 0),
+        },
+        "languages": {k: dict(v) for k, v in sorted(lang_stats.items(), key=lambda x: (-x[1]["files"], x[0]))},
+        "corpus": corpus_by_kind,
+        "directories": [{"dir": d, "files": v["files"], "loc": v["loc"], "symbol_count": len(v["symbols"])} for d, v in sorted(dir_stats.items())],
+        "start_here": start_here,
+        "communities": struct.get("communities") or [],
+        "top_hubs": top_hubs,
+        "fan_out": (struct.get("fan_out") or [])[:10],
+        "articulation_points": struct.get("articulation_points") or [],
+        "surprising_edges": (struct.get("surprising_edges") or [])[:10],
+        "manifests": manifests,
+        "symbol_toc": sym_toc,
+        "not_shown": {"symbols_clipped": syms_clipped, "skipped_files": int(csum.get("skipped_files") or 0)},
+        "staleness_warning": stale_warn or None,
+    }
+
+    want_json = as_json or fmt == "json"
+    if want_json:
+        rendered = json.dumps(payload, indent=2) + "\n"
+    elif compact:
+        s = payload["summary"]
+        lines = [f"@ok code_files={s['code_files']} loc={s['total_loc']} symbols={s['total_symbols']} edges={s['directed_edges']} cycles={s['runtime_cycles']} comms={s['communities']} corpus_files={s['corpus_files']} corpus_chunks={s['corpus_chunks']} manifests={s['manifests']}"]
+        for h in top_hubs[:5]:
+            lines.append(f"@hub f={h['file']} indeg={h['indeg']}")
+        for c in (struct.get("communities") or [])[:8]:
+            lines.append(f"@comm id=C{c['id']} label={c['label']} files={c['node_count']} coh={c['cohesion']}")
+        lines.append(f"@not_shown symbols_clipped={syms_clipped} skipped_files={s['skipped_files']}")
+        rendered = "\n".join(lines) + "\n"
+    else:
+        s = payload["summary"]
+        lines = [
+            "# Codebase Structural Map (`code-index map`)",
+            f"**Summary:** `{s['code_files']}` code files (`{s['total_loc']}` LOC, `{s['total_symbols']}` symbols, `{s['directed_edges']}` directed edges, `{s['runtime_cycles']}` runtime cycle(s), `{s['communities']}` Louvain communities) · `{s['corpus_files']}` corpus files (`{s['corpus_chunks']}` FTS5 chunks) · `{s['manifests']}` manifest(s)",
+            "",
+        ]
+        if start_here:
+            lines += ["## Start Here (Onboarding Reading Order)", "| Step | File | Role | Truth |", "|---|---|---|---|"]
+            for idx_s, sh in enumerate(start_here[:8], 1):
+                lines.append(f"| {idx_s} | `{sh['file']}` | {sh['role']} | {sh['badge']} |")
+            lines.append("")
+        if mermaid_blk:
+            lines += ["## Architecture Graph", mermaid_blk, ""]
+        if payload["communities"]:
+            lines += ["## Louvain Communities", "| ID | Label | Files | Cohesion | Hub |", "|---|---|---|---|---|"]
+            for c in payload["communities"][:15]:
+                lines.append(f"| C{c['id']} | `{c['label']}` | {c['node_count']} | {c['cohesion']} | `{c['hub_node']}` |")
+            lines.append("")
+        if payload["languages"]:
+            lines += ["## Languages", "| Extension | Files | LOC | Symbols |", "|---|---|---|---|"]
+            for ext, st in payload["languages"].items():
+                lines.append(f"| `{ext}` | {st['files']} | {st['loc']} | {st['symbols']} |")
+            lines.append("")
+        if top_hubs:
+            lines += ["## Top Hubs (Runtime In-Degree)", "| File | Importers |", "|---|---|"]
+            for h in top_hubs:
+                lines.append(f"| `{h['file']}` | {h['indeg']} |")
+            lines.append("")
+        if sym_toc:
+            lines += ["## Symbol TOC (`file:line`)", "| Location | Kind | Symbol |", "|---|---|---|"]
+            for sym in sym_toc:
+                lines.append(f"| `{sym['file']}:L{sym['line']}` | `{sym['kind']}` | `{sym['name']}` |")
+            lines.append("")
+        lines.append(f"not_shown: symbols_clipped={syms_clipped}, skipped_files={s['skipped_files']}")
+        rendered = "\n".join(lines).rstrip() + "\n"
+
+    if out_path:
+        safe_out = S.safe_repo_path(out_path, Path.cwd().resolve(), allow_secret=False)
+        if safe_out is None:
+            print(f"ERROR: refusing to write --out '{out_path}' (outside repository root, .git/, or secret path).", file=sys.stderr)
+            sys.exit(2)
+        S.atomic_write_text(safe_out, rendered)
+        print(f"OK: wrote codebase structural map to {out_path} ({len(files)} code files, {total_syms} symbols, {total_chunks} corpus chunks).")
+    else:
+        sys.stdout.write(rendered)
+    if stale_warn and not want_json:
+        print(stale_warn, file=sys.stderr)
+
+def cmd_corpus(
+    rest: list[str],
+    *,
+    allow_license: bool,
+    kind: str,
+    file_glob: str,
+    top_n: int,
+    context_lines: int,
+    budget: int,
+    fmt: str,
+    compact: bool,
+    as_json: bool,
+):
+    if not rest:
+        print("USAGE: code-index corpus <index <name> <dir> [--allow-license] | refresh <name> | list | search <name> <query> | remove <name>>", file=sys.stderr)
+        sys.exit(2)
+    sub = rest[0].lower()
+
+    if sub == "list":
+        items = G.corpus_list_db()
+        if as_json:
+            print(json.dumps({"corpora": items}, indent=2))
+        elif compact:
+            if not items:
+                print("@ok corpora=0")
+            for it in items:
+                print(f"@corpus name={it['name']} spdx={it['license_spdx']} class={it['license_class']} files={it['files']} chunks={it['chunks']}")
+        else:
+            if not items:
+                print("No local reference-coding corpora indexed yet (run: scripts/verify/code-index corpus index <name> <dir>).")
+            else:
+                print(f"Reference-coding corpora ({len(items)}):")
+                for it in items:
+                    ov = " [override]" if it["license_override"] else ""
+                    print(f"  - {it['name']}: {it['license_spdx']} ({it['license_class']}{ov}) · {it['files']} files, {it['chunks']} chunks · {it['source_dir']}")
+        return
+
+    if len(rest) < 2:
+        print(f"USAGE: code-index corpus {sub} requires <name>", file=sys.stderr)
+        sys.exit(2)
+    slug = rest[1].strip()
+
+    if sub == "remove":
+        rc = G.corpus_remove_db(slug)
+        if rc == 2:
+            print(f"USAGE: invalid corpus name '{slug}'", file=sys.stderr)
+            sys.exit(2)
+        if rc == 4:
+            print(f"NOT FOUND: corpus '{slug}' does not exist.", file=sys.stderr)
+            sys.exit(4)
+        if as_json:
+            print(json.dumps({"ok": True, "removed": slug}, indent=2))
+        elif compact:
+            print(f"@ok removed={slug}")
+        else:
+            print(f"OK: removed reference corpus '{slug}'.")
+        return
+
+    if sub == "refresh":
+        dbp = G.corpus_db_path(slug)
+        if not dbp.is_file():
+            print(f"NOT FOUND: corpus '{slug}' does not exist.", file=sys.stderr)
+            sys.exit(4)
+        conn = G.open_db(dbp, create=False)
+        meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
+        conn.close()
+        src_dir_s = meta.get("source_dir", "")
+        ov_flag = allow_license or (meta.get("license_override") == "1")
+        sub, rest = "index", ["index", slug, src_dir_s]
+        allow_license = ov_flag
+
+    if sub == "index":
+        if len(rest) < 3:
+            print("USAGE: code-index corpus index <name> <dir> [--allow-license]", file=sys.stderr)
+            sys.exit(2)
+        skip_dirs = set(SKIP_DIRS_ANY) | {"target", "dist", "build", "vendor", ".next", ".nuxt", "coverage"}
+        rc, res = G.corpus_index_db(
+            slug, rest[2], allow_license=allow_license, code_exts=CODE_EXTS, doc_exts=set(DOC_EXTS),
+            config_names=set(CONFIG_NAMES), lockfiles=set(LOCKFILE_NAMES), skip_dirs=skip_dirs, extract_fn=extract_file,
+        )
+        if rc != 0:
+            if as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(res.get("error", "ERROR"), file=sys.stderr)
+            sys.exit(rc)
+        if res["license_class"] == "weak-copyleft":
+            print(f"WARN: weak-copyleft license ({res['license_spdx']}) on '{slug}' — study architecture only.", file=sys.stderr)
+        if as_json:
+            print(json.dumps(res, indent=2))
+        elif compact:
+            print(f"@ok corpus={slug} spdx={res['license_spdx']} class={res['license_class']} files={res['file_count']} chunks={res['chunk_count']} updated={res['updated_files']} cache={res['cache']}")
+        else:
+            print(f"OK: indexed reference corpus '{slug}' ({res['license_spdx']}/{res['license_class']}, {res['file_count']} files, {res['chunk_count']} FTS5 chunks, updated={res['updated_files']} -> {res['cache']}).")
+        return
+
+    if sub == "search":
+        if len(rest) < 3:
+            print("USAGE: code-index corpus search <name> <query> [--kind ...] [--file ...] [--top N]", file=sys.stderr)
+            sys.exit(2)
+        query = " ".join(rest[2:]).strip()
+        rc, res = G.corpus_search_db(slug, query, kind=kind, file_glob=file_glob, top_n=top_n, context_lines=context_lines)
+        if rc != 0:
+            if as_json:
+                print(json.dumps(res, indent=2))
+            elif compact:
+                print(f'@no corpus={slug} q="{S.compact_escape(query)}" why=no-match')
+            else:
+                print(res.get("error") or f"NOT FOUND: no chunks in '{slug}' matched '{query}'.", file=sys.stderr)
+            sys.exit(rc)
+        if as_json:
+            print(json.dumps(res, indent=2))
+            return
+        if fmt == "leane":
+            sys.stdout.write(G.format_leane(res, max_bytes=budget))
+        elif compact:
+            for r in res["results"]:
+                one_s = re.sub(r"\s+", " ", r["snippet"]).strip()[:140]
+                print(f'@hit corpus={slug} rank={r["rank"]} score={r["score"]:.2f} kind={r["kind"]} f={r["snippet_range"]} snip="{S.compact_escape(one_s)}"')
+            print(f"@not_shown hits_clipped={res['not_shown']['hits_clipped']}")
+        else:
+            print(f"Corpus Search [{slug} ({res.get('license_spdx')})]: {query} (hits={res['total_hits']})")
+            for r in res["results"]:
+                print(f"  {r['rank']}. ({r['score']:.2f}) [{r['kind']}] {r['snippet_range']}  {r['title']}")
+                for sln in r["snippet"].splitlines()[:5]:
+                    print(f"     | {sln[:140]}")
+            print(f"not_shown: hits_clipped={res['not_shown']['hits_clipped']}")
+        if res.get("staleness_warning"):
+            print(res["staleness_warning"], file=sys.stderr)
+        return
+
+    print(f"USAGE: unknown corpus subcommand '{sub}' (expected index|refresh|list|search|remove)", file=sys.stderr)
+    sys.exit(2)
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", nargs="?", default="build", help="build | affected | query | hubs | bypass | verify-docs")
-    ap.add_argument("target", nargs="?", default="", help="File, symbol, question, or hub for subcommand")
+    ap.add_argument("cmd", nargs="?", default="build", help="build | search | query | def | callers | affected | path | explain | map | corpus | hubs | bypass | verify-docs")
+    ap.add_argument("rest", nargs="*", help="Target/query/corpus sub-arguments")
     ap.add_argument("--roots", default="")
     ap.add_argument("--cache", default="verify/code-index.json")
     ap.add_argument("--worktree", choices=("", "shared", "isolated"), default="", help="Linked Git worktree cache policy (shared|isolated)")
@@ -11918,36 +13607,102 @@ def main():
     ap.add_argument("--budget", type=int, default=4000)
     ap.add_argument("--hops", type=int, default=1)
     ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--kind", default="all", help="Corpus filter for search: all|code|doc|adr|task|event|lesson|config")
+    ap.add_argument("--file", dest="file_glob", default="", help="Path glob filter for search (e.g. 'src/auth/*' or '*.md')")
+    ap.add_argument("--context", type=int, default=2, help="Context lines around matched snippet line for search/corpus search")
+    ap.add_argument("--backend", choices=("auto", "builtin", "xerj"), default="builtin", help="Search backend (default builtin SQLite FTS5; optional xerj)")
+    ap.add_argument("--parser", choices=("auto", "stdlib", "tree-sitter"), default="stdlib", help="Parser mode (default stdlib; optional tree-sitter hook)")
+    ap.add_argument("--out", default="", help="Write map output atomically to a repo-relative file")
+    ap.add_argument("--format", dest="fmt", choices=("md", "json", "leane", "html"), default="md", help="Output format (md|json|leane|html)")
+    ap.add_argument("--html", action="store_true", help="Emit zero-CDN CSP-hardened offline HTML5 Canvas explorer for map")
+    ap.add_argument("--max-symbols", type=int, default=60, help="Max symbols included in map TOC")
+    ap.add_argument("--allow-license", action="store_true", help="Override copyleft/unknown License Wall for corpus index (human-approved only)")
     ap.add_argument("--pattern", default="")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
+    _try_treesitter_available(args.parser)
+
+    if args.cmd == "corpus":
+        cmd_corpus(
+            args.rest, allow_license=args.allow_license, kind=args.kind, file_glob=args.file_glob,
+            top_n=args.top, context_lines=args.context, budget=args.budget, fmt=args.fmt,
+            compact=args.compact, as_json=args.json,
+        )
+        return
+
+    if args.cmd == "search" and (args.backend == "xerj" or (args.backend == "auto" and shutil.which("xerj"))):
+        q_xerj = " ".join(args.rest).strip()
+        if not q_xerj:
+            sys.exit(2)
+        _run_xerj_backend(q_xerj, kind=args.kind, file_glob=args.file_glob, top_n=args.top, budget=args.budget, as_json=args.json, compact=args.compact)
+        return
+
     roots = configured_roots(args.roots)
     cache_path = S.resolve_code_index_path(args.cache, args.worktree)
-    data = load_or_build(cache_path, roots, force=args.force, no_rebuild=args.no_rebuild)
+    db_path = S.resolve_code_index_db_path(args.cache, args.worktree)
+    data = load_or_build(cache_path, db_path, roots, force=args.force, no_rebuild=args.no_rebuild)
     stale_warn = cache_staleness_warning(data, args.max_age_days)
+    target = args.rest[0] if args.rest else ""
+    query_str = " ".join(args.rest).strip()
 
     if args.cmd == "affected":
-        if not args.target:
+        if not target:
             sys.exit(2)
-        cmd_affected(data, args.target, args.json, args.compact, stale_warn)
+        cmd_affected(data, target, args.json, args.compact, stale_warn, db_path=db_path)
         return
     if args.cmd == "query":
-        if not args.target and not args.vocab:
+        if not query_str and not args.vocab:
             sys.exit(2)
-        cmd_query(data, args.target, args.vocab, args.budget, args.hops, args.compact, stale_warn)
+        cmd_query(data, query_str, args.vocab, args.budget, args.hops, args.compact, stale_warn, db_path=db_path)
+        return
+    if args.cmd == "search":
+        if not query_str:
+            sys.exit(2)
+        cmd_search(
+            db_path, query_str, kind=args.kind, file_glob=args.file_glob, top_n=args.top,
+            context_lines=args.context, budget=args.budget, backend=args.backend, fmt=args.fmt,
+            compact=args.compact, as_json=args.json, stale_warn=stale_warn,
+        )
+        return
+    if args.cmd == "def":
+        if not target:
+            sys.exit(2)
+        cmd_def(db_path, target, args.json, args.compact)
+        return
+    if args.cmd == "callers":
+        if not target:
+            sys.exit(2)
+        cmd_callers(db_path, target, args.json, args.compact)
+        return
+    if args.cmd == "path":
+        if len(args.rest) < 2:
+            print("USAGE: code-index path <source> <target>", file=sys.stderr)
+            sys.exit(2)
+        cmd_path(db_path, args.rest[0], args.rest[1], args.json, args.compact)
+        return
+    if args.cmd == "explain":
+        if not target:
+            sys.exit(2)
+        cmd_explain(db_path, target, args.json, args.compact)
+        return
+    if args.cmd == "map":
+        cmd_map(
+            data, db_path, out_path=args.out, fmt=args.fmt, want_html=args.html,
+            max_symbols=args.max_symbols, compact=args.compact, as_json=args.json, stale_warn=stale_warn,
+        )
         return
     if args.cmd == "bypass":
-        if not args.target:
+        if not target:
             sys.exit(2)
-        cmd_bypass(data, args.target, args.pattern)
+        cmd_bypass(data, target, args.pattern)
         return
     if args.cmd == "verify-docs":
         cmd_verify_docs(data, args.strict)
         return
     if args.cmd == "hubs":
-        cmd_hubs(data, args.top, args.compact, stale_warn)
+        cmd_hubs(data, args.top, args.compact, stale_warn, db_path=db_path, as_json=args.json)
     elif args.cmd != "build":
         print(f"Unknown subcommand: {args.cmd}", file=sys.stderr)
         sys.exit(2)
@@ -11966,7 +13721,8 @@ def main():
         print("CODE-INDEX ERRORS:\n  " + "\n  ".join(fails))
         sys.exit(1)
     if not args.quiet and args.cmd == "build":
-        print(f"OK: code-index clean ({len(data['files'])} files, {len(data['edges'])} directed edges, {sum(len(v) for v in data['manifests'].values())} manifest deps across {len(data['manifests'])} manifest(s); cache={cache_path}).")
+        n_corpus = int((data.get("corpus_summary") or {}).get("chunks") or 0)
+        print(f"OK: code-index clean ({len(data['files'])} files, {len(data['edges'])} directed edges, {n_corpus} FTS5 corpus chunks, {sum(len(v) for v in data['manifests'].values())} manifest deps across {len(data['manifests'])} manifest(s); cache={cache_path}, db={db_path}).")
 
 if __name__ == "__main__":
     main()
@@ -14565,8 +16321,8 @@ def collect_health_and_progress(known_refs: set[str], base_ref: str = "", offlin
         and Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file()
     )
 
-    ci_path = Path("verify/code-index.json")
-    if not ci_path.is_file():
+    ci_path = S.find_existing_code_index_path()
+    if ci_path is None:
         ci_status = "missing"
     else:
         age_d = S.code_index_age_days(ci_path)
@@ -14650,6 +16406,13 @@ def main():
         vrep = S.version_report()
         tpl_ver = S.read_template_version(Path("AGENTS.md")) or vrep["installed_version"]
         health, progress = collect_health_and_progress(known_refs, base_ref=base_ref, offline=args.offline)
+        appendix_data = S.build_codebase_appendix(base_ref, offline=args.offline, include_symbols=False)
+        app_sum = appendix_data["summary"]
+        app_attn = [
+            f"{cid}:{c['truth_badge']}"
+            for cid, c in sorted((appendix_data.get("constituents") or {}).items())
+            if c.get("truth_badge") in ("DEGRADED", "STALE")
+        ][:10]
         usage_7d = S.summarize_usage_7d(ref=base_ref)
         usage_alerts = _parse_usage_alerts(usage_7d, base_ref)
         continuation = build_continuation_packet(branch, base_ref, agent_slug)
@@ -14711,6 +16474,8 @@ def main():
         },
         "health": health,
         "progress": progress,
+        "appendix_summary": app_sum,
+        "appendix_attention": app_attn,
         "usage_7d": usage_7d,
         "usage_alerts": usage_alerts,
         "continuation": continuation,
@@ -14742,6 +16507,7 @@ def main():
             f"@state branch={branch} sha={sha} base={payload['state']['base']} tpl={tpl_ver} installed={vrep['installed_version']} latest={vrep['latest_version']} edition={vrep['edition']} mode={vrep['version_mode']} lane={args.lane} a0_flow={a0_flow} lifecycle={lifecycle} freeze={freeze}",
             f"@health dirty={health['dirty_files']} dev_ahead={health['dev_ahead']} hooks={health['hooks']} code_index={health['code_index']}",
             f"@progress features=\"{progress['features']}\" ready={progress['tasks_ready']} active={progress['tasks_active']} staged={progress['tasks_staged']} drafts={progress['draft_inbox']} awaiting_slot_local={progress['awaiting_slot_local']}",
+            f"@appendix working={app_sum['working']}/{app_sum['constituents_total']} stale={app_sum['stale']} degraded={app_sum['degraded']} in_progress={app_sum['in_progress']} lacking={app_sum['lacking']} findings={app_sum['open_findings']} flaky={app_sum['flaky_active']}" + (f" attention={','.join(app_attn)}" if app_attn else ""),
             f"@role {tip}",
         ]
         if continuation:
@@ -14792,6 +16558,7 @@ def main():
         f"- **Autonomy:** `A0_FLOW={a0_flow}` · **Lifecycle:** `{lifecycle}` · **Release freeze:** `{freeze}`",
         f"- **Health:** dirty={health['dirty_files']} · smort/dev ahead={health['dev_ahead']} · hooks={health['hooks']} · code-index={health['code_index']}",
         f"- **Progress:** {progress['features']} · ready={progress['tasks_ready']} active={progress['tasks_active']} staged={progress['tasks_staged']} drafts={progress['draft_inbox']} · local awaiting-slot={progress['awaiting_slot_local']}",
+        f"- **Codebase truth:** working={app_sum['working']}/{app_sum['constituents_total']} · stale={app_sum['stale']} · degraded={app_sum['degraded']} · in-progress={app_sum['in_progress']} · lacking={app_sum['lacking']}" + (f" · attention=`{','.join(app_attn)}`" if app_attn else "") + " (`scripts/verify/project-map --appendix`)",
         f"- **Role directive:** {tip}",
     ]
     if continuation:
@@ -15953,7 +17720,7 @@ Installs .githooks/pre-commit (fail-closed fake-work-scan --staged with tamper/l
 (blocks direct/force pushes to protected branches unless SMORT_ALLOW_MAIN_PUSH=1 and blocks force-pushes to smort/dev),
 and sets local git config core.hooksPath .githooks."""
 from __future__ import annotations
-import argparse, os, re, shlex, subprocess, sys
+import argparse, json, os, re, shlex, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -16071,6 +17838,25 @@ done
 exit 0
 """
 
+POST_REFRESH_BODY = """#!/usr/bin/env bash
+# Non-blocking local SQLite FTS5 code-index refresh (never modifies tracked files, never blocks git ops)
+if [[ -x scripts/verify/code-index ]]; then
+  PY_SAFE=(python3 -B)
+  if python3 -P -B -c "" >/dev/null 2>&1; then
+    PY_SAFE=(python3 -P -B)
+  fi
+  "${PY_SAFE[@]}" scripts/verify/code-index build --quiet >/dev/null 2>&1 || true
+fi
+exit 0
+"""
+
+AGENT_RULES_SNIPPET = """## smort orientation (auto-generated by scripts/verify/install-hooks --agents)
+- Start every session / post-compaction resume with 1 call: `scripts/verify/smort resume --lane solo --compact`.
+- Orient before raw grepping: `scripts/verify/smort search "<query>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort path <A> <B>`, `smort affected <target>`, `smort appendix --compact`.
+- Optional zero-dep read-only MCP server: command `scripts/verify/smort`, args `["mcp"]` (8 read-only tools, <5 KB schema).
+- Anti-circularity: indexes accelerate orientation only — never cite them as verification proof; run `scripts/verify/gate` / `smort-verify` on live code.
+"""
+
 def repo_root() -> Path:
     res = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     return Path(res.stdout.strip()) if res.returncode == 0 and res.stdout.strip() else Path.cwd()
@@ -16083,13 +17869,33 @@ def current_hooks_path(local_only: bool = False) -> str:
 def main():
     ap = argparse.ArgumentParser(description="Install, check, or uninstall smort .githooks")
     ap.add_argument("--protected", default="main,master", help="Comma-separated protected branches (default: main,master)")
+    ap.add_argument("--refresh-index", action="store_true", help="Also install non-blocking post-commit & post-checkout local code-index refresh hooks")
+    ap.add_argument("--agents", action="store_true", help="Emit/write thin agent pointer rules & read-only smort mcp config snippet (no Read/Grep blocking)")
+    ap.add_argument("--write-agents", default="", help="With --agents, write agent pointer snippet atomically to a repo-relative file (e.g. CLAUDE.md)")
     ap.add_argument("--check", action="store_true", help="Verify smort hooks are installed, executable, and intact")
     ap.add_argument("--uninstall", action="store_true", help="Unset local git core.hooksPath if set to .githooks")
-    ap.add_argument("--remove-files", action="store_true", help="With --uninstall, also remove .githooks/pre-commit and .githooks/pre-push")
+    ap.add_argument("--remove-files", action="store_true", help="With --uninstall, also remove installed .githooks scripts")
     args = ap.parse_args()
 
-    hooks_dir = repo_root() / ".githooks"
+    root = repo_root()
+    if args.agents:
+        mcp_snippet = json.dumps({"mcpServers": {"smort": {"command": "scripts/verify/smort", "args": ["mcp"]}}}, indent=2)
+        if args.write_agents:
+            safe_out = S.safe_repo_path(args.write_agents, root.resolve(), allow_secret=False)
+            if safe_out is None:
+                print(f"ERROR: refusing to write --write-agents '{args.write_agents}' (outside repo root or secret path).", file=sys.stderr)
+                sys.exit(2)
+            S.atomic_write_text(safe_out, AGENT_RULES_SNIPPET + "\n```json\n" + mcp_snippet + "\n```\n")
+            print(f"OK: wrote agent orientation snippet + read-only smort mcp config to {args.write_agents}.")
+        else:
+            print(AGENT_RULES_SNIPPET)
+            print("# Read-only MCP server config (stdio, zero external deps):")
+            print(mcp_snippet)
+        return
+
+    hooks_dir = root / ".githooks"
     pc, pp = hooks_dir / "pre-commit", hooks_dir / "pre-push"
+    pcom, pchk = hooks_dir / "post-commit", hooks_dir / "post-checkout"
 
     if args.check:
         hp = current_hooks_path()
@@ -16134,17 +17940,24 @@ def main():
                         )
                     elif S.sha256_text(pp_txt) != S.sha256_text(build_pre_push_body(parsed_prot)):
                         errs.append(f"tampered hook content in {pp} (SHA-256 mismatch; re-run install-hooks)")
+        for opt_h in (pcom, pchk):
+            if opt_h.is_file():
+                if not os.access(opt_h, os.X_OK):
+                    errs.append(f"not executable: {opt_h}")
+                elif S.sha256_text(opt_h.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")) != S.sha256_text(POST_REFRESH_BODY):
+                    errs.append(f"tampered hook content in {opt_h} (SHA-256 mismatch; re-run install-hooks --refresh-index)")
         if errs:
             print("HOOKS CHECK FAILED:\n  " + "\n  ".join(errs), file=sys.stderr)
             sys.exit(1)
-        print("OK: smort .githooks active (pre-commit + pre-push).")
+        extra = " + post-commit/post-checkout refresh" if (pcom.is_file() and pchk.is_file()) else ""
+        print(f"OK: smort .githooks active (pre-commit + pre-push{extra}).")
         return
 
     if args.uninstall:
         if current_hooks_path(local_only=True) == ".githooks":
             subprocess.run(["git", "config", "--local", "--unset", "core.hooksPath"], check=True)
         if args.remove_files:
-            for h in (pc, pp):
+            for h in (pc, pp, pcom, pchk):
                 if h.exists():
                     h.unlink()
         print("OK: smort .githooks uninstalled.")
@@ -16162,10 +17975,16 @@ def main():
             sys.exit(2)
     S.atomic_write_text(pc, PRE_COMMIT_BODY)
     S.atomic_write_text(pp, build_pre_push_body(protected))
-    for h in (pc, pp):
+    installed = [pc, pp]
+    if args.refresh_index:
+        S.atomic_write_text(pcom, POST_REFRESH_BODY)
+        S.atomic_write_text(pchk, POST_REFRESH_BODY)
+        installed += [pcom, pchk]
+    for h in installed:
         h.chmod(0o755)
     subprocess.run(["git", "config", "--local", "core.hooksPath", ".githooks"], check=True)
-    print(f"OK: installed smort .githooks (pre-commit + pre-push protecting {', '.join(protected)}) and set core.hooksPath=.githooks.")
+    extra = " + post-commit/post-checkout refresh" if args.refresh_index else ""
+    print(f"OK: installed smort .githooks (pre-commit + pre-push{extra} protecting {', '.join(protected)}) and set core.hooksPath=.githooks.")
 
 if __name__ == "__main__":
     main()
@@ -16874,9 +18693,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
+import _smort_graph as G
 
 EXPECTED_SCRIPTS = (
-    "_smort_lib.py", "gate", "touch-set-check", "fake-work-scan", "ratchet-check",
+    "_smort_lib.py", "_smort_graph.py", "_smort_viz.py", "smort",
+    "gate", "touch-set-check", "fake-work-scan", "ratchet-check",
     "tasks-index", "project-map", "code-index", "conflict-matrix", "gate-brief",
     "lessons-reflect", "ci-guard", "claim-check", "project-checks.sh",
     "smort-resume", "slot-apply", "install-hooks", "smort-claim", "smort-doctor",
@@ -17043,6 +18864,9 @@ def main():
     else:
         opt_miss = [t for t, ok in (("gh", has_gh), ("gitleaks", has_gitleaks)) if not ok]
         add("optional_tools", "ok" if not opt_miss else "info", "gh + gitleaks installed" if not opt_miss else f"optional missing: {', '.join(opt_miss)}")
+    has_xerj = bool(shutil.which("xerj"))
+    fts_lbl = "builtin SQLite FTS5 + Okapi BM25 ready" if G.has_fts5() else "builtin Okapi BM25 ready"
+    add("search_backend", "ok", fts_lbl + (" + xerj on PATH" if has_xerj else " (zero external deps)"))
 
     # 1b. PROGRAM.md unconfigured placeholders ({{MATURITY_TARGET}}, {{A0_FLOW}})
     prog_p = Path("PROGRAM.md")
@@ -17081,7 +18905,7 @@ def main():
 
     # 2. Shipped scripts, configs, manifest, claims.json & review-rules.json
     miss_sc = [s for s in EXPECTED_SCRIPTS if not (Path("scripts/verify") / s).is_file()]
-    non_exec = [s for s in EXPECTED_SCRIPTS if s != "_smort_lib.py" and (Path("scripts/verify") / s).is_file() and not os.access(Path("scripts/verify") / s, os.X_OK)]
+    non_exec = [s for s in EXPECTED_SCRIPTS if not s.endswith(".py") and (Path("scripts/verify") / s).is_file() and not os.access(Path("scripts/verify") / s, os.X_OK)]
     if miss_sc or non_exec:
         parts = ([f"missing={','.join(miss_sc)}"] if miss_sc else []) + ([f"not_executable={','.join(non_exec)}"] if non_exec else [])
         add("scripts", "error", "; ".join(parts))
@@ -17337,9 +19161,9 @@ def main():
         n = S.read_first_bytes(smort_src)
         add("read_first", "info", f"{n} B (§0–§6, reported, not capped)")
 
-    # 9. Code-index cache status
-    ci = Path("verify/code-index.json")
-    if not ci.is_file():
+    # 9. Code-index cache & SQLite FTS5 status (worktree-aware)
+    ci = S.find_existing_code_index_path()
+    if ci is None:
         add("code_index", "info", "not built yet (run scripts/verify/code-index build)")
     else:
         try:
@@ -17351,9 +19175,29 @@ def main():
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=datetime.timezone.utc)
                 age_d = max(0.0, (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 86400.0)
-            add("code_index", "warn" if age_d > 7.0 else "ok", f"schema=v{d.get('schema_version')} files={len(d.get('files', {}))} age={age_d:.1f}d")
+            csum = d.get("corpus_summary") or {}
+            corpus_chunks = int(csum.get("chunks") or 0)
+            ref_corpora = len(list(Path("verify/logs").glob("code-index-corpus-*.db"))) if Path("verify/logs").is_dir() else 0
+            add("code_index", "warn" if age_d > 7.0 else "ok", f"schema=v{d.get('schema_version')} files={len(d.get('files', {}))} fts5={int(bool(csum.get('fts5', True)))} corpus_chunks={corpus_chunks} ref_corpora={ref_corpora} age={age_d:.1f}d")
         except Exception as exc:
-            add("code_index", "error", f"corrupt verify/code-index.json ({exc})")
+            add("code_index", "error", f"corrupt {ci.as_posix()} ({exc})")
+
+    # 10. Living Codebase Freshness (STALE / DEGRADED constituent check)
+    if Path("PROJECT-MAP.md").is_file() and gmaj > 0:
+        try:
+            app = S.build_codebase_appendix(base_ref, offline=True, include_symbols=False)
+            asum = app["summary"]
+            bad_c = [
+                f"{cid}({c['truth_badge']})"
+                for cid, c in sorted((app.get("constituents") or {}).items())
+                if c.get("truth_badge") in ("DEGRADED", "STALE")
+            ]
+            if bad_c:
+                add("codebase_freshness", "warn", f"{len(bad_c)} stale/degraded constituent(s): {', '.join(bad_c[:6])} (run scripts/verify/project-map --appendix)")
+            else:
+                add("codebase_freshness", "ok", f"working={asum['working']}/{asum['constituents_total']} stale=0 degraded=0 lacking={asum['lacking']}")
+        except Exception as exc:
+            add("codebase_freshness", "warn", f"could not compute codebase freshness ({exc})")
 
     n_err = sum(1 for c in checks if c["status"] == "error")
     n_warn = sum(1 for c in checks if c["status"] == "warn")
@@ -19224,7 +21068,7 @@ STANDARD_DIRS = (
     "verify/conflicts", "verify/logs", "verify/lessons", "verify/events", "scripts/verify",
 )
 OWNER_SCRIPT_EXCEPTIONS = {"scripts/verify/project-checks.sh"}
-NON_EXEC_SCRIPTS = {"scripts/verify/_smort_lib.py"}
+NON_EXEC_SCRIPTS = {"scripts/verify/_smort_lib.py", "scripts/verify/_smort_graph.py", "scripts/verify/_smort_viz.py"}
 MANIFEST_PATH = Path("verify/smort-manifest.json")
 GITIGNORE_ENTRIES = ("verify/logs/", "verify/code-index*.json")
 GITATTRIBUTES_RULE = "verify/events/*.jsonl merge=union"
@@ -21029,6 +22873,2706 @@ def main():
         cmd_scan(args)
     else:
         cmd_promote(args)
+
+if __name__ == "__main__":
+    main()
+~~~~
+
+### 8.28 `scripts/verify/_smort_graph.py`
+
+~~~~python
+#!/usr/bin/env python3
+"""Zero-dependency SQLite WAL + FTS5 intelligence store, unified cross-artifact knowledge graph,
+deterministic Louvain clustering, Tarjan articulation/bridge analysis, hub-penalized shortest path,
+LEANE wire formatter with locator-degrading token budgets, and live on-disk literal floor.
+Internal helper imported by code-index, project-map, smort-resume, smort-doctor, and smort."""
+from __future__ import annotations
+import datetime, fnmatch, hashlib, heapq, json, math, os, re, sqlite3, stat, subprocess, sys, time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+DB_SCHEMA_VERSION = 1
+MAX_DB_FILE_BYTES = 2_000_000
+CORPUS_KINDS = ("all", "code", "doc", "adr", "task", "event", "lesson", "config")
+CORPUS_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+ENTITY_ID_RE = re.compile(r"\b(?:[TDFEX]-\d+|S\d+(?:\.C\d+(?:\.M\d+)?)?)\b", re.I)
+FTS_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "into", "that", "this", "these", "those", "about",
+    "how", "what", "why", "when", "where", "which", "who", "does", "did", "are", "was", "were",
+    "can", "could", "should", "would", "will", "has", "have", "had", "not", "but", "all", "some",
+})
+CONF_RANK = {"EXACT": 3, "EXTRACTED": 3, "HEURISTIC": 2, "INFERRED": 2, "AMBIGUOUS": 1}
+
+_FTS5_AVAILABLE: bool | None = None
+
+def has_fts5(conn: sqlite3.Connection | None = None) -> bool:
+    global _FTS5_AVAILABLE
+    if _FTS5_AVAILABLE is not None:
+        return _FTS5_AVAILABLE
+    try:
+        c = conn or sqlite3.connect(":memory:")
+        opts = {r[0].upper() for r in c.execute("PRAGMA compile_options").fetchall()}
+        if "ENABLE_FTS5" in opts:
+            _FTS5_AVAILABLE = True
+        else:
+            c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts5_probe USING fts5(x)")
+            c.execute("DROP TABLE IF EXISTS _fts5_probe")
+            _FTS5_AVAILABLE = True
+        if conn is None:
+            c.close()
+    except Exception:
+        _FTS5_AVAILABLE = False
+    return bool(_FTS5_AVAILABLE)
+
+def normalize_tech_text(text: str) -> str:
+    """Preserve C++/C#/F# tokens symmetrically across indexing and querying."""
+    s = text or ""
+    s = re.sub(r"(?<![A-Za-z0-9_])[Cc]\+\+(?![A-Za-z0-9_+])", " cpp ", s)
+    s = re.sub(r"(?<![A-Za-z0-9_])[Cc]#(?![A-Za-z0-9_#])", " csharp ", s)
+    s = re.sub(r"(?<![A-Za-z0-9_])[Ff]#(?![A-Za-z0-9_#])", " fsharp ", s)
+    return s
+
+def split_camel_snake(text: str) -> str:
+    """Split camelCase/PascalCase/snake_case while preserving entity IDs (T-014, D-001, S1.C1)."""
+    norm = normalize_tech_text(text)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", norm)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", spaced)
+    spaced = re.sub(r"[_/\\.:]+", " ", spaced)
+    toks = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", spaced) if t]
+    # Also retain intact lowercase compound forms for entity IDs like t_014 / s1_c1
+    for m in ENTITY_ID_RE.finditer(text or ""):
+        eid = re.sub(r"[-.]", "_", m.group(0).lower())
+        toks.append(eid)
+    return " ".join(toks)
+
+def tokenize_terms(text: str) -> list[str]:
+    """Entity-ID-preserving, C++/C#-safe tokenizer for ranking, snippet matching, and literal floor."""
+    raw = normalize_tech_text(text)
+    out: list[str] = []
+    seen_spans: list[tuple[int, int]] = []
+    for m in ENTITY_ID_RE.finditer(raw):
+        out.append(m.group(0).lower())
+        seen_spans.append(m.span())
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", raw)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", spaced)
+    for tok in re.findall(r"[A-Za-z0-9]+", spaced):
+        tl = tok.lower()
+        if len(tl) >= 2:
+            out.append(tl)
+    return list(dict.fromkeys(out))
+
+def build_fts5_queries(raw_query: str) -> tuple[str, str, list[str]]:
+    """Build safe FTS5 MATCH queries (strict AND first + relaxed OR fallback) + display terms.
+    Auto-quotes hyphenated/dotted entity IDs (T-014 -> "t 014", S1.C1 -> "s1 c1") while preserving
+    intentional "phrases", AND/OR/NOT, NEAR, and prefix*."""
+    q = normalize_tech_text(raw_query).strip()
+    if not q:
+        return "", "", []
+    # Tokenize keeping quoted phrases, explicit boolean operators, prefix*, and hyphen/dot compounds
+    raw_parts = re.findall(r'"[^"]+"|\S+', q)
+    has_explicit_bool = any(p in ("AND", "OR", "NOT") or p.startswith("NEAR") for p in raw_parts)
+    fts_parts: list[str] = []
+    plain_terms: list[str] = []
+    after_not = False
+
+    for part in raw_parts:
+        if part in ("AND", "OR", "NOT") or re.fullmatch(r"NEAR(?:/\d+)?", part):
+            fts_parts.append(part)
+            after_not = (part == "NOT")
+            continue
+        if part.startswith('"') and part.endswith('"') and len(part) >= 2:
+            inner = re.sub(r'[^A-Za-z0-9_\s-]+', ' ', part[1:-1]).strip()
+            inner_clean = re.sub(r'[-]+', ' ', inner).strip()
+            if inner_clean:
+                fts_parts.append(f'"{inner_clean}"')
+                if not after_not:
+                    plain_terms.extend(tokenize_terms(part[1:-1]))
+            after_not = False
+            continue
+        is_prefix = part.endswith("*") and len(part) > 2
+        core = part[:-1] if is_prefix else part
+        # Hyphenated/dotted entity ID or compound (e.g., T-014, D-001, S1.C1, guard.py)
+        if ENTITY_ID_RE.fullmatch(core):
+            eid_phrase = re.sub(r"[-.]", " ", core.lower())
+            fts_parts.append(f'"{eid_phrase}"')
+            if not after_not:
+                plain_terms.append(core.lower())
+            after_not = False
+            continue
+        if ("-" in core or "." in core) and re.search(r"[A-Za-z0-9]", core):
+            sub_toks = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", core) if t]
+            if len(sub_toks) >= 2:
+                fts_parts.append('"' + " ".join(sub_toks) + '"')
+                if not after_not:
+                    plain_terms.extend(sub_toks)
+                after_not = False
+                continue
+        clean = re.sub(r"[^A-Za-z0-9_]+", " ", core).strip()
+        if not clean:
+            after_not = False
+            continue
+        for word in clean.split():
+            wl = word.lower()
+            if is_prefix and len(wl) >= 2:
+                fts_parts.append(f"{wl}*")
+                if not after_not:
+                    plain_terms.append(wl)
+            else:
+                split_w = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", word)
+                split_w = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", split_w)
+                subs = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", split_w) if t]
+                if len(subs) > 1:
+                    fts_parts.append(f'({wl} OR "{" ".join(subs)}")')
+                    if not after_not:
+                        plain_terms.extend(subs)
+                else:
+                    fts_parts.append(wl)
+                    if not after_not:
+                        plain_terms.append(wl)
+        after_not = False
+
+    if not fts_parts:
+        return "", "", []
+    # Guard against leading/trailing binary operators
+    while fts_parts and fts_parts[0] in ("AND", "OR", "NOT"):
+        fts_parts.pop(0)
+    while fts_parts and fts_parts[-1] in ("AND", "OR", "NOT"):
+        fts_parts.pop()
+    if not fts_parts:
+        return "", "", []
+
+    strict_q = " ".join(fts_parts)
+    if has_explicit_bool or len(fts_parts) <= 1:
+        relaxed_q = ""
+    else:
+        relaxed_q = " OR ".join(fts_parts)
+    uniq_terms = list(dict.fromkeys(t for t in plain_terms if t))
+    return strict_q, relaxed_q, uniq_terms
+
+def open_db(db_path: Path, create: bool = True) -> sqlite3.Connection:
+    if create:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    if create:
+        ensure_schema(conn)
+    return conn
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    if cur_ver != DB_SCHEMA_VERSION:
+        for tbl in ("chunks_fts", "chunks", "edges", "nodes", "symbols", "files", "communities", "meta"):
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS meta (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS files (
+            path TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            lang TEXT NOT NULL DEFAULT '',
+            constituent TEXT NOT NULL DEFAULT '',
+            mtime_ns INTEGER NOT NULL DEFAULT 0,
+            size INTEGER NOT NULL DEFAULT 0,
+            sha256 TEXT NOT NULL DEFAULT '',
+            tracked INTEGER NOT NULL DEFAULT 1,
+            loc INTEGER NOT NULL DEFAULT 0,
+            skipped_reason TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS symbols (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file TEXT NOT NULL,
+            name TEXT NOT NULL,
+            qualname TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            signature TEXT NOT NULL DEFAULT '',
+            doc TEXT NOT NULL DEFAULT '',
+            exported INTEGER NOT NULL DEFAULT 1,
+            callees_json TEXT NOT NULL DEFAULT '[]',
+            bases_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file);
+        CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+        CREATE INDEX IF NOT EXISTS idx_symbols_qualname ON symbols(qualname);
+        CREATE TABLE IF NOT EXISTS nodes (
+            id TEXT PRIMARY KEY,
+            node_type TEXT NOT NULL,
+            label TEXT NOT NULL,
+            path TEXT NOT NULL DEFAULT '',
+            line INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT '',
+            community_id INTEGER NOT NULL DEFAULT -1,
+            meta_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_nodes_path ON nodes(path);
+        CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(node_type);
+        CREATE TABLE IF NOT EXISTS edges (
+            src TEXT NOT NULL,
+            dst TEXT NOT NULL,
+            rel TEXT NOT NULL,
+            confidence TEXT NOT NULL DEFAULT 'EXACT',
+            weight REAL NOT NULL DEFAULT 1.0,
+            source_file TEXT NOT NULL DEFAULT '',
+            line INTEGER NOT NULL DEFAULT 1,
+            evidence_quote TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
+        CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
+        CREATE INDEX IF NOT EXISTS idx_edges_rel ON edges(rel);
+        CREATE TABLE IF NOT EXISTS chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            symbol TEXT NOT NULL DEFAULT '',
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            text_redacted TEXT NOT NULL,
+            sym_split TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file);
+        CREATE INDEX IF NOT EXISTS idx_chunks_kind ON chunks(kind);
+        CREATE TABLE IF NOT EXISTS communities (
+            community_id INTEGER PRIMARY KEY,
+            label TEXT NOT NULL,
+            node_count INTEGER NOT NULL,
+            cohesion REAL NOT NULL,
+            hub_node TEXT NOT NULL,
+            members_json TEXT NOT NULL
+        );
+    """)
+    if has_fts5(conn):
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
+            "symbol, sym_split, title, path, body, "
+            "content='chunks', content_rowid='id', tokenize='unicode61')"
+        )
+    conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
+    conn.commit()
+
+def _delete_file_rows(conn: sqlite3.Connection, path: str, fts_on: bool) -> None:
+    if fts_on:
+        rows = conn.execute(
+            "SELECT id, symbol, sym_split, title, file, text_redacted FROM chunks WHERE file = ?",
+            (path,),
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                "INSERT INTO chunks_fts(chunks_fts, rowid, symbol, sym_split, title, path, body) "
+                "VALUES('delete', ?, ?, ?, ?, ?, ?)",
+                (r["id"], r["symbol"], r["sym_split"], r["title"], r["file"], r["text_redacted"]),
+            )
+    conn.execute("DELETE FROM chunks WHERE file = ?", (path,))
+    conn.execute("DELETE FROM symbols WHERE file = ?", (path,))
+    conn.execute("DELETE FROM files WHERE path = ?", (path,))
+
+def _insert_chunk(
+    conn: sqlite3.Connection,
+    fts_on: bool,
+    *,
+    file: str,
+    kind: str,
+    title: str,
+    symbol: str,
+    start_line: int,
+    end_line: int,
+    raw_text: str,
+) -> None:
+    # Mandatory pre-insert redaction: raw secrets must NEVER be persisted to SQLite!
+    red_body = normalize_tech_text(S.redact_secrets(raw_text))
+    red_title = normalize_tech_text(S.redact_secrets(title)[:160])
+    red_sym = S.redact_secrets(symbol)[:160]
+    sym_split = split_camel_snake(f"{red_sym} {red_title} {file}")
+    cur = conn.execute(
+        "INSERT INTO chunks(file, kind, title, symbol, start_line, end_line, text_redacted, sym_split) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        (file, kind, red_title, red_sym, start_line, end_line, red_body, sym_split),
+    )
+    if fts_on:
+        conn.execute(
+            "INSERT INTO chunks_fts(rowid, symbol, sym_split, title, path, body) VALUES(?, ?, ?, ?, ?, ?)",
+            (cur.lastrowid, red_sym, sym_split, red_title, normalize_tech_text(file), red_body),
+        )
+
+def chunk_text_for_db(
+    rel_path: str,
+    kind: str,
+    raw_text: str,
+    symbols: list[dict] | None = None,
+) -> list[dict]:
+    """Produce compact, line-accurate chunks for SQLite FTS5 indexing (dual file + per-declaration for code)."""
+    lines = raw_text.splitlines()
+    n_lines = len(lines)
+    if n_lines == 0:
+        return []
+    fname = Path(rel_path).name
+    out: list[dict] = []
+
+    if kind == "code":
+        syms = sorted(symbols or [], key=lambda s: int(s.get("line", 1)))
+        if syms:
+            # Per-declaration chunks (exact go-to-def + focused BM25 length)
+            for idx, s in enumerate(syms):
+                sl = max(1, min(n_lines, int(s.get("line", 1))))
+                el = int(s.get("end_line") or 0)
+                if el < sl:
+                    nxt_l = int(syms[idx + 1].get("line", n_lines + 1)) - 1 if idx + 1 < len(syms) else n_lines
+                    el = min(n_lines, max(sl, min(nxt_l, sl + 60)))
+                el = min(n_lines, max(sl, el))
+                seg = "\n".join(lines[sl - 1 : min(el, sl + 119)])
+                if seg.strip():
+                    out.append({
+                        "title": f"{fname}: {s.get('name', '')}",
+                        "symbol": str(s.get("name") or ""),
+                        "start_line": sl,
+                        "end_line": el,
+                        "text": seg,
+                    })
+            # Also index file header / module-level lines if non-empty before first symbol
+            first_l = max(1, int(syms[0].get("line", 1)))
+            if first_l > 1:
+                hdr_seg = "\n".join(lines[: min(first_l - 1, 80)]).strip()
+                if hdr_seg:
+                    out.append({
+                        "title": f"{fname} (module header)",
+                        "symbol": "",
+                        "start_line": 1,
+                        "end_line": min(first_l - 1, 80),
+                        "text": hdr_seg,
+                    })
+            return out
+        for start_i in range(0, n_lines, 100):
+            end_i = min(n_lines, start_i + 100)
+            seg = "\n".join(lines[start_i:end_i])
+            if seg.strip():
+                out.append({
+                    "title": f"{fname}:L{start_i + 1}-{end_i}",
+                    "symbol": "",
+                    "start_line": start_i + 1,
+                    "end_line": end_i,
+                    "text": seg,
+                })
+        return out
+
+    if kind in ("doc", "adr", "task"):
+        sections: list[tuple[int, int, str]] = []
+        cur_s, cur_t = 1, fname
+        fence_ch, fence_len = "", 0
+        for idx, ln in enumerate(lines, 1):
+            fence_ch, fence_len, toggled = S.step_fence(ln, fence_ch, fence_len)
+            if toggled or fence_ch:
+                continue
+            hm = re.match(r"^(#{1,6})\s+(.+?)\s*$", ln)
+            if hm:
+                if idx > cur_s:
+                    sections.append((cur_s, idx - 1, cur_t))
+                cur_s, cur_t = idx, hm.group(2).strip()
+        if cur_s <= n_lines:
+            sections.append((cur_s, n_lines, cur_t))
+        for s_s, s_e, s_t in sections:
+            for sub_s in range(s_s, s_e + 1, 100):
+                sub_e = min(s_e, sub_s + 99)
+                seg = "\n".join(lines[sub_s - 1 : sub_e]).strip()
+                if seg:
+                    out.append({"title": s_t, "symbol": "", "start_line": sub_s, "end_line": sub_e, "text": seg})
+        return out
+
+    if kind in ("event", "lesson"):
+        for start_i in range(0, n_lines, 20):
+            end_i = min(n_lines, start_i + 20)
+            seg = "\n".join(lines[start_i:end_i]).strip()
+            if seg:
+                out.append({"title": f"{fname}:L{start_i + 1}-{end_i}", "symbol": "", "start_line": start_i + 1, "end_line": end_i, "text": seg})
+        return out
+
+    for start_i in range(0, n_lines, 100):
+        end_i = min(n_lines, start_i + 100)
+        seg = "\n".join(lines[start_i:end_i]).strip()
+        if seg:
+            out.append({"title": fname if n_lines <= 100 else f"{fname}:L{start_i + 1}-{end_i}", "symbol": "", "start_line": start_i + 1, "end_line": end_i, "text": seg})
+    return out
+
+def _extract_cross_artifact_graph(
+    conn: sqlite3.Connection,
+    code_files: dict[str, dict],
+    code_edges: list[dict],
+    leaves: dict[str, dict],
+    pm_edges: list[dict],
+    feats: list[dict],
+    root_dir: Path,
+) -> str:
+    """Populate unified cross-artifact nodes & deterministic edges (with verbatim evidence quotes)
+    linking Code <-> Tests <-> Constituents <-> Features <-> Tasks <-> ADRs <-> Findings <-> Lessons <-> Docs.
+    Returns topology XOR-SHA256 hash for Louvain cache invalidation."""
+    conn.execute("DELETE FROM edges")
+    conn.execute("DELETE FROM nodes")
+
+    nodes_rows: list[tuple] = []
+    edges_rows: list[tuple] = []
+    seen_nodes: set[str] = set()
+    seen_edges: set[tuple] = set()
+
+    def add_node(nid: str, ntype: str, label: str, path: str = "", line: int = 1, status: str = "", meta: dict | None = None):
+        if nid in seen_nodes:
+            return
+        seen_nodes.add(nid)
+        nodes_rows.append((
+            nid, ntype, S.redact_secrets(label)[:140], path, int(line), status, -1,
+            json.dumps(meta or {}, separators=(",", ":")),
+        ))
+
+    def add_edge(src: str, dst: str, rel: str, conf: str = "EXACT", weight: float = 1.0, sfile: str = "", line: int = 1, quote: str = ""):
+        if not src or not dst or src == dst:
+            return
+        key = (src, dst, rel, int(line))
+        if key in seen_edges:
+            return
+        seen_edges.add(key)
+        edges_rows.append((src, dst, rel, conf, float(weight), sfile, int(line), S.redact_secrets(quote)[:140]))
+
+    all_code_paths = set(code_files.keys())
+    sym_to_files: dict[str, list[str]] = defaultdict(list)
+
+    # 1. Code/Test file nodes + symbol index
+    for fp, info in sorted(code_files.items()):
+        is_test = S.is_test_path(fp)
+        cid = S.file_to_leaf(fp, leaves) if leaves else ""
+        add_node(f"file:{fp}", "test" if is_test else "code", Path(fp).name, fp, 1, "", {"lang": info.get("lang", ""), "loc": info.get("loc", 0), "constituent": cid})
+        if cid:
+            add_edge(f"file:{fp}", f"const:{cid}", "owned_by", "EXACT", 1.0, "PROJECT-MAP.md", 1, f"{fp} -> {cid}")
+        for s in info.get("symbols") or []:
+            nm = str(s.get("name") or "")
+            if nm:
+                sym_to_files[nm].append(fp)
+                short = nm.split(".")[-1]
+                if short != nm:
+                    sym_to_files[short].append(fp)
+
+    # 2. Code import & test-covers edges
+    imports_by_file: dict[str, set[str]] = defaultdict(set)
+    topo_hash = hashlib.sha256()
+    for e in sorted(code_edges, key=lambda x: (x["source"], x["target"], x["line"], x["kind"])):
+        src, dst = e["source"], e["target"]
+        ek = str(e.get("kind") or "import")
+        is_test_src = S.is_test_path(src)
+        rel = "tests" if (is_test_src and not S.is_test_path(dst)) else ("type_only" if ek in S.NON_RUNTIME_EDGE_TYPES else "imports")
+        add_edge(f"file:{src}", f"file:{dst}", rel, "EXACT", 1.0 if rel == "imports" else 0.5, src, int(e.get("line", 1)), f"{ek} {dst}")
+        imports_by_file[src].add(dst)
+        if rel == "imports":
+            topo_hash.update(f"{src}->{dst}\n".encode("utf-8"))
+
+    # 3. Symbol-level call edges (file-level resolved vs heuristic)
+    for fp, info in sorted(code_files.items()):
+        if S.is_test_path(fp):
+            continue
+        imp_set = imports_by_file.get(fp, set())
+        for c in info.get("calls") or []:
+            cname = str(c.get("name") or "")
+            if not cname or len(cname) < 3:
+                continue
+            tgts = sym_to_files.get(cname)
+            if not tgts:
+                continue
+            uniq_tgts = [t for t in dict.fromkeys(tgts) if t != fp and not S.is_test_path(t)]
+            if not uniq_tgts:
+                continue
+            direct = [t for t in uniq_tgts if t in imp_set]
+            if direct:
+                for t in direct[:3]:
+                    add_edge(f"file:{fp}", f"file:{t}", "calls", "EXACT", 0.8, fp, int(c.get("line", 1)), f"call {cname}()")
+            elif len(uniq_tgts) == 1:
+                add_edge(f"file:{fp}", f"file:{uniq_tgts[0]}", "calls", "HEURISTIC", 0.4, fp, int(c.get("line", 1)), f"call {cname}()")
+
+    # 4. Constituents & Features (PROJECT-MAP.md)
+    for cid, cinfo in sorted(leaves.items()):
+        add_node(f"const:{cid}", "constituent", f"{cid} {cinfo.get('Name', '')}".strip(), "PROJECT-MAP.md", 1, str(cinfo.get("Status", "planned")), {"layer": cinfo.get("Layer", ""), "lane": cinfo.get("Lane", "")})
+    for pe in pm_edges:
+        u, v = pe.get("From", ""), pe.get("To", "")
+        if u in leaves and v in leaves:
+            add_edge(f"const:{u}", f"const:{v}", "map_edge", "EXACT", 1.0, "PROJECT-MAP.md", 1, str(pe.get("Interface") or pe.get("Type") or ""))
+    for f in feats:
+        fid = str(f.get("Feature") or "").strip()
+        if not fid or "{{" in fid:
+            continue
+        add_node(f"feat:{fid}", "feature", f"{fid} {f.get('Name', '')}".strip(), "PROJECT-MAP.md", 1, str(f.get("Status", "planned")), {"moscow": f.get("MoSCoW", "")})
+        for cid in [x.strip().strip("`") for x in str(f.get("Constituents") or "").split(",") if x.strip()]:
+            if cid in leaves:
+                add_edge(f"const:{cid}", f"feat:{fid}", "part_of", "EXACT", 1.0, "PROJECT-MAP.md", 1, f"{cid} in {fid}")
+
+    # 5. ADRs (docs/decisions/D-*.md) -> governed files, symbols, constituents, supersedes
+    ddir = root_dir / "docs/decisions"
+    if ddir.is_dir():
+        for p in sorted(ddir.glob("D-*.md")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            m = re.match(r"^(D-\d+)", p.name, re.I)
+            if not m:
+                continue
+            did = m.group(1).upper()
+            rel_p = p.relative_to(root_dir).as_posix()
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            raw_lines = raw.splitlines()
+            title = raw_lines[0].lstrip("# ").strip() if raw_lines else did
+            st = S.decision_status(did)
+            add_node(f"adr:{did}", "adr", title, rel_p, 1, st)
+            for lno, ln in enumerate(raw_lines, 1):
+                ms = re.search(r"\bSupersedes\s*:\s*(D-\d+)\b", ln, re.I)
+                if ms:
+                    add_edge(f"adr:{did}", f"adr:{ms.group(1).upper()}", "supersedes", "EXACT", 1.0, rel_p, lno, ln.strip())
+                for cid_m in re.finditer(r"\b(S\d+\.C\d+(?:\.M\d+)?)\b", ln):
+                    cid = cid_m.group(1)
+                    if cid in leaves:
+                        add_edge(f"adr:{did}", f"const:{cid}", "governs", "EXACT", 1.0, rel_p, lno, ln.strip())
+                for bt in re.findall(r"`([^`]+)`", ln):
+                    tok = S.norm_rel_path(bt.strip())
+                    if tok in all_code_paths:
+                        add_edge(f"adr:{did}", f"file:{tok}", "governs", "EXACT", 1.0, rel_p, lno, ln.strip())
+                    elif bt.strip() in sym_to_files:
+                        for fp in sym_to_files[bt.strip()][:3]:
+                            add_edge(f"adr:{did}", f"file:{fp}", "governs", "HEURISTIC", 0.7, rel_p, lno, ln.strip())
+
+    # 6. Tasks & Findings (tasks/T-*.md)
+    tdir = root_dir / "tasks"
+    if tdir.is_dir():
+        for p in sorted(tdir.glob("T-*.md")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel_p = p.relative_to(root_dir).as_posix()
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            fm = S.parse_fm(raw, require=False)
+            tid = str(fm.get("id") or "").strip()
+            if not tid:
+                continue
+            st = str(fm.get("status") or "ready").strip().lower()
+            add_node(f"task:{tid}", "task", f"{tid}: {fm.get('title', '')}".strip(": "), rel_p, 1, st, {"approval": fm.get("approval", "A1"), "lane": fm.get("lane", "")})
+            for cid in S.as_list(fm.get("constituents")):
+                if cid in leaves:
+                    add_edge(f"task:{tid}", f"const:{cid}", "modifies", "EXACT", 1.0, rel_p, 1, f"constituents: {cid}")
+            for dep in S.as_list(fm.get("depends_on")) + S.as_list(fm.get("requires_decisions")):
+                du = dep.strip().upper()
+                if re.fullmatch(r"T-\d+", du):
+                    add_edge(f"task:{tid}", f"task:{du}", "depends_on", "EXACT", 1.0, rel_p, 1, f"depends_on: {du}")
+                elif re.fullmatch(r"D-\d+", du):
+                    add_edge(f"task:{tid}", f"adr:{du}", "requires_adr", "EXACT", 1.0, rel_p, 1, f"requires: {du}")
+            tset = S.as_list(fm.get("touch_set"))
+            if tset:
+                for fp in sorted(all_code_paths):
+                    if any(S.matches_glob(fp, pat) for pat in tset):
+                        add_edge(f"task:{tid}", f"file:{fp}", "touches", "EXACT", 1.0, rel_p, 1, f"touch_set matches {fp}")
+            for idx_f, fnd in enumerate(S.parse_findings_block(raw), 1):
+                if str(fnd.get("status", "open")).strip().lower() != "open":
+                    continue
+                sev = str(fnd.get("severity", "P2")).strip().upper()
+                fp = S.norm_rel_path(str(fnd.get("path") or ""))
+                fnid = f"finding:{tid}:{idx_f}"
+                ev = str(fnd.get("evidence") or fnd.get("existing_code") or "open finding")
+                add_node(fnid, "finding", f"[{sev}] {tid}: {ev[:80]}", rel_p, 1, "open", {"severity": sev, "file": fp})
+                add_edge(fnid, f"task:{tid}", "reported_on", "EXACT", 1.0, rel_p, 1, ev)
+                if fp and fp in all_code_paths:
+                    add_edge(fnid, f"file:{fp}", "finding_on", "EXACT", 1.0, rel_p, 1, ev)
+                elif fp:
+                    cid_f = S.file_to_leaf(fp, leaves)
+                    if cid_f:
+                        add_edge(fnid, f"const:{cid_f}", "finding_on", "EXACT", 1.0, rel_p, 1, ev)
+
+    # 7. Lessons (verify/lessons/*.jsonl)
+    ldir = root_dir / "verify/lessons"
+    if ldir.is_dir():
+        for p in sorted(ldir.glob("*.jsonl")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel_p = p.relative_to(root_dir).as_posix()
+            for lno, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                note = str(obj.get("note") or obj.get("lesson") or "").strip()
+                if not note:
+                    continue
+                lnid = f"lesson:{rel_p}:{lno}"
+                add_node(lnid, "lesson", f"[{obj.get('outcome', 'note')}] {note[:80]}", rel_p, lno, str(obj.get("outcome", "")), {"topic": obj.get("topic", ""), "task": obj.get("task", "")})
+                tid_l = str(obj.get("task") or "").strip()
+                if tid_l:
+                    add_edge(lnid, f"task:{tid_l}", "lesson_for", "EXACT", 1.0, rel_p, lno, note)
+                for lf in S.as_list(obj.get("files")):
+                    lfp = S.norm_rel_path(lf)
+                    if lfp in all_code_paths:
+                        add_edge(lnid, f"file:{lfp}", "lesson_for", "EXACT", 1.0, rel_p, lno, note)
+                lesson_blob = f"{obj.get('topic', '')} {note}"
+                for cid_m in re.finditer(r"\b(S\d+\.C\d+(?:\.M\d+)?)\b", lesson_blob):
+                    cid_l = cid_m.group(1)
+                    if cid_l in leaves:
+                        add_edge(lnid, f"const:{cid_l}", "lesson_for", "EXACT", 1.0, rel_p, lno, note)
+                for cand_m in re.finditer(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)", lesson_blob):
+                    lfp = S.norm_rel_path(cand_m.group(1).rstrip(".,:;`'\")"))
+                    if lfp in all_code_paths:
+                        add_edge(lnid, f"file:{lfp}", "lesson_for", "EXACT", 1.0, rel_p, lno, note)
+
+    # 8. Docs -> Code citations (Markdown links & backticked repo file paths)
+    for r in conn.execute("SELECT path FROM files WHERE kind = 'doc' AND skipped_reason = ''").fetchall():
+        dp = r["path"]
+        p_abs = root_dir / dp
+        if not p_abs.is_file() or p_abs.is_symlink():
+            continue
+        add_node(f"doc:{dp}", "doc", Path(dp).name, dp, 1)
+        try:
+            dlines = p_abs.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for lno, ln in enumerate(dlines[:400], 1):
+            for ref in re.findall(r"\]\(([^)#\s]+)\)|`([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)`", ln):
+                cand = S.norm_rel_path(ref[0] or ref[1])
+                if cand in all_code_paths:
+                    add_edge(f"doc:{dp}", f"file:{cand}", "cites", "EXACT", 0.6, dp, lno, ln.strip())
+
+    conn.executemany(
+        "INSERT OR REPLACE INTO nodes(id, node_type, label, path, line, status, community_id, meta_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        nodes_rows,
+    )
+    conn.executemany(
+        "INSERT INTO edges(src, dst, rel, confidence, weight, source_file, line, evidence_quote) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        edges_rows,
+    )
+    return topo_hash.hexdigest()
+
+def sync_repo_db(
+    db_path: Path,
+    *,
+    code_files: dict[str, dict],
+    code_edges: list[dict],
+    corpus_candidates: dict[str, tuple[int, int, str, int]],
+    skipped_files: dict[str, str],
+    decoded_cache: dict[str, str],
+    leaves: dict[str, dict],
+    pm_edges: list[dict],
+    feats: list[dict],
+    root_dir: Path,
+    force: bool = False,
+) -> dict:
+    """Incrementally sync files, declarations, FTS5 chunks, and unified cross-artifact graph into SQLite WAL DB."""
+    conn = open_db(db_path, create=True)
+    fts_on = has_fts5(conn)
+    existing = {
+        r["path"]: (r["mtime_ns"], r["size"], r["kind"], r["tracked"], r["skipped_reason"])
+        for r in conn.execute("SELECT path, mtime_ns, size, kind, tracked, skipped_reason FROM files").fetchall()
+    }
+    desired_paths = set(corpus_candidates.keys()) | set(skipped_files.keys())
+    removed = sorted(set(existing.keys()) - desired_paths)
+    dirty_paths: list[str] = []
+
+    for p, (mns, sz, kind, tracked) in sorted(corpus_candidates.items()):
+        old = existing.get(p)
+        if force or old != (mns, sz, kind, tracked, ""):
+            dirty_paths.append(p)
+    for p, reason in sorted(skipped_files.items()):
+        old = existing.get(p)
+        if force or old is None or old[4] != reason:
+            dirty_paths.append(p)
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with conn:
+        for rp in removed:
+            _delete_file_rows(conn, rp, fts_on)
+
+        for p in dirty_paths:
+            _delete_file_rows(conn, p, fts_on)
+            if p in skipped_files:
+                conn.execute(
+                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
+                    "VALUES(?, 'skipped', '', '', 0, 0, '', 1, 0, ?)",
+                    (p, skipped_files[p]),
+                )
+                continue
+            mns, sz, kind, tracked = corpus_candidates[p]
+            if S.is_secret_review_path(p):
+                conn.execute(
+                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
+                    "VALUES(?, 'skipped', '', '', ?, ?, '', ?, 0, 'secret_path')",
+                    (p, mns, sz, tracked),
+                )
+                continue
+            txt = decoded_cache.get(p)
+            if txt is None:
+                try:
+                    raw_b = (root_dir / p).read_bytes()
+                    txt = raw_b.decode("utf-8", errors="replace")
+                    sha = hashlib.sha256(raw_b).hexdigest()
+                except OSError:
+                    continue
+            else:
+                sha = code_files.get(p, {}).get("sha256") or hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()
+            cinfo = code_files.get(p) or {}
+            lang = str(cinfo.get("lang") or Path(p).suffix.lstrip(".").lower())
+            cid = S.file_to_leaf(p, leaves) if leaves else ""
+            loc = int(cinfo.get("loc") or len(txt.splitlines()))
+            conn.execute(
+                "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+                (p, kind, lang, cid, mns, sz, sha, tracked, loc),
+            )
+            syms = cinfo.get("symbols") or []
+            for s in syms:
+                nm = str(s.get("name") or "")
+                conn.execute(
+                    "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        p,
+                        nm.split(".")[-1],
+                        nm,
+                        str(s.get("kind") or "sym"),
+                        int(s.get("line", 1)),
+                        int(s.get("end_line") or s.get("line", 1)),
+                        S.redact_secrets(str(s.get("signature") or ""))[:200],
+                        S.redact_secrets(str(s.get("doc") or ""))[:200],
+                        0 if nm.split(".")[-1].startswith("_") else 1,
+                        json.dumps(s.get("callees") or [], separators=(",", ":")),
+                        json.dumps(s.get("bases") or [], separators=(",", ":")),
+                    ),
+                )
+            for ch in chunk_text_for_db(p, kind, txt, symbols=syms if kind == "code" else None):
+                _insert_chunk(
+                    conn, fts_on, file=p, kind=kind, title=ch["title"],
+                    symbol=ch["symbol"], start_line=ch["start_line"], end_line=ch["end_line"], raw_text=ch["text"],
+                )
+
+        if removed or dirty_paths or force or conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0:
+            topo_h = _extract_cross_artifact_graph(conn, code_files, code_edges, leaves, pm_edges, feats, root_dir)
+            old_topo = conn.execute("SELECT v FROM meta WHERE k = 'topology_hash'").fetchone()
+            if force or not old_topo or old_topo["v"] != topo_h or conn.execute("SELECT COUNT(*) FROM communities").fetchone()[0] == 0:
+                compute_louvain_communities(conn, topo_h)
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('built_at_utc', ?)", (now_utc,))
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('fts5', ?)", ("1" if fts_on else "0",))
+
+    stats = {
+        "db_path": db_path.as_posix(),
+        "fts5": fts_on,
+        "updated_files": len(dirty_paths),
+        "removed_files": len(removed),
+        "total_chunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
+        "total_nodes": conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0],
+        "total_edges": conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
+        "skipped_files": conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0],
+    }
+    conn.close()
+    return stats
+
+# ---------------------------------------------------------------------------
+# Wave 2 Core: Deterministic Pure-Python Louvain Community Detection
+# ---------------------------------------------------------------------------
+def _louvain_partition(n: int, adj: list[list[tuple[int, float]]]) -> list[int]:
+    """Deterministic integer-indexed Louvain modularity optimization (zero external deps)."""
+    if n <= 0:
+        return []
+    m2 = sum(w for nbrs in adj for _, w in nbrs)
+    if m2 <= 0.0:
+        return list(range(n))
+
+    comm = list(range(n))
+    k_node = [sum(w for _, w in adj[u]) for u in range(n)]
+    sigma_tot = list(k_node)
+
+    # Phase 1: greedy local moves (canonical node order 0..n-1 -> 100% deterministic)
+    for _ in range(20):
+        moved = False
+        for u in range(n):
+            ku = k_node[u]
+            if ku <= 0.0:
+                continue
+            cu = comm[u]
+            w_to_comm: dict[int, float] = {}
+            for v, w in adj[u]:
+                if v != u:
+                    cv = comm[v]
+                    w_to_comm[cv] = w_to_comm.get(cv, 0.0) + w
+            sigma_tot[cu] -= ku
+            k_in_cur = w_to_comm.get(cu, 0.0)
+            best_c = cu
+            best_gain = k_in_cur - (sigma_tot[cu] * ku) / m2
+            for c_cand in sorted(w_to_comm):
+                if c_cand == cu:
+                    continue
+                gain = w_to_comm[c_cand] - (sigma_tot[c_cand] * ku) / m2
+                if gain > best_gain + 1e-12:
+                    best_gain = gain
+                    best_c = c_cand
+            comm[u] = best_c
+            sigma_tot[best_c] += ku
+            if best_c != cu:
+                moved = True
+        if not moved:
+            break
+
+    # Renumber communities deterministically by smallest member index
+    remap: dict[int, int] = {}
+    out = [0] * n
+    for u, c in enumerate(comm):
+        if c not in remap:
+            remap[c] = len(remap)
+        out[u] = remap[c]
+    return out
+
+def _split_community_once(members: list[int], adj: list[list[tuple[int, float]]]) -> list[list[int]]:
+    idx_map = {u: i for i, u in enumerate(members)}
+    sub_adj: list[list[tuple[int, float]]] = [[] for _ in members]
+    for u in members:
+        iu = idx_map[u]
+        for v, w in adj[u]:
+            iv = idx_map.get(v)
+            if iv is not None and iv != iu:
+                sub_adj[iu].append((iv, w))
+    sub_part = _louvain_partition(len(members), sub_adj)
+    groups: dict[int, list[int]] = defaultdict(list)
+    for i, c in enumerate(sub_part):
+        groups[c].append(members[i])
+    res = [sorted(g) for _, g in sorted(groups.items())]
+    return res if len(res) > 1 else [members]
+
+def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) -> list[dict]:
+    """Deterministic Louvain clustering over code files with hub exclusion, oversized/low-cohesion splitting, and hub naming."""
+    rows = conn.execute("SELECT id, path FROM nodes WHERE node_type = 'code' ORDER BY id").fetchall()
+    node_ids = [r["id"] for r in rows]
+    n = len(node_ids)
+    conn.execute("DELETE FROM communities")
+    if n == 0:
+        conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('topology_hash', ?)", (topology_hash,))
+        return []
+    id_to_i = {nid: i for i, nid in enumerate(node_ids)}
+    w_pair: dict[tuple[int, int], float] = defaultdict(float)
+    for e in conn.execute("SELECT src, dst, rel, confidence, weight FROM edges WHERE rel IN ('imports', 'calls')").fetchall():
+        iu, iv = id_to_i.get(e["src"]), id_to_i.get(e["dst"])
+        if iu is None or iv is None or iu == iv:
+            continue
+        a, b = (iu, iv) if iu < iv else (iv, iu)
+        mult = 1.0 if e["confidence"] in ("EXACT", "EXTRACTED") else (0.5 if e["confidence"] in ("HEURISTIC", "INFERRED") else 0.25)
+        w_pair[(a, b)] += float(e["weight"] or 1.0) * mult
+
+    full_adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    for (a, b), w in sorted(w_pair.items()):
+        full_adj[a].append((b, w))
+        full_adj[b].append((a, w))
+
+    # Exclude p95 utility hubs before partitioning when graph is non-trivial, then reattach by majority vote
+    degs = sorted(len(nbrs) for nbrs in full_adj)
+    p95 = degs[int(0.95 * (n - 1))] if n >= 10 else 10**9
+    hub_cut = max(p95, 12) if n >= 10 else 10**9
+    excluded = {i for i in range(n) if len(full_adj[i]) >= hub_cut}
+    kept = [i for i in range(n) if i not in excluded]
+    kept_map = {u: idx for idx, u in enumerate(kept)}
+    part_adj: list[list[tuple[int, float]]] = [[] for _ in kept]
+    for u in kept:
+        iu = kept_map[u]
+        for v, w in full_adj[u]:
+            iv = kept_map.get(v)
+            if iv is not None:
+                part_adj[iu].append((iv, w))
+
+    raw_part = _louvain_partition(len(kept), part_adj)
+    node_comm: dict[int, int] = {kept[i]: c for i, c in enumerate(raw_part)}
+    next_c = (max(node_comm.values()) + 1) if node_comm else 0
+    for h in sorted(excluded):
+        votes: Counter[int] = Counter()
+        for nbr, w in full_adj[h]:
+            if nbr in node_comm:
+                votes[node_comm[nbr]] += int(round(w * 100))
+        if votes:
+            node_comm[h] = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        else:
+            node_comm[h] = next_c
+            next_c += 1
+
+    groups_d: dict[int, list[int]] = defaultdict(list)
+    for u, c in sorted(node_comm.items()):
+        groups_d[c].append(u)
+    groups: list[list[int]] = [sorted(g) for _, g in sorted(groups_d.items())]
+
+    # Oversized (>25% & >=10) and low-cohesion (<0.05 & >=12) splitting pass
+    refined: list[list[int]] = []
+    for g in groups:
+        m_cnt = len(g)
+        intra = sum(1 for u in g for v, _ in full_adj[u] if v in set(g) and u < v)
+        cohesion = (2.0 * intra / (m_cnt * (m_cnt - 1))) if m_cnt > 1 else 1.0
+        if (m_cnt >= 10 and m_cnt > 0.25 * n) or (m_cnt >= 12 and cohesion < 0.05):
+            refined.extend(_split_community_once(g, full_adj))
+        else:
+            refined.append(g)
+
+    refined.sort(key=lambda g: (-len(g), node_ids[g[0]]))
+    out_comms: list[dict] = []
+    for cid, g in enumerate(refined):
+        gset = set(g)
+        m_cnt = len(g)
+        intra = sum(1 for u in g for v, _ in full_adj[u] if v in gset and u < v)
+        cohesion = round((2.0 * intra / (m_cnt * (m_cnt - 1))) if m_cnt > 1 else 1.0, 3)
+        hub_u = max(g, key=lambda u: (sum(1 for v, _ in full_adj[u] if v in gset), len(full_adj[u]), -u))
+        hub_path = node_ids[hub_u].removeprefix("file:")
+        dirs = Counter(Path(node_ids[u].removeprefix("file:")).parent.as_posix() for u in g)
+        top_dir = dirs.most_common(1)[0][0] if dirs else "."
+        label = Path(hub_path).stem if top_dir in (".", "") else f"{top_dir}/{Path(hub_path).stem}"
+        member_paths = [node_ids[u].removeprefix("file:") for u in g]
+        conn.execute(
+            "INSERT INTO communities(community_id, label, node_count, cohesion, hub_node, members_json) VALUES(?, ?, ?, ?, ?, ?)",
+            (cid, label, m_cnt, cohesion, hub_path, json.dumps(member_paths, separators=(",", ":"))),
+        )
+        for u in g:
+            conn.execute("UPDATE nodes SET community_id = ? WHERE id = ?", (cid, node_ids[u]))
+        out_comms.append({
+            "id": cid, "label": label, "node_count": m_cnt, "cohesion": cohesion,
+            "hub_node": hub_path, "members": member_paths,
+        })
+    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('topology_hash', ?)", (topology_hash,))
+    return out_comms
+
+# ---------------------------------------------------------------------------
+# Wave 2 Core: Multi-Axis Hubs, Tarjan Articulation/Bridges, Surprises, Path, Explain
+# ---------------------------------------------------------------------------
+def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
+    """Multi-axis structural analysis: fan-in hubs, fan-out orchestrators, O(V+E) Tarjan articulation points
+    & bridges, surprising cross-community/layer edges, and orphan files."""
+    code_nodes = {
+        r["id"]: {"path": r["path"], "community": r["community_id"], "meta": json.loads(r["meta_json"] or "{}")}
+        for r in conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code'").fetchall()
+    }
+    in_deg: dict[str, set[str]] = defaultdict(set)
+    out_deg: dict[str, set[str]] = defaultdict(set)
+    undir: dict[str, set[str]] = defaultdict(set)
+    directed_edges: list[tuple[str, str, str, str]] = []
+
+    for e in conn.execute("SELECT src, dst, rel, confidence FROM edges WHERE rel = 'imports'").fetchall():
+        u, v = e["src"], e["dst"]
+        if u in code_nodes and v in code_nodes and u != v:
+            in_deg[v].add(u)
+            out_deg[u].add(v)
+            undir[u].add(v)
+            undir[v].add(u)
+            directed_edges.append((u, v, e["rel"], e["confidence"]))
+
+    fan_in = sorted(((code_nodes[u]["path"], len(s)) for u, s in in_deg.items()), key=lambda x: (-x[1], x[0]))
+    fan_out = sorted(((code_nodes[u]["path"], len(s)) for u, s in out_deg.items()), key=lambda x: (-x[1], x[0]))
+    orphans = sorted(code_nodes[u]["path"] for u in code_nodes if not in_deg.get(u) and not out_deg.get(u))
+
+    # Iterative O(V+E) Tarjan articulation points & bridges
+    disc: dict[str, int] = {}
+    low: dict[str, int] = {}
+    parent: dict[str, str | None] = {}
+    art_pts: set[str] = set()
+    bridges: list[tuple[str, str]] = []
+    timer = 0
+
+    for root_u in sorted(code_nodes):
+        if root_u in disc:
+            continue
+        disc[root_u] = low[root_u] = timer
+        timer += 1
+        parent[root_u] = None
+        root_children = 0
+        stack: list[tuple[str, list[str], int]] = [(root_u, sorted(undir.get(root_u, ())), 0)]
+        while stack:
+            u, nbrs, idx = stack[-1]
+            if idx < len(nbrs):
+                stack[-1] = (u, nbrs, idx + 1)
+                v = nbrs[idx]
+                if v not in disc:
+                    parent[v] = u
+                    if u == root_u:
+                        root_children += 1
+                    disc[v] = low[v] = timer
+                    timer += 1
+                    stack.append((v, sorted(undir.get(v, ())), 0))
+                elif v != parent.get(u):
+                    if disc[v] < low[u]:
+                        low[u] = disc[v]
+            else:
+                stack.pop()
+                p_u = parent.get(u)
+                if p_u is not None:
+                    if low[u] < low[p_u]:
+                        low[p_u] = low[u]
+                    if p_u != root_u and low[u] >= disc[p_u]:
+                        art_pts.add(p_u)
+                    if low[u] > disc[p_u]:
+                        a, b = sorted((code_nodes[p_u]["path"], code_nodes[u]["path"]))
+                        bridges.append((a, b))
+        if root_children > 1:
+            art_pts.add(root_u)
+
+    # Surprising edges: cross-community or cross-constituent with low Jaccard neighborhood overlap
+    surprises: list[dict] = []
+    seen_s: set[tuple[str, str]] = set()
+    for u, v, rel, conf in directed_edges:
+        if (u, v) in seen_s:
+            continue
+        seen_s.add((u, v))
+        cu, cv = code_nodes[u]["community"], code_nodes[v]["community"]
+        ku, kv = code_nodes[u]["meta"].get("constituent", ""), code_nodes[v]["meta"].get("constituent", "")
+        nu, nv = undir.get(u, set()) - {v}, undir.get(v, set()) - {u}
+        union = len(nu | nv)
+        jaccard = (len(nu & nv) / union) if union else 0.0
+        score = 0.0
+        reasons: list[str] = []
+        if cu >= 0 and cv >= 0 and cu != cv:
+            score += 2.0
+            reasons.append(f"cross-community(C{cu}->C{cv})")
+        if ku and kv and ku != kv:
+            score += 1.5
+            reasons.append(f"cross-constituent({ku}->{kv})")
+        if jaccard <= 0.1 and union >= 2:
+            score += 1.0
+            reasons.append(f"low-overlap({jaccard:.2f})")
+        if Path(code_nodes[u]["path"]).parts[:1] != Path(code_nodes[v]["path"]).parts[:1]:
+            score += 0.5
+            reasons.append("cross-top-dir")
+        if score >= 2.0:
+            surprises.append({
+                "source": code_nodes[u]["path"], "target": code_nodes[v]["path"],
+                "score": round(score, 2), "reasons": reasons, "confidence": conf,
+            })
+    surprises.sort(key=lambda x: (-x["score"], x["source"], x["target"]))
+
+    comms = [
+        {
+            "id": r["community_id"], "label": r["label"], "node_count": r["node_count"],
+            "cohesion": r["cohesion"], "hub_node": r["hub_node"], "members": json.loads(r["members_json"] or "[]"),
+        }
+        for r in conn.execute("SELECT * FROM communities ORDER BY community_id").fetchall()
+    ]
+    return {
+        "fan_in": [{"file": f, "indeg": d} for f, d in fan_in],
+        "fan_out": [{"file": f, "outdeg": d} for f, d in fan_out],
+        "articulation_points": sorted(code_nodes[u]["path"] for u in art_pts),
+        "bridges": [{"a": a, "b": b} for a, b in sorted(set(bridges))],
+        "surprising_edges": surprises[:20],
+        "orphans": orphans,
+        "communities": comms,
+    }
+
+def _resolve_node(conn: sqlite3.Connection, target: str) -> tuple[list[dict], str]:
+    """Resolve a user target (file, symbol, file::Sym, constituent, task, ADR, community) to matching nodes."""
+    t = target.strip()
+    if not t:
+        return [], "empty"
+    if t.startswith(("file:", "const:", "feat:", "task:", "adr:", "doc:")):
+        r = conn.execute("SELECT * FROM nodes WHERE id = ?", (t,)).fetchone()
+        return ([dict(r)] if r else []), "exact"
+    if re.fullmatch(r"S\d+(?:\.C\d+(?:\.M\d+)?)?", t):
+        r = conn.execute("SELECT * FROM nodes WHERE id = ?", (f"const:{t}",)).fetchone()
+        return ([dict(r)] if r else []), "constituent"
+    if re.fullmatch(r"T-\d+", t, re.I):
+        r = conn.execute("SELECT * FROM nodes WHERE id = ?", (f"task:{t.upper()}",)).fetchone()
+        return ([dict(r)] if r else []), "task"
+    if re.fullmatch(r"D-\d+", t, re.I):
+        r = conn.execute("SELECT * FROM nodes WHERE id = ?", (f"adr:{t.upper()}",)).fetchone()
+        return ([dict(r)] if r else []), "adr"
+    if "::" in t:
+        tf, ts = t.split("::", 1)
+        tf_n = S.norm_rel_path(tf)
+        rows = conn.execute(
+            "SELECT DISTINCT file FROM symbols WHERE (file = ? OR file LIKE ?) AND (qualname = ? OR name = ?)",
+            (tf_n, f"%/{tf_n}", ts, ts),
+        ).fetchall()
+        out = [dict(r) for row in rows for r in conn.execute("SELECT * FROM nodes WHERE id = ?", (f"file:{row['file']}",)).fetchall()]
+        return out, "symbol"
+    tn = S.norm_rel_path(t)
+    r = conn.execute("SELECT * FROM nodes WHERE id = ? OR id = ?", (f"file:{tn}", f"doc:{tn}")).fetchone()
+    if r:
+        return [dict(r)], "file"
+    # Suffix file match
+    suffix_rows = conn.execute(
+        "SELECT * FROM nodes WHERE path = ? OR path LIKE ? ORDER BY id",
+        (tn, f"%/{tn}"),
+    ).fetchall()
+    if suffix_rows:
+        return [dict(x) for x in suffix_rows], "file"
+    # Symbol match
+    sym_rows = conn.execute(
+        "SELECT DISTINCT file FROM symbols WHERE qualname = ? OR name = ? ORDER BY file",
+        (t, t),
+    ).fetchall()
+    if sym_rows:
+        out = [dict(r) for row in sym_rows for r in conn.execute("SELECT * FROM nodes WHERE id = ?", (f"file:{row['file']}",)).fetchall()]
+        return out, "symbol"
+    return [], "none"
+
+def find_shortest_path(conn: sqlite3.Connection, src_q: str, dst_q: str) -> tuple[int, dict]:
+    """Hub-penalized Dijkstra shortest path reporting weakest-hop confidence & fail-closed exit codes (0/3/4)."""
+    src_m, _ = _resolve_node(conn, src_q)
+    dst_m, _ = _resolve_node(conn, dst_q)
+    if not src_m:
+        return 4, {"error": f"NOT FOUND: source '{src_q}' not found in graph."}
+    if len(src_m) > 1:
+        return 3, {"error": f"AMBIGUOUS: source '{src_q}' matched {len(src_m)} nodes", "candidates": [m["id"] for m in src_m[:10]]}
+    if not dst_m:
+        return 4, {"error": f"NOT FOUND: target '{dst_q}' not found in graph."}
+    if len(dst_m) > 1:
+        return 3, {"error": f"AMBIGUOUS: target '{dst_q}' matched {len(dst_m)} nodes", "candidates": [m["id"] for m in dst_m[:10]]}
+
+    src_id, dst_id = src_m[0]["id"], dst_m[0]["id"]
+    if src_id == dst_id:
+        return 0, {"source": src_id, "target": dst_id, "hops": [], "weakest_confidence": "EXACT", "cost": 0.0}
+
+    adj: dict[str, list[tuple[str, str, str, str, int]]] = defaultdict(list)
+    deg: Counter[str] = Counter()
+    for e in conn.execute("SELECT src, dst, rel, confidence, source_file, line FROM edges").fetchall():
+        u, v = e["src"], e["dst"]
+        deg[u] += 1
+        deg[v] += 1
+        adj[u].append((v, e["rel"], e["confidence"], e["source_file"], int(e["line"])))
+        # Allow reverse traversal across governance/test/doc links or undirected fallback with slight penalty
+        adj[v].append((u, f"rev:{e['rel']}", e["confidence"], e["source_file"], int(e["line"])))
+
+    deg_vals = sorted(deg.values())
+    p99 = deg_vals[int(0.99 * (len(deg_vals) - 1))] if deg_vals else 50
+    hub_thresh = max(p99, 20)
+
+    dist: dict[str, float] = {src_id: 0.0}
+    prev: dict[str, tuple[str, str, str, str, int]] = {}
+    pq: list[tuple[float, str]] = [(0.0, src_id)]
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist.get(u, 1e18):
+            continue
+        if u == dst_id:
+            break
+        for v, rel, conf, sf, ln in adj.get(u, ()):
+            step_cost = 1.0
+            if rel.startswith("rev:"):
+                step_cost += 0.35
+            if conf in ("HEURISTIC", "INFERRED"):
+                step_cost += 0.6
+            elif conf == "AMBIGUOUS":
+                step_cost += 1.5
+            # Penalize transiting through high-degree utility hubs unless v IS the target
+            if v != dst_id and deg[v] >= hub_thresh:
+                step_cost += 3.0 + math.log2(1 + deg[v] - hub_thresh)
+            nd = d + step_cost
+            if nd < dist.get(v, 1e18):
+                dist[v] = nd
+                prev[v] = (u, rel, conf, sf, ln)
+                heapq.heappush(pq, (nd, v))
+
+    if dst_id not in prev:
+        return 4, {"error": f"NOT FOUND: no path between '{src_id}' and '{dst_id}'."}
+
+    hops: list[dict] = []
+    cur = dst_id
+    while cur != src_id:
+        u, rel, conf, sf, ln = prev[cur]
+        hops.append({"from": u, "rel": rel, "to": cur, "confidence": conf, "source_file": sf, "line": ln})
+        cur = u
+    hops.reverse()
+    weakest = min((h["confidence"] for h in hops), key=lambda c: CONF_RANK.get(c, 1))
+    return 0, {"source": src_id, "target": dst_id, "hops": hops, "hop_count": len(hops), "weakest_confidence": weakest, "cost": round(dist[dst_id], 2)}
+
+def query_cross_artifact_context(conn: sqlite3.Connection, files: list[str], constituents: list[str] | None = None) -> dict:
+    """Return tests, governing ADRs, active tasks, open findings, and lessons linked to files/constituents."""
+    node_keys = [f"file:{f}" for f in files] + [f"const:{c}" for c in (constituents or [])]
+    if not node_keys:
+        return {"tests": [], "adrs": [], "tasks": [], "findings": [], "lessons": []}
+    placeholders = ",".join("?" for _ in node_keys)
+    q = f"""
+        SELECT e.src, e.dst, e.rel, e.source_file, e.line, e.evidence_quote,
+               ns.node_type AS s_type, ns.label AS s_label, ns.status AS s_status, ns.path AS s_path,
+               nd.node_type AS d_type, nd.label AS d_label, nd.status AS d_status, nd.path AS d_path
+        FROM edges e
+        LEFT JOIN nodes ns ON ns.id = e.src
+        LEFT JOIN nodes nd ON nd.id = e.dst
+        WHERE e.src IN ({placeholders}) OR e.dst IN ({placeholders})
+    """
+    rows = conn.execute(q, node_keys + node_keys).fetchall()
+    tests, adrs, tasks, findings, lessons = {}, {}, {}, {}, {}
+    key_set = set(node_keys)
+    for r in rows:
+        if r["rel"] == "tests" and r["src"]:
+            tests[r["src"]] = {
+                "id": r["src"].split(":", 1)[-1],
+                "label": r["s_label"] or r["src"],
+                "status": r["s_status"] or "",
+                "path": r["s_path"] or r["src"].split(":", 1)[-1],
+                "rel": "tests",
+                "evidence": r["evidence_quote"],
+            }
+            continue
+        other_id, o_type, o_label, o_status, o_path = (
+            (r["src"], r["s_type"], r["s_label"], r["s_status"], r["s_path"])
+            if r["dst"] in key_set
+            else (r["dst"], r["d_type"], r["d_label"], r["d_status"], r["d_path"])
+        )
+        if not other_id or other_id in key_set:
+            continue
+        item = {"id": other_id.split(":", 1)[-1], "label": o_label or other_id, "status": o_status or "", "path": o_path or "", "rel": r["rel"], "evidence": r["evidence_quote"]}
+        if o_type == "test" or r["rel"] == "tests":
+            tests[other_id] = item
+        elif o_type == "adr":
+            adrs[other_id] = item
+        elif o_type == "task":
+            tasks[other_id] = item
+        elif o_type == "finding":
+            findings[other_id] = item
+        elif o_type == "lesson":
+            lessons[other_id] = item
+    return {
+        "tests": sorted(tests.values(), key=lambda x: x["id"]),
+        "adrs": sorted(adrs.values(), key=lambda x: x["id"]),
+        "tasks": sorted(tasks.values(), key=lambda x: x["id"]),
+        "findings": sorted(findings.values(), key=lambda x: x["id"]),
+        "lessons": sorted(lessons.values(), key=lambda x: x["id"]),
+    }
+
+def explain_target(conn: sqlite3.Connection, target: str, base_ref: str = "", offline: bool = True) -> tuple[int, dict]:
+    """1-call unified dossier for a file, symbol, constituent, or community (structure + cross-artifacts + live truth)."""
+    matches, mkind = _resolve_node(conn, target)
+    if not matches:
+        return 4, {"error": f"NOT FOUND: '{target}' did not match any indexed file, symbol, constituent, task, or ADR."}
+    if len(matches) > 1:
+        return 3, {"error": f"AMBIGUOUS: '{target}' matched {len(matches)} nodes", "candidates": [m["id"] for m in matches[:10]]}
+
+    node = matches[0]
+    nid = node["id"]
+    meta = json.loads(node.get("meta_json") or "{}")
+    fp = node.get("path") or ""
+    cid = meta.get("constituent") or (nid.removeprefix("const:") if nid.startswith("const:") else "")
+
+    syms = [
+        {"name": r["qualname"], "kind": r["kind"], "line": r["line"], "end_line": r["end_line"], "signature": r["signature"], "doc": r["doc"]}
+        for r in conn.execute("SELECT qualname, kind, line, end_line, signature, doc FROM symbols WHERE file = ? ORDER BY line", (fp,)).fetchall()
+    ] if nid.startswith("file:") else []
+
+    upstream = sorted({
+        r["dst"].removeprefix("file:")
+        for r in conn.execute("SELECT dst FROM edges WHERE src = ? AND rel IN ('imports', 'calls', 'map_edge')", (nid,)).fetchall()
+    })
+    downstream = sorted({
+        r["src"].removeprefix("file:")
+        for r in conn.execute("SELECT src FROM edges WHERE dst = ? AND rel IN ('imports', 'calls', 'map_edge')", (nid,)).fetchall()
+    })
+
+    comm_info = None
+    if node.get("community_id", -1) >= 0:
+        cr = conn.execute("SELECT * FROM communities WHERE community_id = ?", (node["community_id"],)).fetchone()
+        if cr:
+            comm_info = {"id": cr["community_id"], "label": cr["label"], "node_count": cr["node_count"], "cohesion": cr["cohesion"], "hub_node": cr["hub_node"]}
+
+    files_for_ctx = [fp] if nid.startswith("file:") else [
+        r["src"].removeprefix("file:")
+        for r in conn.execute("SELECT src FROM edges WHERE dst = ? AND rel = 'owned_by'", (nid,)).fetchall()
+    ]
+    ctx = query_cross_artifact_context(conn, files_for_ctx, [cid] if cid else [])
+
+    truth = None
+    if cid and Path("PROJECT-MAP.md").is_file():
+        fresh = S.compute_constituent_freshness(base_ref=base_ref)
+        truth = fresh.get(cid)
+
+    return 0, {
+        "node": {"id": nid, "type": node["node_type"], "label": node["label"], "path": fp, "constituent": cid or None, "meta": meta},
+        "truth": truth,
+        "community": comm_info,
+        "symbols": syms[:40],
+        "symbols_clipped": max(0, len(syms) - 40),
+        "upstream": upstream[:25],
+        "downstream": downstream[:25],
+        **ctx,
+    }
+
+# ---------------------------------------------------------------------------
+# Wave 1 Core: FTS5 Search, Live Literal Floor, 50ms Staleness, LEANE, def/callers
+# ---------------------------------------------------------------------------
+def check_fast_staleness(conn: sqlite3.Connection, root_dir: Path, max_ms: float = 50.0, max_files: int = 256) -> list[str]:
+    """Bounded sub-50ms staleness probe comparing disk lstat against indexed files."""
+    t0 = time.monotonic()
+    stale: list[str] = []
+    rows = conn.execute("SELECT path, mtime_ns, size FROM files WHERE skipped_reason = '' ORDER BY mtime_ns DESC LIMIT ?", (max_files,)).fetchall()
+    for r in rows:
+        if (time.monotonic() - t0) * 1000.0 > max_ms:
+            break
+        fp = root_dir / r["path"]
+        try:
+            st = os.lstat(fp)
+            if st.st_mtime_ns != r["mtime_ns"] or st.st_size != r["size"]:
+                stale.append(r["path"])
+        except OSError:
+            stale.append(r["path"])
+    return stale
+
+def extract_redacted_snippet(
+    root_dir: Path,
+    rel_path: str,
+    start_line: int,
+    end_line: int,
+    terms: list[str],
+    context_lines: int = 2,
+    fallback_text: str = "",
+) -> tuple[int, int, str]:
+    """Read a secret-redacted file:start-end snippet centered on the highest-matching line."""
+    if S.is_secret_review_path(rel_path):
+        return start_line, end_line, "[redacted: secret path]"
+    lines: list[str] = []
+    try:
+        root_res = root_dir.resolve()
+        cand = root_res / rel_path
+        if not cand.is_symlink():
+            cand_res = cand.resolve()
+            if cand_res.is_relative_to(root_res) and cand_res.is_file():
+                lines = cand_res.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    if not lines:
+        fb_lines = [S.redact_secrets(l) for l in (fallback_text or "").splitlines()[: max(1, context_lines * 2 + 1)]]
+        return start_line, min(end_line, start_line + max(0, len(fb_lines) - 1)), "\n".join(fb_lines)
+
+    s_ln = max(1, min(len(lines), int(start_line)))
+    e_ln = max(s_ln, min(len(lines), int(end_line)))
+    best_ln, best_hits = s_ln, -1
+    for ln in range(s_ln, e_ln + 1):
+        low = normalize_tech_text(lines[ln - 1]).lower()
+        hits = sum(1 for t in terms if t in low)
+        if hits > best_hits:
+            best_hits = hits
+            best_ln = ln
+    ctx = max(0, min(6, int(context_lines)))
+    win_s = max(s_ln, best_ln - ctx)
+    win_e = min(e_ln, best_ln + ctx)
+    if win_e - win_s + 1 > 10:
+        win_e = win_s + 9
+    return win_s, win_e, "\n".join(S.redact_secrets(lines[i - 1]) for i in range(win_s, win_e + 1))
+
+def literal_floor_scan(
+    root_dir: Path,
+    terms: list[str],
+    *,
+    file_glob: str = "",
+    exclude_files: set[str] | None = None,
+    max_ms: float = 120.0,
+    top_n: int = 5,
+    context_lines: int = 2,
+) -> list[dict]:
+    """Bounded rarity-weighted on-disk literal co-occurrence floor catching fresh edits or unindexed exact tokens."""
+    if not terms:
+        return []
+    t0 = time.monotonic()
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=str(root_dir), capture_output=True,
+    )
+    if res.returncode != 0:
+        return []
+    cands = [s for s in res.stdout.decode("utf-8", errors="replace").split("\0") if s]
+    excl = exclude_files or set()
+    hits: list[tuple[float, dict]] = []
+    root_res = root_dir.resolve()
+    for rel in cands:
+        if (time.monotonic() - t0) * 1000.0 > max_ms:
+            break
+        if rel in excl or rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")) or S.is_secret_review_path(rel):
+            continue
+        if file_glob and not (fnmatch.fnmatch(rel, file_glob) or fnmatch.fnmatch(Path(rel).name, file_glob)):
+            continue
+        fp = root_res / rel
+        try:
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        low_all = normalize_tech_text(txt).lower()
+        matched_t = [t for t in terms if t in low_all]
+        if not matched_t:
+            continue
+        lines = txt.splitlines()
+        best_sc, best_ln = 0.0, 1
+        for idx, ln in enumerate(lines, 1):
+            win = normalize_tech_text("\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 2)])).lower()
+            sc = sum(1.0 + len(t) * 0.15 for t in matched_t if t in win)
+            if sc > best_sc:
+                best_sc, best_ln = sc, idx
+        if best_sc > 0:
+            ws = max(1, best_ln - context_lines)
+            we = min(len(lines), best_ln + context_lines)
+            snip = "\n".join(S.redact_secrets(lines[i - 1]) for i in range(ws, we + 1))
+            hits.append((best_sc, {
+                "score": round(best_sc, 3),
+                "file": rel,
+                "kind": "code",
+                "title": f"{Path(rel).name} [on disk]",
+                "start_line": ws,
+                "end_line": we,
+                "snippet_range": f"{rel}:L{ws}-L{we}",
+                "snippet": snip,
+                "symbols": [],
+                "source": "on_disk",
+            }))
+    hits.sort(key=lambda x: (-x[0], x[1]["file"]))
+    return [h for _, h in hits[:top_n]]
+
+def dedup_overlapping_hits(hits: list[dict]) -> list[dict]:
+    """Deduplicate overlapping file:start-end spans while preserving highest-ranked order."""
+    out: list[dict] = []
+    seen_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for h in hits:
+        fp = h["file"]
+        s, e = int(h.get("start_line", 1)), int(h.get("end_line", 1))
+        if any(not (e < os_ or s > oe_) for os_, oe_ in seen_spans[fp]):
+            continue
+        seen_spans[fp].append((s, e))
+        out.append(h)
+    return out
+
+def search_db(
+    db_path: Path,
+    query: str,
+    *,
+    kind: str = "all",
+    file_glob: str = "",
+    top_n: int = 10,
+    context_lines: int = 2,
+    root_dir: Path = Path.cwd(),
+    enable_literal_floor: bool = True,
+) -> dict:
+    """Weighted FTS5 BM25F search (with pure-Python fallback) + span dedup + bounded on-disk literal floor."""
+    conn = open_db(db_path, create=False)
+    fts_on = has_fts5(conn)
+    strict_q, relaxed_q, terms = build_fts5_queries(query)
+    total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    raw_hits: list[dict] = []
+    seen_ids: set[int] = set()
+
+    def _run_fts(match_expr: str, boost: float = 1.0):
+        if not match_expr:
+            return
+        sql = """
+            SELECT c.id, c.file, c.kind, c.title, c.symbol, c.start_line, c.end_line, c.text_redacted,
+                   -bm25(chunks_fts, 10.0, 5.0, 5.0, 3.0, 1.0) AS score
+            FROM chunks_fts
+            JOIN chunks c ON c.id = chunks_fts.rowid
+            WHERE chunks_fts MATCH ?
+        """
+        params: list = [match_expr]
+        if kind and kind != "all":
+            sql += " AND c.kind = ?"
+            params.append(kind)
+        sql += " ORDER BY score DESC LIMIT ?"
+        params.append(max(top_n * 6, 60))
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return
+        for r in rows:
+            if r["id"] in seen_ids:
+                continue
+            fp = r["file"]
+            if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
+                continue
+            seen_ids.add(r["id"])
+            sc = max(0.01, float(r["score"])) * boost
+            if r["symbol"] and r["symbol"].lower() == query.strip().lower():
+                sc += 15.0
+            raw_hits.append({
+                "score": round(sc, 3),
+                "file": fp,
+                "kind": r["kind"],
+                "title": r["title"],
+                "start_line": int(r["start_line"]),
+                "end_line": int(r["end_line"]),
+                "symbol": r["symbol"],
+                "fallback_text": r["text_redacted"],
+                "source": "fts5",
+            })
+
+    if fts_on and strict_q:
+        _run_fts(strict_q, boost=1.35)
+        if len(raw_hits) < top_n and relaxed_q:
+            _run_fts(relaxed_q, boost=1.0)
+    elif terms:
+        # Pure-Python BM25 fallback when host sqlite3 was compiled without ENABLE_FTS5
+        sql = "SELECT id, file, kind, title, symbol, start_line, end_line, text_redacted, sym_split FROM chunks"
+        params = []
+        if kind and kind != "all":
+            sql += " WHERE kind = ?"
+            params.append(kind)
+        rows = conn.execute(sql, params).fetchall()
+        for r in rows:
+            fp = r["file"]
+            if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
+                continue
+            hay = f"{r['symbol']} {r['sym_split']} {r['title']} {fp} {r['text_redacted']}".lower()
+            sc = sum(2.0 if t in (r["symbol"] or "").lower() else (1.0 if t in hay else 0.0) for t in terms)
+            if sc > 0:
+                raw_hits.append({
+                    "score": round(sc, 3), "file": fp, "kind": r["kind"], "title": r["title"],
+                    "start_line": int(r["start_line"]), "end_line": int(r["end_line"]),
+                    "symbol": r["symbol"], "fallback_text": r["text_redacted"], "source": "fallback",
+                })
+
+    raw_hits.sort(key=lambda x: (-x["score"], x["file"], x["start_line"]))
+    deduped = dedup_overlapping_hits(raw_hits)
+
+    # Bounded live on-disk literal floor when FTS has sparse results (disabled on explicit boolean/phrase queries
+    # so NOT / AND / "exact phrase" semantics are never overridden by naive substring fallback!)
+    has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
+    if enable_literal_floor and not has_explicit_bool and kind in ("all", "code") and len(deduped) < top_n and terms:
+        floor_hits = literal_floor_scan(
+            root_dir, terms, file_glob=file_glob,
+            exclude_files={h["file"] for h in deduped[:top_n]},
+            top_n=max(2, top_n - len(deduped)), context_lines=context_lines,
+        )
+        for fh in floor_hits:
+            deduped.append(fh)
+
+    stale_paths = check_fast_staleness(conn, root_dir)
+    skipped_cnt = conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0]
+    conn.close()
+
+    results: list[dict] = []
+    for rank, h in enumerate(deduped[:top_n], 1):
+        if "snippet" in h and "snippet_range" in h:
+            ws, we, snip = h["start_line"], h["end_line"], h["snippet"]
+        else:
+            ws, we, snip = extract_redacted_snippet(
+                root_dir, h["file"], h["start_line"], h["end_line"], terms,
+                context_lines=context_lines, fallback_text=h.get("fallback_text", ""),
+            )
+        results.append({
+            "rank": rank,
+            "score": h["score"],
+            "file": h["file"],
+            "kind": h["kind"],
+            "title": h["title"],
+            "start_line": h["start_line"],
+            "end_line": h["end_line"],
+            "snippet_range": f"{h['file']}:L{ws}-L{we}",
+            "snippet": snip,
+            "symbols": [h["symbol"]] if h.get("symbol") else [],
+            "source": h.get("source", "fts5"),
+        })
+
+    return {
+        "query": query,
+        "terms": terms,
+        "backend": "builtin-fts5" if fts_on else "builtin",
+        "kind": kind,
+        "file_glob": file_glob or None,
+        "total_hits": len(deduped),
+        "results": results,
+        "stale_files": stale_paths[:5],
+        "not_shown": {
+            "hits_clipped": max(0, len(deduped) - len(results)),
+            "corpus_chunks": total_chunks,
+            "skipped_files": skipped_cnt,
+        },
+    }
+
+def format_leane(payload: dict, *, max_bytes: int = 4000) -> str:
+    """LEANE wire grammar: directory factoring (`in <dir>/`), 1-space verbatim lines (zero escaping),
+    and UTF-8 byte/4 token budgeting that degrades lower hits to compact locators instead of mid-token slicing."""
+    results = payload.get("results") or []
+    stale = payload.get("stale_files") or []
+    ns = payload.get("not_shown") or {}
+    if not results:
+        return f'no "{payload.get("query", "")}" : zero-matches\n'
+
+    header_lines: list[str] = []
+    if stale:
+        header_lines.append(f"weak index-stale ({len(stale)} file(s)) | fix: scripts/verify/code-index build")
+
+    budget_bytes = max(256, int(max_bytes))
+    footer_reserve = 120
+    avail = max(128, budget_bytes - sum(len(l.encode("utf-8")) + 1 for l in header_lines) - footer_reserve)
+
+    # Group contiguous/same-dir files cleanly while preserving score order
+    out_blocks: list[str] = []
+    used = 0
+    degraded = 0
+    cur_dir: str | None = None
+
+    for r in results:
+        fp = r["file"]
+        pdir = Path(fp).parent.as_posix()
+        fname = Path(fp).name
+        rng = r["snippet_range"].split(":", 1)[-1]
+        src_tag = " [on disk]" if r.get("source") == "on_disk" else ""
+        dir_prefix = f"in {pdir}/\n" if pdir != cur_dir else ""
+        full_lines = [f"{dir_prefix}{fname}:{rng} [{r['kind']}] ({r['score']:.2f}) {r['title']}{src_tag}"]
+        for sl in (r.get("snippet") or "").splitlines()[:6]:
+            full_lines.append(f" {sl}")
+        full_block = "\n".join(full_lines) + "\n"
+        loc_block = f"{dir_prefix}{fname}:{rng} [{r['kind']}] ({r['score']:.2f}){src_tag}\n"
+
+        fb_len = len(full_block.encode("utf-8"))
+        lb_len = len(loc_block.encode("utf-8"))
+        if used + fb_len <= avail:
+            out_blocks.append(full_block)
+            used += fb_len
+            cur_dir = pdir
+        elif used + lb_len <= avail:
+            out_blocks.append(loc_block)
+            used += lb_len
+            degraded += 1
+            cur_dir = pdir
+        else:
+            degraded += 1
+
+    est_tokens = max(1, (used + sum(len(l.encode("utf-8")) for l in header_lines)) // 4)
+    footer = f"@not_shown hits_clipped={ns.get('hits_clipped', 0)} locator_only={degraded} est_tokens={est_tokens} backend={payload.get('backend', 'builtin-fts5')}"
+    return "\n".join(header_lines) + ("\n" if header_lines else "") + "".join(out_blocks) + footer + "\n"
+
+def query_def(conn: sqlite3.Connection, symbol: str) -> tuple[int, list[dict]]:
+    """Fast per-declaration go-to-definition lookup (`code-index def <sym>`)."""
+    sym = symbol.strip()
+    if not sym:
+        return 2, []
+    if "::" in sym:
+        tf, ts = sym.split("::", 1)
+        tf_n = S.norm_rel_path(tf)
+        rows = conn.execute(
+            "SELECT file, name, qualname, kind, line, end_line, signature, doc FROM symbols "
+            "WHERE (file = ? OR file LIKE ?) AND (qualname = ? OR name = ?) ORDER BY file, line",
+            (tf_n, f"%/{tf_n}", ts, ts),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT file, name, qualname, kind, line, end_line, signature, doc FROM symbols "
+            "WHERE qualname = ? OR name = ? ORDER BY file, line",
+            (sym, sym),
+        ).fetchall()
+    if not rows:
+        return 4, []
+    return 0, [dict(r) for r in rows]
+
+def query_callers(conn: sqlite3.Connection, symbol: str, root_dir: Path) -> tuple[int, dict]:
+    """Graph callers + mandatory bounded lexical cross-check flagging graph-missed sites as [lexical-only]."""
+    rc, defs = query_def(conn, symbol)
+    if rc != 0:
+        return rc, {"error": f"NOT FOUND: symbol '{symbol}' not defined in index."}
+    short = defs[0]["name"]
+    def_files = {d["file"] for d in defs}
+    graph_sites: list[dict] = []
+    seen_graph: set[tuple[str, int]] = set()
+
+    # 1. Indexed symbol-callees and file-call edges
+    for r in conn.execute("SELECT file, qualname, line, callees_json FROM symbols").fetchall():
+        callees = json.loads(r["callees_json"] or "[]")
+        if short in callees or any(c.endswith("." + short) for c in callees):
+            if r["file"] not in def_files or r["qualname"] != defs[0]["qualname"]:
+                graph_sites.append({"file": r["file"], "line": r["line"], "caller": r["qualname"], "source": "graph"})
+                seen_graph.add((r["file"], int(r["line"])))
+    for dfile in def_files:
+        for r in conn.execute("SELECT src, line, evidence_quote FROM edges WHERE dst = ? AND rel IN ('calls', 'imports')", (f"file:{dfile}",)).fetchall():
+            sf = r["src"].removeprefix("file:")
+            if (sf, int(r["line"])) not in seen_graph:
+                graph_sites.append({"file": sf, "line": int(r["line"]), "caller": Path(sf).name, "source": "graph"})
+                seen_graph.add((sf, int(r["line"])))
+
+    # 2. Bounded lexical cross-check on indexed code files (catches parser-missed calls & reflection/string dispatch!)
+    lexical_only: list[dict] = []
+    call_rx = re.compile(rf"(?:\b{re.escape(short)}\s*\(|['\"]{re.escape(short)}['\"])")
+    graph_files = {g["file"] for g in graph_sites}
+    for r in conn.execute("SELECT path FROM files WHERE kind = 'code' AND skipped_reason = '' ORDER BY path").fetchall():
+        fp = r["path"]
+        if S.is_secret_review_path(fp):
+            continue
+        p_abs = root_dir / fp
+        if not p_abs.is_file() or p_abs.is_symlink():
+            continue
+        try:
+            lines = p_abs.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for lno, ln in enumerate(lines, 1):
+            if any(d["file"] == fp and int(d["line"]) == lno for d in defs):
+                continue
+            if call_rx.search(ln) and (fp, lno) not in seen_graph and fp not in graph_files:
+                lexical_only.append({"file": fp, "line": lno, "snippet": S.redact_secrets(ln.strip())[:120], "source": "lexical-only"})
+                if len(lexical_only) >= 30:
+                    break
+        if len(lexical_only) >= 30:
+            break
+
+    return 0, {
+        "symbol": symbol,
+        "definitions": defs[:10],
+        "graph_callers": sorted(graph_sites, key=lambda x: (x["file"], x["line"]))[:40],
+        "lexical_only_callers": lexical_only,
+    }
+
+# ---------------------------------------------------------------------------
+# Incremental SQLite-Backed Reference-Coding Corpus (SPDX License Wall + Provenance)
+# ---------------------------------------------------------------------------
+def corpus_db_path(slug: str) -> Path:
+    return Path("verify/logs") / f"code-index-corpus-{slug}.db"
+
+def corpus_index_db(
+    slug: str,
+    src_raw: str,
+    *,
+    allow_license: bool,
+    code_exts: set[str],
+    doc_exts: set[str],
+    config_names: set[str],
+    lockfiles: set[str],
+    skip_dirs: set[str],
+    extract_fn,
+) -> tuple[int, dict]:
+    if not CORPUS_SLUG_RE.fullmatch(slug):
+        return 2, {"error": f"invalid corpus name '{slug}'"}
+    raw_dir = Path(src_raw)
+    if raw_dir.is_symlink() or not raw_dir.is_dir():
+        return 2, {"error": f"reference corpus path '{src_raw}' is not an accessible non-symlink directory."}
+    src_dir = raw_dir.resolve()
+    spdx, lic_class = S.detect_spdx_license(src_dir)
+    if lic_class in ("copyleft", "unknown") and not allow_license:
+        return 1, {
+            "ok": False, "blocked": True, "name": slug, "license_spdx": spdx, "license_class": lic_class,
+            "error": (
+                f"BLOCKED (LICENSE WALL): reference corpus '{slug}' ({src_dir}) detected license={spdx} (class={lic_class}); "
+                f"copyleft/unknown licenses are blocked by default (pass --allow-license only after explicit human approval)."
+            ),
+        }
+
+    dbp = corpus_db_path(slug)
+    conn = open_db(dbp, create=True)
+    fts_on = has_fts5(conn)
+    existing = {r["path"]: (r["mtime_ns"], r["size"], r["kind"]) for r in conn.execute("SELECT path, mtime_ns, size, kind FROM files").fetchall()}
+    seen: set[str] = set()
+    updated, skipped = 0, 0
+    sha_manifest: dict[str, str] = {}
+
+    with conn:
+        for cur, dirs, fns in os.walk(src_dir, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(cur) / d).is_symlink())
+            for fn in sorted(fns):
+                fp = Path(cur) / fn
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    skipped += 1
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DB_FILE_BYTES:
+                    skipped += 1
+                    continue
+                try:
+                    fp_res = fp.resolve()
+                    if not fp_res.is_relative_to(src_dir):
+                        skipped += 1
+                        continue
+                    rel = fp_res.relative_to(src_dir).as_posix()
+                except ValueError:
+                    skipped += 1
+                    continue
+                if S.is_secret_review_path(rel) or fn in lockfiles:
+                    skipped += 1
+                    continue
+                ext = fp.suffix.lower()
+                if ext in code_exts:
+                    ckind = "code"
+                elif ext in doc_exts:
+                    ckind = "doc"
+                elif fn in config_names:
+                    ckind = "config"
+                else:
+                    continue
+                seen.add(rel)
+                if existing.get(rel) == (st.st_mtime_ns, st.st_size, ckind):
+                    continue
+                try:
+                    raw_b = fp_res.read_bytes()
+                    txt = raw_b.decode("utf-8", errors="replace")
+                except OSError:
+                    skipped += 1
+                    continue
+                fsha = hashlib.sha256(raw_b).hexdigest()
+                sha_manifest[rel] = fsha
+                _delete_file_rows(conn, rel, fts_on)
+                c_info = extract_fn(rel, txt) if ckind == "code" else {}
+                syms = c_info.get("symbols") or []
+                conn.execute(
+                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
+                    "VALUES(?, ?, ?, '', ?, ?, ?, 1, ?, '')",
+                    (rel, ckind, ext.lstrip("."), st.st_mtime_ns, st.st_size, fsha, len(txt.splitlines())),
+                )
+                for s in syms:
+                    nm = str(s.get("name") or "")
+                    conn.execute(
+                        "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', '[]')",
+                        (rel, nm.split(".")[-1], nm, str(s.get("kind") or "sym"), int(s.get("line", 1)), int(s.get("end_line") or s.get("line", 1)), S.redact_secrets(str(s.get("signature") or ""))[:200], ""),
+                    )
+                for ch in chunk_text_for_db(rel, ckind, txt, symbols=syms if ckind == "code" else None):
+                    _insert_chunk(conn, fts_on, file=rel, kind=ckind, title=ch["title"], symbol=ch["symbol"], start_line=ch["start_line"], end_line=ch["end_line"], raw_text=ch["text"])
+                updated += 1
+
+        for dead in sorted(set(existing.keys()) - seen):
+            _delete_file_rows(conn, dead, fts_on)
+
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tree_hash = hashlib.sha256("\n".join(f"{r['sha256']}  {r['path']}" for r in conn.execute("SELECT path, sha256 FROM files ORDER BY path")).encode("utf-8")).hexdigest()
+        meta_kv = {
+            "corpus_name": slug,
+            "source_dir": str(src_dir),
+            "license_spdx": spdx,
+            "license_class": lic_class,
+            "license_override": "1" if (allow_license and lic_class in ("copyleft", "unknown")) else "0",
+            "built_at_utc": now_utc,
+            "sha256_tree": tree_hash,
+        }
+        for k, v in meta_kv.items():
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (k, v))
+
+    file_cnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    chunk_cnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    conn.close()
+    return 0, {
+        "schema_version": DB_SCHEMA_VERSION,
+        "corpus_name": slug,
+        "source_dir": str(src_dir),
+        "license_spdx": spdx,
+        "license_class": lic_class,
+        "license_override": bool(allow_license and lic_class in ("copyleft", "unknown")),
+        "built_at_utc": meta_kv["built_at_utc"],
+        "sha256_tree": meta_kv["sha256_tree"],
+        "file_count": file_cnt,
+        "chunk_count": chunk_cnt,
+        "updated_files": updated,
+        "skipped_files": skipped,
+        "cache": dbp.as_posix(),
+    }
+
+def corpus_list_db() -> list[dict]:
+    vdir = Path("verify/logs")
+    items: list[dict] = []
+    if not vdir.is_dir():
+        return items
+    for p in sorted(vdir.glob("code-index-corpus-*.db")):
+        if not p.is_file():
+            continue
+        try:
+            conn = open_db(p, create=False)
+            meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
+            fcnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            ccnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            conn.close()
+            items.append({
+                "name": meta.get("corpus_name") or p.stem.removeprefix("code-index-corpus-"),
+                "source_dir": meta.get("source_dir", ""),
+                "license_spdx": meta.get("license_spdx", "unknown"),
+                "license_class": meta.get("license_class", "unknown"),
+                "license_override": meta.get("license_override") == "1",
+                "files": int(fcnt),
+                "chunks": int(ccnt),
+                "built_at_utc": meta.get("built_at_utc", ""),
+                "sha256_tree": meta.get("sha256_tree", ""),
+                "cache": p.as_posix(),
+            })
+        except Exception:
+            continue
+    return items
+
+def corpus_search_db(slug: str, query: str, *, kind: str = "all", file_glob: str = "", top_n: int = 10, context_lines: int = 2) -> tuple[int, dict]:
+    if not CORPUS_SLUG_RE.fullmatch(slug):
+        return 2, {"error": f"invalid corpus name '{slug}'"}
+    dbp = corpus_db_path(slug)
+    if not dbp.is_file():
+        return 4, {"error": f"NOT FOUND: reference corpus '{slug}' not indexed."}
+    conn = open_db(dbp, create=False)
+    meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
+    conn.close()
+    src_root = Path(meta.get("source_dir") or ".")
+    res = search_db(dbp, query, kind=kind, file_glob=file_glob, top_n=top_n, context_lines=context_lines, root_dir=src_root, enable_literal_floor=False)
+    # 30-day Reference-Coding staleness check (PLAYBOOK.md §2.9)
+    stale_warn = ""
+    raw_ts = meta.get("built_at_utc", "")
+    if raw_ts:
+        try:
+            dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            age_d = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 86400.0
+            if age_d > 30.0:
+                stale_warn = f"WARN: reference corpus '{slug}' is {age_d:.1f}d old (> 30d PLAYBOOK §2.9 cap); run code-index corpus refresh {slug}."
+        except ValueError:
+            stale_warn = ""
+    res["corpus"] = slug
+    res["license_spdx"] = meta.get("license_spdx", "unknown")
+    res["license_class"] = meta.get("license_class", "unknown")
+    res["staleness_warning"] = stale_warn or None
+    return (0 if res["results"] else 4), res
+
+def corpus_remove_db(slug: str) -> int:
+    if not CORPUS_SLUG_RE.fullmatch(slug):
+        return 2
+    dbp = corpus_db_path(slug)
+    if not dbp.is_file():
+        return 4
+    for suf in ("", "-wal", "-shm"):
+        p = Path(str(dbp) + suf)
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            continue
+    return 0
+~~~~
+
+### 8.29 `scripts/verify/_smort_viz.py`
+
+~~~~python
+#!/usr/bin/env python3
+"""Zero-dependency offline visualization helpers for smort:
+- CSP-hardened, zero-CDN interactive HTML5 Canvas 2D codebase & verification-truth explorer
+- Auto-generated Mermaid flowchart TD diagrams (constituent or Louvain community graphs)
+- Topological "Start Here" onboarding reading order (entrypoints -> L0 contracts -> core hubs).
+Internal helper imported by code-index and project-map."""
+from __future__ import annotations
+import html, json, math, re, sqlite3, sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+BADGE_COLORS = {
+    "WORKING": "#22c55e",
+    "STALE": "#f59e0b",
+    "DEGRADED": "#ef4444",
+    "IN-PROGRESS": "#3b82f6",
+    "LACKING": "#64748b",
+    "UNMAPPED": "#94a3b8",
+}
+
+def _safe_json_for_script(obj: object) -> str:
+    """Serialize JSON safely for embedding inside <script type='application/json'> (prevents </script> breakout & redacts secrets)."""
+    raw = json.dumps(obj, separators=(",", ":"))
+    red = S.redact_secrets(raw)
+    return red.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+def compute_start_here_order(conn: sqlite3.Connection, freshness: dict[str, dict] | None = None, limit: int = 12) -> list[dict]:
+    """Compute a narrative onboarding reading order: (1) Entrypoints, (2) Core Hubs/Contracts, (3) Needs Attention."""
+    fresh = freshness or {}
+    code_rows = conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code' ORDER BY path").fetchall()
+    if not code_rows:
+        return []
+    indeg: dict[str, int] = defaultdict(int)
+    outdeg: dict[str, int] = defaultdict(int)
+    for e in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
+        outdeg[e["src"]] += 1
+        indeg[e["dst"]] += 1
+
+    entries, hubs, attention = [], [], []
+    for r in code_rows:
+        nid, fp = r["id"], r["path"]
+        meta = json.loads(r["meta_json"] or "{}")
+        cid = meta.get("constituent") or ""
+        badge = fresh.get(cid, {}).get("truth_badge", "UNMAPPED") if cid else "UNMAPPED"
+        idg, odg = indeg.get(nid, 0), outdeg.get(nid, 0)
+        stem = Path(fp).stem.lower()
+        item = {"file": fp, "constituent": cid or "unowned", "badge": badge, "indeg": idg, "outdeg": odg, "loc": int(meta.get("loc") or 0)}
+        if badge in ("DEGRADED", "STALE"):
+            attention.append({**item, "role": f"Needs Attention ({badge})"})
+        if (odg > 0 and idg == 0) or stem in ("main", "cli", "app", "server", "index", "routes", "router"):
+            entries.append({**item, "role": "Entrypoint / Orchestrator"})
+        if idg > 0:
+            hubs.append({**item, "role": "Core Hub / Contract"})
+
+    entries.sort(key=lambda x: (-x["outdeg"], x["file"]))
+    hubs.sort(key=lambda x: (-x["indeg"], x["file"]))
+    attention.sort(key=lambda x: (0 if x["badge"] == "DEGRADED" else 1, -x["indeg"], x["file"]))
+
+    picked: list[dict] = []
+    seen: set[str] = set()
+    for bucket in (entries[:4], hubs[:5], attention[:3]):
+        for it in bucket:
+            if it["file"] not in seen and len(picked) < limit:
+                seen.add(it["file"])
+                picked.append(it)
+    if len(picked) < limit:
+        for r in code_rows:
+            if r["path"] not in seen and len(picked) < limit:
+                meta = json.loads(r["meta_json"] or "{}")
+                cid = meta.get("constituent") or ""
+                badge = fresh.get(cid, {}).get("truth_badge", "UNMAPPED") if cid else "UNMAPPED"
+                seen.add(r["path"])
+                picked.append({"file": r["path"], "constituent": cid or "unowned", "badge": badge, "indeg": indeg.get(r["id"], 0), "outdeg": outdeg.get(r["id"], 0), "loc": int(meta.get("loc") or 0), "role": "Module"})
+    return picked
+
+def _mermaid_id(raw: str) -> str:
+    return "N_" + re.sub(r"[^A-Za-z0-9_]", "_", raw)
+
+def render_mermaid_architecture(conn: sqlite3.Connection | None = None, freshness: dict[str, dict] | None = None) -> str:
+    """Emit a Mermaid flowchart TD showing constituents (or Louvain communities) colored by live verification truth."""
+    fresh = freshness or {}
+    lines = ["```mermaid", "flowchart TD"]
+    lines += [
+        "    classDef working fill:#14532d,stroke:#22c55e,color:#f0fdf4",
+        "    classDef stale fill:#78350f,stroke:#f59e0b,color:#fffbeb",
+        "    classDef degraded fill:#7f1d1d,stroke:#ef4444,color:#fef2f2",
+        "    classDef inprog fill:#1e3a8a,stroke:#3b82f6,color:#eff6ff",
+        "    classDef lacking fill:#1e293b,stroke:#64748b,color:#f1f5f9",
+    ]
+    cls_map = {"WORKING": "working", "STALE": "stale", "DEGRADED": "degraded", "IN-PROGRESS": "inprog", "LACKING": "lacking"}
+
+    if fresh:
+        for cid in sorted(fresh):
+            info = fresh[cid]
+            mid = _mermaid_id(cid)
+            lbl = re.sub(r'["\[\]]', "", f"{cid}: {info.get('name', cid)} [{info.get('truth_badge', 'LACKING')}]")[:56]
+            lines.append(f'    {mid}["{lbl}"]:::{cls_map.get(info.get("truth_badge", "LACKING"), "lacking")}')
+        if conn is not None:
+            for e in conn.execute("SELECT DISTINCT src, dst FROM edges WHERE rel = 'map_edge' ORDER BY src, dst").fetchall():
+                u, v = e["src"].removeprefix("const:"), e["dst"].removeprefix("const:")
+                if u in fresh and v in fresh:
+                    lines.append(f"    {_mermaid_id(u)} --> {_mermaid_id(v)}")
+    elif conn is not None:
+        comms = conn.execute("SELECT community_id, label, node_count, cohesion FROM communities ORDER BY community_id LIMIT 20").fetchall()
+        c_ids = {r["community_id"] for r in comms}
+        for r in comms:
+            lbl = re.sub(r'["\[\]]', "", f"C{r['community_id']}: {r['label']} ({r['node_count']}f, coh={r['cohesion']})")[:56]
+            lines.append(f'    C{r["community_id"]}["{lbl}"]:::inprog')
+        node_c = {r["id"]: r["community_id"] for r in conn.execute("SELECT id, community_id FROM nodes WHERE node_type = 'code'").fetchall()}
+        c_edges: set[tuple[int, int]] = set()
+        for e in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
+            cu, cv = node_c.get(e["src"], -1), node_c.get(e["dst"], -1)
+            if cu in c_ids and cv in c_ids and cu != cv:
+                c_edges.add((cu, cv))
+        for cu, cv in sorted(c_edges)[:40]:
+            lines.append(f"    C{cu} --> C{cv}")
+    lines.append("```")
+    return "\n".join(lines)
+
+def _compute_packed_layout(nodes: list[dict], communities: list[dict]) -> None:
+    """Deterministic Python-precomputed community-packed 2D coordinates (zero browser physics freeze)."""
+    by_comm: dict[int, list[dict]] = defaultdict(list)
+    for n in nodes:
+        by_comm[int(n.get("community", -1))].append(n)
+    comm_order = sorted(by_comm.keys(), key=lambda c: (-len(by_comm[c]), c))
+    golden = 2.399963229728653
+    for ci, cid in enumerate(comm_order):
+        members = sorted(by_comm[cid], key=lambda x: (-x.get("deg", 0), x["path"]))
+        cx = math.cos(ci * golden) * (240.0 * math.sqrt(ci + 0.5)) if len(comm_order) > 1 else 0.0
+        cy = math.sin(ci * golden) * (240.0 * math.sqrt(ci + 0.5)) if len(comm_order) > 1 else 0.0
+        for mi, m in enumerate(members):
+            if mi == 0:
+                m["x"], m["y"] = round(cx, 1), round(cy, 1)
+            else:
+                r = 38.0 * math.sqrt(mi)
+                ang = mi * golden
+                m["x"] = round(cx + math.cos(ang) * r, 1)
+                m["y"] = round(cy + math.sin(ang) * r, 1)
+
+def render_offline_html_explorer(
+    conn: sqlite3.Connection,
+    *,
+    title: str = "smort Living Codebase Explorer",
+    appendix_data: dict | None = None,
+    struct_data: dict | None = None,
+) -> str:
+    """Emit a 100% self-contained, zero-CDN, CSP-hardened HTML5 Canvas 2D interactive codebase explorer
+    fusing Louvain clusters, hubs/bridges, symbols, cross-artifact ADRs/tasks/findings/lessons, and
+    smort's live verification truth badges (WORKING / STALE / DEGRADED / IN-PROGRESS / LACKING)."""
+    freshness = (appendix_data or {}).get("constituents") or {}
+    summary_app = (appendix_data or {}).get("summary") or {}
+    struct = struct_data or {}
+
+    code_rows = conn.execute("SELECT id, path, label, community_id, meta_json FROM nodes WHERE node_type = 'code' ORDER BY path").fetchall()
+    node_ids = {r["id"] for r in code_rows}
+    indeg: dict[str, int] = defaultdict(int)
+    outdeg: dict[str, int] = defaultdict(int)
+    edges_out: list[dict] = []
+    for e in conn.execute("SELECT src, dst, rel, confidence FROM edges WHERE rel IN ('imports', 'calls')").fetchall():
+        if e["src"] in node_ids and e["dst"] in node_ids and e["src"] != e["dst"]:
+            outdeg[e["src"]] += 1
+            indeg[e["dst"]] += 1
+            if len(edges_out) < 4000:
+                edges_out.append({"s": e["src"].removeprefix("file:"), "t": e["dst"].removeprefix("file:"), "r": e["rel"], "c": e["confidence"]})
+
+    # Pre-fetch per-file symbols & cross-artifact badges
+    syms_by_file: dict[str, list[str]] = defaultdict(list)
+    for s in conn.execute("SELECT file, qualname, kind, line, signature FROM symbols ORDER BY file, line").fetchall():
+        if len(syms_by_file[s["file"]]) < 12:
+            sig = f" — {s['signature']}" if s["signature"] else ""
+            syms_by_file[s["file"]].append(S.redact_secrets(f"L{s['line']} [{s['kind']}] {s['qualname']}{sig}")[:120])
+
+    extra_by_file: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"adrs": [], "tasks": [], "findings": [], "lessons": [], "tests": []})
+    for e in conn.execute("""
+        SELECT e.src, e.dst, e.rel, ns.node_type AS st, ns.label AS sl, nd.node_type AS dt, nd.label AS dl
+        FROM edges e
+        LEFT JOIN nodes ns ON ns.id = e.src
+        LEFT JOIN nodes nd ON nd.id = e.dst
+        WHERE e.rel IN ('governs', 'touches', 'finding_on', 'lesson_for', 'tests')
+    """).fetchall():
+        for fnid, otype, olabel in ((e["dst"], e["st"], e["sl"]), (e["src"], e["dt"], e["dl"])):
+            if fnid and fnid.startswith("file:"):
+                fp = fnid.removeprefix("file:")
+                bucket = {"adr": "adrs", "task": "tasks", "finding": "findings", "lesson": "lessons", "test": "tests"}.get(otype or "")
+                if bucket and olabel and len(extra_by_file[fp][bucket]) < 8:
+                    clean_l = S.redact_secrets(olabel)[:100]
+                    if clean_l not in extra_by_file[fp][bucket]:
+                        extra_by_file[fp][bucket].append(clean_l)
+
+    nodes_out: list[dict] = []
+    for r in code_rows:
+        fp = r["path"]
+        meta = json.loads(r["meta_json"] or "{}")
+        cid = meta.get("constituent") or ""
+        f_info = freshness.get(cid) or {}
+        badge = f_info.get("truth_badge", "UNMAPPED")
+        ex = extra_by_file[fp]
+        nodes_out.append({
+            "path": fp,
+            "label": Path(fp).name,
+            "lang": meta.get("lang") or Path(fp).suffix.lstrip(".").lower(),
+            "loc": int(meta.get("loc") or 0),
+            "constituent": cid or "unowned",
+            "community": int(r["community_id"]),
+            "badge": badge,
+            "reason": S.redact_secrets(str(f_info.get("reason") or "no constituent mapping"))[:140],
+            "indeg": indeg.get(r["id"], 0),
+            "outdeg": outdeg.get(r["id"], 0),
+            "deg": indeg.get(r["id"], 0) + outdeg.get(r["id"], 0),
+            "symbols": syms_by_file.get(fp, []),
+            "adrs": ex["adrs"],
+            "tasks": ex["tasks"],
+            "findings": ex["findings"],
+            "lessons": ex["lessons"],
+            "tests": ex["tests"],
+        })
+
+    comms = [
+        {"id": r["community_id"], "label": r["label"], "count": r["node_count"], "cohesion": r["cohesion"], "hub": r["hub_node"]}
+        for r in conn.execute("SELECT * FROM communities ORDER BY community_id").fetchall()
+    ]
+    _compute_packed_layout(nodes_out, comms)
+    start_here = compute_start_here_order(conn, freshness, limit=10)
+    skipped_cnt = conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0]
+
+    payload = {
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "communities": comms,
+        "start_here": start_here,
+        "articulation_points": (struct.get("articulation_points") or [])[:15],
+        "surprising_edges": (struct.get("surprising_edges") or [])[:10],
+        "skipped_files": skipped_cnt,
+        "colors": BADGE_COLORS,
+    }
+    safe_title = html.escape(S.redact_secrets(title))
+    safe_payload = _safe_json_for_script(payload)
+    w_cnt = summary_app.get("working", 0)
+    t_cnt = summary_app.get("constituents_total", len(freshness))
+    st_cnt = summary_app.get("stale", 0)
+    dg_cnt = summary_app.get("degraded", 0)
+    lk_cnt = summary_app.get("lacking", 0)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
+<title>{safe_title}</title>
+<style>
+:root{{--bg:#0f172a;--panel:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;}}
+*{{box-sizing:border-box;}}
+body{{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;height:100vh;overflow:hidden;}}
+header{{padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;}}
+header h1{{margin:0;font-size:15px;font-weight:600;}}
+.pills{{display:flex;gap:6px;flex-wrap:wrap;font-size:12px;}}
+.pill{{padding:3px 8px;border-radius:999px;background:#0f172a;border:1px solid var(--border);cursor:pointer;color:var(--text);}}
+.pill.active{{border-color:#38bdf8;background:#0c4a6e;}}
+.controls{{display:flex;gap:8px;align-items:center;}}
+input[type=search]{{background:#0f172a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;width:220px;}}
+main{{flex:1;display:flex;min-height:0;}}
+#stage{{flex:1;position:relative;overflow:hidden;}}
+canvas{{width:100%;height:100%;display:block;cursor:grab;}}
+canvas:active{{cursor:grabbing;}}
+aside{{width:360px;background:var(--panel);border-left:1px solid var(--border);padding:14px;overflow-y:auto;font-size:12px;line-height:1.5;}}
+h2{{font-size:13px;margin:12px 0 6px;color:#cbd5e1;border-bottom:1px solid var(--border);padding-bottom:3px;}}
+code{{background:#0f172a;padding:1px 4px;border-radius:4px;font-size:11px;}}
+.badge{{display:inline-block;padding:1px 6px;border-radius:4px;font-weight:600;font-size:11px;color:#0f172a;}}
+ul{{margin:4px 0;padding-left:16px;}}
+.muted{{color:var(--muted);}}
+</style>
+</head>
+<body>
+<header>
+  <h1>{safe_title}</h1>
+  <div class="pills" id="filters">
+    <button class="pill active" data-b="ALL">All ({len(nodes_out)} files)</button>
+    <button class="pill" data-b="WORKING">Working ({w_cnt}/{t_cnt})</button>
+    <button class="pill" data-b="STALE">Stale ({st_cnt})</button>
+    <button class="pill" data-b="DEGRADED">Degraded ({dg_cnt})</button>
+    <button class="pill" data-b="IN-PROGRESS">In-Progress</button>
+    <button class="pill" data-b="LACKING">Lacking ({lk_cnt})</button>
+  </div>
+  <div class="controls">
+    <input id="q" type="search" placeholder="Filter file, symbol, ADR...">
+    <button class="pill" id="reset">Reset View</button>
+  </div>
+</header>
+<main>
+  <div id="stage"><canvas id="cv"></canvas></div>
+  <aside id="inspector"></aside>
+</main>
+<script type="application/json" id="smort-graph-data">{safe_payload}</script>
+<script>
+(function(){{
+  const D = JSON.parse(document.getElementById('smort-graph-data').textContent);
+  const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+  const insp = document.getElementById('inspector'), qEl = document.getElementById('q');
+  const nodeMap = new Map(D.nodes.map(n => [n.path, n]));
+  let scale = 1, ox = 0, oy = 0, drag = false, lx = 0, ly = 0, selected = null, filterB = 'ALL', query = '';
+
+  function esc(s){{ return String(s||'').replace(/[&<>"]/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])); }}
+  function fit(){{
+    const r = cv.parentElement.getBoundingClientRect();
+    cv.width = Math.max(300, r.width * devicePixelRatio);
+    cv.height = Math.max(200, r.height * devicePixelRatio);
+    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    if (!D.nodes.length) return;
+    let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9;
+    for (const n of D.nodes){{ if(n.x<minX)minX=n.x; if(n.x>maxX)maxX=n.x; if(n.y<minY)minY=n.y; if(n.y>maxY)maxY=n.y; }}
+    const w = Math.max(120, maxX - minX + 120), h = Math.max(120, maxY - minY + 120);
+    scale = Math.min(r.width / w, r.height / h, 1.8);
+    ox = r.width / 2 - ((minX + maxX) / 2) * scale;
+    oy = r.height / 2 - ((minY + maxY) / 2) * scale;
+    draw();
+  }}
+  function visible(n){{
+    if (filterB !== 'ALL' && n.badge !== filterB) return false;
+    if (!query) return true;
+    const hay = (n.path + ' ' + n.constituent + ' ' + n.symbols.join(' ') + ' ' + n.adrs.join(' ')).toLowerCase();
+    return hay.includes(query);
+  }}
+  function draw(){{
+    const w = cv.width / devicePixelRatio, h = cv.height / devicePixelRatio;
+    ctx.clearRect(0, 0, w, h);
+    ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
+    ctx.lineWidth = 1 / scale;
+    for (const e of D.edges){{
+      const a = nodeMap.get(e.s), b = nodeMap.get(e.t);
+      if (!a || !b || !visible(a) || !visible(b)) continue;
+      const hi = selected && (selected.path === a.path || selected.path === b.path);
+      ctx.strokeStyle = hi ? '#38bdf8' : 'rgba(148,163,184,0.22)';
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }}
+    for (const n of D.nodes){{
+      if (!visible(n)) continue;
+      const sx = n.x * scale + ox, sy = n.y * scale + oy;
+      if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
+      const rad = Math.min(16, 5 + Math.sqrt(n.deg + 1) * 2.1);
+      ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
+      ctx.fillStyle = D.colors[n.badge] || '#94a3b8'; ctx.fill();
+      if (selected && selected.path === n.path){{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
+      if (scale > 0.55 || n.deg >= 3 || (selected && selected.path === n.path)){{
+        ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
+        ctx.fillText(n.label, n.x + rad + 3 / scale, n.y + 3 / scale);
+      }}
+    }}
+    ctx.restore();
+  }}
+  function showOverview(){{
+    let h = '<h2>Start Here (Reading Order)</h2><ul>';
+    for (const s of D.start_here) h += '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>';
+    h += '</ul><h2>Louvain Communities (' + D.communities.length + ')</h2><ul>';
+    for (const c of D.communities.slice(0, 12)) h += '<li><b>C' + c.id + '</b> ' + esc(c.label) + ' <span class="muted">(' + c.count + ' files, coh=' + c.cohesion + ')</span></li>';
+    h += '</ul>';
+    if (D.articulation_points.length){{
+      h += '<h2>Bridge / Articulation Hotspots</h2><ul>' + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('') + '</ul>';
+    }}
+    h += '<p class="muted">Click any node to inspect symbols, ADRs, tasks, findings &amp; verification proof. Skipped files: ' + D.skipped_files + '. Offline CSP-safe zero-CDN viewer.</p>';
+    insp.innerHTML = h;
+  }}
+  function showNode(n){{
+    if (!n){{ showOverview(); return; }}
+    const col = D.colors[n.badge] || '#94a3b8';
+    let h = '<h2>' + esc(n.path) + '</h2>'
+      + '<span class="badge" style="background:' + col + '">' + esc(n.badge) + '</span> '
+      + '<code>' + esc(n.constituent) + '</code> · C' + n.community + ' · ' + n.loc + ' LOC · in=' + n.indeg + ' out=' + n.outdeg
+      + '<p class="muted">' + esc(n.reason) + '</p>';
+    const sec = (t, arr) => arr && arr.length ? '<h2>' + t + '</h2><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
+    h += sec('Symbols', n.symbols) + sec('Governing ADRs', n.adrs) + sec('Active Tasks', n.tasks) + sec('Open Findings', n.findings) + sec('Lessons', n.lessons) + sec('Covering Tests', n.tests);
+    insp.innerHTML = h;
+  }}
+  cv.addEventListener('mousedown', e => {{ drag = true; lx = e.clientX; ly = e.clientY; }});
+  window.addEventListener('mouseup', () => drag = false);
+  window.addEventListener('mousemove', e => {{ if(!drag) return; ox += e.clientX - lx; oy += e.clientY - ly; lx = e.clientX; ly = e.clientY; draw(); }});
+  cv.addEventListener('wheel', e => {{ e.preventDefault(); const f = e.deltaY < 0 ? 1.12 : 0.89; const r = cv.getBoundingClientRect(); const mx = e.clientX - r.left, my = e.clientY - r.top; ox = mx - (mx - ox) * f; oy = my - (my - oy) * f; scale *= f; draw(); }}, {{passive:false}});
+  cv.addEventListener('click', e => {{
+    const r = cv.getBoundingClientRect();
+    const wx = (e.clientX - r.left - ox) / scale, wy = (e.clientY - r.top - oy) / scale;
+    let best = null, bd = 24 / scale;
+    for (const n of D.nodes){{ if(!visible(n)) continue; const d = Math.hypot(n.x - wx, n.y - wy); if (d < bd){{ bd = d; best = n; }} }}
+    selected = best; showNode(best); draw();
+  }});
+  document.getElementById('filters').addEventListener('click', e => {{
+    const btn = e.target.closest('button[data-b]'); if (!btn) return;
+    filterB = btn.dataset.b;
+    document.querySelectorAll('#filters .pill').forEach(b => b.classList.toggle('active', b === btn));
+    draw();
+  }});
+  qEl.addEventListener('input', () => {{ query = qEl.value.trim().toLowerCase(); draw(); }});
+  document.getElementById('reset').addEventListener('click', fit);
+  window.addEventListener('resize', fit);
+  showOverview(); fit();
+}})();
+</script>
+</body>
+</html>
+"""
+~~~~
+
+### 8.30 `scripts/verify/smort`
+
+~~~~python
+#!/usr/bin/env python3
+"""Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
+Usage:
+  scripts/verify/smort <verb> [args...]   (routes cleanly to scripts/verify/*)
+  scripts/verify/smort mcp                (pure-stdlib stdio MCP server, <=8 read-only tools, <5 KB schema)"""
+from __future__ import annotations
+import json, subprocess, sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+import _smort_lib as S
+
+VERB_MAP: dict[str, tuple[str, list[str]]] = {
+    "resume": ("smort-resume", []),
+    "claim": ("smort-claim", []),
+    "verify": ("smort-verify", []),
+    "handoff": ("smort-handoff", []),
+    "integrate": ("smort-integrate", []),
+    "triage": ("smort-triage", []),
+    "doctor": ("smort-doctor", []),
+    "upgrade": ("smort-upgrade", []),
+    "gate": ("gate", []),
+    "brief": ("gate-brief", []),
+    "slot": ("slot-apply", []),
+    "hooks": ("install-hooks", []),
+    "lessons": ("lessons-reflect", []),
+    "conflicts": ("conflict-matrix", []),
+    "tasks": ("tasks-index", []),
+    "map": ("code-index", ["map"]),
+    "search": ("code-index", ["search"]),
+    "query": ("code-index", ["query"]),
+    "def": ("code-index", ["def"]),
+    "callers": ("code-index", ["callers"]),
+    "affected": ("code-index", ["affected"]),
+    "path": ("code-index", ["path"]),
+    "explain": ("code-index", ["explain"]),
+    "hubs": ("code-index", ["hubs"]),
+    "corpus": ("code-index", ["corpus"]),
+    "index": ("code-index", ["build"]),
+    "appendix": ("project-map", ["--appendix"]),
+    "section": ("project-map", ["--section"]),
+    "bootstrap": ("project-map", ["--bootstrap"]),
+}
+
+# Strictly read-only MCP tool catalog (<=8 tools, compact <5 KB schema, zero mutating tools!)
+MCP_TOOLS: list[dict] = [
+    {
+        "name": "smort_resume",
+        "description": "1-call role startup packet (health, progress, @appendix truth, @continue, ready tasks).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lane": {"type": "string", "description": "solo|builder|integration|verifier|<lane>"},
+                "agent": {"type": "string", "description": "Optional agent slug"},
+                "offline": {"type": "boolean", "description": "Skip remote gh pr list"},
+            },
+        },
+    },
+    {
+        "name": "smort_search",
+        "description": "SQLite FTS5 BM25F search across code, docs, ADRs, tasks, events, lessons, configs.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "kind": {"type": "string", "description": "all|code|doc|adr|task|event|lesson|config"},
+                "file": {"type": "string", "description": "Optional path glob"},
+                "top": {"type": "integer"},
+                "budget": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "smort_def",
+        "description": "Fast go-to-definition lookup (file:line-end, signature, docstring).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["symbol"],
+            "properties": {"symbol": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_affected",
+        "description": "Code & cross-artifact blast radius (importers, tests, ADRs, tasks, findings, lessons).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {"target": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_explain",
+        "description": "Unified dossier for a file, symbol, constituent, task, or ADR with live verification truth.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {"target": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_path",
+        "description": "Hub-penalized shortest dependency path between two files, symbols, or artifacts.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["source", "target"],
+            "properties": {"source": {"type": "string"}, "target": {"type": "string"}},
+        },
+    },
+    {
+        "name": "smort_appendix",
+        "description": "Living Codebase Appendix: What Works (WORKING), Needs Attention (STALE/DEGRADED), Lacking.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"offline": {"type": "boolean"}, "compact": {"type": "boolean"}},
+        },
+    },
+    {
+        "name": "smort_section",
+        "description": "Read a live secret-redacted Markdown heading section from repo docs on disk.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["heading"],
+            "properties": {"heading": {"type": "string"}, "file": {"type": "string"}},
+        },
+    },
+]
+ALLOWED_MCP_TOOLS = {t["name"] for t in MCP_TOOLS}
+
+def _run_readonly_script(script_name: str, extra_args: list[str]) -> tuple[int, str]:
+    target = SCRIPT_DIR / script_name
+    if not target.is_file():
+        return 1, f"ERROR: missing script {script_name}"
+    cmd = [sys.executable, "-B", str(target)] + extra_args
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 1, f"ERROR: {script_name} timed out after 60s"
+    out = S.redact_secrets((res.stdout or "").strip())
+    err = S.redact_secrets((res.stderr or "").strip())
+    combined = out if out else err
+    if res.returncode != 0 and err and out:
+        combined = f"{out}\n{err}"
+    return res.returncode, combined or f"(exit {res.returncode})"
+
+def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
+    if name not in ALLOWED_MCP_TOOLS:
+        return True, f"Refused: unknown or non-read-only tool '{name}'."
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == "smort_resume":
+        cli = ["--lane", str(args.get("lane") or "solo"), "--compact"]
+        if args.get("agent"):
+            cli += ["--agent", str(args["agent"])]
+        if args.get("offline", True):
+            cli.append("--offline")
+        rc, out = _run_readonly_script("smort-resume", cli)
+        return rc != 0, out
+    if name == "smort_search":
+        q = str(args.get("query") or "").strip()
+        if not q:
+            return True, "Missing required argument 'query'."
+        cli = ["search", q, "--format", "leane"]
+        if args.get("kind"):
+            cli += ["--kind", str(args["kind"])]
+        if args.get("file"):
+            cli += ["--file", str(args["file"])]
+        if args.get("top"):
+            cli += ["--top", str(int(args["top"]))]
+        if args.get("budget"):
+            cli += ["--budget", str(int(args["budget"]))]
+        rc, out = _run_readonly_script("code-index", cli)
+        return rc not in (0, 4), out
+    if name == "smort_def":
+        sym = str(args.get("symbol") or "").strip()
+        if not sym:
+            return True, "Missing required argument 'symbol'."
+        rc, out = _run_readonly_script("code-index", ["def", sym, "--compact"])
+        return rc not in (0, 4), out
+    if name == "smort_affected":
+        tgt = str(args.get("target") or "").strip()
+        if not tgt:
+            return True, "Missing required argument 'target'."
+        rc, out = _run_readonly_script("code-index", ["affected", tgt, "--compact"])
+        return rc not in (0, 3, 4), out
+    if name == "smort_explain":
+        tgt = str(args.get("target") or "").strip()
+        if not tgt:
+            return True, "Missing required argument 'target'."
+        rc, out = _run_readonly_script("code-index", ["explain", tgt])
+        return rc not in (0, 3, 4), out
+    if name == "smort_path":
+        src = str(args.get("source") or "").strip()
+        dst = str(args.get("target") or "").strip()
+        if not src or not dst:
+            return True, "Missing required arguments 'source' and 'target'."
+        rc, out = _run_readonly_script("code-index", ["path", src, dst])
+        return rc not in (0, 3, 4), out
+    if name == "smort_appendix":
+        cli = ["--appendix"]
+        if args.get("offline", True):
+            cli.append("--offline")
+        if args.get("compact"):
+            cli.append("--compact")
+        rc, out = _run_readonly_script("project-map", cli)
+        return rc != 0, out
+    if name == "smort_section":
+        hd = str(args.get("heading") or "").strip()
+        if not hd:
+            return True, "Missing required argument 'heading'."
+        cli = ["--section", hd]
+        if args.get("file"):
+            cli += ["--file", str(args["file"])]
+        rc, out = _run_readonly_script("project-map", cli)
+        return rc not in (0, 3, 4), out
+    return True, f"Unhandled tool '{name}'."
+
+def _read_jsonrpc_message(stream) -> tuple[dict | None, bool]:
+    """Read either newline-delimited JSON-RPC or Content-Length framed JSON-RPC from stdin."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, False
+        s = line.strip()
+        if not s:
+            continue
+        if s.lower().startswith("content-length:"):
+            try:
+                clen = int(s.split(":", 1)[1].strip())
+            except ValueError:
+                return None, True
+            while True:
+                hdr = stream.readline()
+                if not hdr or not hdr.strip():
+                    break
+            body = stream.read(clen)
+            try:
+                return json.loads(body), True
+            except Exception:
+                return None, True
+        try:
+            return json.loads(s), False
+        except Exception:
+            return None, False
+
+def _write_jsonrpc_message(obj: dict, framed: bool) -> None:
+    raw = json.dumps(obj, separators=(",", ":"))
+    if framed:
+        b = raw.encode("utf-8")
+        sys.stdout.write(f"Content-Length: {len(b)}\r\n\r\n")
+        sys.stdout.write(raw)
+    else:
+        sys.stdout.write(raw + "\n")
+    sys.stdout.flush()
+
+def run_mcp_server() -> None:
+    """Strictly read-only stdio JSON-RPC 2.0 MCP server (zero external deps)."""
+    while True:
+        msg, framed = _read_jsonrpc_message(sys.stdin)
+        if msg is None:
+            break
+        if not isinstance(msg, dict):
+            continue
+        req_id = msg.get("id")
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        # Notifications have no id -> never reply
+        if req_id is None and method.startswith("notifications/"):
+            continue
+        if method == "initialize":
+            _write_jsonrpc_message({
+                "jsonrpc": "2.0", "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "smort", "version": "13.0"},
+                },
+            }, framed)
+        elif method == "ping":
+            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {}}, framed)
+        elif method == "tools/list":
+            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}, framed)
+        elif method == "tools/call":
+            tname = str(params.get("name") or "")
+            targs = params.get("arguments") or {}
+            if tname not in ALLOWED_MCP_TOOLS:
+                _write_jsonrpc_message({
+                    "jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown or non-read-only tool: {tname}"},
+                }, framed)
+                continue
+            is_err, text = _dispatch_mcp_tool(tname, targs)
+            _write_jsonrpc_message({
+                "jsonrpc": "2.0", "id": req_id,
+                "result": {"content": [{"type": "text", "text": S.redact_secrets(text)}], "isError": bool(is_err)},
+            }, framed)
+        else:
+            if req_id is not None:
+                _write_jsonrpc_message({
+                    "jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }, framed)
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp"]))
+        print("smort — unified zero-dependency CLI & read-only stdio MCP server")
+        print(f"Verbs: {verbs}")
+        print("Examples:")
+        print("  scripts/verify/smort resume --lane solo --compact")
+        print("  scripts/verify/smort search 'token verification' --format leane")
+        print("  scripts/verify/smort explain src/auth/guard.py")
+        print("  scripts/verify/smort path src/api/routes.py src/db/repo.py")
+        print("  scripts/verify/smort appendix --html --write verify/logs/appendix.html")
+        print("  scripts/verify/smort mcp")
+        sys.exit(0)
+    verb = args[0].lower()
+    if verb == "mcp":
+        run_mcp_server()
+        return
+    if verb not in VERB_MAP:
+        print(f"USAGE: unknown smort verb '{verb}'. Run 'scripts/verify/smort --help' for available verbs.", file=sys.stderr)
+        sys.exit(2)
+    script_name, prefix = VERB_MAP[verb]
+    target = SCRIPT_DIR / script_name
+    if not target.is_file():
+        print(f"ERROR: missing target script {target}", file=sys.stderr)
+        sys.exit(1)
+    if script_name.endswith(".sh") or script_name == "gate":
+        cmd = [str(target)] + prefix + args[1:]
+    else:
+        cmd = [sys.executable, "-B", str(target)] + prefix + args[1:]
+    res = subprocess.run(cmd)
+    sys.exit(res.returncode)
 
 if __name__ == "__main__":
     main()
