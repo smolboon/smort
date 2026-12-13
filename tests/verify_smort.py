@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Comprehensive 25-suite zero-dependency verification harness for smort.md (v13, current TPL_VER).
+"""Comprehensive 29-suite zero-dependency verification harness for smort.md (v13, current TPL_VER).
 Tests:
-  1. Extraction (39 blocks), syntax, stdlib-only & dont_write_bytecode compliance, read-first size (reported, not capped), cross-refs, collision safety
+  1. Extraction (42 blocks), syntax, stdlib-only & dont_write_bytecode compliance, read-first size (reported, not capped), cross-refs, collision safety
   2. Hot-set size reporting (no .md byte or line ceiling), sharded handoffs/*.md & tightening max_debt ratchets
   3. Base-ref auto-resolution across Git topologies (_smort_lib.py)
   4. Unbounded cohesive tickets, parallel gate, canonical smort/T-nnn auto-task inference, smart gitleaks & --verify-red-cmd
   5. touch-set-check (additive DO_NOT_TOUCH, exact T-10 vs T-100 match) & fake-work-scan (formal proof anti-cheat, blanket/protected suppressions, history, entropy, vendor, deleted/renamed/chmod protected files, deleted test files)
   6. tasks-index full §5 delegation, sound glob_prefix, smort/dev base, deadlock-free batched overlay & malformed-branch DoS resilience
   7. project-map & live --section reading docs/PLAYBOOK.md & docs/OPERATIONS.md
-  8. code-index schema v4: multiline TS & template literals, Python triple quotes, arrows, Rust grouped use, stat cache, scoped affected & Class.method/file::Symbol verify-docs
+  8. code-index schema v5: multiline TS & template literals, Python triple quotes, arrows, Rust grouped use, stat cache, scoped affected & Class.method/file::Symbol verify-docs
   9. ci-guard 2/4-space YAML, block scalars & expression timeouts
  10. claim-check & starter verify/claims.json
  11. conflict-matrix parallel merge-tree, sound disjoint-path pre-filter, spaces, worktree cache & timestamps
@@ -18,14 +18,18 @@ Tests:
  15. install-hooks mechanical .githooks pre-commit secret block & pre-push main protection
  16. End-to-end smort v11 lifecycle smoke (extract -> doctor -> hooks -> resume -> smort-claim -> gate -> smort-verify -> smort-handoff -> smort-integrate --require-attestation -> brief -> slot-apply --push)
  17. smort-claim 1-command atomic task claimer (dry-run, dirty guard, CAS race rollback+retry, explicit-ID freeze/terminal/DO_NOT_TOUCH guards, offline, empty queue)
- 18. smort-doctor 1-command health & env diagnostic (24 scripts, pycache_hygiene, strict warnings, leftover *.smort-new, template mismatch)
+ 18. smort-doctor 1-command health & env diagnostic (27 scripts/lib, pycache_hygiene, strict warnings, leftover *.smort-new, template mismatch)
  19. smort-handoff 1-command crash-safe, secret-redacted builder shard writer (no byte or line ceiling) & integration rollup (--prune-hours)
  20. smort-integrate 1-command serialized A0 promoter (A1/unverified/sensitive/history-secret/conflict/freeze/main guards, dry-run, --execute --push --delete-source, idempotency)
  21. smort-verify 1-command cryptographically-attested clean-checkout verifier (anti-self-verify, fresh-session mode, detached worktree, read coverage, horizontal seams, verified_code_hash tamper detection in smort-integrate & slot-apply)
  22. smort-upgrade 1-command non-destructive in-place upgrader (dry-run, atomic engine upgrades, SHA-256 manifest auto-upgrades unmodified templates, preserves customized owner templates & project-checks.sh, .gitignore sync, --bump-version & --cleanup-new)
  23. Adversarial v12+v13 security, OpenSSH-signed Git Notes, env-scrub, parser, lifecycle & offline PoC suite
  24. Closed-loop SDLC suite (resolve_gate_policy, D-nnn ADR & new-dep guards, AC-* runner, metrics->ratchet, T2/T3 smort-verify schema-v2, verify/events, continuation/parking, dynamic TASKS.md & project-map --sync-status, smort-triage scan+promote)
- 25. v27 Hardening & P2 suite (P0 trust boundaries, schema-v2 policy/manifest/ADR fail-closed/--park-stale, P1 guards/parsers/deps/triage, P2 emit-pr/flaky/sync-audit/contract-invalidation/bookkeeping-pr)"""
+ 25. v27 Hardening & P2 suite (P0 trust boundaries, schema-v2 policy/manifest/ADR fail-closed/--park-stale, P1 guards/parsers/deps/triage, P2 emit-pr/flaky/sync-audit/contract-invalidation/bookkeeping-pr)
+ 26. Native xerj-class codebase intelligence suite (code-index v5 SQLite FTS5 multi-format search + secret safety, Day-0 structural map, Reference-Coding corpus + SPDX License Wall, project-map --appendix commit-freshness truth overlay + smort-resume @appendix + smort-doctor codebase_freshness)
+ 27. Wave 1 SQLite WAL+FTS5, entity-ID/C++/C# tokenization, cross-artifact affected, def/callers [lexical-only], LEANE wire format, worktree isolation & batched freshness subprocess budget
+ 28. Wave 2 deterministic Louvain clustering, Tarjan articulation/bridges, hub-penalized path, unified explain dossier, project-map --bootstrap & zero-CDN CSP-hardened HTML5 Canvas explorer
+ 29. Wave 3 unified smort facade, strictly read-only stdio JSON-RPC MCP server, install-hooks --refresh-index/--agents & xerj backend bridge redaction"""
 import ast
 import datetime
 import hashlib
@@ -95,7 +99,7 @@ def extract_smort(dest: Path) -> int:
         out = target if not target.exists() else Path(f"{target}.smort-new")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(m.group(2) + "\n", encoding="utf-8")
-        if m.group(1).startswith("scripts/verify/") and m.group(1) != "scripts/verify/_smort_lib.py":
+        if m.group(1).startswith("scripts/verify/") and not m.group(1).endswith(".py"):
             out.chmod(out.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         count += 1
     return count
@@ -209,7 +213,7 @@ Test task {tid}.
 
 
 # ---------------------------------------------------------------------------
-# Suite 1: Extraction (39 blocks), Syntax, Zero-Dep, STOP-READING, Cross-Refs
+# Suite 1: Extraction (42 blocks), Syntax, Zero-Dep, STOP-READING, Cross-Refs
 # ---------------------------------------------------------------------------
 def suite_1_extraction_and_static_checks():
     src = SMORT_MD.read_text(encoding="utf-8")
@@ -222,7 +226,7 @@ def suite_1_extraction_and_static_checks():
     print(f"read-first §0-§6: {head_bytes} B (informational, no ceiling)")
     assert head_bytes > 0
     assert "has no byte ceiling" in src
-    assert len(re.findall(r"^~~~~", src, re.M)) == 78, "Expected 78 ~~~~ fence markers (39 blocks)"
+    assert len(re.findall(r"^~~~~", src, re.M)) == 84, "Expected 84 ~~~~ fence markers (42 blocks)"
 
     for bad in ("{{400}}", "{{800}}", "{{MAX_GATE_LINES}}", "{{5}}", "{{45}}", "{{T2}}", "2026-11-25.v10", "2026-11-25.v11", "2026-11-25.v12", "2026-12-01.v13", "2026-12-01.v14", "2026-12-02.v15", "2026-12-03.v16", "smort v6", "smort v7", "smort v8", "smort v9", "smort v10", "smort v11", "smort v12"):
         assert bad not in src, f"Stale placeholder/version {bad} still present in smort.md"
@@ -234,13 +238,14 @@ def suite_1_extraction_and_static_checks():
         assert ext_match, "Missing §4.1 extractor block"
         r = run(["bash", "-c", ext_match.group(1)], work, env={"SMORT_FILE": str(SMORT_MD)})
         assert r.returncode == 0, f"§4.1 extractor failed:\n{r.stdout}\n{r.stderr}"
-        assert "extracted 39 smort v13 files" in r.stdout
+        assert "extracted 42 smort v13 files" in r.stdout
 
         expected_files = [
             "AGENTS.md", "PROGRAM.md", "PROJECT-MAP.md", "TASKS.md", "PRD.md",
             "ARCHITECTURE-TDD.md", "AUDIT.md", "AUDIT-LOG.md",
             "DEVELOPMENT-WORKFLOW.md", "HANDOFF.md", "docs/PLAYBOOK.md", "docs/OPERATIONS.md",
-            "scripts/verify/_smort_lib.py", "scripts/verify/gate",
+            "scripts/verify/_smort_lib.py", "scripts/verify/_smort_graph.py", "scripts/verify/_smort_viz.py",
+            "scripts/verify/smort", "scripts/verify/gate",
             "scripts/verify/touch-set-check", "scripts/verify/fake-work-scan",
             "scripts/verify/ratchet-check", "scripts/verify/tasks-index",
             "scripts/verify/project-map", "scripts/verify/code-index",
@@ -254,20 +259,21 @@ def suite_1_extraction_and_static_checks():
             "scripts/verify/smort-upgrade", "scripts/verify/smort-triage",
             "verify/ratchet.json", "verify/claims.json", "verify/budgets.json",
         ]
-        assert len(expected_files) == 39
+        assert len(expected_files) == 42
         for rel in expected_files:
             p = work / rel
             assert p.is_file(), f"Missing extracted file: {rel}"
-            if rel.startswith("scripts/verify/") and rel != "scripts/verify/_smort_lib.py":
+            if rel.startswith("scripts/verify/") and not rel.endswith(".py"):
                 assert os.access(p, os.X_OK), f"Script not executable: {rel}"
-        assert not os.access(work / "scripts/verify/_smort_lib.py", os.X_OK), "_smort_lib.py should be library (non-exec)"
+        for lib_rel in ("scripts/verify/_smort_lib.py", "scripts/verify/_smort_graph.py", "scripts/verify/_smort_viz.py"):
+            assert not os.access(work / lib_rel, os.X_OK), f"{lib_rel} should be library (non-exec)"
         mf = work / "verify/smort-manifest.json"
         assert mf.is_file(), "§4.1 extractor should seed verify/smort-manifest.json"
         mf_data = json.loads(mf.read_text(encoding="utf-8"))
         assert mf_data["edition"] == "v13" and mf_data["version"] == TPL_VER and "AGENTS.md" in mf_data["files"]
         assert f"installed={TPL_VER}" in r.stdout and f"latest={TPL_VER}" in r.stdout
 
-        stdlib = set(sys.stdlib_module_names) | {"_smort_lib"}
+        stdlib = set(sys.stdlib_module_names) | {"_smort_lib", "_smort_graph", "_smort_viz"}
         for p in sorted((work / "scripts/verify").iterdir()):
             txt = p.read_text(encoding="utf-8")
             assert '.lstrip("./")' not in txt and ".lstrip('./')" not in txt, f"Dotfile lstrip bug in {p.name}"
@@ -341,11 +347,11 @@ def suite_1_extraction_and_static_checks():
             commit_all(inst, "chore: init app")
             run(["git", "checkout", "-b", "smort/install"], inst, check=True)
             r_inst = run(["bash", "-c", ext_match.group(1)], inst, env={"SMORT_FILE": str(SMORT_MD)})
-            assert r_inst.returncode == 0 and "extracted 39 smort v13 files" in r_inst.stdout, f"smort/install bootstrap failed:\n{r_inst.stdout}\n{r_inst.stderr}"
+            assert r_inst.returncode == 0 and "extracted 42 smort v13 files" in r_inst.stdout, f"smort/install bootstrap failed:\n{r_inst.stdout}\n{r_inst.stderr}"
 
         with tempfile.TemporaryDirectory() as td_fill:
             fl = Path(td_fill)
-            assert extract_smort(fl) == 39
+            assert extract_smort(fl) == 42
             (fl / "AGENTS.md").write_text((fl / "AGENTS.md").read_text(encoding="utf-8").replace(TPL_VER, "2026-11-25.v10"), encoding="utf-8")
             (fl / "scripts/verify/smort-upgrade").unlink()
             (fl / "scripts/verify/gate").write_text("#!/usr/bin/env bash\n# old\nexit 0\n", encoding="utf-8")
@@ -371,7 +377,7 @@ def suite_1_extraction_and_static_checks():
 def suite_2_hot_set_and_ratchets():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
 
         # Day-1 hot set passes and reports UTF-8 sizes without enforcing .md byte or line ceilings
         r = run(["scripts/verify/ratchet-check", "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set", "--json"], work)
@@ -484,7 +490,7 @@ def suite_3_base_ref_resolution():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare, default_branch="main")
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         commit_all(work, "chore: init")
         run(["git", "push", "-u", "origin", "main"], work, check=True)
         run(["git", "checkout", "-b", "smort/dev"], work, check=True)
@@ -511,7 +517,7 @@ def suite_3_base_ref_resolution():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work, bare=None, default_branch="master")
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         commit_all(work, "chore: init master")
         run(["git", "checkout", "-b", "smort/T-001"], work, check=True)
         r_m = run(["python3", "scripts/verify/_smort_lib.py", "--resolve-base"], work)
@@ -527,7 +533,7 @@ def suite_4_unbounded_ticket_and_gate():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nPYTHONPATH=. python3 tests/test_engine.py\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core/domain").mkdir(parents=True)
@@ -644,7 +650,7 @@ def check_review_diff_hardening():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         probe = run(
             [
                 sys.executable, "-c",
@@ -724,7 +730,7 @@ def suite_5_touch_set_and_fake_work():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         # Configure owner DO_NOT_TOUCH and custom A1_SENSITIVE_PATHS token ('ledger') in AGENTS.md
         ag = (work / "AGENTS.md").read_text(encoding="utf-8")
         ag = ag.replace("{{DO_NOT_TOUCH}}", "src/legacy/**").replace(
@@ -977,7 +983,7 @@ def suite_6_tasks_index_delegation():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
 
         for d in ("src/c1", "src/c2", "src/c3"):
             (work / d).mkdir(parents=True)
@@ -1085,7 +1091,7 @@ def suite_7_project_map_and_cold_docs():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         commit_all(work, "chore: init")
 
         assert run(["scripts/verify/project-map", "--check"], work).returncode == 0
@@ -1113,7 +1119,7 @@ def suite_8_code_index_v8():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         for d in ("src/auth", "src/api", "src/web", "src/jvm/com/app", "src/native", "src/dotnet", "infra/modules/vpc", "infra/env", "db", "scripts", "packages/web"):
             (work / d).mkdir(parents=True, exist_ok=True)
         (work / "tsconfig.json").write_text(
@@ -1187,7 +1193,7 @@ def suite_8_code_index_v8():
         assert caches[0].stat().st_mtime_ns == mtime1, "No-op code-index build rewrote cache unnecessarily!"
 
         idx = json.loads(raw_cache)
-        assert idx["schema_version"] == 4
+        assert idx["schema_version"] == 5
         edge_pairs = {(e["source"], e["target"]) for e in idx["edges"]}
         # Multiline tsconfig @web/* import, multiline barrel re-export, Rust grouped use, & comment stripping!
         assert ("src/api/app.ts", "src/web/util.ts") in edge_pairs, f"multiline tsconfig @web/* alias unresolved: {edge_pairs}"
@@ -1426,7 +1432,7 @@ def suite_8_code_index_v8():
 def suite_9_ci_guard():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         r_st = run(["scripts/verify/ci-guard", "--self-test"], work)
         assert r_st.returncode == 0 and "self-test: PASS" in r_st.stdout
         wf = work / ".github/workflows"
@@ -1446,7 +1452,7 @@ def suite_10_claim_check():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         commit_all(work, "chore: init")
         assert "self-test: PASS" in run(["scripts/verify/claim-check", "--self-test"], work, check=True).stdout
         r_ok = run(["scripts/verify/claim-check"], work)
@@ -1465,7 +1471,7 @@ def suite_11_conflict_matrix():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "src/core/domain").mkdir(parents=True)
         (work / "src/unrelated").mkdir(parents=True)
         (work / "src/core/domain/my file.py").write_text("A = 1\n", encoding="utf-8")
@@ -1513,7 +1519,7 @@ def suite_12_gate_brief_and_lessons():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "src").mkdir(exist_ok=True)
         (work / "src/mod.py").write_text("V = 1\n", encoding="utf-8")
         commit_all(work, "chore: base v1", env={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00Z", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00Z"})
@@ -1726,7 +1732,7 @@ def suite_13_smort_resume():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "tasks/T-001-ready.md").write_text(make_task("T-001", "Ready backend task", approval="A0", lane="backend"), encoding="utf-8")
         fake_gh = "ghp_" + "Z9y8X7w6V5u4" * 3
         (work / "handoffs/dev-1.md").write_text(f"# Agent handoff\nResuming T-001 (leaked {fake_gh})\n", encoding="utf-8")
@@ -1835,7 +1841,7 @@ def suite_14_slot_apply():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src").mkdir(exist_ok=True)
@@ -1984,7 +1990,7 @@ def suite_15_install_hooks():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         commit_all(work, "chore: init")
         run(["git", "push", "-u", "origin", "main"], work, check=True)
 
@@ -2036,7 +2042,7 @@ def suite_16_e2e_v10_lifecycle():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nPYTHONPATH=. python3 tests/test_calc.py\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core/domain").mkdir(parents=True)
@@ -2127,7 +2133,7 @@ def suite_17_smort_claim():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
 
         for d in ("src/c1", "src/c2", "src/c3"):
             (work / d).mkdir(parents=True)
@@ -2224,7 +2230,7 @@ def suite_18_smort_doctor():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / ".gitignore").unlink()  # trigger missing .gitignore warning alongside Day-1 project-checks.sh stub
         commit_all(work, "chore: day-1 install")
 
@@ -2255,10 +2261,10 @@ def suite_18_smort_doctor():
         assert dok["ok"] is True and dok["errors"] == 0 and dok["warnings"] == 0
         by_name = {c["check"]: c for c in dok["checks"]}
         assert by_name["program_placeholders"]["status"] == "ok"
-        assert "24/24 present & executable" in by_name["scripts"]["detail"]
+        assert "27/27 present & executable" in by_name["scripts"]["detail"]
         assert by_name["pycache_hygiene"]["status"] == "ok"
         assert by_name["githooks"]["status"] == "ok"
-        assert by_name["code_index"]["status"] == "ok" and "schema=v4" in by_name["code_index"]["detail"]
+        assert by_name["code_index"]["status"] == "ok" and "schema=v5" in by_name["code_index"]["detail"]
         assert by_name["read_first"]["status"] == "info" and "not in this checkout" in by_name["read_first"]["detail"]
 
         # 18c: Artificially created scripts/verify/__pycache__ triggers pycache_hygiene warning (--strict exits 2)!
@@ -2298,7 +2304,7 @@ def suite_19_smort_handoff():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         commit_all(work, "chore: init")
         run(["git", "push", "-u", "origin", "main"], work, check=True)
         run(["git", "checkout", "-b", "smort/T-042"], work, check=True)
@@ -2373,7 +2379,7 @@ def suite_20_smort_integrate():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         ag = (work / "AGENTS.md").read_text(encoding="utf-8").replace("{{DO_NOT_TOUCH}}", "src/frozen/**")
@@ -2535,7 +2541,7 @@ def suite_21_smort_verify():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nPYTHONPATH=. python3 tests/test_math.py\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core/domain").mkdir(parents=True)
@@ -2858,7 +2864,7 @@ def suite_22_smort_upgrade():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         init_git_repo(work)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         # Simulate an older customized repo: stale engine script, missing new tool, custom AGENTS.md & project-checks.sh, missing .gitignore entries
         (work / "scripts/verify/gate").write_text("#!/usr/bin/env bash\n# old v12 gate\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/smort-verify").unlink()
@@ -2910,7 +2916,7 @@ def suite_22_smort_upgrade():
         prog22 = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "mvp").replace("{{A0_FLOW}}", "stage-smort-dev")
         (work / "PROGRAM.md").write_text(prog22, encoding="utf-8")
         r_doc = run(["scripts/verify/smort-doctor", "--strict"], work)
-        assert r_doc.returncode == 0 and "24/24 present & executable" in r_doc.stdout, f"Post-upgrade doctor failed:\n{r_doc.stdout}"
+        assert r_doc.returncode == 0 and "27/27 present & executable" in r_doc.stdout, f"Post-upgrade doctor failed:\n{r_doc.stdout}"
 
         # 22d (v11+v13): SHA-256 managed-file manifest auto-upgrades UNMODIFIED docs/PLAYBOOK.md cleanly in-place (even from CRLF smort.md!)
         # while STILL protecting customized AGENTS.md (writes AGENTS.md.smort-new, preserves custom owner note)!
@@ -2936,7 +2942,7 @@ def suite_22_smort_upgrade():
     with tempfile.TemporaryDirectory() as td_state:
         repo = Path(td_state)
         init_git_repo(repo)
-        assert extract_smort(repo) == 39
+        assert extract_smort(repo) == 42
         hashed: dict[str, str] = {}
         for path in repo.rglob("*"):
             if not path.is_file() or ".git" in path.parts:
@@ -3039,7 +3045,7 @@ def suite_23_v12_adversarial_security():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         (work / "src/core").mkdir(parents=True)
@@ -3521,7 +3527,7 @@ def suite_23_v12_adversarial_security():
         loc_repo = root / "local_only"
         loc_repo.mkdir()
         init_git_repo(loc_repo)
-        assert extract_smort(loc_repo) == 39
+        assert extract_smort(loc_repo) == 42
         (loc_repo / "AGENTS.md").write_text(
             (loc_repo / "AGENTS.md").read_text(encoding="utf-8").replace("{{DO_NOT_TOUCH}}", "src/secret/**"),
             encoding="utf-8",
@@ -3549,7 +3555,7 @@ def suite_23_v12_adversarial_security():
         v26 = root / "v26_repo"
         v26.mkdir()
         init_git_repo(v26)
-        assert extract_smort(v26) == 39
+        assert extract_smort(v26) == 42
         (v26 / "scripts/verify/project-checks.sh").write_text(
             "#!/usr/bin/env bash\n"
             "[[ -z \"${PYTHONPATH:-}\" && -z \"${NODE_OPTIONS:-}\" ]] || { echo 'HIJACK ENV LEAKED'; exit 1; }\n"
@@ -3714,7 +3720,7 @@ def suite_24_closed_loop_sdlc():
         work = td_p / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
 
         # Wire a real project-checks.sh that optionally emits $SMORT_METRICS_OUT JSON
         (work / "scripts/verify/project-checks.sh").write_text(
@@ -4152,7 +4158,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
 
         # Configure PROGRAM.md placeholders cleanly
         prog_txt = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "mvp").replace("{{A0_FLOW}}", "stage-smort-dev")
@@ -4345,7 +4351,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         prog_txt = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "production").replace("{{A0_FLOW}}", "stage-smort-dev")
         (work / "PROGRAM.md").write_text(prog_txt, encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
@@ -4498,7 +4504,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (work / "scripts/verify/project-checks.sh").chmod(0o755)
         ag = (work / "AGENTS.md").read_text(encoding="utf-8").replace("{{DO_NOT_TOUCH}}", "src/forbidden/**")
@@ -4791,7 +4797,7 @@ def suite_25_v27_hardening_and_p2():
         bare, work = root / "origin.git", root / "work"
         work.mkdir()
         init_git_repo(work, bare=bare)
-        assert extract_smort(work) == 39
+        assert extract_smort(work) == 42
         prog_txt = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "mvp").replace("{{A0_FLOW}}", "stage-smort-dev")
         (work / "PROGRAM.md").write_text(prog_txt, encoding="utf-8")
 
@@ -4972,15 +4978,979 @@ def suite_25_v27_hardening_and_p2():
         assert "on since" in run(["git", "show", f"origin/{bk_br}:PROGRAM.md"], work, check=True).stdout
 
 
+# ---------------------------------------------------------------------------
+# Suite 26: Native xerj-Class Codebase Intelligence (BM25 Search, Day-0 Map,
+#           Reference-Coding Corpus + SPDX License Wall & Living Appendix)
+# ---------------------------------------------------------------------------
+def suite_26_native_xerj_index_and_appendix():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        work = root / "repo"
+        work.mkdir()
+        init_git_repo(work)
+        assert extract_smort(work) == 42
+
+        # Configure repo cleanly (no Day-1 warnings)
+        (work / "scripts/verify/project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (work / "scripts/verify/project-checks.sh").chmod(0o755)
+        prog = (work / "PROGRAM.md").read_text(encoding="utf-8").replace("{{MATURITY_TARGET}}", "mvp").replace("{{A0_FLOW}}", "stage-smort-dev")
+        (work / "PROGRAM.md").write_text(prog, encoding="utf-8")
+
+        # --- 26a: Multi-format Okapi BM25 search + secret exclusion & redaction ---
+        (work / "src/auth").mkdir(parents=True, exist_ok=True)
+        (work / "src/billing").mkdir(parents=True, exist_ok=True)
+        (work / "src/auth/token_verifier.py").write_text(
+            '"""HMAC bearer token rotation & signature verification."""\n'
+            'def verify_bearer_token(token: str, key_epoch: int) -> bool:\n'
+            '    return bool(token) and key_epoch >= 1\n',
+            encoding="utf-8",
+        )
+        (work / "src/billing/invoice.py").write_text(
+            'def render_invoice_pdf(invoice_id: str) -> bytes:\n'
+            '    return invoice_id.encode("utf-8")\n',
+            encoding="utf-8",
+        )
+        (work / "docs/decisions/D-001-auth-rotation.md").write_text(
+            "# D-001: Bearer Token Rotation Policy\n\n"
+            "- Status: accepted\n"
+            "- Date: 2026-12-13\n\n"
+            "## Decision\nRotate signing keys every 24h using key_epoch headers.\n",
+            encoding="utf-8",
+        )
+        (work / "docs/ONBOARDING.md").write_text(
+            "# Onboarding Guide\n\n"
+            "## Auth Flow\nBearer tokens use verify_bearer_token.\n"
+            "Example leaked token should be redacted: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+            encoding="utf-8",
+        )
+        (work / "tasks/T-001-auth-verifier.md").write_text(
+            "---\n"
+            "id: T-001\n"
+            "title: Implement bearer token verifier\n"
+            "feature: F-001\n"
+            "constituents: [S1.C1]\n"
+            "lane: backend\n"
+            "approval: A0\n"
+            "priority: P1\n"
+            "estimate: S\n"
+            "status: staged\n"
+            "depends_on: []\n"
+            "touch_set: [src/auth/**]\n"
+            "---\n"
+            "## Goal\nVerify HMAC bearer tokens with key_epoch.\n",
+            encoding="utf-8",
+        )
+        (work / "verify/events/T-001.jsonl").write_text(
+            json.dumps({"ts": "2026-12-13T10:00:00Z", "type": "gate_run", "task": "T-001", "ok": True, "rc": 0, "reason": "bearer_rotation_verified"}) + "\n",
+            encoding="utf-8",
+        )
+        (work / "verify/lessons/T-001.jsonl").write_text(
+            json.dumps({"ts": "2026-12-13T10:05:00Z", "task": "T-001", "topic": "auth.rotation", "outcome": "useful", "note": "Always check key_epoch monotonicity"}) + "\n",
+            encoding="utf-8",
+        )
+        (work / "package.json").write_text(json.dumps({"name": "demo-app", "dependencies": {"zod": "3.23.8"}}) + "\n", encoding="utf-8")
+        # Secret file on disk (even if tracked or untracked, must NEVER enter corpus!)
+        (work / ".env").write_text("SECRET_CANARY_TOKEN=ghp_999999999988888888887777777777666666\n", encoding="utf-8")
+        commit_all(work, "feat: seed multi-format codebase fixtures")
+
+        r_b = run(["scripts/verify/code-index", "build"], work)
+        assert r_b.returncode == 0, f"code-index build failed:\n{r_b.stdout}\n{r_b.stderr}"
+        idx_raw = (work / "verify/code-index.json").read_text(encoding="utf-8")
+        db_bytes = (work / "verify/logs/code-index.db").read_bytes()
+        assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in idx_raw, "Secret leaked into code-index.json!"
+        assert "ghp_999999999988888888887777777777666666" not in idx_raw, ".env secret leaked into code-index.json!"
+        assert b"ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in db_bytes, "Secret leaked into code-index.db!"
+        assert b"ghp_999999999988888888887777777777666666" not in db_bytes, ".env secret leaked into code-index.db!"
+        idx = json.loads(idx_raw)
+        assert idx["schema_version"] == 5
+        assert ".env" not in idx.get("corpus_stats", {}), ".env must be excluded from corpus_stats"
+        kinds_present = set((idx.get("corpus_summary") or {}).get("kinds", {}).keys())
+        assert {"code", "doc", "adr", "task", "event", "lesson", "config"}.issubset(kinds_present), kinds_present
+
+        # Ranked BM25 search across all formats
+        r_s = run(["scripts/verify/code-index", "search", "bearer token rotation", "--json"], work)
+        assert r_s.returncode == 0, r_s.stderr
+        sj = json.loads(r_s.stdout)
+        assert sj["backend"].startswith("builtin") and sj["total_hits"] >= 2, sj
+        hit_files = [r["file"] for r in sj["results"]]
+        assert "src/auth/token_verifier.py" in hit_files or "docs/decisions/D-001-auth-rotation.md" in hit_files, hit_files
+        assert all(":L" in r["snippet_range"] for r in sj["results"])
+
+        # Redacted snippet check on docs/ONBOARDING.md
+        r_red = run(["scripts/verify/code-index", "search", "leaked token redacted", "--kind", "doc", "--json"], work)
+        assert r_red.returncode == 0, r_red.stderr
+        assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in r_red.stdout
+        assert "[redacted]" in r_red.stdout
+
+        # Kind & file-glob filtering + compact + zero-hit exit 4 + missing xerj backend exit 2
+        r_adr = run(["scripts/verify/code-index", "search", "key_epoch", "--kind", "adr", "--json"], work)
+        assert r_adr.returncode == 0 and all(r["kind"] == "adr" for r in json.loads(r_adr.stdout)["results"])
+        r_ev = run(["scripts/verify/code-index", "search", "bearer_rotation_verified", "--kind", "event", "--compact"], work)
+        assert r_ev.returncode == 0 and "@hit" in r_ev.stdout and "kind=event" in r_ev.stdout
+        r_les = run(["scripts/verify/code-index", "search", "monotonicity", "--kind", "lesson", "--json"], work)
+        assert r_les.returncode == 0 and json.loads(r_les.stdout)["results"][0]["kind"] == "lesson"
+        r_fg = run(["scripts/verify/code-index", "search", "invoice", "--file", "src/billing/*", "--json"], work)
+        assert r_fg.returncode == 0 and all(r["file"].startswith("src/billing/") for r in json.loads(r_fg.stdout)["results"])
+        assert run(["scripts/verify/code-index", "search", "zzzyyyxxx_qqqwwwrrr_999888"], work).returncode == 4
+        if not shutil.which("xerj"):
+            assert run(["scripts/verify/code-index", "search", "token", "--backend", "xerj"], work).returncode == 2
+
+        # --- 26b: Day-0 zero-config structural map (works WITHOUT PROJECT-MAP.md!) ---
+        day0 = root / "day0"
+        day0.mkdir()
+        init_git_repo(day0)
+        (day0 / "scripts/verify").mkdir(parents=True, exist_ok=True)
+        for fn in ("_smort_lib.py", "_smort_graph.py", "_smort_viz.py", "code-index"):
+            shutil.copy2(work / "scripts/verify" / fn, day0 / "scripts/verify" / fn)
+        (day0 / "pkg").mkdir()
+        (day0 / "pkg/engine.py").write_text("class SearchEngine:\n    def rank(self, q: str) -> list:\n        return []\n", encoding="utf-8")
+        (day0 / "README.md").write_text("# Day-0 Repo\nZero-config structural TOC test.\n", encoding="utf-8")
+        commit_all(day0, "feat: day0 repo without PROJECT-MAP")
+        assert not (day0 / "PROJECT-MAP.md").exists()
+        r_map_j = run(["scripts/verify/code-index", "map", "--json"], day0)
+        assert r_map_j.returncode == 0, r_map_j.stderr
+        mj = json.loads(r_map_j.stdout)
+        assert mj["summary"]["code_files"] == 1 and mj["summary"]["total_symbols"] >= 2, mj
+        assert any(s["name"] == "SearchEngine" for s in mj["symbol_toc"]), mj["symbol_toc"]
+        r_map_out = run(["scripts/verify/code-index", "map", "--out", "CODEBASE-MAP.md"], day0)
+        assert r_map_out.returncode == 0 and (day0 / "CODEBASE-MAP.md").is_file()
+        assert "SearchEngine" in (day0 / "CODEBASE-MAP.md").read_text(encoding="utf-8")
+        # Traversal refusal on --out
+        assert run(["scripts/verify/code-index", "map", "--out", "../escape.md"], day0).returncode == 2
+
+        # --- 26c: Local Reference-Coding Corpus + automatic SPDX License Wall ---
+        ref_gpl = root / "ref_gpl"
+        ref_gpl.mkdir()
+        (ref_gpl / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", encoding="utf-8")
+        (ref_gpl / "algo.py").write_text("def gpl_only(): return 1\n", encoding="utf-8")
+        r_gpl = run(["scripts/verify/code-index", "corpus", "index", "bad-gpl", str(ref_gpl)], work)
+        assert r_gpl.returncode == 1 and "LICENSE WALL" in r_gpl.stderr, f"GPL must be blocked: {r_gpl.stdout}\n{r_gpl.stderr}"
+        assert not (work / "verify/logs/code-index-corpus-bad-gpl.db").exists()
+
+        ref_unk = root / "ref_unknown"
+        ref_unk.mkdir()
+        (ref_unk / "algo.py").write_text("def mystery_algo(): return 42\n", encoding="utf-8")
+        assert run(["scripts/verify/code-index", "corpus", "index", "unk-lib", str(ref_unk)], work).returncode == 1
+        r_unk_ok = run(["scripts/verify/code-index", "corpus", "index", "unk-lib", str(ref_unk), "--allow-license", "--json"], work)
+        assert r_unk_ok.returncode == 0 and json.loads(r_unk_ok.stdout)["license_override"] is True
+
+        ref_mit = root / "ref_mit"
+        (ref_mit / "src").mkdir(parents=True)
+        (ref_mit / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge...\n", encoding="utf-8")
+        (ref_mit / "src/backoff.py").write_text(
+            "def exponential_backoff_jitter(attempt: int, base_ms: int = 100) -> int:\n"
+            "    return min(30000, base_ms * (2 ** attempt))\n",
+            encoding="utf-8",
+        )
+        (ref_mit / ".env").write_text("REF_SECRET=ghp_111122223333444455556666777788889999\n", encoding="utf-8")
+        r_mit = run(["scripts/verify/code-index", "corpus", "index", "mit-retry", str(ref_mit), "--json"], work)
+        assert r_mit.returncode == 0, r_mit.stderr
+        mit_j = json.loads(r_mit.stdout)
+        assert mit_j["license_spdx"] == "MIT" and mit_j["license_class"] == "permissive", mit_j
+        assert b"ghp_111122223333444455556666777788889999" not in (work / "verify/logs/code-index-corpus-mit-retry.db").read_bytes()
+
+        r_cl = run(["scripts/verify/code-index", "corpus", "list", "--json"], work)
+        assert r_cl.returncode == 0 and {c["name"] for c in json.loads(r_cl.stdout)["corpora"]} == {"mit-retry", "unk-lib"}
+        r_cs = run(["scripts/verify/code-index", "corpus", "search", "mit-retry", "exponential backoff jitter", "--json"], work)
+        assert r_cs.returncode == 0, r_cs.stderr
+        cs_j = json.loads(r_cs.stdout)
+        assert cs_j["results"][0]["file"] == "src/backoff.py" and "exponential_backoff_jitter" in cs_j["results"][0]["snippet"]
+        assert run(["scripts/verify/code-index", "corpus", "remove", "mit-retry"], work).returncode == 0
+        assert run(["scripts/verify/code-index", "corpus", "remove", "mit-retry"], work).returncode == 4
+        assert run(["scripts/verify/code-index", "corpus", "remove", "unk-lib"], work).returncode == 0
+
+        # --- 26d: Living New-Hire Appendix & automatic WORKING -> STALE / DEGRADED / LACKING transitions ---
+        (work / "PROJECT-MAP.md").write_text(
+            "# PROJECT-MAP.md\n\n"
+            "<!-- PROJECT-MAP:ROOTS: src -->\n\n"
+            "<!-- PROJECT-MAP:FEATURES:START -->\n"
+            "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| F-001 | Auth & Billing | Must | FR-001 | S1.C1, S1.C2 | `src/auth/token_verifier.py` | in-progress |\n"
+            "| F-002 | Reporting | Must | FR-002 | S2.C1 | `src/reporting` | planned |\n"
+            "<!-- PROJECT-MAP:FEATURES:END -->\n\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n"
+            "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| S1 | Core | Subsystem | L0 | backend | in-progress | `src` | `tests` | FR-001 |\n"
+            "| S1.C1 | Auth Verifier | Component | L0 | backend | verified | `src/auth` | `tests/auth` | FR-001 |\n"
+            "| S1.C2 | Billing Invoice | Component | L1 | backend | in-progress | `src/billing` | `tests/billing` | FR-001 |\n"
+            "| S2 | Analytics | Subsystem | L2 | data | planned | `src/reporting` | `tests/reporting` | FR-002 |\n"
+            "| S2.C1 | Reporting Engine | Component | L2 | data | planned | `src/reporting` | `tests/reporting` | FR-002 |\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:END -->\n\n"
+            "<!-- PROJECT-MAP:TOC:START -->\n<!-- PROJECT-MAP:TOC:END -->\n\n"
+            "<!-- PROJECT-MAP:EDGES:START -->\n"
+            "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "| E-001 | S1.C2 | S1.C1 | runtime | EXTRACTED | verify_bearer_token | typed 401 | yes |\n"
+            "<!-- PROJECT-MAP:EDGES:END -->\n\n"
+            "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+            encoding="utf-8",
+        )
+        (work / "AUDIT.md").write_text(
+            "# AUDIT.md\n\n## 2. Domain scorecard\n\n"
+            "| # | Domain | Target | Verified tier | Ratio | Missing |\n"
+            "|---|---|---|---|---|---|\n"
+            "| 3 | Security & Safety | T2 | T1 | 4/8 | Needs Hub Bypass check |\n",
+            encoding="utf-8",
+        )
+        (work / ".gitattributes").write_text("verify/events/*.jsonl merge=union\n", encoding="utf-8")
+        assert run(["scripts/verify/project-map"], work).returncode == 0
+        assert run(["scripts/verify/tasks-index"], work).returncode == 0
+        commit_all(work, "chore: wire PROJECT-MAP and AUDIT for appendix truth test")
+        head_sha = run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
+        # Attach a schema-v2 refs/notes/smort-verify attestation on HEAD for T-001 (S1.C1)
+        note_payload = json.dumps({
+            "schema": 2,
+            "task": "T-001",
+            "status": "verified",
+            "approval": "A0",
+            "source_sha": head_sha,
+            "policy_tier": "T2",
+            "verified_at": "2026-12-13T12:00:00Z",
+            "touch_set": ["src/auth/**"],
+            "verifier": "reviewer-2",
+        })
+        run(["git", "notes", "--ref=refs/notes/smort-verify", "add", "-f", "-m", note_payload, head_sha], work, check=True)
+        assert run(["scripts/verify/code-index", "build"], work).returncode == 0
+
+        # Check fresh WORKING / IN-PROGRESS / LACKING state
+        r_app1 = run(["scripts/verify/project-map", "--appendix", "--offline", "--json"], work)
+        assert r_app1.returncode == 0, r_app1.stderr
+        a1 = json.loads(r_app1.stdout)
+        assert a1["constituents"]["S1.C1"]["truth_badge"] == "WORKING", a1["constituents"]["S1.C1"]
+        assert a1["constituents"]["S1.C2"]["truth_badge"] == "IN-PROGRESS", a1["constituents"]["S1.C2"]
+        assert a1["constituents"]["S2.C1"]["truth_badge"] == "LACKING", a1["constituents"]["S2.C1"]
+        assert any(g["domain"] == "Security & Safety" for g in a1["audit_gaps"]), a1["audit_gaps"]
+        assert any(a["id"] == "D-001" for a in a1["adrs"]), a1["adrs"]
+        assert a1["symbol_toc"], "Expected symbol_toc populated from code-index.json"
+
+        # --write + traversal guard + smort-resume @appendix + smort-doctor healthy
+        r_wr = run(["scripts/verify/project-map", "--appendix", "--offline", "--write", "APPENDIX.md"], work)
+        assert r_wr.returncode == 0 and (work / "APPENDIX.md").is_file()
+        app_md = (work / "APPENDIX.md").read_text(encoding="utf-8")
+        assert "What Works" in app_md and "What Isn't Working" in app_md and "What Is Lacking" in app_md
+        assert run(["scripts/verify/project-map", "--appendix", "--write", "../outside.md"], work).returncode == 2
+        (work / "APPENDIX.md").unlink()
+
+        r_res1 = run(["scripts/verify/smort-resume", "--offline", "--compact"], work)
+        assert r_res1.returncode == 0 and "@appendix working=1/3 stale=0 degraded=0" in r_res1.stdout, r_res1.stdout
+
+        r_doc1 = run(["scripts/verify/smort-doctor", "--strict", "--json"], work)
+        assert r_doc1.returncode == 0, f"Expected healthy doctor on fresh repo:\n{r_doc1.stdout}"
+        d1_map = {c["check"]: c for c in json.loads(r_doc1.stdout)["checks"]}
+        assert d1_map["search_backend"]["status"] == "ok" and "Okapi BM25" in d1_map["search_backend"]["detail"]
+        assert d1_map["codebase_freshness"]["status"] == "ok" and "stale=0 degraded=0" in d1_map["codebase_freshness"]["detail"]
+
+        # Modify S1.C1 source file AFTER verification WITHOUT re-attesting -> automatic WORKING -> STALE!
+        (work / "src/auth/token_verifier.py").write_text(
+            '"""HMAC bearer token rotation & signature verification (edited post-attestation)."""\n'
+            'def verify_bearer_token(token: str, key_epoch: int) -> bool:\n'
+            '    return bool(token) and key_epoch >= 2\n',
+            encoding="utf-8",
+        )
+        commit_all(work, "feat(auth): bump min key_epoch without re-verification")
+        r_app2 = run(["scripts/verify/project-map", "--appendix", "--offline", "--json"], work)
+        assert r_app2.returncode == 0
+        a2 = json.loads(r_app2.stdout)
+        assert a2["constituents"]["S1.C1"]["truth_badge"] == "STALE", a2["constituents"]["S1.C1"]
+        assert "src/auth/token_verifier.py" in a2["constituents"]["S1.C1"]["stale_files"], a2["constituents"]["S1.C1"]
+        # project-map --check MUST STILL PASS (volatile live appendix never breaks gate --fast!)
+        assert run(["scripts/verify/project-map", "--check"], work).returncode == 0
+        # smort-doctor --strict MUST warn (exit 2) and smort-resume MUST surface attention=S1.C1:STALE!
+        r_doc2 = run(["scripts/verify/smort-doctor", "--strict", "--json"], work)
+        assert r_doc2.returncode == 2, f"Expected doctor --strict warning on STALE constituent:\n{r_doc2.stdout}"
+        d2_map = {c["check"]: c for c in json.loads(r_doc2.stdout)["checks"]}
+        assert d2_map["codebase_freshness"]["status"] == "warn" and "S1.C1(STALE)" in d2_map["codebase_freshness"]["detail"]
+        r_res2 = run(["scripts/verify/smort-resume", "--offline", "--compact"], work)
+        assert "attention=S1.C1:STALE" in r_res2.stdout, r_res2.stdout
+
+        # Add open P1 finding + active verify/flaky.json on S1.C2 -> automatic DEGRADED!
+        (work / "tasks/T-002-billing.md").write_text(
+            "---\n"
+            "id: T-002\n"
+            "title: Render invoice PDF\n"
+            "feature: F-001\n"
+            "constituents: [S1.C2]\n"
+            "lane: backend\n"
+            "approval: A0\n"
+            "priority: P1\n"
+            "estimate: S\n"
+            "status: in-progress\n"
+            "depends_on: [T-001]\n"
+            "touch_set: [src/billing/**]\n"
+            "---\n"
+            "## Findings\n"
+            + json.dumps({"path": "src/billing/invoice.py", "severity": "P1", "domain": 1, "evidence": "Unescaped invoice ID", "status": "open"})
+            + "\n",
+            encoding="utf-8",
+        )
+        future_exp = (datetime.date.today() + datetime.timedelta(days=10)).isoformat()
+        (work / "verify/flaky.json").write_text(
+            json.dumps({"entries": [{"test": "tests/billing/test_invoice.py::test_pdf", "task": "T-002", "expires": future_exp, "reason": "font race"}]}) + "\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "chore: add open P1 finding and active flaky quarantine for S1.C2")
+        r_app3 = run(["scripts/verify/project-map", "--appendix", "--offline", "--json"], work)
+        assert r_app3.returncode == 0
+        a3 = json.loads(r_app3.stdout)
+        assert a3["constituents"]["S1.C2"]["truth_badge"] == "DEGRADED", a3["constituents"]["S1.C2"]
+        assert a3["constituents"]["S1.C2"]["open_findings"] >= 1 and a3["constituents"]["S1.C2"]["flaky_tests"] >= 1
+        r_app3_cmp = run(["scripts/verify/project-map", "--appendix", "--offline", "--compact"], work)
+        assert r_app3_cmp.returncode == 0 and "@ok working=0/3 stale=1 degraded=1" in r_app3_cmp.stdout, r_app3_cmp.stdout
+
+
+# ---------------------------------------------------------------------------
+# Suite 27: Wave 1 — SQLite WAL+FTS5, Entity-ID/C++/C#, Cross-Artifact, LEANE, Perf
+# ---------------------------------------------------------------------------
+def suite_27_wave1_fts5_cross_artifact_and_perf():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        work = root / "repo"
+        work.mkdir()
+        init_git_repo(work)
+        assert extract_smort(work) == 42
+        (work / "src/auth").mkdir(parents=True)
+        (work / "src/scripts").mkdir(parents=True)
+        (work / "tests/auth").mkdir(parents=True)
+        (work / "docs/decisions").mkdir(parents=True, exist_ok=True)
+        (work / "tasks").mkdir(parents=True, exist_ok=True)
+        (work / "verify/lessons").mkdir(parents=True, exist_ok=True)
+
+        (work / "src/auth/helper.py").write_text(
+            '"""Epoch hash helper."""\n'
+            'def hash_epoch(epoch: int) -> str:\n'
+            '    return f"ep-{epoch}"\n',
+            encoding="utf-8",
+        )
+        (work / "src/auth/verifier.py").write_text(
+            '"""Bearer signature verifier for S1.C1."""\n'
+            'from .helper import hash_epoch\n\n'
+            'def verify_signature(token: str, epoch: int) -> bool:\n'
+            '    """Verify HMAC signature against active key epoch."""\n'
+            '    tag = hash_epoch(epoch)\n'
+            '    return bool(token) and bool(tag)\n',
+            encoding="utf-8",
+        )
+        # Dynamic reflection caller (invisible to static AST call extraction; tests [lexical-only] cross-check!)
+        (work / "src/dynamic_caller.py").write_text(
+            'def dispatch(plugin, tok):\n'
+            '    return getattr(plugin, "verify_signature")(tok, 7)\n',
+            encoding="utf-8",
+        )
+        # Bash .sh script (tests extract_shell)
+        (work / "src/scripts/deploy.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "deploy_release() {\n"
+            "  echo 'deploying release'\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (work / "tests/auth/test_verifier.py").write_text(
+            'from src.auth.verifier import verify_signature\n\n'
+            'def test_verify_signature():\n'
+            '    assert verify_signature("tok", 1)\n',
+            encoding="utf-8",
+        )
+        (work / "docs/decisions/D-001-token-rotation.md").write_text(
+            "# D-001: Strict Key Rotation for S1.C1\n\n"
+            "Status: Accepted\n\n"
+            "Governs `S1.C1` and `src/auth/verifier.py`. Requires strict key rotation across C++ and C# native bindings.\n",
+            encoding="utf-8",
+        )
+        (work / "tasks/T-001-auth-worker.md").write_text(
+            "---\n"
+            "id: T-001\n"
+            "title: Harden verifier epoch check\n"
+            "feature: F-001\n"
+            "constituents: [S1.C1]\n"
+            "lane: backend\n"
+            "approval: A0\n"
+            "priority: P1\n"
+            "estimate: S\n"
+            "status: in-progress\n"
+            "depends_on: []\n"
+            "touch_set: [src/auth/**]\n"
+            "---\n"
+            "## Goal\nHarden `src/auth/verifier.py` for bearer invoice isolation.\n\n"
+            "## Findings\n"
+            + json.dumps({"path": "src/auth/verifier.py", "severity": "P1", "domain": 3, "evidence": "Missing clock skew cap", "status": "open"})
+            + "\n",
+            encoding="utf-8",
+        )
+        (work / "verify/lessons/T-001.jsonl").write_text(
+            json.dumps({"ts": "2026-12-13T10:00:00Z", "task": "T-001", "topic": "S1.C1", "outcome": "trap", "note": "Check src/auth/verifier.py clock skew before key_epoch bump"}) + "\n",
+            encoding="utf-8",
+        )
+        (work / "docs/GUIDE.md").write_text(
+            "# Operator Guide\n"
+            "Guide for bearer key rotation.\n"
+            "Secret canary: ghp_555566667777888899990000111122223333\n",
+            encoding="utf-8",
+        )
+        (work / "PROJECT-MAP.md").write_text(
+            "# PROJECT-MAP.md\n\n"
+            "<!-- PROJECT-MAP:ROOTS: src, tests -->\n\n"
+            "<!-- PROJECT-MAP:FEATURES:START -->\n"
+            "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| F-001 | Auth | Must | FR-001 | S1.C1 | `src/auth/verifier.py` | in-progress |\n"
+            "<!-- PROJECT-MAP:FEATURES:END -->\n\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n"
+            "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| S1 | Core | Subsystem | L0 | backend | in-progress | `src` | `tests` | FR-001 |\n"
+            "| S1.C1 | Auth Verifier | Component | L0 | backend | in-progress | `src/auth` | `tests/auth` | FR-001 |\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:END -->\n\n"
+            "<!-- PROJECT-MAP:TOC:START -->\n<!-- PROJECT-MAP:TOC:END -->\n\n"
+            "<!-- PROJECT-MAP:EDGES:START -->\n"
+            "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "<!-- PROJECT-MAP:EDGES:END -->\n\n"
+            "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "feat: seed Wave 1 SQLite FTS5 & cross-artifact repo")
+
+        # Add untracked Day-0 code file + untracked secret file AFTER commit
+        (work / "src/auth/day0_draft.py").write_text(
+            'def untracked_draft_fn(x: int) -> int:\n'
+            '    return x + 42\n',
+            encoding="utf-8",
+        )
+        (work / ".env.local").write_text("LOCAL_SECRET=ghp_999900001111222233334444555566667777\n", encoding="utf-8")
+
+        r_b = run(["scripts/verify/code-index", "build"], work)
+        assert r_b.returncode == 0, f"code-index build failed:\n{r_b.stdout}\n{r_b.stderr}"
+        # Raw SQLite DB binary scan: ZERO raw secrets persisted!
+        db_raw = (work / "verify/logs/code-index.db").read_bytes()
+        assert b"ghp_555566667777888899990000111122223333" not in db_raw, "Secret leaked into SQLite DB!"
+        assert b"ghp_999900001111222233334444555566667777" not in db_raw, ".env.local secret leaked into SQLite DB!"
+
+        # Entity-ID precision: D-001 must match D-001 ADR and NOT T-001 task!
+        r_d1 = run(["scripts/verify/code-index", "search", "D-001", "--json"], work)
+        assert r_d1.returncode == 0, r_d1.stderr
+        d1_files = [h["file"] for h in json.loads(r_d1.stdout)["results"]]
+        assert "docs/decisions/D-001-token-rotation.md" in d1_files, d1_files
+        assert "tasks/T-001-auth-worker.md" not in d1_files, f"D-001 must not collide with T-001: {d1_files}"
+
+        # S1.C1, C++, C#, exact phrase & NOT boolean queries
+        for q, expected_file in (
+            ("S1.C1", "docs/decisions/D-001-token-rotation.md"),
+            ("C++", "docs/decisions/D-001-token-rotation.md"),
+            ("C#", "docs/decisions/D-001-token-rotation.md"),
+            ('"strict key rotation"', "docs/decisions/D-001-token-rotation.md"),
+        ):
+            rq = run(["scripts/verify/code-index", "search", q, "--json"], work)
+            assert rq.returncode == 0, f"Query {q!r} failed: {rq.stderr}"
+            q_files = [h["file"] for h in json.loads(rq.stdout)["results"]]
+            assert expected_file in q_files, f"Query {q!r} missed {expected_file}: {q_files}"
+        r_not = run(["scripts/verify/code-index", "search", "bearer NOT invoice", "--json"], work)
+        assert r_not.returncode == 0, r_not.stderr
+        not_files = [h["file"] for h in json.loads(r_not.stdout)["results"]]
+        assert "tasks/T-001-auth-worker.md" not in not_files, f"NOT filter failed: {not_files}"
+
+        # Untracked Day-0 code file & Bash .sh function indexed immediately
+        r_u = run(["scripts/verify/code-index", "def", "untracked_draft_fn", "--json"], work)
+        assert r_u.returncode == 0, r_u.stderr
+        assert json.loads(r_u.stdout)["definitions"][0]["file"] == "src/auth/day0_draft.py"
+        r_sh = run(["scripts/verify/code-index", "def", "deploy_release", "--json"], work)
+        assert r_sh.returncode == 0, r_sh.stderr
+        assert json.loads(r_sh.stdout)["definitions"][0]["file"] == "src/scripts/deploy.sh"
+
+        # Incremental 1-file upsert matches clean rebuild
+        (work / "src/auth/helper.py").write_text(
+            '"""Epoch hash helper."""\n'
+            'def hash_epoch(epoch: int) -> str:\n'
+            '    return f"ep-{epoch}"\n\n'
+            'def new_incremental_symbol(v: int) -> int:\n'
+            '    return v * 2\n',
+            encoding="utf-8",
+        )
+        assert run(["scripts/verify/code-index", "build"], work).returncode == 0
+        r_inc = run(["scripts/verify/code-index", "def", "new_incremental_symbol", "--json"], work)
+        assert r_inc.returncode == 0, r_inc.stderr
+        inc_defs = json.loads(r_inc.stdout)["definitions"]
+        assert run(["scripts/verify/code-index", "build", "--force"], work).returncode == 0
+        r_frc = run(["scripts/verify/code-index", "def", "new_incremental_symbol", "--json"], work)
+        assert r_frc.returncode == 0 and json.loads(r_frc.stdout)["definitions"] == inc_defs
+
+        # Cross-artifact affected surfaces ADRs, tasks, findings, lessons & tests!
+        r_aff = run(["scripts/verify/code-index", "affected", "src/auth/verifier.py", "--json"], work)
+        assert r_aff.returncode == 0, r_aff.stderr
+        aj = json.loads(r_aff.stdout)
+        ca = aj["cross_artifact"]
+        assert any("D-001" in x["id"] for x in ca["adrs"]), ca
+        assert any("T-001" in x["id"] for x in ca["tasks"]), ca
+        assert ca["findings"], ca
+        assert ca["lessons"], ca
+        assert any("test_verifier.py" in x["path"] for x in ca["tests"]), ca
+
+        # def (signature + end_line) & callers ([lexical-only] dynamic caller!)
+        r_def = run(["scripts/verify/code-index", "def", "verify_signature", "--json"], work)
+        assert r_def.returncode == 0, r_def.stderr
+        d0 = json.loads(r_def.stdout)["definitions"][0]
+        assert d0["end_line"] > d0["line"] and "verify_signature" in d0["signature"], d0
+        r_cal = run(["scripts/verify/code-index", "callers", "verify_signature", "--json"], work)
+        assert r_cal.returncode == 0, r_cal.stderr
+        cj = json.loads(r_cal.stdout)
+        assert any(x["file"] == "src/dynamic_caller.py" for x in cj["lexical_only_callers"]), cj
+
+        # LEANE wire format + locator-degrading budget + --no-rebuild fast staleness
+        r_ln = run(["scripts/verify/code-index", "search", "bearer", "--format", "leane", "--budget", "280"], work)
+        assert r_ln.returncode == 0, r_ln.stderr
+        assert "in " in r_ln.stdout and "@not_shown" in r_ln.stdout, r_ln.stdout
+        (work / "docs/GUIDE.md").write_text("# Operator Guide\nModified on disk after index build.\n", encoding="utf-8")
+        r_st = run(["scripts/verify/code-index", "search", "Operator Guide", "--no-rebuild", "--format", "leane"], work)
+        assert r_st.returncode == 0 and "weak index-stale" in r_st.stdout, r_st.stdout
+
+        # Worktree --worktree isolated keeps DB separate from main worktree DB
+        wt_dir = root / "wt_iso"
+        run(["git", "worktree", "add", "-b", "smort/T-iso", str(wt_dir)], work, check=True)
+        r_wt = run(["scripts/verify/code-index", "build", "--worktree", "isolated"], wt_dir)
+        assert r_wt.returncode == 0, r_wt.stderr
+        iso_dbs = list((wt_dir / "verify/logs").glob("code-index-*.db"))
+        assert iso_dbs, f"Expected isolated worktree DB in {wt_dir / 'verify/logs'}"
+        run(["git", "worktree", "remove", "--force", str(wt_dir)], work, check=True)
+
+        # Batched compute_constituent_freshness subprocess count: 10 constituents + 20 Git Notes -> <= 15 git spawns!
+        perf_repo = root / "perf_repo"
+        perf_repo.mkdir()
+        init_git_repo(perf_repo)
+        assert extract_smort(perf_repo) == 42
+        c_rows = []
+        for idx in range(1, 11):
+            cdir = perf_repo / f"src/mod{idx}"
+            cdir.mkdir(parents=True)
+            (cdir / f"m{idx}.py").write_text(f"def fn_{idx}(): return {idx}\n", encoding="utf-8")
+            c_rows.append(f"| S1.C{idx} | Mod {idx} | Component | L0 | backend | verified | `src/mod{idx}` | `tests/mod{idx}` | FR-001 |")
+        (perf_repo / "PROJECT-MAP.md").write_text(
+            "# PROJECT-MAP.md\n\n<!-- PROJECT-MAP:ROOTS: src -->\n\n"
+            "<!-- PROJECT-MAP:FEATURES:START -->\n| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n|---|---|---|---|---|---|---|\n<!-- PROJECT-MAP:FEATURES:END -->\n\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n|---|---|---|---|---|---|---|---|---|\n"
+            + "\n".join(c_rows)
+            + "\n<!-- PROJECT-MAP:CONSTITUENTS:END -->\n\n"
+            "<!-- PROJECT-MAP:TOC:START -->\n<!-- PROJECT-MAP:TOC:END -->\n"
+            "<!-- PROJECT-MAP:EDGES:START -->\n| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |\n|---|---|---|---|---|---|---|---|\n<!-- PROJECT-MAP:EDGES:END -->\n"
+            "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+            encoding="utf-8",
+        )
+        commit_all(perf_repo, "feat: seed 10 constituents")
+        for n in range(1, 21):
+            idx = ((n - 1) % 10) + 1
+            (perf_repo / f"src/mod{idx}/m{idx}.py").write_text(f"def fn_{idx}(): return {n + 100}\n", encoding="utf-8")
+            sha = commit_all(perf_repo, f"feat: commit {n}")
+            note = json.dumps({
+                "schema": 2, "task": f"T-{n:03d}", "status": "verified", "approval": "A0",
+                "source_sha": sha, "policy_tier": "T1", "verified_at": "2026-12-13T12:00:00Z",
+                "touch_set": [f"src/mod{idx}/**"], "verifier": "rev",
+            })
+            run(["git", "notes", "--ref=refs/notes/smort-verify", "add", "-f", "-m", note, sha], perf_repo, check=True)
+
+        count_script = (
+            "import json, subprocess, sys; sys.path.insert(0, 'scripts/verify'); import _smort_lib as S\n"
+            "leaves, _, _, _ = S.load_constituent_leaves()\n"
+            "orig_run = subprocess.run\n"
+            "calls = []\n"
+            "def counted(cmd, *a, **kw):\n"
+            "    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == 'git': calls.append(cmd[:4])\n"
+            "    return orig_run(cmd, *a, **kw)\n"
+            "subprocess.run = counted\n"
+            "res = S.compute_constituent_freshness(leaves)\n"
+            "print(json.dumps({'git_calls': len(calls), 'constituents': len(res)}))\n"
+        )
+        r_perf = run([sys.executable, "-B", "-c", count_script], perf_repo)
+        assert r_perf.returncode == 0, r_perf.stderr
+        pj = json.loads(r_perf.stdout)
+        assert pj["constituents"] == 10 and pj["git_calls"] <= 15, f"Expected batched <=15 git calls, got {pj}"
+
+
+# ---------------------------------------------------------------------------
+# Suite 28: Wave 2 — Louvain Determinism, Bridges, Hub-Penalized Path, Explain, Bootstrap, HTML5 Viz
+# ---------------------------------------------------------------------------
+def suite_28_wave2_louvain_bridges_path_explain_viz():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        work = root / "repo"
+        work.mkdir()
+        init_git_repo(work)
+        assert extract_smort(work) == 42
+        for sub in ("src/auth", "src/billing", "src/gateway", "src/util", "src/app", "docs/decisions", "tasks", "verify/lessons"):
+            (work / sub).mkdir(parents=True, exist_ok=True)
+
+        # High-degree utility hub imported by every cluster file
+        (work / "src/util/logger.py").write_text("def log_event(msg: str) -> None:\n    pass\n", encoding="utf-8")
+
+        # Cluster A (auth): dense clique + imports logger + a4 imports bridge
+        (work / "src/auth/a1.py").write_text(
+            "from src.util.logger import log_event\nfrom .a2 import a2_fn\nfrom .a3 import a3_fn\n\n"
+            "def a1_fn():\n    log_event('a1'); return a2_fn() + a3_fn()\n"
+            "def dup_sym():\n    return 1\n",
+            encoding="utf-8",
+        )
+        (work / "src/auth/a2.py").write_text(
+            "from src.util.logger import log_event\nfrom .a3 import a3_fn\nfrom .a4 import a4_fn\n\n"
+            "def a2_fn():\n    log_event('a2'); return a3_fn() + a4_fn()\n",
+            encoding="utf-8",
+        )
+        (work / "src/auth/a3.py").write_text(
+            "from src.util.logger import log_event\nfrom .a4 import a4_fn\n\n"
+            "def a3_fn():\n    log_event('a3'); return a4_fn()\n",
+            encoding="utf-8",
+        )
+        (work / "src/auth/a4.py").write_text(
+            "from src.util.logger import log_event\nfrom src.gateway.bridge import bridge_call\n\n"
+            "def a4_fn():\n    log_event('a4'); return bridge_call()\n",
+            encoding="utf-8",
+        )
+
+        # Bridge between Cluster A and Cluster B
+        (work / "src/gateway/bridge.py").write_text(
+            "from src.billing.b1 import b1_fn\n\n"
+            "def bridge_call():\n    return b1_fn()\n",
+            encoding="utf-8",
+        )
+
+        # Cluster B (billing): dense clique + imports logger
+        (work / "src/billing/b1.py").write_text(
+            "from src.util.logger import log_event\nfrom .b2 import b2_fn\nfrom .b3 import b3_fn\n\n"
+            "def b1_fn():\n    log_event('b1'); return b2_fn() + b3_fn()\n"
+            "def dup_sym():\n    return 2\n",
+            encoding="utf-8",
+        )
+        (work / "src/billing/b2.py").write_text(
+            "from src.util.logger import log_event\nfrom .b3 import b3_fn\nfrom .b4 import b4_fn\n\n"
+            "def b2_fn():\n    log_event('b2'); return b3_fn() + b4_fn()\n",
+            encoding="utf-8",
+        )
+        (work / "src/billing/b3.py").write_text(
+            "from src.util.logger import log_event\nfrom .b4 import b4_fn\n\n"
+            "def b3_fn():\n    log_event('b3'); return b4_fn()\n",
+            encoding="utf-8",
+        )
+        (work / "src/billing/b4.py").write_text(
+            "from src.util.logger import log_event\n\n"
+            "def b4_fn():\n    log_event('b4'); return 1\n",
+            encoding="utf-8",
+        )
+
+        # Fan-out orchestrator (out-degree = 4)
+        (work / "src/app/orchestrator.py").write_text(
+            "from src.auth.a1 import a1_fn\n"
+            "from src.billing.b1 import b1_fn\n"
+            "from src.gateway.bridge import bridge_call\n"
+            "from src.util.logger import log_event\n\n"
+            "def run_all():\n    log_event('run'); return a1_fn() + b1_fn() + bridge_call()\n",
+            encoding="utf-8",
+        )
+
+        # ADR + Task with XSS payload & secret canary to test HTML5 explorer escaping & redaction!
+        (work / "docs/decisions/D-002-bridge.md").write_text(
+            "# D-002: Gateway Bridge Policy\n\n"
+            "Governs `S1.C1`, `src/auth/a1.py`, and `src/gateway/bridge.py`.\n"
+            'XSS test: <script>alert("xss")</script>\n'
+            "Secret canary: ghp_aaaa1111bbbb2222cccc3333dddd4444eeee\n",
+            encoding="utf-8",
+        )
+        (work / "tasks/T-002-bridge.md").write_text(
+            "---\n"
+            "id: T-002\n"
+            "title: Audit bridge <script>alert(1)</script>\n"
+            "feature: F-001\n"
+            "constituents: [S1.C1]\n"
+            "lane: backend\n"
+            "approval: A0\n"
+            "priority: P1\n"
+            "estimate: S\n"
+            "status: in-progress\n"
+            "depends_on: []\n"
+            "touch_set: [src/auth/**, src/gateway/**]\n"
+            "---\n"
+            "## Context\nAudits `src/auth/a1.py`.\n",
+            encoding="utf-8",
+        )
+        (work / "PROJECT-MAP.md").write_text(
+            "# PROJECT-MAP.md\n\n"
+            "<!-- PROJECT-MAP:ROOTS: src -->\n\n"
+            "<!-- PROJECT-MAP:FEATURES:START -->\n"
+            "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| F-001 | Core Flow | Must | FR-001 | S1.C1, S1.C2 | `src/app/orchestrator.py` | in-progress |\n"
+            "<!-- PROJECT-MAP:FEATURES:END -->\n\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n"
+            "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| S1 | Core | Subsystem | L0 | backend | in-progress | `src` | `tests` | FR-001 |\n"
+            "| S1.C1 | Auth | Component | L0 | backend | verified | `src/auth` | `tests/auth` | FR-001 |\n"
+            "| S1.C2 | Billing | Component | L1 | backend | in-progress | `src/billing` | `tests/billing` | FR-001 |\n"
+            "| S1.C3 | Gateway | Component | L1 | backend | in-progress | `src/gateway` | `tests/gateway` | FR-001 |\n"
+            "| S1.C4 | Util | Component | L0 | backend | in-progress | `src/util` | `tests/util` | FR-001 |\n"
+            "| S1.C5 | App | Component | L2 | backend | in-progress | `src/app` | `tests/app` | FR-001 |\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:END -->\n\n"
+            "<!-- PROJECT-MAP:TOC:START -->\n<!-- PROJECT-MAP:TOC:END -->\n\n"
+            "<!-- PROJECT-MAP:EDGES:START -->\n"
+            "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "| E-001 | S1.C1 | S1.C3 | runtime | EXTRACTED | bridge_call | error | yes |\n"
+            "| E-002 | S1.C3 | S1.C2 | runtime | EXTRACTED | b1_fn | error | yes |\n"
+            "<!-- PROJECT-MAP:EDGES:END -->\n\n"
+            "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+            encoding="utf-8",
+        )
+        base_sha = commit_all(work, "feat: seed Wave 2 multi-cluster graph")
+        note = json.dumps({
+            "schema": 2, "task": "T-001", "status": "verified", "approval": "A0",
+            "source_sha": base_sha, "policy_tier": "T2", "verified_at": "2026-12-13T12:00:00Z",
+            "touch_set": ["src/auth/**"], "verifier": "rev",
+        })
+        run(["git", "notes", "--ref=refs/notes/smort-verify", "add", "-f", "-m", note, base_sha], work, check=True)
+        # Edit src/auth/a1.py post-attestation so S1.C1 transitions WORKING -> STALE!
+        (work / "src/auth/a1.py").write_text(
+            (work / "src/auth/a1.py").read_text(encoding="utf-8") + "# post-attestation edit\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "feat: edit a1 post-attestation")
+
+        # 1) Louvain determinism across PYTHONHASHSEED=1 vs PYTHONHASHSEED=42 + multi-axis hubs
+        assert run(["scripts/verify/code-index", "build", "--force"], work, env={"PYTHONHASHSEED": "1"}).returncode == 0
+        h1 = json.loads(run(["scripts/verify/code-index", "hubs", "--json"], work, env={"PYTHONHASHSEED": "1"}, check=True).stdout)
+        assert run(["scripts/verify/code-index", "build", "--force"], work, env={"PYTHONHASHSEED": "42"}).returncode == 0
+        h2 = json.loads(run(["scripts/verify/code-index", "hubs", "--json"], work, env={"PYTHONHASHSEED": "42"}, check=True).stdout)
+        assert h1["communities"] == h2["communities"], f"Non-deterministic Louvain:\n{h1['communities']}\nvs\n{h2['communities']}"
+        assert len(h1["communities"]) >= 2, h1["communities"]
+        assert h1["fan_in"][0]["file"] == "src/util/logger.py", h1["fan_in"]
+        assert any(x["file"] == "src/app/orchestrator.py" and x["outdeg"] >= 3 for x in h1["fan_out"]), h1["fan_out"]
+        assert h1["surprising_edges"], f"Expected cross-community surprising edges: {h1}"
+
+        # 2) Hub-penalized shortest path avoids high-degree utility hub & uses bridge; exit 3/4 on ambiguous/missing
+        r_p = run(["scripts/verify/code-index", "path", "src/auth/a4.py", "src/billing/b1.py", "--json"], work)
+        assert r_p.returncode == 0, r_p.stderr
+        pj = json.loads(r_p.stdout)
+        path_nodes = [pj["source"]] + [h["to"] for h in pj["hops"]]
+        assert "file:src/gateway/bridge.py" in path_nodes, f"Expected domain bridge path, got: {pj}"
+        assert "file:src/util/logger.py" not in path_nodes, f"Path should avoid utility hub logger.py: {pj}"
+        assert pj["weakest_confidence"] in ("EXACT", "EXTRACTED"), pj
+        assert run(["scripts/verify/code-index", "path", "src/auth/a4.py", "no_such_file.py"], work).returncode == 4
+        assert run(["scripts/verify/code-index", "path", "dup_sym", "src/billing/b4.py"], work).returncode == 3
+
+        # 3) Unified explain dossier with live STALE truth overlay + cross-artifact context
+        r_ex = run(["scripts/verify/code-index", "explain", "src/auth/a1.py", "--json"], work)
+        assert r_ex.returncode == 0, r_ex.stderr
+        exj = json.loads(r_ex.stdout)
+        assert exj["node"]["path"] == "src/auth/a1.py" and exj["node"]["id"] == "file:src/auth/a1.py"
+        assert exj["truth"]["truth_badge"] == "STALE", exj["truth"]
+        assert exj["symbols"] and exj["upstream"] and exj["community"] is not None, exj
+        assert any("D-002" in a["id"] for a in exj["adrs"]), exj["adrs"]
+        assert any("T-002" in t["id"] for t in exj["tasks"]), exj["tasks"]
+
+        # 4) project-map --bootstrap non-destructive draft + overwrite guard (exit 4)
+        boot_repo = root / "boot_repo"
+        boot_repo.mkdir()
+        init_git_repo(boot_repo)
+        assert extract_smort(boot_repo) == 42
+        (boot_repo / "PROJECT-MAP.md").unlink()
+        (boot_repo / "src/payments").mkdir(parents=True)
+        (boot_repo / "src/payments/charge.py").write_text("def charge_card(amt: int) -> bool:\n    return amt > 0\n", encoding="utf-8")
+        commit_all(boot_repo, "feat: day0 repo for bootstrap")
+        r_boot = run(["scripts/verify/project-map", "--bootstrap", "--write", "PROJECT-MAP.draft.md"], boot_repo)
+        assert r_boot.returncode == 0, f"bootstrap failed:\n{r_boot.stdout}\n{r_boot.stderr}"
+        draft_txt = (boot_repo / "PROJECT-MAP.draft.md").read_text(encoding="utf-8")
+        assert "PROJECT-MAP:CONSTITUENTS:START" in draft_txt and "src/payments" in draft_txt
+        # Refuses overwriting existing file without --force (exit 4)
+        assert run(["scripts/verify/project-map", "--bootstrap", "--write", "PROJECT-MAP.draft.md"], boot_repo).returncode == 4
+        assert run(["scripts/verify/project-map", "--bootstrap", "--write", "PROJECT-MAP.draft.md", "--force"], boot_repo).returncode == 0
+
+        # 5) Zero-CDN CSP-hardened offline HTML5 Canvas explorer (both code-index map --html and project-map --appendix --html)
+        r_mh = run(["scripts/verify/code-index", "map", "--html", "--out", "verify/logs/map.html"], work)
+        assert r_mh.returncode == 0, r_mh.stderr
+        r_ah = run(["scripts/verify/project-map", "--appendix", "--offline", "--html", "--write", "verify/logs/appendix.html"], work)
+        assert r_ah.returncode == 0, r_ah.stderr
+        for html_p in (work / "verify/logs/map.html", work / "verify/logs/appendix.html"):
+            htxt = html_p.read_text(encoding="utf-8")
+            assert "Content-Security-Policy" in htxt and "default-src 'none'" in htxt, html_p
+            assert "<canvas" in htxt, html_p
+            assert "http://" not in htxt and "https://" not in htxt, f"Zero-CDN violated in {html_p}!"
+            assert '<script>alert("xss")</script>' not in htxt and "<script>alert(1)</script>" not in htxt, f"XSS unescaped in {html_p}!"
+            assert "ghp_aaaa1111bbbb2222cccc3333dddd4444eeee" not in htxt, f"Secret leaked into {html_p}!"
+        assert '"STALE"' in (work / "verify/logs/appendix.html").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Suite 29: Wave 3 — Unified smort Facade, Read-Only Stdio MCP, Hooks & xerj Bridge
+# ---------------------------------------------------------------------------
+def suite_29_wave3_facade_mcp_hooks_and_bridges():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        work = root / "repo"
+        work.mkdir()
+        init_git_repo(work)
+        assert extract_smort(work) == 42
+        (work / "src/auth").mkdir(parents=True)
+        (work / "src/api").mkdir(parents=True)
+        (work / "src/auth/core.py").write_text(
+            'def validate_jwt(token: str) -> bool:\n'
+            '    """Validate JWT signature."""\n'
+            '    return bool(token)\n',
+            encoding="utf-8",
+        )
+        (work / "src/api/routes.py").write_text(
+            'from src.auth.core import validate_jwt\n\n'
+            'def handle_login(tok: str) -> bool:\n'
+            '    return validate_jwt(tok)\n',
+            encoding="utf-8",
+        )
+        (work / "docs/SECRET_DOC.md").write_text(
+            "# Secret Safety Section\n\n"
+            "Canary secret: ghp_1234567890abcdef1234567890abcdef1234\n",
+            encoding="utf-8",
+        )
+        (work / "PROJECT-MAP.md").write_text(
+            "# PROJECT-MAP.md\n\n"
+            "<!-- PROJECT-MAP:ROOTS: src -->\n\n"
+            "<!-- PROJECT-MAP:FEATURES:START -->\n"
+            "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| F-001 | Auth | Must | FR-001 | S1.C1, S1.C2 | `src/api/routes.py` | in-progress |\n"
+            "<!-- PROJECT-MAP:FEATURES:END -->\n\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n"
+            "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| S1 | Core | Subsystem | L0 | backend | in-progress | `src` | `tests` | FR-001 |\n"
+            "| S1.C1 | Auth | Component | L0 | backend | in-progress | `src/auth` | `tests/auth` | FR-001 |\n"
+            "| S1.C2 | API | Component | L1 | backend | in-progress | `src/api` | `tests/api` | FR-001 |\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:END -->\n\n"
+            "<!-- PROJECT-MAP:TOC:START -->\n<!-- PROJECT-MAP:TOC:END -->\n\n"
+            "<!-- PROJECT-MAP:EDGES:START -->\n"
+            "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "| E-001 | S1.C2 | S1.C1 | runtime | EXTRACTED | validate_jwt | 401 | yes |\n"
+            "<!-- PROJECT-MAP:EDGES:END -->\n\n"
+            "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+            encoding="utf-8",
+        )
+        commit_all(work, "feat: seed Wave 3 repo")
+        assert run(["scripts/verify/smort", "index"], work).returncode == 0
+
+        # 1) Thin smort facade routing + unknown verb exit 2
+        assert run(["scripts/verify/smort", "resume", "--offline", "--compact"], work).returncode == 0
+        assert run(["scripts/verify/smort", "search", "validate_jwt", "--format", "leane"], work).returncode == 0
+        assert run(["scripts/verify/smort", "def", "validate_jwt", "--compact"], work).returncode == 0
+        assert run(["scripts/verify/smort", "explain", "src/auth/core.py", "--compact"], work).returncode == 0
+        assert run(["scripts/verify/smort", "path", "src/api/routes.py", "src/auth/core.py", "--compact"], work).returncode == 0
+        assert run(["scripts/verify/smort", "appendix", "--offline", "--compact"], work).returncode == 0
+        assert run(["scripts/verify/smort", "doctor", "--json"], work).returncode in (0, 2)
+        assert run(["scripts/verify/smort", "unknown-nonexistent-verb"], work).returncode == 2
+
+        # 2) Pure-stdlib strictly read-only stdio JSON-RPC MCP server (newline-delimited + Content-Length framed!)
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "smort_resume", "arguments": {"lane": "solo", "offline": True}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "smort_search", "arguments": {"query": "validate_jwt"}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "smort_def", "arguments": {"symbol": "validate_jwt"}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "smort_affected", "arguments": {"target": "src/auth/core.py"}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "smort_explain", "arguments": {"target": "src/auth/core.py"}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "smort_path", "arguments": {"source": "src/api/routes.py", "target": "src/auth/core.py"}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "smort_appendix", "arguments": {"offline": True, "compact": True}}},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "smort_section", "arguments": {"heading": "Secret Safety Section", "file": "docs/SECRET_DOC.md"}}},
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "smort_integrate", "arguments": {}}},
+        ]
+        ndjson_in = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        r_mcp = run(["scripts/verify/smort", "mcp"], work, input_text=ndjson_in)
+        assert r_mcp.returncode == 0, f"smort mcp failed:\n{r_mcp.stderr}"
+        resps = [json.loads(line) for line in r_mcp.stdout.splitlines() if line.strip()]
+        # Notification must produce zero response -> 12 responses for 13 messages!
+        assert len(resps) == 12, f"Expected 12 JSON-RPC responses, got {len(resps)}"
+        by_id = {r["id"]: r for r in resps}
+        assert by_id[1]["result"]["serverInfo"]["name"] == "smort"
+        assert by_id[2]["result"] == {}
+        tools = by_id[3]["result"]["tools"]
+        assert len(tools) == 8, tools
+        schema_bytes = len(json.dumps(tools).encode("utf-8"))
+        assert schema_bytes < 6144, f"MCP tool schema too large: {schema_bytes} B"
+        tool_names = {t["name"] for t in tools}
+        assert not any(w in n for n in tool_names for w in ("write", "integrate", "claim", "apply", "delete", "exec")), tool_names
+        for rid in range(4, 12):
+            res_obj = by_id[rid]["result"]
+            assert res_obj["isError"] is False, f"MCP tool id={rid} errored: {res_obj}"
+            txt_out = res_obj["content"][0]["text"]
+            assert txt_out and "ghp_1234567890abcdef1234567890abcdef1234" not in txt_out, txt_out
+        assert "[redacted]" in by_id[11]["result"]["content"][0]["text"]
+        assert by_id[12]["error"]["code"] == -32601, by_id[12]
+
+        # Also test Content-Length framing on smort mcp!
+        ping_raw = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")
+        framed_in = f"Content-Length: {len(ping_raw)}\r\n\r\n" + ping_raw.decode("utf-8")
+        r_fr = run(["scripts/verify/smort", "mcp"], work, input_text=framed_in)
+        assert r_fr.returncode == 0 and "Content-Length:" in r_fr.stdout and '"id":99' in r_fr.stdout, r_fr.stdout
+
+        # 3) install-hooks --refresh-index (SHA-256 verified, non-blocking commit) & --agents --write-agents
+        r_hk = run(["scripts/verify/install-hooks", "--refresh-index"], work)
+        assert r_hk.returncode == 0, r_hk.stderr
+        assert (work / ".githooks/post-commit").is_file() and os.access(work / ".githooks/post-commit", os.X_OK)
+        assert (work / ".githooks/post-checkout").is_file() and os.access(work / ".githooks/post-checkout", os.X_OK)
+        r_chk = run(["scripts/verify/install-hooks", "--check"], work)
+        assert r_chk.returncode == 0 and "post-commit/post-checkout refresh" in r_chk.stdout, r_chk.stdout
+        # Commit runs post-commit hook non-blockingly (stage only docs/NOTE.md so pre-commit doesn't block .githooks/)
+        (work / "docs/NOTE.md").write_text("# Note\nHook commit test.\n", encoding="utf-8")
+        run(["git", "add", "docs/NOTE.md"], work, check=True)
+        run(["git", "commit", "-m", "chore: verify non-blocking post-commit hook"], work, check=True)
+        # Tampering post-commit fails SHA-256 --check
+        (work / ".githooks/post-commit").write_text("#!/usr/bin/env bash\necho tampered\n", encoding="utf-8")
+        assert run(["scripts/verify/install-hooks", "--check"], work).returncode == 1
+        assert run(["scripts/verify/install-hooks", "--refresh-index"], work).returncode == 0
+
+        r_ag = run(["scripts/verify/install-hooks", "--agents", "--write-agents", "CLAUDE.md"], work)
+        assert r_ag.returncode == 0 and (work / "CLAUDE.md").is_file()
+        ag_txt = (work / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "scripts/verify/smort" in ag_txt and '"mcp"' in ag_txt and "PreToolUse" not in ag_txt
+        assert run(["scripts/verify/install-hooks", "--agents", "--write-agents", "../escape.md"], work).returncode == 2
+
+        # 4) Mock xerj binary on PATH: forwards -k / --prefix, enforces --budget, AND redacts raw secrets!
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        fake_xerj = fake_bin / "xerj"
+        fake_xerj.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "print('ARGS=' + '|'.join(args))\n"
+            "print('src/auth/core.py:1 SECRET=ghp_zzzz9999yyyy8888xxxx7777wwww6666vvvv ' + 'x'*400)\n",
+            encoding="utf-8",
+        )
+        fake_xerj.chmod(0o755)
+        xerj_env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        r_xj = run(
+            ["scripts/verify/code-index", "search", "validate_jwt", "--file", "src/auth/*", "--top", "3", "--budget", "160", "--backend", "xerj", "--json"],
+            work,
+            env=xerj_env,
+        )
+        assert r_xj.returncode == 0, r_xj.stderr
+        xj = json.loads(r_xj.stdout)
+        assert xj["backend"] == "xerj"
+        assert "-k|3" in xj["raw_output"] and "--prefix|src/auth/" in xj["raw_output"], xj["raw_output"]
+        assert "ghp_zzzz9999yyyy8888xxxx7777wwww6666vvvv" not in xj["raw_output"], "Raw secret leaked from xerj!"
+        assert "[redacted]" in xj["raw_output"], xj["raw_output"]
+        assert len(xj["raw_output"]) <= 160, len(xj["raw_output"])
+        r_xa = run(
+            ["scripts/verify/code-index", "search", "validate_jwt", "--backend", "auto", "--compact"],
+            work,
+            env=xerj_env,
+        )
+        assert r_xa.returncode == 0 and "backend=xerj" in r_xa.stdout and "ghp_zzzz9999" not in r_xa.stdout, r_xa.stdout
+
+
 SUITES = [
-    ("1. Extraction (39 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, read-first size reported & cross-refs", suite_1_extraction_and_static_checks),
+    ("1. Extraction (42 blocks), manifest seeding, syntax, zero-dep, 100% dont_write_bytecode, read-first size reported & cross-refs", suite_1_extraction_and_static_checks),
     ("2. Hot-set size reporting (no .md byte or line ceiling), sharded handoffs, tightening max_debt & ADR ratchets", suite_2_hot_set_and_ratchets),
     ("3. Base-ref auto-resolution across Git topologies", suite_3_base_ref_resolution),
     ("4. Unbounded cohesive tickets, parallel gate, auto-task inference & --verify-red-cmd", suite_4_unbounded_ticket_and_gate),
     ("5. touch-set-check & fake-work-scan (formal proof anti-cheat, protected suppressions, history, entropy, deletes/renames/chmod)", suite_5_touch_set_and_fake_work),
     ("6. tasks-index full §5 delegation, sound glob_prefix, smort/dev base, batched overlay & malformed-branch resilience", suite_6_tasks_index_delegation),
     ("7. project-map & live --section docs/PLAYBOOK.md & docs/OPERATIONS.md", suite_7_project_map_and_cold_docs),
-    ("8. code-index schema v4 (JS/TSX templates, O(1) Go/Java, nested tsconfig, Rust self::/as/*, Python decorators, exact affected, multi-hop bypass, 9-col verify-docs)", suite_8_code_index_v8),
+    ("8. code-index schema v5 (JS/TSX templates, O(1) Go/Java, nested tsconfig, Rust self::/as/*, Python decorators, exact affected, multi-hop bypass, 9-col verify-docs)", suite_8_code_index_v8),
     ("9. ci-guard 2/4-space YAML, block scalars, multiline quotes, apostrophes & expr timeouts", suite_9_ci_guard),
     ("10. claim-check & starter verify/claims.json", suite_10_claim_check),
     ("11. conflict-matrix parallel merge-tree & disjoint-path pre-filter", suite_11_conflict_matrix),
@@ -4990,7 +5960,7 @@ SUITES = [
     ("15. install-hooks mechanical pre-commit secret & pre-push main/notes guards", suite_15_install_hooks),
     ("16. End-to-end smort v13 lifecycle smoke (smort-claim -> gate -> smort-verify -> refs/notes/smort-verify -> smort-integrate -> slot-apply)", suite_16_e2e_v10_lifecycle),
     ("17. smort-claim 1-command atomic claimer, CAS race rollback+retry & explicit-ID freeze/terminal/DO_NOT_TOUCH guards", suite_17_smort_claim),
-    ("18. smort-doctor 1-command health & environment diagnostic (24 scripts, manifest validation & pycache_hygiene)", suite_18_smort_doctor),
+    ("18. smort-doctor 1-command health & environment diagnostic (27 scripts/lib, manifest validation & pycache_hygiene)", suite_18_smort_doctor),
     ("19. smort-handoff crash-safe, secret-redacted shard writer (no byte or line ceiling) & header-timestamp rollup", suite_19_smort_handoff),
     ("20. smort-integrate serialized A0 promoter (fail-closed Git Notes, all guards, merge-tree conflict, --execute --push & idempotency)", suite_20_smort_integrate),
     ("21. smort-verify clean-checkout cryptographic verifier (anti-self-verify, fresh-session, out-of-band Git Notes & tamper detection)", suite_21_smort_verify),
@@ -4998,6 +5968,10 @@ SUITES = [
     ("23. Adversarial v12+v13 security, OpenSSH-signed Git Notes, env-scrub, parser, lifecycle & offline PoC suite", suite_23_v12_adversarial_security),
     ("24. Closed-loop SDLC suite (resolve_gate_policy, D-nnn & new-dep guards, AC-* runner, metrics->ratchet, T2/T3 schema-v2, verify/events, continuation/parking, dynamic TASKS/Map & smort-triage)", suite_24_closed_loop_sdlc),
     ("25. v27 Hardening & P2 suite (P0 trust boundaries, schema-v2 policy/manifest/ADR fail-closed/--park-stale, P1 guards/parsers/deps/triage, P2 emit-pr/flaky/sync-audit/contract-invalidation/bookkeeping-pr)", suite_25_v27_hardening_and_p2),
+    ("26. Native xerj-class codebase intelligence (code-index v5 SQLite FTS5 search, Day-0 map, corpus License Wall, Living Appendix commit-freshness truth)", suite_26_native_xerj_index_and_appendix),
+    ("27. Wave 1 SQLite WAL+FTS5, entity-ID/C++/C# tokenization, cross-artifact affected, def/callers [lexical-only], LEANE wire format, worktree isolation & batched freshness", suite_27_wave1_fts5_cross_artifact_and_perf),
+    ("28. Wave 2 deterministic Louvain clustering, Tarjan bridges, hub-penalized path, unified explain dossier, project-map --bootstrap & zero-CDN CSP HTML5 Canvas explorer", suite_28_wave2_louvain_bridges_path_explain_viz),
+    ("29. Wave 3 unified smort facade, strictly read-only stdio JSON-RPC MCP server, install-hooks --refresh-index/--agents & xerj backend bridge redaction", suite_29_wave3_facade_mcp_hooks_and_bridges),
 ]
 
 
