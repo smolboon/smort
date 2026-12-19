@@ -2,7 +2,7 @@
 
 smort v13 · single-file edition · 2026-12-10
 Repo edition: v13
-Repo template version: 2026-12-10.v21
+Repo template version: 2026-12-10.v22
 
 > **MODE ROUTER — FIRST ACTION** (`use smort`, `develop with smort`, `Follow smort.md`). Before install, §3, or §4.1, compare the installed stamp (`verify/smort-manifest.json` `version`, else `AGENTS.md`) to this file's `Repo template version`.
 > Any one marker means work is in progress: `AGENTS.md` with `Template version:`, `PROGRAM.md`, `TASKS.md`, `AUDIT-LOG.md`, `HANDOFF.md`, `verify/smort-manifest.json`, or a `smort/*` branch.
@@ -204,6 +204,7 @@ Add `verify/logs/` and `verify/code-index*.json` to `.gitignore`. Optionally run
 - **2026-12-10.v19** — Review diffs pass --no-textconv --no-ext-diff --no-color; the file list records an exclusion reason; secret paths are not read. Inspired by Alibaba open-code-review (Apache-2.0). The read-first manual (§0–§6) has no byte ceiling; its size is reported, not enforced.
 - **2026-12-10.v20** — smort-verify --review-manifest lists files in scope and a coverage rate; a missing file or a skip without a reason is unverifiable (partial review).
 - **2026-12-10.v21** — Findings must quote the diff; open P0/P1 block integrate and slot-apply; a dismissal needs ground A or B.
+- **2026-12-10.v22** — Change briefs record behaviour and pre-merge decisions; a large diff gets a high-to-low risk list before review.
 
 ### 4.3 Path A (new project + Spike) & 4.4 Path B (existing repo, zero smort markers)
 **BOOTSTRAP only.** Any mode-router marker → skip Path A/B. Do not reverse-engineer or rewrite `PRD.md`, `PROJECT-MAP.md`, `TASKS.md`, `AUDIT-LOG.md`, decisions, grades, or `HANDOFF.md`.
@@ -282,7 +283,7 @@ Precedence — Rules: Owner §1.0 > AGENTS.md §1 > smort.md > task prompt.
 Precedence — Facts: live code & tests > PROJECT-MAP.md > ARCHITECTURE-TDD.md > PRD.md > HANDOFF.md > verify/LESSONS.md.
 Owner: {{OWNER}}. Agents propose edits in a PR; rules change only with owner approval.
 Exception: integration lane MUST append to §6 (Known mistakes) when a mistake repeats.
-All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v21.
+All times are local {{OWNER_TZ}} time. smort edition: v13. Template version: 2026-12-10.v22.
 -->
 
 Every agent follows these rules. Owner hard rules (§1.0) override everything, including this file, `docs/PLAYBOOK.md`, `docs/OPERATIONS.md`, and `smort.md`. When another rule conflicts with a task prompt, this file wins unless an owner ADR (`ARCHITECTURE-TDD.md §15`) approves an exception.
@@ -1225,7 +1226,7 @@ MUST NOT include secrets, raw logs, or PII (`smort-handoff` auto-redacts via `_s
 -->
 
 Updated by: {{agent full ID}} · Updated: {{YYYY-MM-DD HH:MM}} {{OWNER_TZ}} · Ended: {{finished / parked / interrupted / usage cap / timeout / freeze}}
-Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v21`
+Branch: `{{branch}}` @ `{{short sha}}` · Mode: {{install / upgrade / loop}} · Template version: `2026-12-10.v22`
 
 ## 1. Current goal
 {{1–2 sentences: task ID(s), feature ID(s), approval class}}
@@ -1340,6 +1341,24 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
 ### 3.5 No hallucinated facts & anti-circularity
 - Never cite a file, function, command, URL, version, or number not observed in tool output this session. Never cite private machine-local paths (`/tmp/`, `/Users/`, `/home/...`) as PR evidence—commit fixtures or cite CI/repo paths. Keep `ASSUMPTION:` out of proof lines. Unknowns stay `unknown`.
 - **Anti-circularity rule:** Never use an index, map, handoff, lessons summary, or code graph (`PROJECT-MAP.md`, `TASKS.md §9`, `verify/code-index.json`, `verify/LESSONS.md`, `HANDOFF.md`) as evidence when the task concerns the correctness of that artifact, the verification gate, or the code you just edited. Always verify directly against live source files and real command output. Static code indexes cannot resolve dynamic dispatch, reflection, or runtime DI—treat `code-index` as a navigation accelerator, never a substitute for running tests.
+
+### 3.6 Change brief and large-diff risk list
+`changes/T-nnn.md` records the behaviour the diff changes and the decisions still open:
+
+```markdown
+## Behaviour changes
+- **Workflow:** {{who does what}}
+- **Before:** {{previous behaviour}}
+- **After:** {{new behaviour}}
+- **Location:** {{file:line}}
+
+## Pre-merge decisions
+- **Required fix:** {{must land before merge, or "none"}}
+- **Acceptance check:** {{command or test that must pass, or "none"}}
+- **Owner choice:** {{decision only the owner can make, or "none"}}
+```
+
+`gate-brief` prints one line per `M0` and each `A1` from that file (`git show` of the branch). A missing brief is `none recorded` and does not fail the brief. When one file changes by 50 lines or more, or one directory changes by 100 lines or more, `smort-verify` writes a risk list ordered high to low before the files-in-scope read. Sensitive paths come first, then larger diffs.
 
 ## 4. Output acceptance criteria (QA bar)
 
@@ -2487,6 +2506,79 @@ def blocking_findings_for_item(item: dict, base: str, head: str) -> str:
     if blockers:
         return "open P0/P1 findings: " + "; ".join(blockers)
     return ""
+
+RISK_FILE_LINES = 50
+RISK_GROUP_LINES = 100
+
+def review_risk_list(base: str, head: str = "HEAD", three_dot: bool = True) -> tuple[list[dict], str]:
+    """High-to-low risk list when one file changes by 50+ lines or one directory by 100+."""
+    rows, err = review_file_list(base, head, three_dot=three_dot)
+    if err:
+        return [], err
+    sens = load_a1_sensitive_paths(base_ref=base)
+    items: list[dict] = []
+    groups: dict[str, int] = {}
+    for row in rows:
+        path = row["path"]
+        if path.startswith(CODE_ATTEST_EXCLUDES):
+            continue
+        changed = int(row.get("added") or 0) + int(row.get("deleted") or 0)
+        group = path.rsplit("/", 1)[0] if "/" in path else "(root)"
+        groups[group] = groups.get(group, 0) + changed
+        items.append({
+            "path": path,
+            "lines": changed,
+            "group": group,
+            "sensitive": bool(hits_sensitive_path(path, sens)),
+        })
+    triggered = any(it["lines"] >= RISK_FILE_LINES for it in items) or any(n >= RISK_GROUP_LINES for n in groups.values())
+    if not triggered:
+        return [], ""
+    items.sort(key=lambda it: (not it["sensitive"], -it["lines"], it["path"]))
+    return items, ""
+
+def _brief_field(text: str, label: str) -> str:
+    m = re.search(rf"(?mi)^\s*[-*]?\s*\**{re.escape(label)}:?\**\s*(.+)$", text or "")
+    return m.group(1).strip() if m else ""
+
+def format_change_brief(text: str) -> str:
+    """One line from a change fragment. Empty or unstructured text is none recorded."""
+    if not (text or "").strip():
+        return "none recorded"
+    workflow = _brief_field(text, "Workflow")
+    before = _brief_field(text, "Before")
+    after = _brief_field(text, "After")
+    loc = _brief_field(text, "Location")
+    required = _brief_field(text, "Required fix")
+    acceptance = _brief_field(text, "Acceptance check")
+    owner = _brief_field(text, "Owner choice")
+    if not any((workflow, before, after, loc, required, acceptance, owner)):
+        return "none recorded"
+    return (
+        f"{workflow or 'unspecified'}; {before or 'unspecified'} → {after or 'unspecified'} @ {loc or 'unspecified'}; "
+        f"required fix: {required or 'none'}; acceptance: {acceptance or 'none'}; owner: {owner or 'none'}"
+    )
+
+def change_brief_for_ref(ref: str, tid: str = "") -> str:
+    """Read changes/T-nnn.md from a git ref. Missing brief is none recorded."""
+    if not ref or not ref_exists(ref):
+        return "none recorded"
+    listed = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref, "changes/"],
+        capture_output=True, text=True,
+    )
+    if listed.returncode != 0:
+        return "none recorded"
+    paths = [p.strip() for p in listed.stdout.splitlines() if p.strip().endswith(".md")]
+    if tid:
+        prefix = f"changes/{tid}"
+        paths = [p for p in paths if p.startswith(prefix)]
+    parts: list[str] = []
+    for path in paths:
+        line = format_change_brief(git_show_text(ref, path))
+        if line != "none recorded":
+            parts.append(line if tid else f"{path}: {line}")
+    return " | ".join(parts) if parts else "none recorded"
 
 def resolve_source_ref(tid: str, explicit_branch: str = "") -> str:
     if explicit_branch:
@@ -7811,6 +7903,13 @@ def main():
             buf.append(f"| `M{i}` | {d.get('id')} {d.get('title','')} | {d.get('feature','—')} | {d.get('_code_lines', 0)} | {d.get('pr','none')} | {d.get('approval_reason','A1 review')} |")
     else:
         buf.append("_None awaiting approval._")
+    if dev_commits or a1_merges:
+        buf.append("\n### Change briefs")
+        if dev_commits:
+            buf.append(f"- `M0`: {S.change_brief_for_ref(base)}")
+        for i, d in enumerate(a1_merges, 1):
+            ref = d.get("_ref") or f"smort/{d.get('id', '')}"
+            buf.append(f"- `M{i}` ({d.get('id')}): {S.change_brief_for_ref(ref, str(d.get('id') or ''))}")
 
     sliced_items = []
     if dev_slice:
@@ -11355,12 +11454,21 @@ def main():
             scope_head = f"- **Files in scope ({scope_n}, coverage {reviewed_n}/{scope_n} = {coverage_rate:.2f}):**"
         else:
             scope_head = "- **Files in scope (0, coverage n/a):**"
+        risk_rows, _risk_err = S.review_risk_list(base, source_sha)
+        risk_md = []
+        if risk_rows:
+            risk_md = ["- **Risk list (high to low, before review):**"]
+            risk_md += [
+                f"- `{r['path']}`: {r['lines']} lines" + (" · sensitive" if r["sensitive"] else "") + f" · group `{r['group']}`"
+                for r in risk_rows
+            ]
         report_md = "\n".join([
             f"- **Verifier:** `{verifier}` · **Mode:** `{label_mode}` · **Timestamp:** `{now_iso}`",
             f"- **Verified commit:** `{source_sha[:12]}` · **Code tree hash:** `{code_hash}` · **Notes ref:** `{S.ATTEST_NOTES_REF}`",
             f"- **Clean-checkout gate:** `{gate_done or f'exit={gate_rc}'}` (`gate {gate_mode} --task {tid} --base {base}`)",
             "- **Anti-circularity:** Executed trusted verifier gate inside fresh detached worktree on live tree; no index/handoff relied on as proof.",
             "- **Horizontal seams & SINE subtraction:** Verify auth/capability boundaries, shared caches/state, dev↔deploy parity, and absence of speculative bloat (`docs/PLAYBOOK.md §2.10, §3.4`).",
+            *risk_md,
             scope_head,
             *cov_lines,
         ])
@@ -11490,6 +11598,7 @@ def main():
         "read_coverage": read_cov,
         "coverage_rate": coverage_rate,
         "findings": findings,
+        "risk_list": risk_rows,
         "pushed": pushed,
     }
     if args.json:
