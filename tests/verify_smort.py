@@ -37,7 +37,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TPL_VER = "2026-12-10.v22"
+TPL_VER = "2026-12-10.v23"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMORT_MD = REPO_ROOT / "smort.md"
@@ -1655,19 +1655,49 @@ def suite_13_smort_resume():
         # Regression test: --lane integration is a ROLE lane and must still surface backend task T-001!
         r_int = run(["scripts/verify/smort-resume", "--lane", "integration", "--offline", "--json"], work)
         assert r_int.returncode == 0 and "T-001" in json.loads(r_int.stdout)["tasks_next"]
+        assert json.loads(r_int.stdout)["review_rules"] == []
 
         # Compact output emits @state, @health, @progress, and @not_shown; --lane verifier retains AGENTS.md §1 Hard Rules!
         r_vj = run(["scripts/verify/smort-resume", "--lane", "verifier", "--agent", "dev-1", "--offline", "--json"], work)
-        assert r_vj.returncode == 0 and "## 1. Hard rules" in json.loads(r_vj.stdout)["agents_hard_rules"]
+        vj = json.loads(r_vj.stdout)
+        assert r_vj.returncode == 0 and "## 1. Hard rules" in vj["agents_hard_rules"]
+        assert "favor precision; stay silent when context is unclear" in "\n".join(vj["review_rules"])
         r_c = run(["scripts/verify/smort-resume", "--lane", "verifier", "--agent", "dev-1", "--offline", "--compact"], work)
         assert r_c.returncode == 0
         assert "@state " in r_c.stdout and "@health " in r_c.stdout and "@progress " in r_c.stdout and "@not_shown " in r_c.stdout
+        assert "favor precision; stay silent when context is unclear" in r_c.stdout
         assert f"installed={TPL_VER}" in r_c.stdout and "latest=unknown" in r_c.stdout
         assert fake_gh not in r_c.stdout
 
         # Bounded --max-chars preserves not_shown footer outside truncation budget
         r_m = run(["scripts/verify/smort-resume", "--lane", "solo", "--offline", "--max-chars", "500"], work)
         assert r_m.returncode == 0 and "chars_truncated=" in r_m.stdout and "not_shown:" in r_m.stdout
+
+        # First matching review rule wins; an unmatched file keeps the default checklist; secret paths are not read.
+        run(["git", "checkout", "-b", "rule-probe"], work, check=True)
+        (work / "tests").mkdir(exist_ok=True)
+        (work / "tests/rule_probe.py").write_text("print('t')\n", encoding="utf-8")
+        (work / "src/nested").mkdir(parents=True, exist_ok=True)
+        (work / "src/nested/rule_probe.py").write_text("print('n')\n", encoding="utf-8")
+        (work / "src/top.py").write_text("print('s')\n", encoding="utf-8")
+        (work / "notes.txt").write_text("plain\n", encoding="utf-8")
+        (work / "keys").mkdir(exist_ok=True)
+        (work / "keys/id_rsa").write_text("PLANTED_ID_RSA_BODY\n", encoding="utf-8")
+        commit_all(work, "feat: rule probe files")
+        (work / "verify/review-rules.json").write_text(json.dumps({"rules": [
+            {"glob": "tests/*", "checklist": "check tests only", "merge_default": "merge"},
+            {"glob": "src/nested/*", "checklist": "nested only", "merge_default": "block"},
+            {"glob": "src/**", "checklist": "all src", "merge_default": "review"},
+        ]}), encoding="utf-8")
+        r_rules = run(["scripts/verify/smort-resume", "--lane", "verifier", "--offline", "--json"], work)
+        assert r_rules.returncode == 0, r_rules.stderr
+        blob = "\n".join(json.loads(r_rules.stdout)["review_rules"])
+        assert "tests/rule_probe.py: glob=tests/* merge_default=merge check tests only" in blob
+        assert "src/nested/rule_probe.py: glob=src/nested/* merge_default=block nested only" in blob
+        assert "src/top.py: glob=src/** merge_default=review all src" in blob
+        assert "notes.txt: glob=(default) merge_default=review favor precision; stay silent when context is unclear" in blob
+        assert "keys/id_rsa: excluded (secret-path)" in blob and "PLANTED_ID_RSA_BODY" not in blob
+        assert json.loads(run(["scripts/verify/smort-resume", "--lane", "builder", "--offline", "--json"], work, check=True).stdout)["review_rules"] == []
 
 
 # ---------------------------------------------------------------------------
