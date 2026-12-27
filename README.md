@@ -261,75 +261,15 @@ Teams adopting coding agents typically hit one of two walls: **constant babysitt
 
 ### Continuous `A0` / `A1` / `A2` Delivery & Timeslot Flow
 
-```mermaid
-flowchart LR
-    T["smort-resume -> smort-claim (CAS)"] --> C{"Approval Class?"}
+![Continuous A0 / A1 / A2 Delivery & Timeslot Flow](./assets/smort-delivery-workflow.svg)
 
-    C -->|"A0: In-spec, non-sensitive, 0 new deps"| B0["Build Red->Green on smort/T-nnn + smort-handoff"]
-    B0 --> V0["gate --fast -> smort-verify (Env-Scrubbed Worktree + Git Notes)"]
-    V0 --> P0{"Fail-Closed smort-integrate"}
-    P0 -->|"stage-smort-dev (Day-0 default)"| D0["Stage on smort/dev -> batched M0 at slot"]
-    P0 -->|"auto-merge-main (per D-001)"| M0A["Merge to main + TASKS.md"]
-
-    C -->|"A1: Auth/Billing/Schema/Infra/CI/API/UX/New Dep"| B1["Pre-build & smort-verify -> awaiting-slot"]
-    B1 --> S1["T-45 conflict-matrix -> T-15 freeze -> T-10 gate-brief (SHA-pinned)"]
-    D0 --> S1
-    S1 --> R1["Owner Slot: 1-Line Batch Reply"]
-    R1 --> M1["slot-apply --execute --push (M0+A1 guards, Git Notes, D-nnn ADRs)"]
-
-    C -->|"A2: Outage / Security / Spend Breach"| ESC["Immediate Owner Escalation"]
-```
+*Dual-theme Archify workflow diagram: `smort-resume` and `smort-claim` (CAS) route tickets by approval class — `A0` work flows through Red→Green builds, `gate --fast`, env-scrubbed `smort-verify` (`refs/notes/smort-verify`), and fail-closed `smort-integrate` (`smort/dev` by default or `main` per `D-001`), `A1` work pre-builds into `awaiting-slot` for `T-45` `conflict-matrix` → `T-15` freeze → `T-10` SHA-pinned `gate-brief` and one-line `slot-apply --execute --push`, and `A2` incidents escalate immediately to the owner.*
 
 ### 4-Layer Git-Native Architecture
 
-```mermaid
-flowchart TD
-    subgraph OWNER["1. Owner Layer (Scheduled Timeslots + A2 Only)"]
-        O1["PRD.md (Owner-Owned Spec)"]
-        O2["PROGRAM.md (Hot 3.3 KB) + docs/OPERATIONS.md (Cold)"]
-        O3["gate-brief (M0 + Risk-Sliced A1) -> slot-apply --execute --push"]
-    end
+![smort 4-Layer Git-Native Control Plane Architecture](./assets/smort-architecture.svg)
 
-    subgraph INDEX["2. Unified Map & Polyglot Code Graph Layer"]
-        I1["PROJECT-MAP.md (Features, Constituents, TOC, Epistemic Edges)"]
-        I2["ARCHITECTURE-TDD.md + docs/PLAYBOOK.md (Cold On-Demand)"]
-        I3["code-index v5 + _smort_graph.py + _smort_viz.py (15+ Langs, FTS5, Louvain, Bridges, Path/Explain, Canvas)"]
-        I4["TASKS.md + tasks/T-*.md (DAG + Touch-Sets + Approval Class)"]
-    end
-
-    subgraph EXEC["3. Execution & Concurrency Lanes"]
-        E0["Unified CLI & Warm MCP: smort <verb|mcp|dashboard|bench> · smort-resume · smort-doctor · smort-claim · smort-triage"]
-        E1["Builder Lanes (Parallel smort/T-nnn, Sharded handoffs/, events/ & lessons/)"]
-        E2["Trusted Verifier (smort-verify -> schema-v2 refs/notes/smort-verify + SSH Sig)"]
-        E3["Serialized Integration Lane (smort-integrate · smort-triage promote · smort-upgrade · Audits)"]
-    end
-
-    subgraph GATES["4. Mechanical Gates, Hooks & Self-Healing Memory"]
-        G0["_smort_lib.py (Lazy Core, Git Memoization, Atomic I/O, Nonce Diff, Notes/SSH)"]
-        G1["gate (In-Process Static Engine, Red->Green Proof, Final smort-done)"]
-        G2["Guards: fake-work-scan · touch-set-check · ratchet-check · ci-guard · claim-check · install-hooks"]
-        G3["conflict-matrix (Parallel Merge-Tree + Semantic Risk) & lessons-reflect (Bi-Temporal Memory)"]
-    end
-
-    O1 --> I1
-    O2 --> E3
-    I1 <--> I3
-    I2 --> I4
-    E0 --> E1
-    I4 --> E1
-    I3 --> E1
-    G0 --> G1
-    G0 --> G2
-    G0 --> G3
-    E1 --> G1
-    G1 --> G2
-    E1 --> E2
-    E2 --> E3
-    E3 --> G3
-    G3 --> E0
-    E3 --> O3
-    O3 --> E3
-```
+*Dual-theme Archify architecture diagram: four layers separate Owner Specs & Timeslots (`PRD.md`, `PROGRAM.md`, `gate-brief` → `slot-apply`), Knowledge Graph & Memory (`PROJECT-MAP.md`, `ARCHITECTURE-TDD.md`, `code-index` v5 FTS5/Louvain/Canvas, `TASKS.md`), Execution Lanes (`smort` CLI / warm `smort mcp`, parallel `smort/T-nnn` builders, serialized `smort-integrate`), and the Zero-Trust Verification Boundary (`_smort_lib.py`, env-scrubbed `smort-verify` + OpenSSH-signed Git Notes, in-process `gate`, anti-cheat guards, and `conflict-matrix` / `lessons-reflect`).*
 
 ### The 6-Step Lifecycle
 
@@ -613,4 +553,4 @@ The same suite — plus `scripts/build_smort.py --check` and dogfooding extracte
 - [`README.md`](./README.md) — Overview, quickstart, architecture, CLI reference, and benchmarks.
 - [`tests/verify_smort.py`](./tests/verify_smort.py) — Zero-dependency 30-suite end-to-end, scale & adversarial security verification harness, plus 10 focused module/perf/security/parity suites (`tests/test_*.py`).
 - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) — Cross-platform CI (`ubuntu-latest` + `macos-latest`, `timeout-minutes: 10`).
-- [`assets/smort_explainer.mp4`](./assets/smort_explainer.mp4), [`smort_explainer.srt`](./assets/smort_explainer.srt), [`smort_explainer_poster.jpg`](./assets/smort_explainer_poster.jpg) — 1080p (`04:31`) narrated explainer video, subtitles, and poster.
+- [`assets/`](./assets) — Dual-theme Archify diagrams ([`smort-delivery-workflow.svg`](./assets/smort-delivery-workflow.svg), [`smort-architecture.svg`](./assets/smort-architecture.svg)) plus the 1080p (`04:31`) narrated explainer video ([`smort_explainer.mp4`](./assets/smort_explainer.mp4), [`smort_explainer.srt`](./assets/smort_explainer.srt), [`smort_explainer_poster.jpg`](./assets/smort_explainer_poster.jpg)).
