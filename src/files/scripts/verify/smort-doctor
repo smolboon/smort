@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """1-command read-only health, installation & environment diagnostic for smort repos.
-Checks Python/Git/Bash versions, optional gh/gitleaks, all 24 shipped scripts & 3 JSON configs, verify/smort-manifest.json
+Checks Python/Git/Bash versions, optional gh/gitleaks, optional native accelerators, all 29 shipped scripts/lib & 3 JSON configs, verify/smort-manifest.json
 validity, pycache hygiene, leftover *.smort-new files, .gitignore cache entries, project-checks.sh wiring, .githooks status,
 hot-set size checks, Template version parity, and code-index freshness. Exit codes: 0 healthy, 1 errors, 2 warnings under --strict."""
 from __future__ import annotations
-import argparse, datetime, json, os, re, shutil, subprocess, sys
+import argparse, contextlib, datetime, importlib.util, io, json, os, re, runpy, shutil, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -32,6 +32,139 @@ def parse_git_version() -> tuple[int, int, str]:
     s = res.stdout.strip()
     m = re.search(r"(\d+)\.(\d+)", s)
     return (int(m.group(1)), int(m.group(2)), s) if m else (0, 0, s)
+
+def _seed_branch_refs_and_parked() -> tuple[set[str], list[str]]:
+    """Read branch refs + SHAs + refs/smort/parked/* in 1 git call and seed _GIT_MEMO."""
+    res = subprocess.run(
+        [
+            "git", "for-each-ref",
+            "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(objecttype)",
+            "refs/heads", "refs/remotes/origin", "refs/smort/parked/",
+        ],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return set(), []
+    known: set[str] = set()
+    parked: list[str] = []
+    can_memo = hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)()
+    for ln in res.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 4:
+            continue
+        full_ref, short_ref, oid, objtype = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if full_ref.startswith("refs/smort/parked/"):
+            parked.append(full_ref)
+            continue
+        if not short_ref:
+            continue
+        known.add(short_ref)
+        if can_memo and objtype == "commit" and oid and full_ref != "refs/remotes/origin/HEAD":
+            S._git_memo_set("rev_sha", (short_ref,), oid)
+            S._git_memo_set("ref_exists", (short_ref,), True)
+    if can_memo:
+        S._git_memo_set("_known_branch_refs", (), known)
+    return known, parked
+
+def _prefetch_git_pairs(pairs: list[tuple[str, str]]) -> set[str]:
+    """Batch-read (ref, rel_path) blobs in one git cat-file --batch call and seed _GIT_MEMO."""
+    valid = [(r, p) for r, p in pairs if r and p and S.ref_exists(r)]
+    if not valid:
+        return set()
+    refs = list(dict.fromkeys(r for r, _ in valid))
+    specs = refs + list(dict.fromkeys(f"{r}:{p}" for r, p in valid))
+    blobs = S.batch_git_cat_files(specs)
+    existing = {sp for sp in specs if sp in blobs}
+    if hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)():
+        max_chars = getattr(S, "_GIT_SHOW_MAX_CACHE_CHARS", 2_000_000)
+        for r, p in valid:
+            if r not in blobs:
+                continue
+            sp = f"{r}:{p}"
+            if sp in blobs:
+                val = blobs[sp]
+                if "\x00" not in val and len(val) <= max_chars:
+                    S._git_memo_set("git_show_text", (r, p), val)
+            else:
+                S._git_memo_set("git_show_text", (r, p), "")
+    return existing
+
+def _find_code_index_fast() -> Path | None:
+    p_default = Path("verify/code-index.json")
+    if p_default.is_file():
+        return p_default
+    p_iso = S.resolve_code_index_path("verify/code-index.json", "isolated")
+    if p_iso.is_file():
+        return p_iso
+    if Path(".git").is_dir() and not os.environ.get("GIT_DIR") and not os.environ.get("GIT_COMMON_DIR"):
+        return None
+    return S.find_existing_code_index_path()
+
+def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, str]:
+    """Run a shipped Python verify script in-process so it shares _GIT_MEMO and avoids Python startup."""
+    try:
+        with script_path.open("rb") as fh:
+            first_line = fh.readline(256).decode("utf-8", errors="replace")
+    except OSError:
+        first_line = ""
+    if not (script_path.suffix == ".py" or (first_line.startswith("#!") and "python" in first_line.lower())):
+        res = subprocess.run([str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    old_argv = sys.argv[:]
+    old_path = sys.path[:]
+    old_dwb = sys.dont_write_bytecode
+    rc = 0
+    try:
+        sys.argv = [str(script_path), *argv]
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                runpy.run_path(str(script_path), run_name="__main__")
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    rc = 0
+                elif isinstance(code, int):
+                    rc = int(code)
+                else:
+                    err_buf.write(f"{code}\n")
+                    rc = 1
+    except Exception:
+        res = subprocess.run([sys.executable, str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    finally:
+        sys.argv = old_argv
+        sys.path[:] = old_path
+        sys.dont_write_bytecode = old_dwb
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+def _probe_accel_backends() -> tuple[str, str]:
+    """Detect optional native accelerators and host C23 compiler without spawning subprocesses (always ok or info)."""
+    found: list[str] = []
+    local_accel = Path("verify/logs/smort-accel")
+    has_local_accel = False
+    try:
+        has_local_accel = (not local_accel.is_symlink()) and local_accel.is_file() and os.access(local_accel, os.X_OK)
+    except OSError:
+        has_local_accel = False
+    if has_local_accel:
+        found.append("smort-accel(verify/logs/smort-accel)")
+    elif shutil.which("smort-accel"):
+        found.append("smort-accel(PATH)")
+    for tool_name in ("ftlc", "blood", "bgrep", "xerj"):
+        if shutil.which(tool_name):
+            found.append(tool_name)
+    try:
+        has_ts = importlib.util.find_spec("tree_sitter") is not None
+    except (ImportError, ValueError, AttributeError):
+        has_ts = False
+    if has_ts:
+        found.append("tree-sitter")
+    c23_cc = [cc for cc in ("clang", "gcc") if shutil.which(cc)]
+    c23_str = ",".join(c23_cc) if c23_cc else "none"
+    if found:
+        return "ok", f"active: {', '.join(found)} (c23_cc={c23_str})"
+    return "info", f"none active — stdlib zero-dep mode (probed: ftlc, blood, bgrep, xerj, tree-sitter, smort-accel; c23_cc={c23_str})"
 
 def sync_audit_metrics() -> dict:
     """Auto-populate AUDIT.md §1 metrics from _smort_lib, refs/notes/smort-verify, and verify/events/."""
@@ -160,8 +293,40 @@ def main():
     def add(name: str, status: str, detail: str):
         checks.append({"check": name, "status": status, "detail": detail})
 
+    gmaj, gmin, graw = parse_git_version()
+    snap = S.git_repo_snapshot() if (gmaj > 0 and hasattr(S, "git_repo_snapshot")) else {"ok": False}
+    in_git_repo = bool(snap.get("ok")) or (gmaj > 0 and (gmaj, gmin) < (2, 11))
+    known_refs: set[str] = set()
+    pk_refs: list[str] = []
+    base_ref = ""
+    prefetched_specs: set[str] = set()
+    if in_git_repo:
+        known_refs, pk_refs = _seed_branch_refs_and_parked()
+        cur_branch = snap.get("branch", "") if snap.get("ok") else ""
+        try:
+            base_ref = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True, known_refs=known_refs, cur_branch=cur_branch)
+        except ValueError:
+            base_ref = ""
+        prefetch_pairs: list[tuple[str, str]] = []
+        if base_ref:
+            prefetch_pairs.extend([
+                (base_ref, "PROJECT-MAP.md"),
+                (base_ref, "AUDIT.md"),
+                (base_ref, "verify/flaky.json"),
+                (base_ref, "verify/review-rules.json"),
+                (base_ref, "PROGRAM.md"),
+                (base_ref, "AGENTS.md"),
+            ])
+        head_sha = snap.get("head_sha", "") if snap.get("ok") else (S.rev_sha("HEAD") or "")
+        if Path("TASKS.md").is_file() and head_sha:
+            prefetch_pairs.append(("HEAD", "TASKS.md"))
+            if base_ref and S.rev_sha(base_ref) != head_sha:
+                prefetch_pairs.append((base_ref, "TASKS.md"))
+        if prefetch_pairs:
+            prefetched_specs = _prefetch_git_pairs(prefetch_pairs)
+
     maturity_target = S.detect_maturity_target()
-    a0_flow = S.detect_a0_flow()
+    a0_flow = S.detect_a0_flow(known_refs=known_refs)
     install_profile = "full"
     _mf_probe = Path("verify/smort-manifest.json")
     if _mf_probe.is_file():
@@ -175,7 +340,6 @@ def main():
     # 1. Toolchain & T3 hardened prerequisites
     pv = sys.version_info
     add("python", "ok" if (pv.major, pv.minor) >= (3, 10) else "error", f"{pv.major}.{pv.minor}.{pv.micro}")
-    gmaj, gmin, graw = parse_git_version()
     if gmaj == 0:
         add("git", "error", "git not found")
     elif (gmaj, gmin) < (2, 38):
@@ -193,6 +357,8 @@ def main():
     has_xerj = bool(shutil.which("xerj"))
     fts_lbl = "builtin SQLite FTS5 + Okapi BM25 ready" if G.has_fts5() else "builtin Okapi BM25 ready"
     add("search_backend", "ok", fts_lbl + (" + xerj on PATH" if has_xerj else " (zero external deps)"))
+    accel_st, accel_det = _probe_accel_backends()
+    add("accel_backends", accel_st, accel_det)
 
     # 1b. PROGRAM.md unconfigured placeholders ({{MATURITY_TARGET}}, {{A0_FLOW}})
     prog_p = Path("PROGRAM.md")
@@ -289,17 +455,15 @@ def main():
     else:
         add("manifest", "info", "verify/smort-manifest.json not yet seeded (created on extract/smort-upgrade)")
 
-    base_ref = ""
-    if gmaj > 0:
-        try:
-            base_ref = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True)
-        except ValueError:
-            base_ref = ""
     rr_path = Path("verify/review-rules.json")
     if rr_path.is_file():
         rr_base = ""
-        if base_ref and subprocess.run(["git", "cat-file", "-e", f"{base_ref}:verify/review-rules.json"], capture_output=True).returncode == 0:
-            rr_base = base_ref
+        if base_ref:
+            rr_spec = f"{base_ref}:verify/review-rules.json"
+            if rr_spec in prefetched_specs:
+                rr_base = base_ref
+            elif not prefetched_specs and subprocess.run(["git", "cat-file", "-e", rr_spec], capture_output=True).returncode == 0:
+                rr_base = base_ref
         rr_rules, rr_err = S.load_review_rules(rr_path.as_posix(), base_ref=rr_base)
         if rr_err:
             add("review_rules", "error", rr_err)
@@ -357,8 +521,6 @@ def main():
 
     # 2c. refs/smort/parked/* count & tasks/draft-*.md backlog
     if gmaj > 0:
-        pk_res = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/smort/parked/"], capture_output=True, text=True)
-        pk_refs = [l.strip() for l in pk_res.stdout.splitlines() if l.strip()] if pk_res.returncode == 0 else []
         if len(pk_refs) >= 10:
             add("parked_refs", "warn", f"{len(pk_refs)} accumulated refs/smort/parked/* WIP refs (prune after recovery)")
         elif pk_refs:
@@ -393,8 +555,8 @@ def main():
         if not has_blockers_col:
             add("tasks_index", "warn", "TASKS.md §9 missing v26 'Blockers' column (run scripts/verify/tasks-index)")
         elif real_task_files and Path("scripts/verify/tasks-index").is_file():
-            ti_chk = subprocess.run([sys.executable, "scripts/verify/tasks-index", "--check"], capture_output=True, text=True)
-            if ti_chk.returncode != 0:
+            ti_rc, _, _ = _run_inproc_script(Path("scripts/verify/tasks-index"), ["--check"])
+            if ti_rc != 0:
                 add("tasks_index", "warn", "TASKS.md §9 drift detected (run scripts/verify/tasks-index)")
             else:
                 add("tasks_index", "ok", f"in sync ({len(real_task_files)} active task(s))")
@@ -404,8 +566,12 @@ def main():
     flaky_p = Path("verify/flaky.json")
     if flaky_p.is_file():
         flaky_base = ""
-        if base_ref and subprocess.run(["git", "cat-file", "-e", f"{base_ref}:verify/flaky.json"], capture_output=True).returncode == 0:
-            flaky_base = base_ref
+        if base_ref:
+            flaky_spec = f"{base_ref}:verify/flaky.json"
+            if flaky_spec in prefetched_specs:
+                flaky_base = base_ref
+            elif not prefetched_specs and subprocess.run(["git", "cat-file", "-e", flaky_spec], capture_output=True).returncode == 0:
+                flaky_base = base_ref
         active_flaky, flaky_errs = S.check_flaky_quarantine(flaky_p.as_posix(), base_ref=flaky_base)
         if flaky_errs:
             add("flaky_quarantine", "error", "; ".join(flaky_errs[:3]))
@@ -444,16 +610,16 @@ def main():
 
     # 6. .githooks status (SHA-256 verified via install-hooks --check when active)
     hp = ""
-    if gmaj > 0:
+    if in_git_repo:
         hp = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True).stdout.strip()
     if hp == ".githooks":
         ih_script = Path("scripts/verify/install-hooks")
         if ih_script.is_file():
-            ih_res = subprocess.run([sys.executable, str(ih_script), "--check"], capture_output=True, text=True)
-            if ih_res.returncode == 0:
+            ih_rc, ih_out, ih_err = _run_inproc_script(ih_script, ["--check"])
+            if ih_rc == 0:
                 add("githooks", "ok", "active & SHA-256 verified (.githooks)")
             else:
-                detail = "; ".join(ln.strip() for ln in (ih_res.stderr or ih_res.stdout).splitlines() if ln.strip())
+                detail = "; ".join(ln.strip() for ln in (ih_err or ih_out).splitlines() if ln.strip())
                 add("githooks", "error", detail or "install-hooks --check failed")
         else:
             hooks_ok = Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file()
@@ -465,14 +631,14 @@ def main():
     rc_script = Path("scripts/verify/ratchet-check")
     if rc_script.is_file() and Path("verify/budgets.json").is_file():
         if Path("verify/ratchet.json").is_file():
-            rc_args = [sys.executable, str(rc_script), "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
+            rc_argv = ["--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
         elif install_profile == "lite":
-            rc_args = [sys.executable, str(rc_script), "--budgets", "verify/budgets.json", "--check-hot-set"]
+            rc_argv = ["--budgets", "verify/budgets.json", "--check-hot-set"]
         else:
-            rc_args = [sys.executable, str(rc_script), "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
-        rr = subprocess.run(rc_args, capture_output=True, text=True)
-        msg_lines = (rr.stdout.strip() or rr.stderr.strip() or f"exit={rr.returncode}").splitlines()
-        add("hot_set_budgets", "ok" if rr.returncode == 0 else "error", msg_lines[0])
+            rc_argv = ["--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
+        rr_rc, rr_out, rr_err = _run_inproc_script(rc_script, rc_argv)
+        msg_lines = (rr_out.strip() or rr_err.strip() or f"exit={rr_rc}").splitlines()
+        add("hot_set_budgets", "ok" if rr_rc == 0 else "error", msg_lines[0])
     else:
         add("hot_set_budgets", "error", "ratchet-check or verify/budgets.json missing")
 
@@ -494,7 +660,7 @@ def main():
         add("read_first", "info", f"{n} B (§0–§6, reported, not capped)")
 
     # 9. Code-index cache & SQLite FTS5 status (worktree-aware)
-    ci = S.find_existing_code_index_path()
+    ci = _find_code_index_fast()
     if ci is None:
         add("code_index", "info", "not built yet (run scripts/verify/code-index build)")
     else:

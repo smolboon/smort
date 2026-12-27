@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof cheats (Dafny/Lean/Coq/Verus/Kani), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits, and deleted tests. Also supports --redact."""
+"""Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof & C23/Blood anti-cheat (Dafny/Lean/Coq/Verus/Kani/C23/Blood), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits (including Blood/Zig/FTLC/vcpkg), and deleted tests. Also supports --redact."""
 from __future__ import annotations
 import argparse, re, subprocess, sys
 from pathlib import Path
@@ -13,10 +13,13 @@ SKIP_EXTS = (".md", ".txt")
 CODE_EXTS = (
     ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
     ".rs", ".go", ".java", ".kt", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp",
-    ".swift", ".rb", ".php", ".vue", ".svelte", ".zig", ".ex", ".exs",
+    ".swift", ".rb", ".php", ".vue", ".svelte", ".zig", ".blood", ".ex", ".exs",
     ".dfy", ".lean", ".v", ".sh", ".bash", ".sql", ".tf", ".hcl",
     ".yaml", ".yml", ".json", ".toml",
 )
+C_CPP_EXTS = (".c", ".h", ".cc", ".cpp", ".hpp")
+_TS_EXTS = (".ts", ".tsx", ".mts", ".cts")
+_CHAR_ONLY_QUOTE_EXTS = (".rs", ".blood", ".c", ".h", ".cc", ".cpp", ".hpp", ".zig", ".go", ".java", ".kt", ".cs", ".swift")
 SENSITIVE_PREFIXES = (".github/workflows/", ".github/actions/", ".cargo/config")
 SENSITIVE_BASENAMES = {
     "tsconfig.json", "jsconfig.json", "oxlint.json", ".oxlintrc.json", "biome.json", "biome.jsonc",
@@ -30,6 +33,8 @@ SENSITIVE_BASENAMES = {
     ".npmrc", ".yarnrc.yml", ".pnpmfile.cjs",
     "gemfile", "composer.json", "pnpm-workspace.yaml", "directory.packages.props",
     "sitecustomize.py", "usercustomize.py",
+    "workspace.blood", "blood.toml", "package.blood", "package.lock",
+    "build.zig", "build.zig.zon", "ftlc.toml", "vcpkg.json",
 }
 SENSITIVE_BASENAME_PREFIXES = (
     "vitest.config.", "jest.config.", "eslint.config.", ".eslintrc", "tsconfig.", ".golangci.", ".gitleaks",
@@ -43,6 +48,10 @@ RULES = [
     ("empty catch block", re.compile(r"\bcatch\s*(\([^)]*\))?\s*\{\s*\}")),
     ("leftover debug call", re.compile(r"\b(console\.log|dbg!|breakpoint|pdb\.set_trace)\s*\(")),
 ]
+_RULES_PROD_LIT_RE = re.compile(r"expect|assert|catch|console\.log|dbg!|breakpoint|pdb\.set_trace")
+_RULES_TEST_LIT_RE = re.compile(
+    r"expect|assert|catch|\.skip|\.only|#\[ignore|#\[cfg|pytest\.mark|it\.todo|todo!|t\.Skip|xit|xtest|xdescribe|fit|fdescribe|test\.fixme"
+)
 TS_ANY_RE = re.compile(r"(?:[:<,=]\s*any\b|\bas\s+any\b)")
 SUPPRESS_RE = re.compile(
     r"(@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable|biome-ignore|oxlint-disable|"
@@ -51,9 +60,20 @@ SUPPRESS_RE = re.compile(
     r"(?:#|//)\s*#?nosec\b|nosemgrep|pragma:\s*no\s*cover|(?:istanbul|c8|v8)\s+ignore|\b(TODO|FIXME)\b)",
     re.I,
 )
+_SUPPRESS_LOW_RE = re.compile(r"ignore|disable|@ts-|noqa|nolint|nosec|nosemgrep|allow|pragma:|todo|fixme")
+_LOW_LINE_PRE_RE = re.compile(
+    r"ignore|disable|@ts-|noqa|nolint|nosec|nosemgrep|allow|pragma:|todo|fixme|"
+    r"lorem|game-changer|supercharge|revolutionize|fast-paced|key|secret|token|pass"
+)
+_SEC_PRE_RE = re.compile(
+    r"PRIVATE KEY|AKIA|ASIA|gh[pousr]_|github_pat_|xox[abeoprs]-|[sr]k_(?:live|test)_|sk-|AIza|npm_|pypi-|hf_|SG\.|SK[0-9a-f]{4}|eyJ|Bearer |://"
+)
+_USE_SEC_PRE = S.sha256_text(S.SECRET_RE.pattern)[:16] == "5a048d9ea6514fd7"
+_USE_ENTROPY_PRE = S.sha256_text(S.SECRET_ASSIGN_RE.pattern)[:16] == "5fdf98142cce500a"
 TASK_ID_RE = re.compile(r"\bT-0*[1-9]\d*\b")
 ADR_RE = re.compile(r"\bD-0*[1-9]\d*\b")
 PY_TEST_FILE_RE = re.compile(r"(^|/)test_[^/]+\.py$", re.I)
+NATIVE_TEST_FILE_RE = re.compile(r"(^|/)test_[^/]+\.(?:c|cc|cpp|h|hpp|blood|zig)$", re.I)
 RUST_SKIP_RE = re.compile(r"(#\s*\[\s*ignore\b|#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\])")
 BLANKET_DISABLE_RE = re.compile(
     r"(/\*\s*eslint-disable(?:-next-line|-line)?\s*(?:(?:--|//)[^*]*)?\*/|"
@@ -76,16 +96,54 @@ PROTECTED_RULE_TOKEN_RE = re.compile(
     re.I,
 )
 DAFNY_SPOOF_RE = re.compile(r"(\.dfy\(\d+,\d+\):|Dafny program verifier finished)")
+_DFY_ASSUME_RE = re.compile(r"\bassume\b")
+_DFY_VERIFY_FALSE_RE = re.compile(r"\{:\s*verify\s+false\s*\}")
+_DFY_DECREASES_STAR_RE = re.compile(r"\bdecreases\s+\*")
+_DFY_DECREASES_END_RE = re.compile(r"\bdecreases\s*$")
+_DFY_EXPECT_RE = re.compile(r"\bexpect\b")
+_DFY_AXIOM_RE = re.compile(r"\{:\s*(?:axiom|extern)\b")
+_DFY_ATTR_OPEN_RE = re.compile(r"\{:")
+_LEAN_SORRY_RE = re.compile(r"\b(sorry|sorryAx|admit)\b")
+_LEAN_AXIOM_RE = re.compile(r"(\baxiom\b|\bnative_decide\b|@\[[^\]]*\b(?:implemented_by|extern)\b)")
+_LEAN_ATTR_AXIOM_RE = re.compile(r"@\[[^\]]*\b(?:implemented_by|extern)\b")
+_LEAN_ATTR_OPEN_RE = re.compile(r"@\[")
+_COQ_ADMIT_RE = re.compile(r"\b(Admitted|admit|give_up)\s*[.;]")
+_COQ_AXIOM_RE = re.compile(r"\b(?:Axioms?|Parameters?|Conjectures?)\b")
+_RS_ADMIT_RE = re.compile(r"\badmit\s*\(\s*\)")
+_RS_TRUSTED_RE = re.compile(r"(?:#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b|\b(?:kani::)?assume\s*\(|\bassert_unchecked\s*\()")
+_RS_ATTR_TRUSTED_RE = re.compile(r"#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b")
+_RS_ATTR_OPEN_RE = re.compile(r"#\s*!?\s*\[")
+_RS_ADMIT_END_RE = re.compile(r"\badmit\s*$")
+_RS_ASSUME_END_RE = re.compile(r"\b(?:kani::)?assume\s*$")
+_RS_ASSERT_UNCHK_END_RE = re.compile(r"\bassert_unchecked\s*$")
+C_ASSUME_CHEAT_RE = re.compile(
+    r"(?:\[\s*\[\s*(?:[^\[\]]*,\s*)?(?:(?:gnu|clang)\s*::\s*)?assume\s*\(\s*\(?\s*(?:false|0(?:[xX]0+)?[uUlL]{0,3}|NULL|nullptr|!\s*(?:true|1))\s*\)?\s*\)\s*(?:,[^\[\]]*)?\]\s*\]"
+    r"|\b(?:__builtin_assume|__assume)\s*\(\s*\(?\s*(?:false|0(?:[xX]0+)?[uUlL]{0,3}|NULL|nullptr|!\s*(?:true|1))\s*\)?\s*\))"
+)
+C_NDEBUG_RE = re.compile(r"^\s*#\s*define\s+NDEBUG\b")
+C_TAUT_ASSERT_RE = re.compile(r"\bassert\s*\(\s*\(?\s*(?:true|1(?:[uUlL]{1,3})?)\s*\)?\s*\)")
+_C_ATTR_OPEN_RE = re.compile(r"\[\s*\[")
+BLOOD_SKIP_RE = re.compile(r"(?:(?<![A-Za-z0-9_])@skip\b|#\s*\[\s*(?:skip|ignore)\b|\btodo!\s*\()")
+BLOOD_TAUT_ASSERT_RE = re.compile(r"\bassert\s*\(\s*\(?\s*true\s*\)?\s*\)")
+_WS_RE = re.compile(r"\s+")
+_RS_COLON_RE = re.compile(r"\s*::\s*")
 PY_EXCEPT_INLINE_RE = re.compile(r"^\s*except\b[^:]*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 PY_EXCEPT_HDR_RE = re.compile(r"^\s*except\b[^:]*:\s*(?:#.*)?$")
 PY_PASS_ONLY_RE = re.compile(r"^\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 CATCH_OPEN_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?://.*)?$")
 CLOSE_BRACE_ONLY_RE = re.compile(r"^\s*\}\s*(?://.*)?$")
 TEST_DEF_RE = re.compile(
-    r"^\s*((?:async\s+)?def\s+test_|#\[(?:(?:tokio|async_std)::)?test(?:\s*\([^\)]*\))?\]|#\[rstest(?:\s*\([^\)]*\))?\]|(?:it|test)(?:\.each)?\s*\(|Deno\.test\s*\(|func\s+Test[A-Z]\w*\s*\(|@Test\b)"
+    r"^\s*((?:async\s+)?def\s+test_|#\[(?:(?:tokio|async_std)::)?test(?:\s*\([^\)]*\))?\]|#\[rstest(?:\s*\([^\)]*\))?\]|#\[property(?:\s*\([^\)]*\))?\]|(?:it|test)(?:\.each)?\s*\(|Deno\.test\s*\(|func\s+Test[A-Z]\w*\s*\(|@[Tt]est\b|@property\b|(?:test|property)\s+\")"
 )
+_TEST_DEF_FIRST_CHARS = frozenset("ad#itDf@p")
 DAFNY_STRIP_RE = re.compile(r'@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|//.*|/\*.*?\*/')
 RUST_STRIP_RE = re.compile(r'r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|//.*|/\*.*?\*/')
+C_STRIP_RE = re.compile(
+    r'R"([^\s()\\]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\])*"|\'(?:\\(?:x[0-9a-fA-F]{1,4}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3}|.)|[^\'\\])\'|//.*|/\*.*?\*/|/\*.*'
+)
+BLOOD_STRIP_RE = re.compile(
+    r'r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|\'(?:\\(?:x[0-9a-fA-F]{1,2}|u\{[0-9a-fA-F_]+\}|.)|[^\'\\])\'|//.*|/\*.*?\*/|/\*.*'
+)
 TS_STRIP_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//.*|/\*.*?\*/')
 LEAN_STRIP_RE = re.compile(r'"(?:\\.|[^"\\])*"|--.*|/-.*?-/' )
 COQ_STRIP_RE = re.compile(r'"(?:""|[^"])*"|\(\*.*?\*\)')
@@ -110,13 +168,21 @@ def has_valid_tracking(code: str, auth_ref: str) -> bool:
 
 def is_test_file(path: str) -> bool:
     low = path.lower()
-    return S.is_test_path(low) or bool(PY_TEST_FILE_RE.search(low))
+    return S.is_test_path(low) or bool(PY_TEST_FILE_RE.search(low)) or bool(NATIVE_TEST_FILE_RE.search(low))
+
+def is_test_def_line(low_f: str, code: str) -> bool:
+    m = TEST_DEF_RE.search(code)
+    if not m:
+        return False
+    if m.group(1) == "@property" and not low_f.endswith(".blood"):
+        return False
+    return True
 
 def _strip_single_pass(rx: re.Pattern, code: str) -> str:
     """Single-pass left-to-right string & comment stripper immune to raw-string & comment interleaving."""
-    return rx.sub(lambda m: '""' if m.group(0).startswith(('"', "'", "`", '@"', 'r"', 'r#')) else " ", code)
+    return rx.sub(lambda m: '""' if m.group(0).startswith(('"', "'", "`", '@"', 'r"', 'r#', 'R"')) else " ", code)
 
-def _find_unclosed_block_comment_start(code: str) -> int:
+def _find_unclosed_block_comment_start(code: str, *, single_quote_strings: bool = True) -> int:
     """Return index of an unclosed '/*' outside string literals and '//' comments, or -1."""
     i, n = 0, len(code)
     in_q = ""
@@ -138,8 +204,39 @@ def _find_unclosed_block_comment_start(code: str) -> int:
                 in_q = ""
             i += 1
             continue
-        if ch in ('"', "'", "`"):
+        if not single_quote_strings and ch == "r" and (i == 0 or code[i - 1] == "b" or not (code[i - 1].isalnum() or code[i - 1] == "_")):
+            j = i + 1
+            while j < n and code[j] == "#":
+                j += 1
+            if j < n and code[j] == '"':
+                end_tok = '"' + ("#" * (j - i - 1))
+                end_pos = code.find(end_tok, j + 1)
+                if end_pos < 0:
+                    break
+                i = end_pos + len(end_tok)
+                continue
+        if not single_quote_strings and ch == "R" and i + 1 < n and code[i + 1] == '"':
+            lp = code.find("(", i + 2)
+            if lp >= 0 and lp - (i + 2) <= 16:
+                delim = code[i + 2 : lp]
+                if not any(c.isspace() or c in "()\\" for c in delim):
+                    end_tok = ")" + delim + '"'
+                    end_pos = code.find(end_tok, lp + 1)
+                    if end_pos < 0:
+                        break
+                    i = end_pos + len(end_tok)
+                    continue
+        if ch in ('"', "`") or (single_quote_strings and ch == "'"):
             in_q = ch
+            i += 1
+            continue
+        if not single_quote_strings and ch == "'":
+            if i + 2 < n and code[i + 1] != "\\" and code[i + 2] == "'":
+                i += 3
+                continue
+            if i + 3 < n and code[i + 1] == "\\" and code[i + 3] == "'":
+                i += 4
+                continue
             i += 1
             continue
         if ch == "/" and i + 1 < n:
@@ -179,6 +276,8 @@ def _advance_delim_depth(s: str, depth: int, open_ch: str, close_ch: str) -> tup
     return depth, -1
 
 def _check_suppression_text(path: str, line_no: int, text: str, auth_ref: str, *, unclosed_blk: bool = False) -> list[str]:
+    if not text or not _SUPPRESS_LOW_RE.search(text.lower()):
+        return []
     out: list[str] = []
     chk = (text.rstrip() + " */") if (unclosed_blk and "*/" not in text) else text
     if BLANKET_DISABLE_RE.search(chk):
@@ -204,42 +303,48 @@ def is_sensitive_config(path: str) -> bool:
         return True
     return (name in SENSITIVE_BASENAMES) or any(name.startswith(p) for p in SENSITIVE_BASENAME_PREFIXES)
 
-def scan_formal_proof_line(path: str, line_no: int, code: str, auth_ref: str = "") -> list[str]:
-    """Zero-trust anti-cheat scan for formal proof/spec files (Dafny, Lean 4, Coq/Rocq, Rust Verus/Kani)."""
+def scan_formal_proof_line(path: str, line_no: int, code: str, auth_ref: str = "", *, _stripped: str | None = None) -> list[str]:
+    """Zero-trust anti-cheat scan for formal proof/spec & C23/C++23 contract files (Dafny, Lean 4, Coq/Rocq, Rust Verus/Kani, C23/C++23)."""
     low = path.lower()
     out: list[str] = []
     if low.endswith(".dfy"):
         if DAFNY_SPOOF_RE.search(code):
             out.append(f"{path}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
-        stripped = _strip_single_pass(DAFNY_STRIP_RE, code)
-        if re.search(r"\bassume\b", stripped):
+        stripped = _strip_single_pass(DAFNY_STRIP_RE, code) if _stripped is None else _stripped
+        if _DFY_ASSUME_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'assume' forbidden): {code.strip()[:100]}")
-        if re.search(r"\{:\s*verify\s+false\s*\}", stripped):
+        if _DFY_VERIFY_FALSE_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {code.strip()[:100]}")
-        if re.search(r"\bdecreases\s+\*", stripped):
+        if _DFY_DECREASES_STAR_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
-        if low.endswith(".proof.dfy") and re.search(r"\bexpect\b", stripped):
+        if low.endswith(".proof.dfy") and _DFY_EXPECT_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'expect' forbidden in .proof.dfy): {code.strip()[:100]}")
-        if re.search(r"\{:\s*(?:axiom|extern)\b", stripped) and not has_accepted_adr(code, auth_ref):
+        if _DFY_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {code.strip()[:100]}")
     elif low.endswith(".lean"):
-        stripped = _strip_single_pass(LEAN_STRIP_RE, code)
-        if re.search(r"\b(sorry|sorryAx|admit)\b", stripped):
+        stripped = _strip_single_pass(LEAN_STRIP_RE, code) if _stripped is None else _stripped
+        if _LEAN_SORRY_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Lean 'sorry'/'admit' forbidden): {code.strip()[:100]}")
-        if re.search(r"(\baxiom\b|\bnative_decide\b|@\[[^\]]*\b(?:implemented_by|extern)\b)", stripped) and not has_accepted_adr(code, auth_ref):
+        if _LEAN_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {code.strip()[:100]}")
     elif low.endswith(".v"):
-        stripped = _strip_single_pass(COQ_STRIP_RE, code)
-        if re.search(r"\b(Admitted|admit|give_up)\s*[.;]", stripped):
+        stripped = _strip_single_pass(COQ_STRIP_RE, code) if _stripped is None else _stripped
+        if _COQ_ADMIT_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {code.strip()[:100]}")
-        if re.search(r"\b(?:Axioms?|Parameters?|Conjectures?)\b", stripped) and not has_accepted_adr(code, auth_ref):
+        if _COQ_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Coq Axiom/Parameter/Conjecture requires owner ADR D-nnn: {code.strip()[:100]}")
     elif low.endswith(".rs"):
-        stripped = _strip_single_pass(RUST_STRIP_RE, code)
-        if re.search(r"\badmit\s*\(\s*\)", stripped):
+        stripped = _strip_single_pass(RUST_STRIP_RE, code) if _stripped is None else _stripped
+        if _RS_ADMIT_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
-        if re.search(r"(?:#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b|\b(?:kani::)?assume\s*\(|\bassert_unchecked\s*\()", stripped) and not has_accepted_adr(code, auth_ref):
+        if _RS_TRUSTED_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+    elif low.endswith(C_CPP_EXTS):
+        stripped = _strip_single_pass(C_STRIP_RE, code) if _stripped is None else _stripped
+        if "assume" in stripped and C_ASSUME_CHEAT_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
+            out.append(f"{path}:{line_no}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {code.strip()[:100]}")
+        if "NDEBUG" in stripped and C_NDEBUG_RE.match(stripped) and not has_accepted_adr(code, auth_ref):
+            out.append(f"{path}:{line_no}: C/C++ disabled assertions cheat ('#define NDEBUG' requires owner ADR D-nnn): {code.strip()[:100]}")
     return out
 
 def load_task_auth(task_ref: str, base: str = "") -> tuple[str, list[str]]:
@@ -313,15 +418,18 @@ def main():
         print(f"ERROR: git diff --name-status failed: {ns_err}", file=sys.stderr)
         sys.exit(2)
     seen_prot: set[str] = set()
-    pc_bootstrap = getattr(S, "is_project_checks_bootstrap", lambda _b="": False)(auth_ref)
+    pc_bootstrap: bool | None = None
     for status, p in ns_pairs:
         if not status.startswith("D") and S.is_env_file(p) and f"env:{p}" not in seen_prot:
             seen_prot.add(f"env:{p}")
             hits.append(f"{p}:0: committed .env file (commit .env.example only)")
         if args.lane != "integration" and p not in seen_prot:
             p_low = S.norm_rel_path(p).lower()
-            if p_low == "scripts/verify/project-checks.sh" and pc_bootstrap:
-                continue
+            if p_low == "scripts/verify/project-checks.sh":
+                if pc_bootstrap is None:
+                    pc_bootstrap = getattr(S, "is_project_checks_bootstrap", lambda _b="": False)(auth_ref)
+                if pc_bootstrap:
+                    continue
             if S.is_policy_or_immutable(p):
                 seen_prot.add(p)
                 hits.append(f"{p}:0: immutable verification script/hook/config modified/deleted/renamed outside integration lane")
@@ -348,39 +456,77 @@ def main():
     dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
     prev_dfy_decreases = False
     lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
+    c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
+    blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
 
     def _flush_multiline_state() -> None:
         nonlocal in_blk_comment, blk_comment_file, blk_comment_ln, blk_comment_buf
         nonlocal rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf
         nonlocal dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf
         nonlocal lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf
+        nonlocal c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf
+        nonlocal blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf
         if in_blk_comment and blk_comment_buf:
-            joined = re.sub(r"\s+", " ", " ".join(blk_comment_buf))
+            joined = _WS_RE.sub(" ", " ".join(blk_comment_buf))
             hits.extend(_check_suppression_text(blk_comment_file, blk_comment_ln, joined, auth_ref, unclosed_blk=True))
         in_blk_comment, blk_comment_file, blk_comment_ln, blk_comment_buf = False, "", 0, []
         if rs_attr_buf:
-            j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in rs_attr_buf))
-            j_str = re.sub(r"\s*::\s*", "::", re.sub(r"\s+", " ", " ".join(s for _, s in rs_attr_buf)))
-            if re.search(r"#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
+            j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
+            if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
                 hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
             if RUST_SKIP_RE.search(j_str):
                 hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
             hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
         rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
         if dfy_attr_buf:
-            j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in dfy_attr_buf))
-            j_str = re.sub(r"\s+", " ", " ".join(s for _, s in dfy_attr_buf))
-            if re.search(r"\{:\s*verify\s+false\s*\}", j_str):
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
+            if _DFY_VERIFY_FALSE_RE.search(j_str):
                 hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
-            if re.search(r"\{:\s*(?:axiom|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
+            if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
                 hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
         dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
         if lean_attr_buf:
-            j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in lean_attr_buf))
-            j_str = re.sub(r"\s+", " ", " ".join(s for _, s in lean_attr_buf))
-            if re.search(r"@\[[^\]]*\b(?:implemented_by|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
+            if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
                 hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
         lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
+        if c_attr_buf:
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
+            j_chk = (j_str + ("]" * c_attr_depth)) if c_attr_depth > 0 else j_str
+            if "assume" in j_chk and C_ASSUME_CHEAT_RE.search(j_chk) and not has_accepted_adr(j_raw, auth_ref):
+                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+        c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
+        if blood_attr_buf:
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
+            if BLOOD_SKIP_RE.search(j_str):
+                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+            hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
+        blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
+
+    last_file = None
+    low_f = ""
+    f_skip_all = False
+    f_skip_code = False
+    f_is_playbook = False
+    f_is_test = False
+    f_c_comments = False
+    f_single_quote_str = True
+    f_is_py = False
+    f_is_ts = False
+    f_is_rs = False
+    f_is_dfy = False
+    f_is_lean = False
+    f_is_coq = False
+    f_is_c = False
+    f_is_blood = False
+    f_rules_pre = _RULES_PROD_LIT_RE
+    use_sec_pre = _USE_SEC_PRE
+    use_entropy_pre = _USE_ENTROPY_PRE
 
     for ev, cur_file, line_no, code in S.iter_unified_diff(diff_res.stdout, commit_marker=""):
         if ev in ("diff", "file", "hunk"):
@@ -396,205 +542,349 @@ def main():
             continue
         if not cur_file:
             continue
-        if ev == "add":
-            if cur_file not in SKIP_CODE_SCAN:
-                if S.SECRET_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: secret literal detected (redact & rotate)")
-                elif S.high_entropy_secret_hit(code):
-                    hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
-                if cur_file != "docs/PLAYBOOK.md" and SLOP_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
-            if cur_file in SKIP_CODE_SCAN or cur_file.lower().endswith(SKIP_EXTS):
-                continue
+        if cur_file != last_file:
+            last_file = cur_file
             low_f = cur_file.lower()
-            is_test = is_test_file(cur_file)
+            f_skip_all = cur_file in SKIP_CODE_SCAN
+            f_skip_code = f_skip_all or low_f.endswith(SKIP_EXTS)
+            f_is_playbook = cur_file == "docs/PLAYBOOK.md"
+            f_is_test = False if f_skip_code else is_test_file(cur_file)
+            f_c_comments = not low_f.endswith(_NON_C_COMMENT_EXTS)
+            f_single_quote_str = not low_f.endswith(_CHAR_ONLY_QUOTE_EXTS)
+            f_is_py = low_f.endswith(".py")
+            f_is_ts = low_f.endswith(_TS_EXTS)
+            f_is_rs = low_f.endswith(".rs")
+            f_is_dfy = low_f.endswith(".dfy")
+            f_is_lean = low_f.endswith(".lean")
+            f_is_coq = low_f.endswith(".v")
+            f_is_c = low_f.endswith(C_CPP_EXTS)
+            f_is_blood = low_f.endswith(".blood")
+            f_rules_pre = _RULES_TEST_LIT_RE if f_is_test else _RULES_PROD_LIT_RE
+        if ev == "add":
+            lstripped = code.lstrip()
+            if not lstripped:
+                continue
+            low_code = code.lower()
+            low_hit = _LOW_LINE_PRE_RE.search(low_code)
+            if not f_skip_all:
+                if (not use_sec_pre or _SEC_PRE_RE.search(code)) and S.SECRET_RE.search(code):
+                    hits.append(f"{cur_file}:{line_no}: secret literal detected (redact & rotate)")
+                elif (low_hit or not use_entropy_pre) and len(code) >= 27 and ("=" in code or ":" in code) and S.high_entropy_secret_hit(code):
+                    hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
+                if low_hit and not f_is_playbook and SLOP_RE.search(code):
+                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
+            if f_skip_code:
+                continue
 
             # Track multiline block comments (/* ... */) so split eslint-disable/biome-ignore/oxlint-disable cannot evade
             defer_suppression = False
             code_for_single_sup = code
-            if not low_f.endswith(_NON_C_COMMENT_EXTS):
+            active_code = code
+            if f_c_comments:
                 if in_blk_comment:
                     end_idx = code.find("*/")
                     if end_idx >= 0:
                         blk_comment_buf.append(code[: end_idx + 2])
-                        joined_blk = re.sub(r"\s+", " ", " ".join(blk_comment_buf))
+                        joined_blk = _WS_RE.sub(" ", " ".join(blk_comment_buf))
                         hits.extend(_check_suppression_text(blk_comment_file, blk_comment_ln, joined_blk, auth_ref))
                         in_blk_comment, blk_comment_file, blk_comment_ln, blk_comment_buf = False, "", 0, []
                         code_for_single_sup = code[end_idx + 2 :]
+                        active_code = code_for_single_sup
                         if not code_for_single_sup.strip():
                             defer_suppression = True
                     else:
                         blk_comment_buf.append(code)
                         defer_suppression = True
-                if not in_blk_comment:
-                    blk_pos = _find_unclosed_block_comment_start(code_for_single_sup)
+                        active_code = ""
+                if not in_blk_comment and "/*" in code_for_single_sup:
+                    blk_pos = _find_unclosed_block_comment_start(code_for_single_sup, single_quote_strings=f_single_quote_str)
                     if blk_pos >= 0:
                         in_blk_comment = True
                         blk_comment_file = cur_file
                         blk_comment_ln = line_no
                         blk_comment_buf = [code_for_single_sup[blk_pos:]]
                         code_for_single_sup = code_for_single_sup[:blk_pos]
+                        active_code = code_for_single_sup
                         if not code_for_single_sup.strip():
                             defer_suppression = True
 
-            # Track multiline proof/attribute constructs (.rs, .dfy, .lean)
+            # Track multiline proof/attribute constructs (.rs, .dfy, .lean, C/C++, .blood) & run fast-filtered anti-cheat checks
             defer_proof_attr = False
-            if low_f.endswith(".rs"):
-                rs_str = _strip_single_pass(RUST_STRIP_RE, code)
-                if prev_rs_tok and rs_str.lstrip().startswith("("):
-                    if prev_rs_tok == "admit":
-                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
-                    elif not has_accepted_adr(prev_rs_raw + " " + code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
-                    prev_rs_tok, prev_rs_raw = "", ""
-                if re.search(r"\badmit\s*$", rs_str):
-                    prev_rs_tok, prev_rs_raw = "admit", code
-                elif re.search(r"\b(?:kani::)?assume\s*$", rs_str):
-                    prev_rs_tok, prev_rs_raw = "assume", code
-                elif re.search(r"\bassert_unchecked\s*$", rs_str):
-                    prev_rs_tok, prev_rs_raw = "assert_unchecked", code
-                elif rs_str.strip():
-                    prev_rs_tok, prev_rs_raw = "", ""
-                if rs_attr_depth > 0:
-                    rs_attr_depth, close_pos = _advance_delim_depth(rs_str, rs_attr_depth, "[", "]")
-                    rs_attr_buf.append((code, rs_str[: close_pos + 1] if close_pos >= 0 else rs_str))
-                    defer_proof_attr = True
-                    defer_suppression = True
-                    if rs_attr_depth <= 0:
-                        j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in rs_attr_buf))
-                        j_str = re.sub(r"\s*::\s*", "::", re.sub(r"\s+", " ", " ".join(s for _, s in rs_attr_buf)))
-                        if re.search(r"#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
-                            hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
-                        if RUST_SKIP_RE.search(j_str):
-                            hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
-                        hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
-                        rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
-                        if close_pos >= 0:
-                            rem_rs = rs_str[close_pos + 1 :]
-                            if rem_rs.strip():
-                                hits.extend(scan_formal_proof_line(cur_file, line_no, rem_rs, auth_ref=auth_ref))
-                else:
-                    bal = 0
-                    for m_ra in re.finditer(r"#\s*!?\s*\[", rs_str):
-                        d = _unclosed_delim_depth(rs_str, m_ra.start(), "[", "]")
-                        if d > 0:
-                            bal = d
-                            break
-                    if bal > 0:
-                        rs_attr_depth, rs_attr_file, rs_attr_ln = bal, cur_file, line_no
-                        rs_attr_buf = [(code, rs_str)]
+            taut_hit = False
+            blood_skip_hit = False
+            rules_code = code
+            if f_is_rs:
+                if rs_attr_depth > 0 or prev_rs_tok or "admit" in code or "assume" in code or "assert_unchecked" in code or ("#" in code and "[" in code):
+                    rs_str = _strip_single_pass(RUST_STRIP_RE, code)
+                    if prev_rs_tok and rs_str.lstrip().startswith("("):
+                        if prev_rs_tok == "admit":
+                            hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+                        elif not has_accepted_adr(prev_rs_raw + " " + code, auth_ref):
+                            hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+                        prev_rs_tok, prev_rs_raw = "", ""
+                    if _RS_ADMIT_END_RE.search(rs_str):
+                        prev_rs_tok, prev_rs_raw = "admit", code
+                    elif _RS_ASSUME_END_RE.search(rs_str):
+                        prev_rs_tok, prev_rs_raw = "assume", code
+                    elif _RS_ASSERT_UNCHK_END_RE.search(rs_str):
+                        prev_rs_tok, prev_rs_raw = "assert_unchecked", code
+                    elif rs_str.strip():
+                        prev_rs_tok, prev_rs_raw = "", ""
+                    if rs_attr_depth > 0:
+                        rs_attr_depth, close_pos = _advance_delim_depth(rs_str, rs_attr_depth, "[", "]")
+                        rs_attr_buf.append((code, rs_str[: close_pos + 1] if close_pos >= 0 else rs_str))
                         defer_proof_attr = True
                         defer_suppression = True
-                if not defer_proof_attr and not is_test and RUST_SKIP_RE.search(rs_str):
-                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
-            elif low_f.endswith(".dfy"):
-                dfy_str = _strip_single_pass(DAFNY_STRIP_RE, code)
-                if prev_dfy_decreases and dfy_str.lstrip().startswith("*"):
-                    hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
-                    prev_dfy_decreases = False
-                if re.search(r"\bdecreases\s*$", dfy_str):
-                    prev_dfy_decreases = True
-                elif dfy_str.strip():
-                    prev_dfy_decreases = False
-                if dfy_attr_depth > 0:
-                    dfy_attr_depth, close_pos = _advance_delim_depth(dfy_str, dfy_attr_depth, "{", "}")
-                    dfy_attr_buf.append((code, dfy_str[: close_pos + 1] if close_pos >= 0 else dfy_str))
-                    defer_proof_attr = True
-                    if dfy_attr_depth <= 0:
-                        j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in dfy_attr_buf))
-                        j_str = re.sub(r"\s+", " ", " ".join(s for _, s in dfy_attr_buf))
-                        if re.search(r"\{:\s*verify\s+false\s*\}", j_str):
-                            hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
-                        if re.search(r"\{:\s*(?:axiom|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
-                            hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
-                        dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
-                        if DAFNY_SPOOF_RE.search(code):
-                            hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
-                        if close_pos >= 0:
-                            rem_dfy = dfy_str[close_pos + 1 :]
-                            if rem_dfy.strip():
-                                hits.extend(scan_formal_proof_line(cur_file, line_no, rem_dfy, auth_ref=auth_ref))
-                else:
-                    bal = 0
-                    for m_da in re.finditer(r"\{:", dfy_str):
-                        d = _unclosed_delim_depth(dfy_str, m_da.start(), "{", "}")
-                        if d > 0:
-                            bal = d
-                            break
-                    if bal > 0:
-                        dfy_attr_depth, dfy_attr_file, dfy_attr_ln = bal, cur_file, line_no
-                        dfy_attr_buf = [(code, dfy_str)]
+                        if rs_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
+                            j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
+                            if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                            if RUST_SKIP_RE.search(j_str):
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                            hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
+                            rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_rs = rs_str[close_pos + 1 :]
+                                if rem_rs.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, rem_rs, auth_ref=auth_ref, _stripped=rem_rs))
+                    else:
+                        bal = 0
+                        for m_ra in _RS_ATTR_OPEN_RE.finditer(rs_str):
+                            d = _unclosed_delim_depth(rs_str, m_ra.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            rs_attr_depth, rs_attr_file, rs_attr_ln = bal, cur_file, line_no
+                            rs_attr_buf = [(code, rs_str)]
+                            defer_proof_attr = True
+                            defer_suppression = True
+                    if not defer_proof_attr and not f_is_test and RUST_SKIP_RE.search(rs_str):
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                    if not defer_proof_attr:
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=rs_str))
+            elif f_is_dfy:
+                if dfy_attr_depth > 0 or prev_dfy_decreases or "{:" in code or "assume" in code or "decreases" in code or "expect" in code or ".dfy(" in code or "Dafny program verifier finished" in code:
+                    dfy_str = _strip_single_pass(DAFNY_STRIP_RE, code)
+                    if prev_dfy_decreases and dfy_str.lstrip().startswith("*"):
+                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
+                        prev_dfy_decreases = False
+                    if _DFY_DECREASES_END_RE.search(dfy_str):
+                        prev_dfy_decreases = True
+                    elif dfy_str.strip():
+                        prev_dfy_decreases = False
+                    if dfy_attr_depth > 0:
+                        dfy_attr_depth, close_pos = _advance_delim_depth(dfy_str, dfy_attr_depth, "{", "}")
+                        dfy_attr_buf.append((code, dfy_str[: close_pos + 1] if close_pos >= 0 else dfy_str))
                         defer_proof_attr = True
-            elif low_f.endswith(".lean"):
-                lean_str = _strip_single_pass(LEAN_STRIP_RE, code)
-                if lean_attr_depth > 0:
-                    lean_attr_depth, close_pos = _advance_delim_depth(lean_str, lean_attr_depth, "[", "]")
-                    lean_attr_buf.append((code, lean_str[: close_pos + 1] if close_pos >= 0 else lean_str))
-                    defer_proof_attr = True
-                    if lean_attr_depth <= 0:
-                        j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in lean_attr_buf))
-                        j_str = re.sub(r"\s+", " ", " ".join(s for _, s in lean_attr_buf))
-                        if re.search(r"@\[[^\]]*\b(?:implemented_by|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
-                            hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
-                        lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
-                        if close_pos >= 0:
-                            rem_lean = lean_str[close_pos + 1 :]
-                            if rem_lean.strip():
-                                hits.extend(scan_formal_proof_line(cur_file, line_no, rem_lean, auth_ref=auth_ref))
-                else:
-                    bal = 0
-                    for m_la in re.finditer(r"@\[", lean_str):
-                        d = _unclosed_delim_depth(lean_str, m_la.start(), "[", "]")
-                        if d > 0:
-                            bal = d
-                            break
-                    if bal > 0:
-                        lean_attr_depth, lean_attr_file, lean_attr_ln = bal, cur_file, line_no
-                        lean_attr_buf = [(code, lean_str)]
+                        if dfy_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
+                            if _DFY_VERIFY_FALSE_RE.search(j_str):
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
+                            if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                            dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
+                            if DAFNY_SPOOF_RE.search(code):
+                                hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
+                            if close_pos >= 0:
+                                rem_dfy = dfy_str[close_pos + 1 :]
+                                if rem_dfy.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, rem_dfy, auth_ref=auth_ref, _stripped=rem_dfy))
+                    else:
+                        bal = 0
+                        for m_da in _DFY_ATTR_OPEN_RE.finditer(dfy_str):
+                            d = _unclosed_delim_depth(dfy_str, m_da.start(), "{", "}")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            dfy_attr_depth, dfy_attr_file, dfy_attr_ln = bal, cur_file, line_no
+                            dfy_attr_buf = [(code, dfy_str)]
+                            defer_proof_attr = True
+                    if not defer_proof_attr:
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=dfy_str))
+            elif f_is_lean:
+                if lean_attr_depth > 0 or "sorry" in code or "admit" in code or "axiom" in code or "native_decide" in code or "@[" in code:
+                    lean_str = _strip_single_pass(LEAN_STRIP_RE, code)
+                    if lean_attr_depth > 0:
+                        lean_attr_depth, close_pos = _advance_delim_depth(lean_str, lean_attr_depth, "[", "]")
+                        lean_attr_buf.append((code, lean_str[: close_pos + 1] if close_pos >= 0 else lean_str))
                         defer_proof_attr = True
+                        if lean_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
+                            if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                            lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_lean = lean_str[close_pos + 1 :]
+                                if rem_lean.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, rem_lean, auth_ref=auth_ref, _stripped=rem_lean))
+                    else:
+                        bal = 0
+                        for m_la in _LEAN_ATTR_OPEN_RE.finditer(lean_str):
+                            d = _unclosed_delim_depth(lean_str, m_la.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            lean_attr_depth, lean_attr_file, lean_attr_ln = bal, cur_file, line_no
+                            lean_attr_buf = [(code, lean_str)]
+                            defer_proof_attr = True
+                    if not defer_proof_attr:
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=lean_str))
+            elif f_is_coq:
+                if "Admitted" in code or "admit" in code or "give_up" in code or "Axiom" in code or "Parameter" in code or "Conjecture" in code:
+                    hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref))
+            elif f_is_c:
+                c_str = ""
+                if active_code and (
+                    c_attr_depth > 0
+                    or prev_catch_open
+                    or "[[" in active_code
+                    or "/*" in active_code
+                    or "assume" in active_code
+                    or "NDEBUG" in active_code
+                    or "catch" in active_code
+                    or (f_is_test and "assert" in active_code)
+                    or ("[" in active_code and _C_ATTR_OPEN_RE.search(active_code))
+                    or f_rules_pre.search(active_code)
+                ):
+                    c_str = _strip_single_pass(C_STRIP_RE, active_code)
+                    if c_attr_depth > 0:
+                        c_attr_depth, close_pos = _advance_delim_depth(c_str, c_attr_depth, "[", "]")
+                        c_attr_buf.append((code, c_str[: close_pos + 1] if close_pos >= 0 else c_str))
+                        defer_proof_attr = True
+                        if c_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
+                            if "assume" in j_str and C_ASSUME_CHEAT_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                            c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_c = c_str[close_pos + 1 :]
+                                if rem_c.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=rem_c))
+                    elif "[" in c_str:
+                        bal = 0
+                        for m_ca in _C_ATTR_OPEN_RE.finditer(c_str):
+                            d = _unclosed_delim_depth(c_str, m_ca.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            c_attr_depth, c_attr_file, c_attr_ln = bal, cur_file, line_no
+                            c_attr_buf = [(code, c_str)]
+                            defer_proof_attr = True
+                    if not defer_proof_attr and c_str.strip():
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=c_str))
+                    if f_is_test and "assert" in c_str and C_TAUT_ASSERT_RE.search(c_str):
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        taut_hit = True
+                rules_code = c_str
+            elif f_is_blood:
+                blood_str = ""
+                if active_code and (
+                    blood_attr_depth > 0
+                    or prev_catch_open
+                    or "/*" in active_code
+                    or "skip" in active_code
+                    or "ignore" in active_code
+                    or "todo!" in active_code
+                    or "catch" in active_code
+                    or ("#" in active_code and "[" in active_code)
+                    or (f_is_test and "assert" in active_code)
+                    or f_rules_pre.search(active_code)
+                ):
+                    blood_str = _strip_single_pass(BLOOD_STRIP_RE, active_code)
+                    if blood_attr_depth > 0:
+                        blood_attr_depth, close_pos = _advance_delim_depth(blood_str, blood_attr_depth, "[", "]")
+                        blood_attr_buf.append((code, blood_str[: close_pos + 1] if close_pos >= 0 else blood_str))
+                        defer_proof_attr = True
+                        defer_suppression = True
+                        if blood_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
+                            if BLOOD_SKIP_RE.search(j_str):
+                                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                                blood_skip_hit = True
+                            hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
+                            blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_bl = blood_str[close_pos + 1 :]
+                                if rem_bl.strip() and BLOOD_SKIP_RE.search(rem_bl):
+                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                    blood_skip_hit = True
+                    elif "#" in blood_str and "[" in blood_str:
+                        bal = 0
+                        for m_ba in _RS_ATTR_OPEN_RE.finditer(blood_str):
+                            d = _unclosed_delim_depth(blood_str, m_ba.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            blood_attr_depth, blood_attr_file, blood_attr_ln = bal, cur_file, line_no
+                            blood_attr_buf = [(code, blood_str)]
+                            defer_proof_attr = True
+                            defer_suppression = True
+                    if not defer_proof_attr and BLOOD_SKIP_RE.search(blood_str):
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                        blood_skip_hit = True
+                    if f_is_test and "assert" in blood_str and BLOOD_TAUT_ASSERT_RE.search(blood_str):
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        taut_hit = True
+                rules_code = blood_str
 
-            if not defer_proof_attr:
-                hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref))
-            for label, rx in RULES:
-                if label == "leftover debug call" and is_test:
-                    continue
-                if label == "skipped/focused test" and not is_test:
-                    continue
-                if rx.search(code):
-                    hits.append(f"{cur_file}:{line_no}: {label}: {code.strip()[:100]}")
-            if low_f.endswith(".py"):
-                if PY_EXCEPT_INLINE_RE.match(code) and not has_valid_tracking(code, auth_ref):
-                    hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {code.strip()[:100]}")
-                    prev_py_except = False
-                elif prev_py_except and PY_PASS_ONLY_RE.match(code):
-                    if not prev_py_except_tracked and not has_valid_tracking(code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass block (handle error or cite T-nnn/D-nnn)")
-                    prev_py_except = False
-                elif PY_EXCEPT_HDR_RE.match(code):
-                    prev_py_except = True
-                    prev_py_except_tracked = has_valid_tracking(code, auth_ref)
-                elif code.strip() and not code.lstrip().startswith("#"):
-                    prev_py_except = False
+            if rules_code and f_rules_pre.search(rules_code):
+                for label, rx in RULES:
+                    if label == "leftover debug call" and f_is_test:
+                        continue
+                    if label == "skipped/focused test" and (not f_is_test or blood_skip_hit):
+                        continue
+                    if label == "tautological assert" and taut_hit:
+                        continue
+                    if rx.search(rules_code):
+                        hits.append(f"{cur_file}:{line_no}: {label}: {code.strip()[:100]}")
+            if f_is_py:
+                if prev_py_except or "except" in code:
+                    if PY_EXCEPT_INLINE_RE.match(code) and not has_valid_tracking(code, auth_ref):
+                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {code.strip()[:100]}")
+                        prev_py_except = False
+                    elif prev_py_except and PY_PASS_ONLY_RE.match(code):
+                        if not prev_py_except_tracked and not has_valid_tracking(code, auth_ref):
+                            hits.append(f"{cur_file}:{line_no}: silent Python except/pass block (handle error or cite T-nnn/D-nnn)")
+                        prev_py_except = False
+                    elif PY_EXCEPT_HDR_RE.match(code):
+                        prev_py_except = True
+                        prev_py_except_tracked = has_valid_tracking(code, auth_ref)
+                    elif not lstripped.startswith("#"):
+                        prev_py_except = False
             else:
-                if prev_catch_open and CLOSE_BRACE_ONLY_RE.match(code):
-                    if not prev_catch_tracked and not has_valid_tracking(code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: empty catch block (multiline)")
-                    prev_catch_open = False
-                elif CATCH_OPEN_RE.search(code):
-                    prev_catch_open = True
-                    prev_catch_tracked = has_valid_tracking(code, auth_ref)
-                elif code.strip() and not code.lstrip().startswith("//"):
-                    prev_catch_open = False
-            if low_f.endswith((".ts", ".tsx", ".mts", ".cts")) and not has_valid_tracking(code, auth_ref):
+                catch_line = rules_code if (f_is_c or f_is_blood) else code
+                if prev_catch_open or "catch" in catch_line:
+                    if prev_catch_open and CLOSE_BRACE_ONLY_RE.match(catch_line):
+                        if not prev_catch_tracked and not has_valid_tracking(code, auth_ref):
+                            hits.append(f"{cur_file}:{line_no}: empty catch block (multiline)")
+                        prev_catch_open = False
+                    elif CATCH_OPEN_RE.search(catch_line):
+                        prev_catch_open = True
+                        prev_catch_tracked = has_valid_tracking(code, auth_ref)
+                    elif catch_line.strip() and not lstripped.startswith("//"):
+                        prev_catch_open = False
+            if f_is_ts and "any" in code and not has_valid_tracking(code, auth_ref):
                 if TS_ANY_RE.search(_strip_single_pass(TS_STRIP_RE, code)):
                     hits.append(f"{cur_file}:{line_no}: untyped 'any' (fix type or cite T-nnn/D-nnn): {code.strip()[:100]}")
-            if not defer_suppression:
+            if not defer_suppression and low_hit:
                 hits.extend(_check_suppression_text(cur_file, line_no, code_for_single_sup, auth_ref))
-            if TEST_DEF_RE.search(code):
+            if lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
                 test_delta[cur_file] = test_delta.get(cur_file, 0) + 1
         elif ev == "del":
-            if cur_file not in SKIP_CODE_SCAN and not cur_file.lower().endswith(SKIP_EXTS) and TEST_DEF_RE.search(code):
-                test_delta[cur_file] = test_delta.get(cur_file, 0) - 1
+            if not f_skip_code:
+                lstripped = code.lstrip()
+                if lstripped and lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
+                    test_delta[cur_file] = test_delta.get(cur_file, 0) - 1
     _flush_multiline_state()
 
     for f, delta in sorted(test_delta.items()):

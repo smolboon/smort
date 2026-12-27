@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 """Shared zero-dependency core for all smort verification & coordination scripts (Python 3 stdlib + git only)."""
 from __future__ import annotations
-import argparse, datetime, hashlib, io, json, math, os, posixpath, re, secrets, subprocess, sys, tempfile, time
-from concurrent.futures import ThreadPoolExecutor
+import datetime, hashlib, io, json, math, os, posixpath, re, secrets, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 try:
     import fcntl
 except ImportError:
     fcntl = None
-try:
-    import tomllib
-except ImportError:
-    tomllib = None
 
 sys.dont_write_bytecode = True
 if __name__ == "__main__":
@@ -636,14 +631,246 @@ def est_tokens(text: str, raw_bytes: int) -> int:
     words = len(re.findall(r"\S+", text))
     return max(int(math.ceil(words * 1.3)), int(math.ceil(raw_bytes / 4.0)))
 
+def configure_ephemeral_pycache(repo_root: Path | None = None) -> bool:
+    """Opt-in zero-pollution bytecode cache under verify/logs/pycache (ONLY when SMORT_PYCACHE=1).
+
+    Verifies verify, verify/logs, and verify/logs/pycache are non-symlinks resolving inside repo_root.
+    Never modifies sys.dont_write_bytecode when disabled or refused, and never writes scripts/verify/__pycache__.
+    """
+    if os.environ.get("SMORT_PYCACHE") != "1":
+        return False
+    try:
+        root = (Path(repo_root) if repo_root is not None else Path.cwd()).resolve()
+        if not root.is_dir():
+            return False
+        verify_dir = root / "verify"
+        logs_dir = verify_dir / "logs"
+        cache_dir = logs_dir / "pycache"
+        for d in (verify_dir, logs_dir, cache_dir):
+            if d.is_symlink():
+                return False
+            if d.exists() and not d.is_dir():
+                return False
+        for d in (verify_dir, logs_dir, cache_dir):
+            if not d.exists():
+                d.mkdir(mode=0o755, exist_ok=True)
+            if d.is_symlink() or not d.is_dir():
+                return False
+            if not d.resolve().is_relative_to(root):
+                return False
+        resolved_cache = cache_dir.resolve()
+        if not resolved_cache.is_relative_to(root):
+            return False
+    except OSError:
+        return False
+    sys.pycache_prefix = str(resolved_cache)
+    sys.dont_write_bytecode = False
+    return True
+
+_GIT_MEMO: dict[tuple, object] = {}
+_GIT_MEMO_STATE: dict[str, object] = {}
+_GIT_MEMO_LOCK = threading.Lock()
+_GIT_MEMO_MISS = object()
+_GIT_MEMO_MAX_ENTRIES = 4096
+_GIT_SHOW_MAX_CACHE_CHARS = 2_000_000
+
+def _git_cache_enabled() -> bool:
+    return os.environ.get("SMORT_NO_GIT_CACHE") != "1"
+
+def invalidate_git_cache() -> None:
+    """Clear the process-local read-only Git memoization cache."""
+    with _GIT_MEMO_LOCK:
+        _GIT_MEMO.clear()
+        _GIT_MEMO_STATE.clear()
+
+def _stat_sig(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+def _find_git_dirs(cwd: str) -> tuple[str, str] | None:
+    """Locate (git_dir, common_dir) for cwd without spawning a git subprocess."""
+    env_gd = os.environ.get("GIT_DIR", "").strip()
+    env_cd = os.environ.get("GIT_COMMON_DIR", "").strip()
+    if env_gd:
+        gd = env_gd if os.path.isabs(env_gd) else os.path.join(cwd, env_gd)
+        if not os.path.isdir(gd):
+            return None
+        if env_cd:
+            cd = env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd)
+        else:
+            cd_file = os.path.join(gd, "commondir")
+            cd = gd
+            if os.path.isfile(cd_file):
+                try:
+                    rel = Path(cd_file).read_text(encoding="utf-8", errors="replace").strip()
+                    if rel:
+                        cd = os.path.realpath(os.path.join(gd, rel))
+                except OSError:
+                    pass
+        return gd, cd
+    cur = os.path.abspath(cwd)
+    while True:
+        dot = os.path.join(cur, ".git")
+        if os.path.isdir(dot):
+            cd = env_cd if (env_cd and os.path.isabs(env_cd)) else (os.path.join(cwd, env_cd) if env_cd else dot)
+            return dot, cd
+        if os.path.isfile(dot):
+            try:
+                first = Path(dot).read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            except (OSError, IndexError):
+                return None
+            if not first.lower().startswith("gitdir:"):
+                return None
+            raw = first.split(":", 1)[1].strip()
+            gd = raw if os.path.isabs(raw) else os.path.normpath(os.path.join(cur, raw))
+            if env_cd:
+                cd = env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd)
+            else:
+                cd_file = os.path.join(gd, "commondir")
+                cd = gd
+                if os.path.isfile(cd_file):
+                    try:
+                        rel = Path(cd_file).read_text(encoding="utf-8", errors="replace").strip()
+                        if rel:
+                            cd = os.path.realpath(os.path.join(gd, rel))
+                    except OSError:
+                        pass
+            return gd, cd
+        if os.path.isfile(os.path.join(cur, "HEAD")) and os.path.isdir(os.path.join(cur, "objects")):
+            return cur, cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+def _git_state_sig(cwd: str) -> tuple | None:
+    """Zero-subprocess stat fingerprint of git refs/HEAD so external git writes auto-invalidate _GIT_MEMO."""
+    dirs = _find_git_dirs(cwd)
+    if dirs is None:
+        return None
+    gd, cd = dirs
+    head_path = os.path.join(gd, "HEAD")
+    head_txt = ""
+    try:
+        with open(head_path, "r", encoding="utf-8", errors="replace") as fh:
+            head_txt = fh.read(256).strip()
+    except OSError:
+        pass
+    sym_sig = None
+    sym_txt = ""
+    if head_txt.startswith("ref:"):
+        ref_rel = head_txt[4:].strip()
+        if ref_rel and not ref_rel.startswith(("/", "\\")) and ".." not in ref_rel.split("/"):
+            rp = os.path.join(cd, ref_rel)
+            sym_sig = _stat_sig(rp)
+            if sym_sig is not None:
+                try:
+                    with open(rp, "r", encoding="utf-8", errors="replace") as fh:
+                        sym_txt = fh.read(128).strip()
+                except OSError:
+                    pass
+    return (
+        gd,
+        cd,
+        head_txt,
+        _stat_sig(head_path),
+        sym_sig,
+        sym_txt,
+        _stat_sig(os.path.join(cd, "packed-refs")),
+        _stat_sig(os.path.join(gd, "logs", "HEAD")),
+        _stat_sig(os.path.join(cd, "refs", "heads")),
+        _stat_sig(os.path.join(cd, "refs", "heads", "smort")),
+        _stat_sig(os.path.join(cd, "refs", "remotes", "origin")),
+        _stat_sig(os.path.join(cd, "refs", "remotes", "origin", "smort")),
+        _stat_sig(os.path.join(cd, "refs", "notes")),
+        _stat_sig(os.path.join(cd, "refs", "notes", "smort-verify")),
+        _stat_sig(os.path.join(gd, "FETCH_HEAD")),
+        _stat_sig(os.path.join(cd, "reftable", "tables.list")),
+    )
+
+def _sync_git_memo_state(cwd: str) -> None:
+    sig = _git_state_sig(cwd)
+    with _GIT_MEMO_LOCK:
+        prev = _GIT_MEMO_STATE.get(cwd, _GIT_MEMO_MISS)
+        if prev is _GIT_MEMO_MISS:
+            _GIT_MEMO_STATE[cwd] = sig
+        elif prev != sig:
+            for k in [k for k in _GIT_MEMO if k and k[0] == cwd]:
+                _GIT_MEMO.pop(k, None)
+            _GIT_MEMO_STATE[cwd] = sig
+
+def _git_memo_get(op: str, args: tuple):
+    if not _git_cache_enabled():
+        return _GIT_MEMO_MISS
+    cwd = os.getcwd()
+    _sync_git_memo_state(cwd)
+    try:
+        key = (cwd, op, args)
+        with _GIT_MEMO_LOCK:
+            val = _GIT_MEMO.get(key, _GIT_MEMO_MISS)
+    except TypeError:
+        return _GIT_MEMO_MISS
+    if val is _GIT_MEMO_MISS:
+        return _GIT_MEMO_MISS
+    if isinstance(val, set):
+        return set(val)
+    if isinstance(val, list):
+        return list(val)
+    if isinstance(val, dict):
+        return dict(val)
+    return val
+
+def _git_memo_set(op: str, args: tuple, val, *, cwd: str | None = None) -> None:
+    if not _git_cache_enabled():
+        return
+    c = cwd if cwd is not None else os.getcwd()
+    if isinstance(val, set):
+        stored = set(val)
+    elif isinstance(val, list):
+        stored = list(val)
+    elif isinstance(val, dict):
+        stored = dict(val)
+    else:
+        stored = val
+    sig = _git_state_sig(c)
+    try:
+        key = (c, op, args)
+        hash(key)
+    except TypeError:
+        return
+    with _GIT_MEMO_LOCK:
+        prev = _GIT_MEMO_STATE.get(c, _GIT_MEMO_MISS)
+        if prev is not _GIT_MEMO_MISS and prev != sig:
+            for k in [k for k in _GIT_MEMO if k and k[0] == c]:
+                _GIT_MEMO.pop(k, None)
+        _GIT_MEMO_STATE[c] = sig
+        if len(_GIT_MEMO) >= _GIT_MEMO_MAX_ENTRIES:
+            _GIT_MEMO.clear()
+        _GIT_MEMO[key] = stored
+
 def rev_sha(ref: str) -> str:
-    if not ref:
+    if not ref or not isinstance(ref, str):
         return ""
+    cached = _git_memo_get("rev_sha", (ref,))
+    if cached is not _GIT_MEMO_MISS:
+        return str(cached)
     res = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True, text=True)
-    return res.stdout.strip() if res.returncode == 0 else ""
+    val = res.stdout.strip() if res.returncode == 0 else ""
+    _git_memo_set("rev_sha", (ref,), val)
+    return val
 
 def ref_exists(ref: str) -> bool:
-    return bool(rev_sha(ref))
+    if not ref or not isinstance(ref, str):
+        return False
+    cached = _git_memo_get("ref_exists", (ref,))
+    if cached is not _GIT_MEMO_MISS:
+        return bool(cached)
+    val = bool(rev_sha(ref))
+    _git_memo_set("ref_exists", (ref,), val)
+    return val
 
 def short_sha(ref: str = "HEAD", length: int = 12) -> str:
     sha = rev_sha(ref)
@@ -655,6 +882,91 @@ def has_origin(remote: str = "origin") -> bool:
 def is_dirty_tree(untracked: str = "normal") -> list[str]:
     res = subprocess.run(["git", "status", "--porcelain", f"--untracked-files={untracked}"], capture_output=True, text=True)
     return [ln for ln in res.stdout.splitlines() if ln.strip()] if res.returncode == 0 else []
+
+def git_repo_snapshot(untracked: str = "normal", *, populate_cache: bool = True) -> dict:
+    """Single-subprocess repo snapshot via `git status --porcelain=v2 --branch`.
+
+    Returns head_sha, branch, detached, dirty_files, dirty, upstream, ahead, behind, ok,
+    and optionally populates _GIT_MEMO for current_branch and rev_sha("HEAD").
+    """
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", f"--untracked-files={untracked}"],
+        capture_output=True, text=True, errors="replace",
+    )
+    if res.returncode != 0:
+        return {
+            "ok": False,
+            "head_sha": "",
+            "branch": "",
+            "detached": False,
+            "dirty_files": [],
+            "dirty": False,
+            "upstream": "",
+            "ahead": 0,
+            "behind": 0,
+        }
+    head_sha = ""
+    branch = ""
+    detached = False
+    upstream = ""
+    ahead = 0
+    behind = 0
+    dirty_files: list[str] = []
+    for raw in res.stdout.splitlines():
+        if not raw:
+            continue
+        if raw.startswith("# branch.oid "):
+            oid = raw[len("# branch.oid "):].strip()
+            head_sha = "" if oid == "(initial)" else oid
+        elif raw.startswith("# branch.head "):
+            bh = raw[len("# branch.head "):].strip()
+            if bh == "(detached)":
+                detached = True
+                branch = "HEAD"
+            else:
+                branch = bh
+        elif raw.startswith("# branch.upstream "):
+            upstream = raw[len("# branch.upstream "):].strip()
+        elif raw.startswith("# branch.ab "):
+            parts = raw[len("# branch.ab "):].split()
+            if len(parts) >= 2:
+                try:
+                    ahead = abs(int(parts[0]))
+                    behind = abs(int(parts[1]))
+                except ValueError:
+                    pass
+        elif raw.startswith("#"):
+            continue
+        elif raw.startswith("1 "):
+            parts = raw.split(" ", 8)
+            if len(parts) == 9:
+                dirty_files.append(unquote_git_path(parts[8]))
+        elif raw.startswith("2 "):
+            parts = raw.split(" ", 9)
+            if len(parts) == 10:
+                dirty_files.append(unquote_git_path(parts[9].split("\t", 1)[0]))
+        elif raw.startswith("u "):
+            parts = raw.split(" ", 10)
+            if len(parts) == 11:
+                dirty_files.append(unquote_git_path(parts[10]))
+        elif raw.startswith("? "):
+            dirty_files.append(unquote_git_path(raw[2:]))
+    if populate_cache:
+        cwd = os.getcwd()
+        _git_memo_set("current_branch", (), branch, cwd=cwd)
+        _git_memo_set("rev_sha", ("HEAD",), head_sha, cwd=cwd)
+        _git_memo_set("ref_exists", ("HEAD",), bool(head_sha), cwd=cwd)
+    return {
+        "ok": True,
+        "head_sha": head_sha,
+        "branch": branch,
+        "detached": detached,
+        "dirty_files": dirty_files,
+        "dirty": bool(dirty_files),
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
+    }
 
 def git_diff_names(base: str = "", head: str = "HEAD", three_dot: bool = True, staged: bool = False) -> tuple[list[str], str]:
     cmd = ["git", *GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--name-only", "-z"]
@@ -1497,8 +1809,14 @@ def code_index_age_days(idx_path: Path = Path("verify/code-index.json")) -> floa
 def git_show_text(ref: str, rel_path: str) -> str:
     if not ref or not rel_path:
         return ""
+    cached = _git_memo_get("git_show_text", (ref, rel_path))
+    if cached is not _GIT_MEMO_MISS:
+        return str(cached)
     res = subprocess.run(["git", "show", f"{ref}:{rel_path}"], capture_output=True, text=True, errors="replace")
-    return res.stdout if res.returncode == 0 else ""
+    val = res.stdout if res.returncode == 0 else ""
+    if len(val) <= _GIT_SHOW_MAX_CACHE_CHARS:
+        _git_memo_set("git_show_text", (ref, rel_path), val)
+    return val
 
 def batch_git_cat_bytes(specs: list[str]) -> dict[str, bytes]:
     """Read raw bytes of multiple Git objects (<rev>:<path>) in a single deadlock-free git cat-file --batch call."""
@@ -1690,12 +2008,15 @@ def fetch_verify_notes(remote: str = "origin") -> bool:
         ["git", "fetch", "--quiet", remote, f"+{ATTEST_NOTES_REF}:{staging}"],
         capture_output=True, text=True,
     )
+    invalidate_git_cache()
     if fr.returncode != 0 or not ref_exists(staging):
         return False
     if ref_exists(ATTEST_NOTES_REF):
         mr = subprocess.run(_notes_merge_cmd("theirs", staging), capture_output=True, text=True)
+        invalidate_git_cache()
         return mr.returncode == 0
     ur = subprocess.run(["git", "update-ref", ATTEST_NOTES_REF, staging], capture_output=True, text=True)
+    invalidate_git_cache()
     return ur.returncode == 0
 
 def push_verify_notes(remote: str = "origin", retries: int = 4) -> tuple[bool, str]:
@@ -1709,6 +2030,7 @@ def push_verify_notes(remote: str = "origin", retries: int = 4) -> tuple[bool, s
             ["git", "push", remote, f"{ATTEST_NOTES_REF}:{ATTEST_NOTES_REF}"],
             capture_output=True, text=True,
         )
+        invalidate_git_cache()
         if pr.returncode == 0:
             return True, ""
         last_err = pr.stderr.strip() or pr.stdout.strip()
@@ -1718,9 +2040,11 @@ def push_verify_notes(remote: str = "origin", retries: int = 4) -> tuple[bool, s
             ["git", "fetch", "--quiet", remote, f"+{ATTEST_NOTES_REF}:{staging}"],
             capture_output=True, text=True,
         )
+        invalidate_git_cache()
         if fr.returncode != 0 or not ref_exists(staging):
             break
         mr = subprocess.run(_notes_merge_cmd("ours", staging), capture_output=True, text=True)
+        invalidate_git_cache()
         if mr.returncode != 0:
             last_err = mr.stderr.strip() or mr.stdout.strip() or last_err
             break
@@ -1784,6 +2108,7 @@ def write_verify_note(commit_sha: str, note: dict, sign_key: str = "") -> dict:
         ["git", "-c", "user.name=smort", "-c", "user.email=smort@local", "notes", f"--ref={ATTEST_NOTES_REF}", "add", "-f", "-m", msg, commit_sha],
         capture_output=True, text=True,
     )
+    invalidate_git_cache()
     if res.returncode != 0:
         raise ValueError(f"git notes add failed: {res.stderr.strip() or res.stdout.strip()}")
     return data
@@ -2058,11 +2383,17 @@ def check_symlinks_and_gitlinks(
     return hits
 
 def current_branch() -> str:
+    cached = _git_memo_get("current_branch", ())
+    if cached is not _GIT_MEMO_MISS:
+        return str(cached)
     sr = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
     if sr.returncode == 0 and sr.stdout.strip():
-        return sr.stdout.strip()
-    res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
-    return res.stdout.strip() if res.returncode == 0 else ""
+        val = sr.stdout.strip()
+    else:
+        res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
+        val = res.stdout.strip() if res.returncode == 0 else ""
+    _git_memo_set("current_branch", (), val)
+    return val
 
 def read_program_setting(label_pat: str, ref: str = "", text: str | None = None) -> str:
     if text is None:
@@ -2234,6 +2565,7 @@ def inspect_live_task_branches(
 
     workers = max(1, min(8, os.cpu_count() or 4, len(raw_refs)))
     if workers > 1 and len(raw_refs) > 1:
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=workers) as ex:
             metas = list(ex.map(probe_branch, raw_refs))
     else:
@@ -2247,11 +2579,16 @@ def inspect_live_task_branches(
 
 def _known_branch_refs() -> set[str]:
     """Single git for-each-ref call replacing 4-8 sequential rev-parse probes."""
+    cached = _git_memo_get("_known_branch_refs", ())
+    if cached is not _GIT_MEMO_MISS:
+        return set(cached)
     res = subprocess.run(
         ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"],
         capture_output=True, text=True,
     )
-    return {ln.strip() for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else set()
+    val = {ln.strip() for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else set()
+    _git_memo_set("_known_branch_refs", (), val)
+    return set(val)
 
 def detect_a0_flow(ref: str = "", known_refs: set[str] | None = None) -> str:
     val = read_program_setting(r"A0.*flow", ref=ref)
@@ -2838,6 +3175,7 @@ def run_acceptance_checks(
             results.append({"id": c["id"], "type": "auto", "check": cmd, "expected": c["expected"], "rc": rc, "passed": ok, "output_snippet": snip})
         except subprocess.TimeoutExpired:
             results.append({"id": c["id"], "type": "auto", "check": cmd, "expected": c["expected"], "rc": 124, "passed": False, "output_snippet": f"timeout after {timeout}s"})
+        invalidate_git_cache()
     return results
 
 def resolve_gate_policy(
@@ -2866,7 +3204,7 @@ def resolve_gate_policy(
 
     sens_tokens = load_a1_sensitive_paths(base_ref=base_ref)
     sens_hits = [f"{p}({hits_sensitive_path(p, sens_tokens)})" for p in non_meta if hits_sensitive_path(p, sens_tokens)]
-    new_deps = detect_new_runtime_deps(base_ref, head_ref, changed_files=files) if base_ref else []
+    new_deps = _resolve_lazy("detect_new_runtime_deps")(base_ref, head_ref, changed_files=files) if base_ref else []
     unmet_adrs = unmet_decision_deps(fm, ref=base_ref)
 
     escalations: list[str] = []
@@ -3193,42 +3531,64 @@ def append_task_log_entry(task_text: str, entry: str) -> str:
     return "\n".join(new_lines) + "\n"
 
 # ---------------------------------------------------------------------------
-# Re-exports from focused sub-modules (keeps `import _smort_lib as S` 100% stable)
+# Lazy PEP 562 re-exports from focused sub-modules (keeps `import _smort_lib as S`
+# 100% stable without eager-import startup overhead or circular-import failures)
 # ---------------------------------------------------------------------------
-_SELF_DIR = str(Path(__file__).resolve().parent)
-if _SELF_DIR not in sys.path:
-    sys.path.insert(0, _SELF_DIR)
-from _smort_deps import (
-    _is_dep_manifest,
-    _parse_pep508_name,
-    _strip_jsonc,
-    _strip_toml_comment,
-    _scan_toml_array_strings,
-    _bracket_delta_outside_strings,
-    _parse_pyproject_fallback,
-    _parse_cargo_fallback,
-    _extract_manifest_deps,
-    detect_new_runtime_deps,
-)
-from _smort_truth import (
-    _derived_rollup_status,
-    compute_dynamic_progress,
-    check_contract_invalidation,
-    check_flaky_quarantine,
-    _classify_spdx_token,
-    detect_spdx_license,
-    _list_all_verify_notes,
-    _split_map_paths,
-    _collect_open_findings_summary,
-    _collect_audit_domain_gaps,
-    compute_constituent_freshness,
-    git_ls_tree_has,
-    build_codebase_appendix,
-    render_codebase_appendix_md,
-)
+_LAZY_EXPORTS: dict[str, str] = {
+    "_is_dep_manifest": "_smort_deps",
+    "_parse_pep508_name": "_smort_deps",
+    "_strip_jsonc": "_smort_deps",
+    "_strip_toml_comment": "_smort_deps",
+    "_scan_toml_array_strings": "_smort_deps",
+    "_bracket_delta_outside_strings": "_smort_deps",
+    "_parse_pyproject_fallback": "_smort_deps",
+    "_parse_cargo_fallback": "_smort_deps",
+    "_extract_manifest_deps": "_smort_deps",
+    "detect_new_runtime_deps": "_smort_deps",
+    "_derived_rollup_status": "_smort_truth",
+    "compute_dynamic_progress": "_smort_truth",
+    "check_contract_invalidation": "_smort_truth",
+    "check_flaky_quarantine": "_smort_truth",
+    "_classify_spdx_token": "_smort_truth",
+    "detect_spdx_license": "_smort_truth",
+    "_list_all_verify_notes": "_smort_truth",
+    "_split_map_paths": "_smort_truth",
+    "_collect_open_findings_summary": "_smort_truth",
+    "_collect_audit_domain_gaps": "_smort_truth",
+    "compute_constituent_freshness": "_smort_truth",
+    "git_ls_tree_has": "_smort_truth",
+    "build_codebase_appendix": "_smort_truth",
+    "render_codebase_appendix_md": "_smort_truth",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    self_dir = str(Path(__file__).resolve().parent)
+    if self_dir not in sys.path:
+        sys.path.insert(0, self_dir)
+    import importlib
+    mod = importlib.import_module(mod_name)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
+
+def _resolve_lazy(name: str):
+    val = globals().get(name)
+    if val is not None:
+        return val
+    return __getattr__(name)
 
 
 def main():
+    import argparse
     ap = argparse.ArgumentParser(description="smort shared helper CLI")
     ap.add_argument("--resolve-base", nargs="?", const="", default=None, help="Resolve integration base ref")
     ap.add_argument("--resolve-main", action="store_true", help="Resolve main/master ref")
@@ -3252,7 +3612,7 @@ def main():
     ap.add_argument("--offline", action="store_true", help="Offline mode for --progress / --appendix")
     args = ap.parse_args()
     if args.check_flaky:
-        active_q, q_errs = check_flaky_quarantine("verify/flaky.json", base_ref=args.base)
+        active_q, q_errs = _resolve_lazy("check_flaky_quarantine")("verify/flaky.json", base_ref=args.base)
         print(json.dumps({"ok": not q_errs, "active": len(active_q), "entries": active_q, "errors": q_errs}, indent=2))
         sys.exit(1 if q_errs else 0)
     if args.gate_policy is not None:
@@ -3312,10 +3672,10 @@ def main():
         print(json.dumps(saved or {}, indent=2))
         return
     if args.progress:
-        print(json.dumps(compute_dynamic_progress(args.base, live=True, offline=args.offline), indent=2))
+        print(json.dumps(_resolve_lazy("compute_dynamic_progress")(args.base, live=True, offline=args.offline), indent=2))
         return
     if args.appendix:
-        print(json.dumps(build_codebase_appendix(args.base, offline=args.offline), indent=2))
+        print(json.dumps(_resolve_lazy("build_codebase_appendix")(args.base, offline=args.offline), indent=2))
         return
     if args.review_files is not None:
         rows, err = review_file_list(args.review_files, "HEAD")

@@ -11,9 +11,9 @@ Repo template version: 2026-12-13.v26
 > - **BOOTSTRAP** — zero markers: §3 → §4.1 (optional non-mergeable `spike/<slug>`, §4.3).
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 42`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
+> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 44`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
 
-Single-file, zero-dependency OS (42 artifacts, 27 scripts/lib) for gated multi-agent engineering. `main` stays untouched between slots.
+Single-file, zero-dependency OS (44 artifacts, 29 scripts/lib) for gated multi-agent engineering. `main` stays untouched between slots.
 
 > **EXECUTION LAW — AUTONOMOUS-FIRST, ZERO-WAIT:**
 > 1. **Never pause in chat** to ask for approval, settings, or *"Should I proceed?"*.
@@ -708,7 +708,7 @@ One serialized agent owns hot files: schema/routing roots, regenerated lockfiles
 | `scripts/verify/smort-handoff` | Crash-safe redacted shard writer (`--agent`, `--auto` `## Checkpoint`) and 3-section rollup (`--rollup`, `--prune-hours`, 7d gate health; no byte/line ceiling) |
 | `scripts/verify/smort-integrate` | Serialized `A0` promoter: schema-v2 policy attestation validation, cross-task `base_sha` contract invalidation, `D-nnn` & symlink/history-secret checks, atomic rollback, `verify/events/<tid>.jsonl` & `TASKS.md` sync |
 | `scripts/verify/smort-upgrade` | Path-safe SHA-256 upgrader (`--repair`, `--force`, `--bump-version`, `--cleanup-new`): updates scripts, auto-upgrades unmodified templates, refreshes `TASKS.md` + active `.githooks`, seeds `verify/events/.gitkeep` + `.gitattributes` |
-| `scripts/verify/smort-doctor` | Health diagnostic (`--strict`, `--sync-audit` populating `AUDIT.md §1`, `--compact`, `--json`): checks 27 scripts/lib, placeholders, T3 signers/gitleaks, `verify/events/` + `.gitattributes`, parked refs, drafts, `claims.json`, `review-rules.json`, `flaky.json`, `TASKS.md §9`, template parity, `search_backend` (SQLite FTS5), `code-index` v5 & `codebase_freshness` |
+| `scripts/verify/smort-doctor` | Health diagnostic (`--strict`, `--sync-audit` populating `AUDIT.md §1`, `--compact`, `--json`): checks 29 scripts/lib, placeholders, T3 signers/gitleaks, `verify/events/` + `.gitattributes`, parked refs, drafts, `claims.json`, `review-rules.json`, `flaky.json`, `TASKS.md §9`, template parity, `search_backend` (SQLite FTS5), `code-index` v5 & `codebase_freshness` |
 | `scripts/verify/smort-triage` | Automated `TASKS.md §8` engine (`scan --execute [--audit-json]` + `promote [--dry-run \| --execute]`): 5 triggers (`AUDIT.md §2/§3`, findings, regressions, stale flags, CVE advisories), `source_fingerprint` dedup, 3-Outcome Triage & atomic `T-nnn` numbering |
 | `scripts/verify/gate` | Tier-driven parallel gate (`--fast`/`--full`, `--lane`, `--allow-dirty`, `--red-sha`/`--verify-red-cmd`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file` + `baseline.json`, `flaky.json` quarantine, `--emit-pow`, `--emit-pr`, `--record-event`) |
 | `scripts/verify/touch-set-check` | Checks committed diff + symlinks/gitlinks against authoritative `base` `touch_set`, blocks builder edits to base `AC-*`/`depends_on`/`contract_only`, enforces dep-scoped `D-nnn` on `A0` new deps, branch-only `A1`, append-only `verify/events/<tid>.jsonl`, additive `DO_NOT_TOUCH` & `A1_SENSITIVE_PATHS` |
@@ -1640,17 +1640,12 @@ Extracted automatically via §4.1 (`chmod +x` applied). Zero third-party depende
 #!/usr/bin/env python3
 """Shared zero-dependency core for all smort verification & coordination scripts (Python 3 stdlib + git only)."""
 from __future__ import annotations
-import argparse, datetime, hashlib, io, json, math, os, posixpath, re, secrets, subprocess, sys, tempfile, time
-from concurrent.futures import ThreadPoolExecutor
+import datetime, hashlib, io, json, math, os, posixpath, re, secrets, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 try:
     import fcntl
 except ImportError:
     fcntl = None
-try:
-    import tomllib
-except ImportError:
-    tomllib = None
 
 sys.dont_write_bytecode = True
 if __name__ == "__main__":
@@ -2275,14 +2270,246 @@ def est_tokens(text: str, raw_bytes: int) -> int:
     words = len(re.findall(r"\S+", text))
     return max(int(math.ceil(words * 1.3)), int(math.ceil(raw_bytes / 4.0)))
 
+def configure_ephemeral_pycache(repo_root: Path | None = None) -> bool:
+    """Opt-in zero-pollution bytecode cache under verify/logs/pycache (ONLY when SMORT_PYCACHE=1).
+
+    Verifies verify, verify/logs, and verify/logs/pycache are non-symlinks resolving inside repo_root.
+    Never modifies sys.dont_write_bytecode when disabled or refused, and never writes scripts/verify/__pycache__.
+    """
+    if os.environ.get("SMORT_PYCACHE") != "1":
+        return False
+    try:
+        root = (Path(repo_root) if repo_root is not None else Path.cwd()).resolve()
+        if not root.is_dir():
+            return False
+        verify_dir = root / "verify"
+        logs_dir = verify_dir / "logs"
+        cache_dir = logs_dir / "pycache"
+        for d in (verify_dir, logs_dir, cache_dir):
+            if d.is_symlink():
+                return False
+            if d.exists() and not d.is_dir():
+                return False
+        for d in (verify_dir, logs_dir, cache_dir):
+            if not d.exists():
+                d.mkdir(mode=0o755, exist_ok=True)
+            if d.is_symlink() or not d.is_dir():
+                return False
+            if not d.resolve().is_relative_to(root):
+                return False
+        resolved_cache = cache_dir.resolve()
+        if not resolved_cache.is_relative_to(root):
+            return False
+    except OSError:
+        return False
+    sys.pycache_prefix = str(resolved_cache)
+    sys.dont_write_bytecode = False
+    return True
+
+_GIT_MEMO: dict[tuple, object] = {}
+_GIT_MEMO_STATE: dict[str, object] = {}
+_GIT_MEMO_LOCK = threading.Lock()
+_GIT_MEMO_MISS = object()
+_GIT_MEMO_MAX_ENTRIES = 4096
+_GIT_SHOW_MAX_CACHE_CHARS = 2_000_000
+
+def _git_cache_enabled() -> bool:
+    return os.environ.get("SMORT_NO_GIT_CACHE") != "1"
+
+def invalidate_git_cache() -> None:
+    """Clear the process-local read-only Git memoization cache."""
+    with _GIT_MEMO_LOCK:
+        _GIT_MEMO.clear()
+        _GIT_MEMO_STATE.clear()
+
+def _stat_sig(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+def _find_git_dirs(cwd: str) -> tuple[str, str] | None:
+    """Locate (git_dir, common_dir) for cwd without spawning a git subprocess."""
+    env_gd = os.environ.get("GIT_DIR", "").strip()
+    env_cd = os.environ.get("GIT_COMMON_DIR", "").strip()
+    if env_gd:
+        gd = env_gd if os.path.isabs(env_gd) else os.path.join(cwd, env_gd)
+        if not os.path.isdir(gd):
+            return None
+        if env_cd:
+            cd = env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd)
+        else:
+            cd_file = os.path.join(gd, "commondir")
+            cd = gd
+            if os.path.isfile(cd_file):
+                try:
+                    rel = Path(cd_file).read_text(encoding="utf-8", errors="replace").strip()
+                    if rel:
+                        cd = os.path.realpath(os.path.join(gd, rel))
+                except OSError:
+                    pass
+        return gd, cd
+    cur = os.path.abspath(cwd)
+    while True:
+        dot = os.path.join(cur, ".git")
+        if os.path.isdir(dot):
+            cd = env_cd if (env_cd and os.path.isabs(env_cd)) else (os.path.join(cwd, env_cd) if env_cd else dot)
+            return dot, cd
+        if os.path.isfile(dot):
+            try:
+                first = Path(dot).read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            except (OSError, IndexError):
+                return None
+            if not first.lower().startswith("gitdir:"):
+                return None
+            raw = first.split(":", 1)[1].strip()
+            gd = raw if os.path.isabs(raw) else os.path.normpath(os.path.join(cur, raw))
+            if env_cd:
+                cd = env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd)
+            else:
+                cd_file = os.path.join(gd, "commondir")
+                cd = gd
+                if os.path.isfile(cd_file):
+                    try:
+                        rel = Path(cd_file).read_text(encoding="utf-8", errors="replace").strip()
+                        if rel:
+                            cd = os.path.realpath(os.path.join(gd, rel))
+                    except OSError:
+                        pass
+            return gd, cd
+        if os.path.isfile(os.path.join(cur, "HEAD")) and os.path.isdir(os.path.join(cur, "objects")):
+            return cur, cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+def _git_state_sig(cwd: str) -> tuple | None:
+    """Zero-subprocess stat fingerprint of git refs/HEAD so external git writes auto-invalidate _GIT_MEMO."""
+    dirs = _find_git_dirs(cwd)
+    if dirs is None:
+        return None
+    gd, cd = dirs
+    head_path = os.path.join(gd, "HEAD")
+    head_txt = ""
+    try:
+        with open(head_path, "r", encoding="utf-8", errors="replace") as fh:
+            head_txt = fh.read(256).strip()
+    except OSError:
+        pass
+    sym_sig = None
+    sym_txt = ""
+    if head_txt.startswith("ref:"):
+        ref_rel = head_txt[4:].strip()
+        if ref_rel and not ref_rel.startswith(("/", "\\")) and ".." not in ref_rel.split("/"):
+            rp = os.path.join(cd, ref_rel)
+            sym_sig = _stat_sig(rp)
+            if sym_sig is not None:
+                try:
+                    with open(rp, "r", encoding="utf-8", errors="replace") as fh:
+                        sym_txt = fh.read(128).strip()
+                except OSError:
+                    pass
+    return (
+        gd,
+        cd,
+        head_txt,
+        _stat_sig(head_path),
+        sym_sig,
+        sym_txt,
+        _stat_sig(os.path.join(cd, "packed-refs")),
+        _stat_sig(os.path.join(gd, "logs", "HEAD")),
+        _stat_sig(os.path.join(cd, "refs", "heads")),
+        _stat_sig(os.path.join(cd, "refs", "heads", "smort")),
+        _stat_sig(os.path.join(cd, "refs", "remotes", "origin")),
+        _stat_sig(os.path.join(cd, "refs", "remotes", "origin", "smort")),
+        _stat_sig(os.path.join(cd, "refs", "notes")),
+        _stat_sig(os.path.join(cd, "refs", "notes", "smort-verify")),
+        _stat_sig(os.path.join(gd, "FETCH_HEAD")),
+        _stat_sig(os.path.join(cd, "reftable", "tables.list")),
+    )
+
+def _sync_git_memo_state(cwd: str) -> None:
+    sig = _git_state_sig(cwd)
+    with _GIT_MEMO_LOCK:
+        prev = _GIT_MEMO_STATE.get(cwd, _GIT_MEMO_MISS)
+        if prev is _GIT_MEMO_MISS:
+            _GIT_MEMO_STATE[cwd] = sig
+        elif prev != sig:
+            for k in [k for k in _GIT_MEMO if k and k[0] == cwd]:
+                _GIT_MEMO.pop(k, None)
+            _GIT_MEMO_STATE[cwd] = sig
+
+def _git_memo_get(op: str, args: tuple):
+    if not _git_cache_enabled():
+        return _GIT_MEMO_MISS
+    cwd = os.getcwd()
+    _sync_git_memo_state(cwd)
+    try:
+        key = (cwd, op, args)
+        with _GIT_MEMO_LOCK:
+            val = _GIT_MEMO.get(key, _GIT_MEMO_MISS)
+    except TypeError:
+        return _GIT_MEMO_MISS
+    if val is _GIT_MEMO_MISS:
+        return _GIT_MEMO_MISS
+    if isinstance(val, set):
+        return set(val)
+    if isinstance(val, list):
+        return list(val)
+    if isinstance(val, dict):
+        return dict(val)
+    return val
+
+def _git_memo_set(op: str, args: tuple, val, *, cwd: str | None = None) -> None:
+    if not _git_cache_enabled():
+        return
+    c = cwd if cwd is not None else os.getcwd()
+    if isinstance(val, set):
+        stored = set(val)
+    elif isinstance(val, list):
+        stored = list(val)
+    elif isinstance(val, dict):
+        stored = dict(val)
+    else:
+        stored = val
+    sig = _git_state_sig(c)
+    try:
+        key = (c, op, args)
+        hash(key)
+    except TypeError:
+        return
+    with _GIT_MEMO_LOCK:
+        prev = _GIT_MEMO_STATE.get(c, _GIT_MEMO_MISS)
+        if prev is not _GIT_MEMO_MISS and prev != sig:
+            for k in [k for k in _GIT_MEMO if k and k[0] == c]:
+                _GIT_MEMO.pop(k, None)
+        _GIT_MEMO_STATE[c] = sig
+        if len(_GIT_MEMO) >= _GIT_MEMO_MAX_ENTRIES:
+            _GIT_MEMO.clear()
+        _GIT_MEMO[key] = stored
+
 def rev_sha(ref: str) -> str:
-    if not ref:
+    if not ref or not isinstance(ref, str):
         return ""
+    cached = _git_memo_get("rev_sha", (ref,))
+    if cached is not _GIT_MEMO_MISS:
+        return str(cached)
     res = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True, text=True)
-    return res.stdout.strip() if res.returncode == 0 else ""
+    val = res.stdout.strip() if res.returncode == 0 else ""
+    _git_memo_set("rev_sha", (ref,), val)
+    return val
 
 def ref_exists(ref: str) -> bool:
-    return bool(rev_sha(ref))
+    if not ref or not isinstance(ref, str):
+        return False
+    cached = _git_memo_get("ref_exists", (ref,))
+    if cached is not _GIT_MEMO_MISS:
+        return bool(cached)
+    val = bool(rev_sha(ref))
+    _git_memo_set("ref_exists", (ref,), val)
+    return val
 
 def short_sha(ref: str = "HEAD", length: int = 12) -> str:
     sha = rev_sha(ref)
@@ -2294,6 +2521,91 @@ def has_origin(remote: str = "origin") -> bool:
 def is_dirty_tree(untracked: str = "normal") -> list[str]:
     res = subprocess.run(["git", "status", "--porcelain", f"--untracked-files={untracked}"], capture_output=True, text=True)
     return [ln for ln in res.stdout.splitlines() if ln.strip()] if res.returncode == 0 else []
+
+def git_repo_snapshot(untracked: str = "normal", *, populate_cache: bool = True) -> dict:
+    """Single-subprocess repo snapshot via `git status --porcelain=v2 --branch`.
+
+    Returns head_sha, branch, detached, dirty_files, dirty, upstream, ahead, behind, ok,
+    and optionally populates _GIT_MEMO for current_branch and rev_sha("HEAD").
+    """
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", f"--untracked-files={untracked}"],
+        capture_output=True, text=True, errors="replace",
+    )
+    if res.returncode != 0:
+        return {
+            "ok": False,
+            "head_sha": "",
+            "branch": "",
+            "detached": False,
+            "dirty_files": [],
+            "dirty": False,
+            "upstream": "",
+            "ahead": 0,
+            "behind": 0,
+        }
+    head_sha = ""
+    branch = ""
+    detached = False
+    upstream = ""
+    ahead = 0
+    behind = 0
+    dirty_files: list[str] = []
+    for raw in res.stdout.splitlines():
+        if not raw:
+            continue
+        if raw.startswith("# branch.oid "):
+            oid = raw[len("# branch.oid "):].strip()
+            head_sha = "" if oid == "(initial)" else oid
+        elif raw.startswith("# branch.head "):
+            bh = raw[len("# branch.head "):].strip()
+            if bh == "(detached)":
+                detached = True
+                branch = "HEAD"
+            else:
+                branch = bh
+        elif raw.startswith("# branch.upstream "):
+            upstream = raw[len("# branch.upstream "):].strip()
+        elif raw.startswith("# branch.ab "):
+            parts = raw[len("# branch.ab "):].split()
+            if len(parts) >= 2:
+                try:
+                    ahead = abs(int(parts[0]))
+                    behind = abs(int(parts[1]))
+                except ValueError:
+                    pass
+        elif raw.startswith("#"):
+            continue
+        elif raw.startswith("1 "):
+            parts = raw.split(" ", 8)
+            if len(parts) == 9:
+                dirty_files.append(unquote_git_path(parts[8]))
+        elif raw.startswith("2 "):
+            parts = raw.split(" ", 9)
+            if len(parts) == 10:
+                dirty_files.append(unquote_git_path(parts[9].split("\t", 1)[0]))
+        elif raw.startswith("u "):
+            parts = raw.split(" ", 10)
+            if len(parts) == 11:
+                dirty_files.append(unquote_git_path(parts[10]))
+        elif raw.startswith("? "):
+            dirty_files.append(unquote_git_path(raw[2:]))
+    if populate_cache:
+        cwd = os.getcwd()
+        _git_memo_set("current_branch", (), branch, cwd=cwd)
+        _git_memo_set("rev_sha", ("HEAD",), head_sha, cwd=cwd)
+        _git_memo_set("ref_exists", ("HEAD",), bool(head_sha), cwd=cwd)
+    return {
+        "ok": True,
+        "head_sha": head_sha,
+        "branch": branch,
+        "detached": detached,
+        "dirty_files": dirty_files,
+        "dirty": bool(dirty_files),
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
+    }
 
 def git_diff_names(base: str = "", head: str = "HEAD", three_dot: bool = True, staged: bool = False) -> tuple[list[str], str]:
     cmd = ["git", *GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--name-only", "-z"]
@@ -3136,8 +3448,14 @@ def code_index_age_days(idx_path: Path = Path("verify/code-index.json")) -> floa
 def git_show_text(ref: str, rel_path: str) -> str:
     if not ref or not rel_path:
         return ""
+    cached = _git_memo_get("git_show_text", (ref, rel_path))
+    if cached is not _GIT_MEMO_MISS:
+        return str(cached)
     res = subprocess.run(["git", "show", f"{ref}:{rel_path}"], capture_output=True, text=True, errors="replace")
-    return res.stdout if res.returncode == 0 else ""
+    val = res.stdout if res.returncode == 0 else ""
+    if len(val) <= _GIT_SHOW_MAX_CACHE_CHARS:
+        _git_memo_set("git_show_text", (ref, rel_path), val)
+    return val
 
 def batch_git_cat_bytes(specs: list[str]) -> dict[str, bytes]:
     """Read raw bytes of multiple Git objects (<rev>:<path>) in a single deadlock-free git cat-file --batch call."""
@@ -3329,12 +3647,15 @@ def fetch_verify_notes(remote: str = "origin") -> bool:
         ["git", "fetch", "--quiet", remote, f"+{ATTEST_NOTES_REF}:{staging}"],
         capture_output=True, text=True,
     )
+    invalidate_git_cache()
     if fr.returncode != 0 or not ref_exists(staging):
         return False
     if ref_exists(ATTEST_NOTES_REF):
         mr = subprocess.run(_notes_merge_cmd("theirs", staging), capture_output=True, text=True)
+        invalidate_git_cache()
         return mr.returncode == 0
     ur = subprocess.run(["git", "update-ref", ATTEST_NOTES_REF, staging], capture_output=True, text=True)
+    invalidate_git_cache()
     return ur.returncode == 0
 
 def push_verify_notes(remote: str = "origin", retries: int = 4) -> tuple[bool, str]:
@@ -3348,6 +3669,7 @@ def push_verify_notes(remote: str = "origin", retries: int = 4) -> tuple[bool, s
             ["git", "push", remote, f"{ATTEST_NOTES_REF}:{ATTEST_NOTES_REF}"],
             capture_output=True, text=True,
         )
+        invalidate_git_cache()
         if pr.returncode == 0:
             return True, ""
         last_err = pr.stderr.strip() or pr.stdout.strip()
@@ -3357,9 +3679,11 @@ def push_verify_notes(remote: str = "origin", retries: int = 4) -> tuple[bool, s
             ["git", "fetch", "--quiet", remote, f"+{ATTEST_NOTES_REF}:{staging}"],
             capture_output=True, text=True,
         )
+        invalidate_git_cache()
         if fr.returncode != 0 or not ref_exists(staging):
             break
         mr = subprocess.run(_notes_merge_cmd("ours", staging), capture_output=True, text=True)
+        invalidate_git_cache()
         if mr.returncode != 0:
             last_err = mr.stderr.strip() or mr.stdout.strip() or last_err
             break
@@ -3423,6 +3747,7 @@ def write_verify_note(commit_sha: str, note: dict, sign_key: str = "") -> dict:
         ["git", "-c", "user.name=smort", "-c", "user.email=smort@local", "notes", f"--ref={ATTEST_NOTES_REF}", "add", "-f", "-m", msg, commit_sha],
         capture_output=True, text=True,
     )
+    invalidate_git_cache()
     if res.returncode != 0:
         raise ValueError(f"git notes add failed: {res.stderr.strip() or res.stdout.strip()}")
     return data
@@ -3697,11 +4022,17 @@ def check_symlinks_and_gitlinks(
     return hits
 
 def current_branch() -> str:
+    cached = _git_memo_get("current_branch", ())
+    if cached is not _GIT_MEMO_MISS:
+        return str(cached)
     sr = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
     if sr.returncode == 0 and sr.stdout.strip():
-        return sr.stdout.strip()
-    res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
-    return res.stdout.strip() if res.returncode == 0 else ""
+        val = sr.stdout.strip()
+    else:
+        res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
+        val = res.stdout.strip() if res.returncode == 0 else ""
+    _git_memo_set("current_branch", (), val)
+    return val
 
 def read_program_setting(label_pat: str, ref: str = "", text: str | None = None) -> str:
     if text is None:
@@ -3873,6 +4204,7 @@ def inspect_live_task_branches(
 
     workers = max(1, min(8, os.cpu_count() or 4, len(raw_refs)))
     if workers > 1 and len(raw_refs) > 1:
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=workers) as ex:
             metas = list(ex.map(probe_branch, raw_refs))
     else:
@@ -3886,11 +4218,16 @@ def inspect_live_task_branches(
 
 def _known_branch_refs() -> set[str]:
     """Single git for-each-ref call replacing 4-8 sequential rev-parse probes."""
+    cached = _git_memo_get("_known_branch_refs", ())
+    if cached is not _GIT_MEMO_MISS:
+        return set(cached)
     res = subprocess.run(
         ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"],
         capture_output=True, text=True,
     )
-    return {ln.strip() for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else set()
+    val = {ln.strip() for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else set()
+    _git_memo_set("_known_branch_refs", (), val)
+    return set(val)
 
 def detect_a0_flow(ref: str = "", known_refs: set[str] | None = None) -> str:
     val = read_program_setting(r"A0.*flow", ref=ref)
@@ -4477,6 +4814,7 @@ def run_acceptance_checks(
             results.append({"id": c["id"], "type": "auto", "check": cmd, "expected": c["expected"], "rc": rc, "passed": ok, "output_snippet": snip})
         except subprocess.TimeoutExpired:
             results.append({"id": c["id"], "type": "auto", "check": cmd, "expected": c["expected"], "rc": 124, "passed": False, "output_snippet": f"timeout after {timeout}s"})
+        invalidate_git_cache()
     return results
 
 def resolve_gate_policy(
@@ -4505,7 +4843,7 @@ def resolve_gate_policy(
 
     sens_tokens = load_a1_sensitive_paths(base_ref=base_ref)
     sens_hits = [f"{p}({hits_sensitive_path(p, sens_tokens)})" for p in non_meta if hits_sensitive_path(p, sens_tokens)]
-    new_deps = detect_new_runtime_deps(base_ref, head_ref, changed_files=files) if base_ref else []
+    new_deps = _resolve_lazy("detect_new_runtime_deps")(base_ref, head_ref, changed_files=files) if base_ref else []
     unmet_adrs = unmet_decision_deps(fm, ref=base_ref)
 
     escalations: list[str] = []
@@ -4832,42 +5170,64 @@ def append_task_log_entry(task_text: str, entry: str) -> str:
     return "\n".join(new_lines) + "\n"
 
 # ---------------------------------------------------------------------------
-# Re-exports from focused sub-modules (keeps `import _smort_lib as S` 100% stable)
+# Lazy PEP 562 re-exports from focused sub-modules (keeps `import _smort_lib as S`
+# 100% stable without eager-import startup overhead or circular-import failures)
 # ---------------------------------------------------------------------------
-_SELF_DIR = str(Path(__file__).resolve().parent)
-if _SELF_DIR not in sys.path:
-    sys.path.insert(0, _SELF_DIR)
-from _smort_deps import (
-    _is_dep_manifest,
-    _parse_pep508_name,
-    _strip_jsonc,
-    _strip_toml_comment,
-    _scan_toml_array_strings,
-    _bracket_delta_outside_strings,
-    _parse_pyproject_fallback,
-    _parse_cargo_fallback,
-    _extract_manifest_deps,
-    detect_new_runtime_deps,
-)
-from _smort_truth import (
-    _derived_rollup_status,
-    compute_dynamic_progress,
-    check_contract_invalidation,
-    check_flaky_quarantine,
-    _classify_spdx_token,
-    detect_spdx_license,
-    _list_all_verify_notes,
-    _split_map_paths,
-    _collect_open_findings_summary,
-    _collect_audit_domain_gaps,
-    compute_constituent_freshness,
-    git_ls_tree_has,
-    build_codebase_appendix,
-    render_codebase_appendix_md,
-)
+_LAZY_EXPORTS: dict[str, str] = {
+    "_is_dep_manifest": "_smort_deps",
+    "_parse_pep508_name": "_smort_deps",
+    "_strip_jsonc": "_smort_deps",
+    "_strip_toml_comment": "_smort_deps",
+    "_scan_toml_array_strings": "_smort_deps",
+    "_bracket_delta_outside_strings": "_smort_deps",
+    "_parse_pyproject_fallback": "_smort_deps",
+    "_parse_cargo_fallback": "_smort_deps",
+    "_extract_manifest_deps": "_smort_deps",
+    "detect_new_runtime_deps": "_smort_deps",
+    "_derived_rollup_status": "_smort_truth",
+    "compute_dynamic_progress": "_smort_truth",
+    "check_contract_invalidation": "_smort_truth",
+    "check_flaky_quarantine": "_smort_truth",
+    "_classify_spdx_token": "_smort_truth",
+    "detect_spdx_license": "_smort_truth",
+    "_list_all_verify_notes": "_smort_truth",
+    "_split_map_paths": "_smort_truth",
+    "_collect_open_findings_summary": "_smort_truth",
+    "_collect_audit_domain_gaps": "_smort_truth",
+    "compute_constituent_freshness": "_smort_truth",
+    "git_ls_tree_has": "_smort_truth",
+    "build_codebase_appendix": "_smort_truth",
+    "render_codebase_appendix_md": "_smort_truth",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    self_dir = str(Path(__file__).resolve().parent)
+    if self_dir not in sys.path:
+        sys.path.insert(0, self_dir)
+    import importlib
+    mod = importlib.import_module(mod_name)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
+
+def _resolve_lazy(name: str):
+    val = globals().get(name)
+    if val is not None:
+        return val
+    return __getattr__(name)
 
 
 def main():
+    import argparse
     ap = argparse.ArgumentParser(description="smort shared helper CLI")
     ap.add_argument("--resolve-base", nargs="?", const="", default=None, help="Resolve integration base ref")
     ap.add_argument("--resolve-main", action="store_true", help="Resolve main/master ref")
@@ -4891,7 +5251,7 @@ def main():
     ap.add_argument("--offline", action="store_true", help="Offline mode for --progress / --appendix")
     args = ap.parse_args()
     if args.check_flaky:
-        active_q, q_errs = check_flaky_quarantine("verify/flaky.json", base_ref=args.base)
+        active_q, q_errs = _resolve_lazy("check_flaky_quarantine")("verify/flaky.json", base_ref=args.base)
         print(json.dumps({"ok": not q_errs, "active": len(active_q), "entries": active_q, "errors": q_errs}, indent=2))
         sys.exit(1 if q_errs else 0)
     if args.gate_policy is not None:
@@ -4951,10 +5311,10 @@ def main():
         print(json.dumps(saved or {}, indent=2))
         return
     if args.progress:
-        print(json.dumps(compute_dynamic_progress(args.base, live=True, offline=args.offline), indent=2))
+        print(json.dumps(_resolve_lazy("compute_dynamic_progress")(args.base, live=True, offline=args.offline), indent=2))
         return
     if args.appendix:
-        print(json.dumps(build_codebase_appendix(args.base, offline=args.offline), indent=2))
+        print(json.dumps(_resolve_lazy("build_codebase_appendix")(args.base, offline=args.offline), indent=2))
         return
     if args.review_files is not None:
         rows, err = review_file_list(args.review_files, "HEAD")
@@ -5031,17 +5391,23 @@ Pure Python port (eliminates Bash/shell-quoting surface, runs natively on macOS/
 Exit codes: 0 pass, 1 fail/tamper, 2 usage/invalid-base/unverifiable, 4 NEEDS_DECISION."""
 from __future__ import annotations
 
+import contextlib
 import datetime
+import io
 import json
 import os
 import platform
 import re
+import runpy
+import selectors
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -5056,12 +5422,30 @@ USAGE_TEXT = (
     "Usage: scripts/verify/gate [--fast|--full] [--task T-nnn|--no-task] [--base REF] [--lane builder|integration]\n"
     "                           [--red-sha SHA [--verify-red-cmd CMD]] [--max-lines N] [--allow-large] [--allow-dirty]\n"
     "                           [--skip-ac] [--record-event] [--emit-pow] [--emit-pr] [--dry-run] [--sequential]\n"
-    "                           [--fail-fast] [--require-gitleaks] [-h|--help]"
+    "                           [--fail-fast] [--require-gitleaks] [--subprocess-checks] [-h|--help]"
 )
 
 INTEGRATION_BRANCHES = frozenset({"main", "master", "smort/dev", "smort/install", "smort/ops-audit"})
 INTEGRATION_REFS = INTEGRATION_BRANCHES | {f"origin/{b}" for b in INTEGRATION_BRANCHES}
 ALLOWED_SCANNERS = frozenset({"gitleaks", "trufflehog", "detect-secrets", "ggshield", "semgrep", "trivy"})
+INPROC_STATIC_TOOLS = frozenset({
+    "touch-set-check",
+    "fake-work-scan",
+    "tasks-index",
+    "project-map",
+    "claim-check",
+    "ratchet-check",
+    "ci-guard",
+    "lessons-reflect",
+    "code-index",
+})
+GIT_HEAVY_STATIC_TOOLS = frozenset({
+    "touch-set-check",
+    "fake-work-scan",
+    "project-map",
+    "claim-check",
+})
+_INPROC_LOCK = threading.Lock()
 
 
 def _safe_token(raw: str, default: str = "none") -> str:
@@ -5089,6 +5473,7 @@ def _parse_args(argv: list[str]) -> dict:
         "require_gitleaks": False,
         "skip_ac": False,
         "record_event": os.environ.get("SMORT_RECORD_EVENTS", "0") == "1",
+        "subprocess_checks": os.environ.get("SMORT_GATE_SUBPROCESS", "0") == "1",
     }
     i = 0
     n = len(argv)
@@ -5144,6 +5529,8 @@ def _parse_args(argv: list[str]) -> dict:
             cfg["skip_ac"] = True
         elif a == "--record-event":
             cfg["record_event"] = True
+        elif a == "--subprocess-checks":
+            cfg["subprocess_checks"] = True
         else:
             print(f"Unknown arg: {a}", file=sys.stderr)
             sys.exit(2)
@@ -5340,9 +5727,37 @@ def _run_shell_cmd(workdir: Path, cmd: str, timeout_s: int) -> tuple[int, str]:
         return 125, f"ERROR: verify-red-cmd launch failed: {exc}\n"
 
 
-def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False) -> dict:
-    base = S.resolve_base_ref(requested_base)
-    base_sha = S.rev_sha(base)
+def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False, cur_branch: str = "") -> dict:
+    req = (requested_base or "").strip()
+    ref_shas: dict[str, str] = {}
+    known_refs: set[str] | None = None
+    memo_set = getattr(S, "_git_memo_set", None)
+    if not req or req.lower() == "auto":
+        r_refs = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname:short)\t%(objecttype)\t%(objectname)", "refs/heads", "refs/remotes/origin"],
+            capture_output=True,
+            text=True,
+        )
+        known_refs = set()
+        if r_refs.returncode == 0:
+            for ln in r_refs.stdout.splitlines():
+                parts = ln.split("\t")
+                if len(parts) >= 3 and parts[0].strip():
+                    rname = parts[0].strip()
+                    known_refs.add(rname)
+                    if parts[1].strip() == "commit" and parts[2].strip():
+                        ref_shas[rname] = parts[2].strip()
+            if callable(memo_set):
+                memo_set("_known_branch_refs", (), known_refs)
+
+    base = S.resolve_base_ref(requested_base, known_refs=known_refs, cur_branch=cur_branch)
+    if base in ref_shas:
+        base_sha = ref_shas[base]
+        if callable(memo_set):
+            memo_set("rev_sha", (base,), base_sha)
+            memo_set("ref_exists", (base,), True)
+    else:
+        base_sha = S.rev_sha(base)
     res = subprocess.run(
         ["git", *S.GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--numstat", "-z", f"{base}...HEAD"],
         capture_output=True,
@@ -5365,6 +5780,10 @@ def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False) -
     immut = [p for p in changed if S.is_policy_or_immutable(p, base_ref=base)]
     sens_cnt = 0
     if compute_sens and changed:
+        if callable(memo_set) and os.environ.get("SMORT_NO_GIT_CACHE") != "1":
+            blobs = S.batch_git_cat_files([f"{base}:AGENTS.md", f"{base}:PROGRAM.md"])
+            for fn in ("AGENTS.md", "PROGRAM.md"):
+                memo_set("git_show_text", (base, fn), blobs.get(f"{base}:{fn}", ""))
         toks = S.load_a1_sensitive_paths(base_ref=base)
         sens_cnt = sum(1 for p in changed if S.hits_sensitive_path(p, toks))
     return {
@@ -5372,6 +5791,7 @@ def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False) -
         "base_sha": base_sha,
         "code_lines": code_lines,
         "file_cnt": len(changed),
+        "changed": changed,
         "workflow_touched": wf_touched,
         "sens_cnt": sens_cnt,
         "immut": immut,
@@ -5395,6 +5815,302 @@ def _invoke_tool(tool_path: Path, args: list[str], extra_env: dict[str, str] | N
         return 126, f"ERROR launching {tool_path}: {exc}\n"
 
 
+def _can_run_inproc(tool_path: Path) -> bool:
+    """Only allow allowlisted pure-Python static scripts resolving directly under SCRIPT_DIR."""
+    if tool_path.name not in INPROC_STATIC_TOOLS or tool_path.suffix == ".sh":
+        return False
+    try:
+        resolved = tool_path.resolve()
+    except OSError:
+        return False
+    return resolved.parent == SCRIPT_DIR and resolved.name == tool_path.name
+
+
+def _invoke_tool_inproc(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Run an allowlisted pure-Python static tool under SCRIPT_DIR in-process with strict sys.path/env/stdio isolation."""
+    if not _can_run_inproc(tool_path):
+        return _invoke_tool(tool_path, args, extra_env=extra_env)
+    resolved_tp = tool_path.resolve()
+    with _INPROC_LOCK:
+        saved_argv = sys.argv[:]
+        saved_sys_path = sys.path[:]
+        saved_stdin = sys.stdin
+        saved_cwd = os.getcwd()
+        saved_dont_write = sys.dont_write_bytecode
+        saved_env: dict[str, str | None] = {}
+
+        eff_env: dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
+        if tool_path.name == "code-index":
+            # ProcessPoolExecutor cannot pickle runpy-defined __main__ functions under spawn; ThreadPoolExecutor stays fast in-process.
+            eff_env["SMORT_INDEX_PROCS"] = "0"
+        if extra_env:
+            eff_env.update(extra_env)
+
+        cwd_res = Path(saved_cwd).resolve()
+        target_verify_res = (cwd_res / "scripts" / "verify").resolve()
+        script_dir_str = str(SCRIPT_DIR)
+        cleaned_path: list[str] = [script_dir_str]
+        for entry in saved_sys_path:
+            if entry in ("", ".", script_dir_str):
+                continue
+            try:
+                ep = Path(entry).resolve()
+            except OSError:
+                cleaned_path.append(entry)
+                continue
+            if ep == SCRIPT_DIR or ep == cwd_res or ep == target_verify_res:
+                continue
+            if SCRIPT_DIR != target_verify_res and ep.is_relative_to(target_verify_res):
+                continue
+            cleaned_path.append(entry)
+
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        rc = 0
+        try:
+            for k, v in eff_env.items():
+                saved_env[k] = os.environ.get(k)
+                os.environ[k] = v
+            sys.dont_write_bytecode = True
+            sys.path[:] = cleaned_path
+            sys.argv = [str(tool_path), *args]
+            sys.stdin = io.StringIO("")
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                runpy.run_path(str(resolved_tp), run_name="__main__")
+        except SystemExit as exc:
+            code = exc.code
+            if code is None:
+                rc = 0
+            elif isinstance(code, int):
+                rc = int(code)
+            else:
+                buf_err.write(f"{code}\n")
+                rc = 1
+        except Exception:
+            buf_err.write(traceback.format_exc())
+            rc = 1
+        finally:
+            sys.argv = saved_argv
+            sys.path[:] = saved_sys_path
+            sys.stdin = saved_stdin
+            sys.dont_write_bytecode = saved_dont_write
+            if os.getcwd() != saved_cwd:
+                os.chdir(saved_cwd)
+            for k, old_v in saved_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
+        return rc, buf_out.getvalue() + buf_err.getvalue()
+
+
+def _prewarm_gate_git_blobs(base: str, task: str) -> str:
+    """Batch-fetch common base/HEAD control-plane & task blobs in 1 git cat-file call to warm _GIT_MEMO."""
+    task_rel = ""
+    if task:
+        tf = S.find_task_file(task)
+        if tf and tf.is_file():
+            try:
+                task_rel = tf.resolve().relative_to(Path.cwd().resolve()).as_posix()
+            except ValueError:
+                task_rel = S.norm_rel_path(tf.as_posix())
+            if not task_rel.startswith("tasks/"):
+                task_rel = ""
+    memo_set = getattr(S, "_git_memo_set", None)
+    if not base or not callable(memo_set) or os.environ.get("SMORT_NO_GIT_CACHE") == "1":
+        return task_rel
+    specs = [
+        f"{base}:AGENTS.md",
+        f"{base}:PROGRAM.md",
+        f"{base}:PROJECT-MAP.md",
+        f"{base}:verify/review-rules.json",
+        "HEAD:verify/review-rules.json",
+        f"{base}:verify/allowed_signers",
+        f"{base}:scripts/verify/project-checks.sh",
+    ]
+    if task_rel:
+        specs.extend([f"{base}:{task_rel}", f"HEAD:{task_rel}"])
+    blobs = S.batch_git_cat_files(specs)
+    for sp in specs:
+        ref, rel = sp.split(":", 1)
+        val = blobs.get(sp, "")
+        if len(val) <= 2_000_000:
+            memo_set("git_show_text", (ref, rel), val)
+    return task_rel
+
+
+def _run_static_jobs_inproc(static_jobs: list[tuple[str, Path, list[str]]]) -> list[tuple[str, str, int, str]]:
+    """Run static_jobs via warm CoW fork for git-heavy checks overlapped with fast in-process local checks."""
+    indexed = list(enumerate(static_jobs))
+    heavy = [
+        (idx, name, tp, t_args)
+        for idx, (name, tp, t_args) in indexed
+        if tp.name in GIT_HEAVY_STATIC_TOOLS and _can_run_inproc(tp)
+    ]
+    light = [
+        (idx, name, tp, t_args)
+        for idx, (name, tp, t_args) in indexed
+        if not (tp.name in GIT_HEAVY_STATIC_TOOLS and _can_run_inproc(tp))
+    ]
+
+    use_fork = hasattr(os, "fork") and threading.active_count() == 1 and len(heavy) >= 2
+    results: dict[int, tuple[int, str]] = {}
+
+    if use_fork:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        sel = selectors.DefaultSelector()
+        kids: dict[int, tuple[int, str]] = {}
+        bufs: dict[int, bytearray] = {}
+        open_read_fds: list[int] = []
+        unforked: list[tuple[int, str, Path, list[str]]] = []
+
+        for idx, name, tp, t_args in heavy:
+            r_fd, w_fd = os.pipe()
+            try:
+                pid = os.fork()
+            except OSError:
+                os.close(r_fd)
+                os.close(w_fd)
+                unforked.append((idx, name, tp, t_args))
+                continue
+            if pid == 0:
+                os.close(r_fd)
+                for pfd in open_read_fds:
+                    try:
+                        os.close(pfd)
+                    except OSError:
+                        pass
+                try:
+                    rc_j, out_j = _invoke_tool_inproc(tp, t_args)
+                    payload = json.dumps({"rc": rc_j, "out": out_j}).encode("utf-8")
+                except BaseException as exc:
+                    payload = json.dumps({"rc": 1, "out": f"ERROR in worker {name}: {exc}\n"}).encode("utf-8")
+                try:
+                    view = memoryview(payload)
+                    off = 0
+                    while off < len(view):
+                        n = os.write(w_fd, view[off:])
+                        if n <= 0:
+                            break
+                        off += n
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+                    os._exit(0)
+            os.close(w_fd)
+            os.set_blocking(r_fd, False)
+            sel.register(r_fd, selectors.EVENT_READ, data=idx)
+            open_read_fds.append(r_fd)
+            kids[idx] = (pid, name)
+            bufs[idx] = bytearray()
+
+        for idx, name, tp, t_args in light + unforked:
+            if _can_run_inproc(tp):
+                results[idx] = _invoke_tool_inproc(tp, t_args)
+            else:
+                results[idx] = _invoke_tool(tp, t_args)
+
+        try:
+            while sel.get_map():
+                for key, _ in sel.select():
+                    fd = key.fileobj
+                    idx = key.data
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if chunk:
+                        bufs[idx].extend(chunk)
+                    else:
+                        sel.unregister(fd)
+                        os.close(fd)
+        finally:
+            for key in list(sel.get_map().values()):
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
+                try:
+                    os.close(key.fileobj)
+                except OSError:
+                    pass
+            sel.close()
+
+        for idx, (pid, name) in kids.items():
+            _, status = os.waitpid(pid, 0)
+            raw = bufs[idx].decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+                results[idx] = (int(data["rc"]), str(data["out"]))
+            except Exception:
+                results[idx] = (1, f"ERROR: in-process worker for {name} exited abnormally (status={status})\n")
+    else:
+        for idx, name, tp, t_args in indexed:
+            if _can_run_inproc(tp):
+                results[idx] = _invoke_tool_inproc(tp, t_args)
+            else:
+                results[idx] = _invoke_tool(tp, t_args)
+
+    ordered: list[tuple[str, str, int, str]] = []
+    for idx, (name, tp, t_args) in indexed:
+        cmd_str = " ".join([str(tp)] + t_args)
+        rc_j, out_j = results[idx]
+        ordered.append((name, cmd_str, rc_j, out_j))
+    return ordered
+
+
+def _chdir_repo_root() -> None:
+    """Chdir to git toplevel without spawning git when already at the repository/worktree root."""
+    if not os.environ.get("GIT_DIR") and not os.environ.get("GIT_WORK_TREE"):
+        dot_git = Path(".git")
+        if not dot_git.is_symlink():
+            if dot_git.is_dir() and (dot_git / "HEAD").is_file():
+                return
+            if dot_git.is_file():
+                try:
+                    if dot_git.read_text(encoding="utf-8", errors="replace").lstrip().lower().startswith("gitdir:"):
+                        return
+                except OSError:
+                    pass
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode == 0 and top.stdout.strip() and Path(top.stdout.strip()).is_dir():
+        os.chdir(top.stdout.strip())
+
+
+def _read_repo_preflight() -> tuple[str, str, str]:
+    """Read (full_sha, branch, dirty_pre) in 1 git subprocess via S.git_repo_snapshot() with safe fallback."""
+    snap_fn = getattr(S, "git_repo_snapshot", None)
+    if callable(snap_fn):
+        snap = snap_fn(untracked="normal", populate_cache=True)
+        if snap.get("ok"):
+            full_sha = str(snap.get("head_sha") or "") or "no-git"
+            branch = str(snap.get("branch") or "") or "unknown"
+            dirty_pre = "\n".join(snap.get("dirty_files") or ())
+            return full_sha, branch, dirty_pre
+        find_gd = getattr(S, "_find_git_dirs", None)
+        if callable(find_gd) and find_gd(os.getcwd()) is None:
+            return "no-git", "unknown", ""
+
+    r_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    full_sha = r_head.stdout.strip() if r_head.returncode == 0 and r_head.stdout.strip() else "no-git"
+    r_br = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
+    if r_br.returncode == 0 and r_br.stdout.strip():
+        branch = r_br.stdout.strip()
+    else:
+        r_ab = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
+        branch = r_ab.stdout.strip() if r_ab.returncode == 0 and r_ab.stdout.strip() else "unknown"
+    r_st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], capture_output=True, text=True)
+    dirty_pre = r_st.stdout.rstrip("\n") if r_st.returncode == 0 else ""
+    return full_sha, branch, dirty_pre
+
+
 def _is_tool_ready(tool_path: Path) -> bool:
     if not tool_path.is_file():
         return False
@@ -5404,11 +6120,9 @@ def _is_tool_ready(tool_path: Path) -> bool:
 
 
 def main() -> int:
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if top.returncode == 0 and top.stdout.strip() and Path(top.stdout.strip()).is_dir():
-        os.chdir(top.stdout.strip())
-
     cfg = _parse_args(sys.argv[1:])
+    _chdir_repo_root()
+
     mode: str = cfg["mode"]
     task: str = cfg["task"]
     lane: str = cfg["lane"]
@@ -5423,17 +6137,11 @@ def main() -> int:
     require_gitleaks: bool = cfg["require_gitleaks"]
     skip_ac: bool = cfg["skip_ac"]
     record_event: bool = cfg["record_event"]
+    subprocess_checks: bool = cfg["subprocess_checks"]
 
     start_epoch = time.time()
-    r_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
-    full_sha = r_head.stdout.strip() if r_head.returncode == 0 and r_head.stdout.strip() else "no-git"
+    full_sha, branch, dirty_pre = _read_repo_preflight()
     sha = full_sha[:7]
-    r_br = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
-    if r_br.returncode == 0 and r_br.stdout.strip():
-        branch = r_br.stdout.strip()
-    else:
-        r_ab = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
-        branch = r_ab.stdout.strip() if r_ab.returncode == 0 and r_ab.stdout.strip() else "unknown"
     safe_branch = _safe_token(branch, "unknown")
 
     if lane == "integration":
@@ -5477,7 +6185,7 @@ def main() -> int:
                 fh.write(line + "\n")
 
     try:
-        meta = _compute_gate_meta_inproc(cfg["base"], compute_sens=dry_run)
+        meta = _compute_gate_meta_inproc(cfg["base"], compute_sens=dry_run, cur_branch=branch)
     except ValueError as exc:
         print(f"[FAIL] base-resolve: unable to resolve base ref '{cfg['base'] or 'auto'}' ({exc})", file=sys.stderr)
         emit_done(2, "invalid-base", 1, 0)
@@ -5496,9 +6204,6 @@ def main() -> int:
             print(f"[FAIL] base-resolve: base '{base}' equals HEAD on '{safe_branch}' (pass real integration base)", file=sys.stderr)
             emit_done(2, "invalid-base", 1, 0)
             return 2
-
-    r_st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], capture_output=True, text=True)
-    dirty_pre = r_st.stdout.rstrip("\n") if r_st.returncode == 0 else ""
 
     if dry_run:
         dirty_cnt = len([ln for ln in dirty_pre.splitlines() if ln.strip()])
@@ -5569,9 +6274,14 @@ def main() -> int:
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
 
+    def _invoke_static_or_subproc(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+        if not subprocess_checks and _can_run_inproc(tool_path):
+            return _invoke_tool_inproc(tool_path, args, extra_env=extra_env)
+        return _invoke_tool(tool_path, args, extra_env=extra_env)
+
     def run_step(name: str, tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
         cmd_str = " ".join([str(tool_path)] + args)
-        rc, out = _invoke_tool(tool_path, args, extra_env=extra_env)
+        rc, out = _invoke_static_or_subproc(tool_path, args, extra_env=extra_env)
         record_step_result(name, cmd_str, rc, out)
         return rc, out
 
@@ -5704,13 +6414,19 @@ def main() -> int:
         queue_static("lessons-reflect", "lessons-reflect", ["--check"])
 
     if static_jobs:
-        with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
-            futs = [
-                (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
-                for name, tp, t_args in static_jobs
-            ]
-            for name, cmd_str, fut in futs:
-                rc_j, out_j = fut.result()
+        if subprocess_checks:
+            with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
+                futs = [
+                    (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
+                    for name, tp, t_args in static_jobs
+                ]
+                for name, cmd_str, fut in futs:
+                    rc_j, out_j = fut.result()
+                    record_step_result(name, cmd_str, rc_j, out_j)
+        else:
+            for name, tp, t_args in static_jobs:
+                cmd_str = " ".join([str(tp)] + t_args)
+                rc_j, out_j = _invoke_static_or_subproc(tp, t_args)
                 record_step_result(name, cmd_str, rc_j, out_j)
 
     # 4a. Detached-worktree red->green mechanical proof
@@ -6080,7 +6796,7 @@ def main() -> int:
             diff_files, _ = S.git_diff_names(base, "HEAD")
             c_files = [p for p in diff_files if not p.startswith(S.META_PREFIXES) and not p.lower().endswith(".md")]
             for cf in c_files[:8]:
-                prc, pout = _invoke_tool(ci_bin, ["affected", cf, "--compact"])
+                prc, pout = _invoke_static_or_subproc(ci_bin, ["affected", cf, "--compact"])
                 out_l = pout.strip().splitlines()
                 if prc == 0 and out_l:
                     blast_lines.append(f"- `{cf}`: {out_l[0]}")
@@ -6460,7 +7176,7 @@ if __name__ == "__main__":
 
 ~~~~python
 #!/usr/bin/env python3
-"""Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof cheats (Dafny/Lean/Coq/Verus/Kani), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits, and deleted tests. Also supports --redact."""
+"""Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof & C23/Blood anti-cheat (Dafny/Lean/Coq/Verus/Kani/C23/Blood), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits (including Blood/Zig/FTLC/vcpkg), and deleted tests. Also supports --redact."""
 from __future__ import annotations
 import argparse, re, subprocess, sys
 from pathlib import Path
@@ -6474,10 +7190,13 @@ SKIP_EXTS = (".md", ".txt")
 CODE_EXTS = (
     ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
     ".rs", ".go", ".java", ".kt", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp",
-    ".swift", ".rb", ".php", ".vue", ".svelte", ".zig", ".ex", ".exs",
+    ".swift", ".rb", ".php", ".vue", ".svelte", ".zig", ".blood", ".ex", ".exs",
     ".dfy", ".lean", ".v", ".sh", ".bash", ".sql", ".tf", ".hcl",
     ".yaml", ".yml", ".json", ".toml",
 )
+C_CPP_EXTS = (".c", ".h", ".cc", ".cpp", ".hpp")
+_TS_EXTS = (".ts", ".tsx", ".mts", ".cts")
+_CHAR_ONLY_QUOTE_EXTS = (".rs", ".blood", ".c", ".h", ".cc", ".cpp", ".hpp", ".zig", ".go", ".java", ".kt", ".cs", ".swift")
 SENSITIVE_PREFIXES = (".github/workflows/", ".github/actions/", ".cargo/config")
 SENSITIVE_BASENAMES = {
     "tsconfig.json", "jsconfig.json", "oxlint.json", ".oxlintrc.json", "biome.json", "biome.jsonc",
@@ -6491,6 +7210,8 @@ SENSITIVE_BASENAMES = {
     ".npmrc", ".yarnrc.yml", ".pnpmfile.cjs",
     "gemfile", "composer.json", "pnpm-workspace.yaml", "directory.packages.props",
     "sitecustomize.py", "usercustomize.py",
+    "workspace.blood", "blood.toml", "package.blood", "package.lock",
+    "build.zig", "build.zig.zon", "ftlc.toml", "vcpkg.json",
 }
 SENSITIVE_BASENAME_PREFIXES = (
     "vitest.config.", "jest.config.", "eslint.config.", ".eslintrc", "tsconfig.", ".golangci.", ".gitleaks",
@@ -6504,6 +7225,10 @@ RULES = [
     ("empty catch block", re.compile(r"\bcatch\s*(\([^)]*\))?\s*\{\s*\}")),
     ("leftover debug call", re.compile(r"\b(console\.log|dbg!|breakpoint|pdb\.set_trace)\s*\(")),
 ]
+_RULES_PROD_LIT_RE = re.compile(r"expect|assert|catch|console\.log|dbg!|breakpoint|pdb\.set_trace")
+_RULES_TEST_LIT_RE = re.compile(
+    r"expect|assert|catch|\.skip|\.only|#\[ignore|#\[cfg|pytest\.mark|it\.todo|todo!|t\.Skip|xit|xtest|xdescribe|fit|fdescribe|test\.fixme"
+)
 TS_ANY_RE = re.compile(r"(?:[:<,=]\s*any\b|\bas\s+any\b)")
 SUPPRESS_RE = re.compile(
     r"(@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable|biome-ignore|oxlint-disable|"
@@ -6512,9 +7237,20 @@ SUPPRESS_RE = re.compile(
     r"(?:#|//)\s*#?nosec\b|nosemgrep|pragma:\s*no\s*cover|(?:istanbul|c8|v8)\s+ignore|\b(TODO|FIXME)\b)",
     re.I,
 )
+_SUPPRESS_LOW_RE = re.compile(r"ignore|disable|@ts-|noqa|nolint|nosec|nosemgrep|allow|pragma:|todo|fixme")
+_LOW_LINE_PRE_RE = re.compile(
+    r"ignore|disable|@ts-|noqa|nolint|nosec|nosemgrep|allow|pragma:|todo|fixme|"
+    r"lorem|game-changer|supercharge|revolutionize|fast-paced|key|secret|token|pass"
+)
+_SEC_PRE_RE = re.compile(
+    r"PRIVATE KEY|AKIA|ASIA|gh[pousr]_|github_pat_|xox[abeoprs]-|[sr]k_(?:live|test)_|sk-|AIza|npm_|pypi-|hf_|SG\.|SK[0-9a-f]{4}|eyJ|Bearer |://"
+)
+_USE_SEC_PRE = S.sha256_text(S.SECRET_RE.pattern)[:16] == "5a048d9ea6514fd7"
+_USE_ENTROPY_PRE = S.sha256_text(S.SECRET_ASSIGN_RE.pattern)[:16] == "5fdf98142cce500a"
 TASK_ID_RE = re.compile(r"\bT-0*[1-9]\d*\b")
 ADR_RE = re.compile(r"\bD-0*[1-9]\d*\b")
 PY_TEST_FILE_RE = re.compile(r"(^|/)test_[^/]+\.py$", re.I)
+NATIVE_TEST_FILE_RE = re.compile(r"(^|/)test_[^/]+\.(?:c|cc|cpp|h|hpp|blood|zig)$", re.I)
 RUST_SKIP_RE = re.compile(r"(#\s*\[\s*ignore\b|#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\])")
 BLANKET_DISABLE_RE = re.compile(
     r"(/\*\s*eslint-disable(?:-next-line|-line)?\s*(?:(?:--|//)[^*]*)?\*/|"
@@ -6537,16 +7273,54 @@ PROTECTED_RULE_TOKEN_RE = re.compile(
     re.I,
 )
 DAFNY_SPOOF_RE = re.compile(r"(\.dfy\(\d+,\d+\):|Dafny program verifier finished)")
+_DFY_ASSUME_RE = re.compile(r"\bassume\b")
+_DFY_VERIFY_FALSE_RE = re.compile(r"\{:\s*verify\s+false\s*\}")
+_DFY_DECREASES_STAR_RE = re.compile(r"\bdecreases\s+\*")
+_DFY_DECREASES_END_RE = re.compile(r"\bdecreases\s*$")
+_DFY_EXPECT_RE = re.compile(r"\bexpect\b")
+_DFY_AXIOM_RE = re.compile(r"\{:\s*(?:axiom|extern)\b")
+_DFY_ATTR_OPEN_RE = re.compile(r"\{:")
+_LEAN_SORRY_RE = re.compile(r"\b(sorry|sorryAx|admit)\b")
+_LEAN_AXIOM_RE = re.compile(r"(\baxiom\b|\bnative_decide\b|@\[[^\]]*\b(?:implemented_by|extern)\b)")
+_LEAN_ATTR_AXIOM_RE = re.compile(r"@\[[^\]]*\b(?:implemented_by|extern)\b")
+_LEAN_ATTR_OPEN_RE = re.compile(r"@\[")
+_COQ_ADMIT_RE = re.compile(r"\b(Admitted|admit|give_up)\s*[.;]")
+_COQ_AXIOM_RE = re.compile(r"\b(?:Axioms?|Parameters?|Conjectures?)\b")
+_RS_ADMIT_RE = re.compile(r"\badmit\s*\(\s*\)")
+_RS_TRUSTED_RE = re.compile(r"(?:#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b|\b(?:kani::)?assume\s*\(|\bassert_unchecked\s*\()")
+_RS_ATTR_TRUSTED_RE = re.compile(r"#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b")
+_RS_ATTR_OPEN_RE = re.compile(r"#\s*!?\s*\[")
+_RS_ADMIT_END_RE = re.compile(r"\badmit\s*$")
+_RS_ASSUME_END_RE = re.compile(r"\b(?:kani::)?assume\s*$")
+_RS_ASSERT_UNCHK_END_RE = re.compile(r"\bassert_unchecked\s*$")
+C_ASSUME_CHEAT_RE = re.compile(
+    r"(?:\[\s*\[\s*(?:[^\[\]]*,\s*)?(?:(?:gnu|clang)\s*::\s*)?assume\s*\(\s*\(?\s*(?:false|0(?:[xX]0+)?[uUlL]{0,3}|NULL|nullptr|!\s*(?:true|1))\s*\)?\s*\)\s*(?:,[^\[\]]*)?\]\s*\]"
+    r"|\b(?:__builtin_assume|__assume)\s*\(\s*\(?\s*(?:false|0(?:[xX]0+)?[uUlL]{0,3}|NULL|nullptr|!\s*(?:true|1))\s*\)?\s*\))"
+)
+C_NDEBUG_RE = re.compile(r"^\s*#\s*define\s+NDEBUG\b")
+C_TAUT_ASSERT_RE = re.compile(r"\bassert\s*\(\s*\(?\s*(?:true|1(?:[uUlL]{1,3})?)\s*\)?\s*\)")
+_C_ATTR_OPEN_RE = re.compile(r"\[\s*\[")
+BLOOD_SKIP_RE = re.compile(r"(?:(?<![A-Za-z0-9_])@skip\b|#\s*\[\s*(?:skip|ignore)\b|\btodo!\s*\()")
+BLOOD_TAUT_ASSERT_RE = re.compile(r"\bassert\s*\(\s*\(?\s*true\s*\)?\s*\)")
+_WS_RE = re.compile(r"\s+")
+_RS_COLON_RE = re.compile(r"\s*::\s*")
 PY_EXCEPT_INLINE_RE = re.compile(r"^\s*except\b[^:]*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 PY_EXCEPT_HDR_RE = re.compile(r"^\s*except\b[^:]*:\s*(?:#.*)?$")
 PY_PASS_ONLY_RE = re.compile(r"^\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 CATCH_OPEN_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?://.*)?$")
 CLOSE_BRACE_ONLY_RE = re.compile(r"^\s*\}\s*(?://.*)?$")
 TEST_DEF_RE = re.compile(
-    r"^\s*((?:async\s+)?def\s+test_|#\[(?:(?:tokio|async_std)::)?test(?:\s*\([^\)]*\))?\]|#\[rstest(?:\s*\([^\)]*\))?\]|(?:it|test)(?:\.each)?\s*\(|Deno\.test\s*\(|func\s+Test[A-Z]\w*\s*\(|@Test\b)"
+    r"^\s*((?:async\s+)?def\s+test_|#\[(?:(?:tokio|async_std)::)?test(?:\s*\([^\)]*\))?\]|#\[rstest(?:\s*\([^\)]*\))?\]|#\[property(?:\s*\([^\)]*\))?\]|(?:it|test)(?:\.each)?\s*\(|Deno\.test\s*\(|func\s+Test[A-Z]\w*\s*\(|@[Tt]est\b|@property\b|(?:test|property)\s+\")"
 )
+_TEST_DEF_FIRST_CHARS = frozenset("ad#itDf@p")
 DAFNY_STRIP_RE = re.compile(r'@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|//.*|/\*.*?\*/')
 RUST_STRIP_RE = re.compile(r'r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|//.*|/\*.*?\*/')
+C_STRIP_RE = re.compile(
+    r'R"([^\s()\\]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\])*"|\'(?:\\(?:x[0-9a-fA-F]{1,4}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3}|.)|[^\'\\])\'|//.*|/\*.*?\*/|/\*.*'
+)
+BLOOD_STRIP_RE = re.compile(
+    r'r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|\'(?:\\(?:x[0-9a-fA-F]{1,2}|u\{[0-9a-fA-F_]+\}|.)|[^\'\\])\'|//.*|/\*.*?\*/|/\*.*'
+)
 TS_STRIP_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//.*|/\*.*?\*/')
 LEAN_STRIP_RE = re.compile(r'"(?:\\.|[^"\\])*"|--.*|/-.*?-/' )
 COQ_STRIP_RE = re.compile(r'"(?:""|[^"])*"|\(\*.*?\*\)')
@@ -6571,13 +7345,21 @@ def has_valid_tracking(code: str, auth_ref: str) -> bool:
 
 def is_test_file(path: str) -> bool:
     low = path.lower()
-    return S.is_test_path(low) or bool(PY_TEST_FILE_RE.search(low))
+    return S.is_test_path(low) or bool(PY_TEST_FILE_RE.search(low)) or bool(NATIVE_TEST_FILE_RE.search(low))
+
+def is_test_def_line(low_f: str, code: str) -> bool:
+    m = TEST_DEF_RE.search(code)
+    if not m:
+        return False
+    if m.group(1) == "@property" and not low_f.endswith(".blood"):
+        return False
+    return True
 
 def _strip_single_pass(rx: re.Pattern, code: str) -> str:
     """Single-pass left-to-right string & comment stripper immune to raw-string & comment interleaving."""
-    return rx.sub(lambda m: '""' if m.group(0).startswith(('"', "'", "`", '@"', 'r"', 'r#')) else " ", code)
+    return rx.sub(lambda m: '""' if m.group(0).startswith(('"', "'", "`", '@"', 'r"', 'r#', 'R"')) else " ", code)
 
-def _find_unclosed_block_comment_start(code: str) -> int:
+def _find_unclosed_block_comment_start(code: str, *, single_quote_strings: bool = True) -> int:
     """Return index of an unclosed '/*' outside string literals and '//' comments, or -1."""
     i, n = 0, len(code)
     in_q = ""
@@ -6599,8 +7381,39 @@ def _find_unclosed_block_comment_start(code: str) -> int:
                 in_q = ""
             i += 1
             continue
-        if ch in ('"', "'", "`"):
+        if not single_quote_strings and ch == "r" and (i == 0 or code[i - 1] == "b" or not (code[i - 1].isalnum() or code[i - 1] == "_")):
+            j = i + 1
+            while j < n and code[j] == "#":
+                j += 1
+            if j < n and code[j] == '"':
+                end_tok = '"' + ("#" * (j - i - 1))
+                end_pos = code.find(end_tok, j + 1)
+                if end_pos < 0:
+                    break
+                i = end_pos + len(end_tok)
+                continue
+        if not single_quote_strings and ch == "R" and i + 1 < n and code[i + 1] == '"':
+            lp = code.find("(", i + 2)
+            if lp >= 0 and lp - (i + 2) <= 16:
+                delim = code[i + 2 : lp]
+                if not any(c.isspace() or c in "()\\" for c in delim):
+                    end_tok = ")" + delim + '"'
+                    end_pos = code.find(end_tok, lp + 1)
+                    if end_pos < 0:
+                        break
+                    i = end_pos + len(end_tok)
+                    continue
+        if ch in ('"', "`") or (single_quote_strings and ch == "'"):
             in_q = ch
+            i += 1
+            continue
+        if not single_quote_strings and ch == "'":
+            if i + 2 < n and code[i + 1] != "\\" and code[i + 2] == "'":
+                i += 3
+                continue
+            if i + 3 < n and code[i + 1] == "\\" and code[i + 3] == "'":
+                i += 4
+                continue
             i += 1
             continue
         if ch == "/" and i + 1 < n:
@@ -6640,6 +7453,8 @@ def _advance_delim_depth(s: str, depth: int, open_ch: str, close_ch: str) -> tup
     return depth, -1
 
 def _check_suppression_text(path: str, line_no: int, text: str, auth_ref: str, *, unclosed_blk: bool = False) -> list[str]:
+    if not text or not _SUPPRESS_LOW_RE.search(text.lower()):
+        return []
     out: list[str] = []
     chk = (text.rstrip() + " */") if (unclosed_blk and "*/" not in text) else text
     if BLANKET_DISABLE_RE.search(chk):
@@ -6665,42 +7480,48 @@ def is_sensitive_config(path: str) -> bool:
         return True
     return (name in SENSITIVE_BASENAMES) or any(name.startswith(p) for p in SENSITIVE_BASENAME_PREFIXES)
 
-def scan_formal_proof_line(path: str, line_no: int, code: str, auth_ref: str = "") -> list[str]:
-    """Zero-trust anti-cheat scan for formal proof/spec files (Dafny, Lean 4, Coq/Rocq, Rust Verus/Kani)."""
+def scan_formal_proof_line(path: str, line_no: int, code: str, auth_ref: str = "", *, _stripped: str | None = None) -> list[str]:
+    """Zero-trust anti-cheat scan for formal proof/spec & C23/C++23 contract files (Dafny, Lean 4, Coq/Rocq, Rust Verus/Kani, C23/C++23)."""
     low = path.lower()
     out: list[str] = []
     if low.endswith(".dfy"):
         if DAFNY_SPOOF_RE.search(code):
             out.append(f"{path}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
-        stripped = _strip_single_pass(DAFNY_STRIP_RE, code)
-        if re.search(r"\bassume\b", stripped):
+        stripped = _strip_single_pass(DAFNY_STRIP_RE, code) if _stripped is None else _stripped
+        if _DFY_ASSUME_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'assume' forbidden): {code.strip()[:100]}")
-        if re.search(r"\{:\s*verify\s+false\s*\}", stripped):
+        if _DFY_VERIFY_FALSE_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {code.strip()[:100]}")
-        if re.search(r"\bdecreases\s+\*", stripped):
+        if _DFY_DECREASES_STAR_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
-        if low.endswith(".proof.dfy") and re.search(r"\bexpect\b", stripped):
+        if low.endswith(".proof.dfy") and _DFY_EXPECT_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'expect' forbidden in .proof.dfy): {code.strip()[:100]}")
-        if re.search(r"\{:\s*(?:axiom|extern)\b", stripped) and not has_accepted_adr(code, auth_ref):
+        if _DFY_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {code.strip()[:100]}")
     elif low.endswith(".lean"):
-        stripped = _strip_single_pass(LEAN_STRIP_RE, code)
-        if re.search(r"\b(sorry|sorryAx|admit)\b", stripped):
+        stripped = _strip_single_pass(LEAN_STRIP_RE, code) if _stripped is None else _stripped
+        if _LEAN_SORRY_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Lean 'sorry'/'admit' forbidden): {code.strip()[:100]}")
-        if re.search(r"(\baxiom\b|\bnative_decide\b|@\[[^\]]*\b(?:implemented_by|extern)\b)", stripped) and not has_accepted_adr(code, auth_ref):
+        if _LEAN_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {code.strip()[:100]}")
     elif low.endswith(".v"):
-        stripped = _strip_single_pass(COQ_STRIP_RE, code)
-        if re.search(r"\b(Admitted|admit|give_up)\s*[.;]", stripped):
+        stripped = _strip_single_pass(COQ_STRIP_RE, code) if _stripped is None else _stripped
+        if _COQ_ADMIT_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {code.strip()[:100]}")
-        if re.search(r"\b(?:Axioms?|Parameters?|Conjectures?)\b", stripped) and not has_accepted_adr(code, auth_ref):
+        if _COQ_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Coq Axiom/Parameter/Conjecture requires owner ADR D-nnn: {code.strip()[:100]}")
     elif low.endswith(".rs"):
-        stripped = _strip_single_pass(RUST_STRIP_RE, code)
-        if re.search(r"\badmit\s*\(\s*\)", stripped):
+        stripped = _strip_single_pass(RUST_STRIP_RE, code) if _stripped is None else _stripped
+        if _RS_ADMIT_RE.search(stripped):
             out.append(f"{path}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
-        if re.search(r"(?:#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b|\b(?:kani::)?assume\s*\(|\bassert_unchecked\s*\()", stripped) and not has_accepted_adr(code, auth_ref):
+        if _RS_TRUSTED_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
             out.append(f"{path}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+    elif low.endswith(C_CPP_EXTS):
+        stripped = _strip_single_pass(C_STRIP_RE, code) if _stripped is None else _stripped
+        if "assume" in stripped and C_ASSUME_CHEAT_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
+            out.append(f"{path}:{line_no}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {code.strip()[:100]}")
+        if "NDEBUG" in stripped and C_NDEBUG_RE.match(stripped) and not has_accepted_adr(code, auth_ref):
+            out.append(f"{path}:{line_no}: C/C++ disabled assertions cheat ('#define NDEBUG' requires owner ADR D-nnn): {code.strip()[:100]}")
     return out
 
 def load_task_auth(task_ref: str, base: str = "") -> tuple[str, list[str]]:
@@ -6774,15 +7595,18 @@ def main():
         print(f"ERROR: git diff --name-status failed: {ns_err}", file=sys.stderr)
         sys.exit(2)
     seen_prot: set[str] = set()
-    pc_bootstrap = getattr(S, "is_project_checks_bootstrap", lambda _b="": False)(auth_ref)
+    pc_bootstrap: bool | None = None
     for status, p in ns_pairs:
         if not status.startswith("D") and S.is_env_file(p) and f"env:{p}" not in seen_prot:
             seen_prot.add(f"env:{p}")
             hits.append(f"{p}:0: committed .env file (commit .env.example only)")
         if args.lane != "integration" and p not in seen_prot:
             p_low = S.norm_rel_path(p).lower()
-            if p_low == "scripts/verify/project-checks.sh" and pc_bootstrap:
-                continue
+            if p_low == "scripts/verify/project-checks.sh":
+                if pc_bootstrap is None:
+                    pc_bootstrap = getattr(S, "is_project_checks_bootstrap", lambda _b="": False)(auth_ref)
+                if pc_bootstrap:
+                    continue
             if S.is_policy_or_immutable(p):
                 seen_prot.add(p)
                 hits.append(f"{p}:0: immutable verification script/hook/config modified/deleted/renamed outside integration lane")
@@ -6809,39 +7633,77 @@ def main():
     dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
     prev_dfy_decreases = False
     lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
+    c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
+    blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
 
     def _flush_multiline_state() -> None:
         nonlocal in_blk_comment, blk_comment_file, blk_comment_ln, blk_comment_buf
         nonlocal rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf
         nonlocal dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf
         nonlocal lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf
+        nonlocal c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf
+        nonlocal blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf
         if in_blk_comment and blk_comment_buf:
-            joined = re.sub(r"\s+", " ", " ".join(blk_comment_buf))
+            joined = _WS_RE.sub(" ", " ".join(blk_comment_buf))
             hits.extend(_check_suppression_text(blk_comment_file, blk_comment_ln, joined, auth_ref, unclosed_blk=True))
         in_blk_comment, blk_comment_file, blk_comment_ln, blk_comment_buf = False, "", 0, []
         if rs_attr_buf:
-            j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in rs_attr_buf))
-            j_str = re.sub(r"\s*::\s*", "::", re.sub(r"\s+", " ", " ".join(s for _, s in rs_attr_buf)))
-            if re.search(r"#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
+            j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
+            if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
                 hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
             if RUST_SKIP_RE.search(j_str):
                 hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
             hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
         rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
         if dfy_attr_buf:
-            j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in dfy_attr_buf))
-            j_str = re.sub(r"\s+", " ", " ".join(s for _, s in dfy_attr_buf))
-            if re.search(r"\{:\s*verify\s+false\s*\}", j_str):
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
+            if _DFY_VERIFY_FALSE_RE.search(j_str):
                 hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
-            if re.search(r"\{:\s*(?:axiom|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
+            if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
                 hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
         dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
         if lean_attr_buf:
-            j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in lean_attr_buf))
-            j_str = re.sub(r"\s+", " ", " ".join(s for _, s in lean_attr_buf))
-            if re.search(r"@\[[^\]]*\b(?:implemented_by|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
+            if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
                 hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
         lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
+        if c_attr_buf:
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
+            j_chk = (j_str + ("]" * c_attr_depth)) if c_attr_depth > 0 else j_str
+            if "assume" in j_chk and C_ASSUME_CHEAT_RE.search(j_chk) and not has_accepted_adr(j_raw, auth_ref):
+                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+        c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
+        if blood_attr_buf:
+            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
+            j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
+            if BLOOD_SKIP_RE.search(j_str):
+                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+            hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
+        blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
+
+    last_file = None
+    low_f = ""
+    f_skip_all = False
+    f_skip_code = False
+    f_is_playbook = False
+    f_is_test = False
+    f_c_comments = False
+    f_single_quote_str = True
+    f_is_py = False
+    f_is_ts = False
+    f_is_rs = False
+    f_is_dfy = False
+    f_is_lean = False
+    f_is_coq = False
+    f_is_c = False
+    f_is_blood = False
+    f_rules_pre = _RULES_PROD_LIT_RE
+    use_sec_pre = _USE_SEC_PRE
+    use_entropy_pre = _USE_ENTROPY_PRE
 
     for ev, cur_file, line_no, code in S.iter_unified_diff(diff_res.stdout, commit_marker=""):
         if ev in ("diff", "file", "hunk"):
@@ -6857,205 +7719,349 @@ def main():
             continue
         if not cur_file:
             continue
-        if ev == "add":
-            if cur_file not in SKIP_CODE_SCAN:
-                if S.SECRET_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: secret literal detected (redact & rotate)")
-                elif S.high_entropy_secret_hit(code):
-                    hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
-                if cur_file != "docs/PLAYBOOK.md" and SLOP_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
-            if cur_file in SKIP_CODE_SCAN or cur_file.lower().endswith(SKIP_EXTS):
-                continue
+        if cur_file != last_file:
+            last_file = cur_file
             low_f = cur_file.lower()
-            is_test = is_test_file(cur_file)
+            f_skip_all = cur_file in SKIP_CODE_SCAN
+            f_skip_code = f_skip_all or low_f.endswith(SKIP_EXTS)
+            f_is_playbook = cur_file == "docs/PLAYBOOK.md"
+            f_is_test = False if f_skip_code else is_test_file(cur_file)
+            f_c_comments = not low_f.endswith(_NON_C_COMMENT_EXTS)
+            f_single_quote_str = not low_f.endswith(_CHAR_ONLY_QUOTE_EXTS)
+            f_is_py = low_f.endswith(".py")
+            f_is_ts = low_f.endswith(_TS_EXTS)
+            f_is_rs = low_f.endswith(".rs")
+            f_is_dfy = low_f.endswith(".dfy")
+            f_is_lean = low_f.endswith(".lean")
+            f_is_coq = low_f.endswith(".v")
+            f_is_c = low_f.endswith(C_CPP_EXTS)
+            f_is_blood = low_f.endswith(".blood")
+            f_rules_pre = _RULES_TEST_LIT_RE if f_is_test else _RULES_PROD_LIT_RE
+        if ev == "add":
+            lstripped = code.lstrip()
+            if not lstripped:
+                continue
+            low_code = code.lower()
+            low_hit = _LOW_LINE_PRE_RE.search(low_code)
+            if not f_skip_all:
+                if (not use_sec_pre or _SEC_PRE_RE.search(code)) and S.SECRET_RE.search(code):
+                    hits.append(f"{cur_file}:{line_no}: secret literal detected (redact & rotate)")
+                elif (low_hit or not use_entropy_pre) and len(code) >= 27 and ("=" in code or ":" in code) and S.high_entropy_secret_hit(code):
+                    hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
+                if low_hit and not f_is_playbook and SLOP_RE.search(code):
+                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
+            if f_skip_code:
+                continue
 
             # Track multiline block comments (/* ... */) so split eslint-disable/biome-ignore/oxlint-disable cannot evade
             defer_suppression = False
             code_for_single_sup = code
-            if not low_f.endswith(_NON_C_COMMENT_EXTS):
+            active_code = code
+            if f_c_comments:
                 if in_blk_comment:
                     end_idx = code.find("*/")
                     if end_idx >= 0:
                         blk_comment_buf.append(code[: end_idx + 2])
-                        joined_blk = re.sub(r"\s+", " ", " ".join(blk_comment_buf))
+                        joined_blk = _WS_RE.sub(" ", " ".join(blk_comment_buf))
                         hits.extend(_check_suppression_text(blk_comment_file, blk_comment_ln, joined_blk, auth_ref))
                         in_blk_comment, blk_comment_file, blk_comment_ln, blk_comment_buf = False, "", 0, []
                         code_for_single_sup = code[end_idx + 2 :]
+                        active_code = code_for_single_sup
                         if not code_for_single_sup.strip():
                             defer_suppression = True
                     else:
                         blk_comment_buf.append(code)
                         defer_suppression = True
-                if not in_blk_comment:
-                    blk_pos = _find_unclosed_block_comment_start(code_for_single_sup)
+                        active_code = ""
+                if not in_blk_comment and "/*" in code_for_single_sup:
+                    blk_pos = _find_unclosed_block_comment_start(code_for_single_sup, single_quote_strings=f_single_quote_str)
                     if blk_pos >= 0:
                         in_blk_comment = True
                         blk_comment_file = cur_file
                         blk_comment_ln = line_no
                         blk_comment_buf = [code_for_single_sup[blk_pos:]]
                         code_for_single_sup = code_for_single_sup[:blk_pos]
+                        active_code = code_for_single_sup
                         if not code_for_single_sup.strip():
                             defer_suppression = True
 
-            # Track multiline proof/attribute constructs (.rs, .dfy, .lean)
+            # Track multiline proof/attribute constructs (.rs, .dfy, .lean, C/C++, .blood) & run fast-filtered anti-cheat checks
             defer_proof_attr = False
-            if low_f.endswith(".rs"):
-                rs_str = _strip_single_pass(RUST_STRIP_RE, code)
-                if prev_rs_tok and rs_str.lstrip().startswith("("):
-                    if prev_rs_tok == "admit":
-                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
-                    elif not has_accepted_adr(prev_rs_raw + " " + code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
-                    prev_rs_tok, prev_rs_raw = "", ""
-                if re.search(r"\badmit\s*$", rs_str):
-                    prev_rs_tok, prev_rs_raw = "admit", code
-                elif re.search(r"\b(?:kani::)?assume\s*$", rs_str):
-                    prev_rs_tok, prev_rs_raw = "assume", code
-                elif re.search(r"\bassert_unchecked\s*$", rs_str):
-                    prev_rs_tok, prev_rs_raw = "assert_unchecked", code
-                elif rs_str.strip():
-                    prev_rs_tok, prev_rs_raw = "", ""
-                if rs_attr_depth > 0:
-                    rs_attr_depth, close_pos = _advance_delim_depth(rs_str, rs_attr_depth, "[", "]")
-                    rs_attr_buf.append((code, rs_str[: close_pos + 1] if close_pos >= 0 else rs_str))
-                    defer_proof_attr = True
-                    defer_suppression = True
-                    if rs_attr_depth <= 0:
-                        j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in rs_attr_buf))
-                        j_str = re.sub(r"\s*::\s*", "::", re.sub(r"\s+", " ", " ".join(s for _, s in rs_attr_buf)))
-                        if re.search(r"#\s*\[\s*verifier(?:::|\()\s*(?:external|external_body|external_fn_specification|assume_specification)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
-                            hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
-                        if RUST_SKIP_RE.search(j_str):
-                            hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
-                        hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
-                        rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
-                        if close_pos >= 0:
-                            rem_rs = rs_str[close_pos + 1 :]
-                            if rem_rs.strip():
-                                hits.extend(scan_formal_proof_line(cur_file, line_no, rem_rs, auth_ref=auth_ref))
-                else:
-                    bal = 0
-                    for m_ra in re.finditer(r"#\s*!?\s*\[", rs_str):
-                        d = _unclosed_delim_depth(rs_str, m_ra.start(), "[", "]")
-                        if d > 0:
-                            bal = d
-                            break
-                    if bal > 0:
-                        rs_attr_depth, rs_attr_file, rs_attr_ln = bal, cur_file, line_no
-                        rs_attr_buf = [(code, rs_str)]
+            taut_hit = False
+            blood_skip_hit = False
+            rules_code = code
+            if f_is_rs:
+                if rs_attr_depth > 0 or prev_rs_tok or "admit" in code or "assume" in code or "assert_unchecked" in code or ("#" in code and "[" in code):
+                    rs_str = _strip_single_pass(RUST_STRIP_RE, code)
+                    if prev_rs_tok and rs_str.lstrip().startswith("("):
+                        if prev_rs_tok == "admit":
+                            hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+                        elif not has_accepted_adr(prev_rs_raw + " " + code, auth_ref):
+                            hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+                        prev_rs_tok, prev_rs_raw = "", ""
+                    if _RS_ADMIT_END_RE.search(rs_str):
+                        prev_rs_tok, prev_rs_raw = "admit", code
+                    elif _RS_ASSUME_END_RE.search(rs_str):
+                        prev_rs_tok, prev_rs_raw = "assume", code
+                    elif _RS_ASSERT_UNCHK_END_RE.search(rs_str):
+                        prev_rs_tok, prev_rs_raw = "assert_unchecked", code
+                    elif rs_str.strip():
+                        prev_rs_tok, prev_rs_raw = "", ""
+                    if rs_attr_depth > 0:
+                        rs_attr_depth, close_pos = _advance_delim_depth(rs_str, rs_attr_depth, "[", "]")
+                        rs_attr_buf.append((code, rs_str[: close_pos + 1] if close_pos >= 0 else rs_str))
                         defer_proof_attr = True
                         defer_suppression = True
-                if not defer_proof_attr and not is_test and RUST_SKIP_RE.search(rs_str):
-                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
-            elif low_f.endswith(".dfy"):
-                dfy_str = _strip_single_pass(DAFNY_STRIP_RE, code)
-                if prev_dfy_decreases and dfy_str.lstrip().startswith("*"):
-                    hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
-                    prev_dfy_decreases = False
-                if re.search(r"\bdecreases\s*$", dfy_str):
-                    prev_dfy_decreases = True
-                elif dfy_str.strip():
-                    prev_dfy_decreases = False
-                if dfy_attr_depth > 0:
-                    dfy_attr_depth, close_pos = _advance_delim_depth(dfy_str, dfy_attr_depth, "{", "}")
-                    dfy_attr_buf.append((code, dfy_str[: close_pos + 1] if close_pos >= 0 else dfy_str))
-                    defer_proof_attr = True
-                    if dfy_attr_depth <= 0:
-                        j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in dfy_attr_buf))
-                        j_str = re.sub(r"\s+", " ", " ".join(s for _, s in dfy_attr_buf))
-                        if re.search(r"\{:\s*verify\s+false\s*\}", j_str):
-                            hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
-                        if re.search(r"\{:\s*(?:axiom|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
-                            hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
-                        dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
-                        if DAFNY_SPOOF_RE.search(code):
-                            hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
-                        if close_pos >= 0:
-                            rem_dfy = dfy_str[close_pos + 1 :]
-                            if rem_dfy.strip():
-                                hits.extend(scan_formal_proof_line(cur_file, line_no, rem_dfy, auth_ref=auth_ref))
-                else:
-                    bal = 0
-                    for m_da in re.finditer(r"\{:", dfy_str):
-                        d = _unclosed_delim_depth(dfy_str, m_da.start(), "{", "}")
-                        if d > 0:
-                            bal = d
-                            break
-                    if bal > 0:
-                        dfy_attr_depth, dfy_attr_file, dfy_attr_ln = bal, cur_file, line_no
-                        dfy_attr_buf = [(code, dfy_str)]
+                        if rs_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
+                            j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
+                            if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                            if RUST_SKIP_RE.search(j_str):
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                            hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
+                            rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_rs = rs_str[close_pos + 1 :]
+                                if rem_rs.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, rem_rs, auth_ref=auth_ref, _stripped=rem_rs))
+                    else:
+                        bal = 0
+                        for m_ra in _RS_ATTR_OPEN_RE.finditer(rs_str):
+                            d = _unclosed_delim_depth(rs_str, m_ra.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            rs_attr_depth, rs_attr_file, rs_attr_ln = bal, cur_file, line_no
+                            rs_attr_buf = [(code, rs_str)]
+                            defer_proof_attr = True
+                            defer_suppression = True
+                    if not defer_proof_attr and not f_is_test and RUST_SKIP_RE.search(rs_str):
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                    if not defer_proof_attr:
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=rs_str))
+            elif f_is_dfy:
+                if dfy_attr_depth > 0 or prev_dfy_decreases or "{:" in code or "assume" in code or "decreases" in code or "expect" in code or ".dfy(" in code or "Dafny program verifier finished" in code:
+                    dfy_str = _strip_single_pass(DAFNY_STRIP_RE, code)
+                    if prev_dfy_decreases and dfy_str.lstrip().startswith("*"):
+                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
+                        prev_dfy_decreases = False
+                    if _DFY_DECREASES_END_RE.search(dfy_str):
+                        prev_dfy_decreases = True
+                    elif dfy_str.strip():
+                        prev_dfy_decreases = False
+                    if dfy_attr_depth > 0:
+                        dfy_attr_depth, close_pos = _advance_delim_depth(dfy_str, dfy_attr_depth, "{", "}")
+                        dfy_attr_buf.append((code, dfy_str[: close_pos + 1] if close_pos >= 0 else dfy_str))
                         defer_proof_attr = True
-            elif low_f.endswith(".lean"):
-                lean_str = _strip_single_pass(LEAN_STRIP_RE, code)
-                if lean_attr_depth > 0:
-                    lean_attr_depth, close_pos = _advance_delim_depth(lean_str, lean_attr_depth, "[", "]")
-                    lean_attr_buf.append((code, lean_str[: close_pos + 1] if close_pos >= 0 else lean_str))
-                    defer_proof_attr = True
-                    if lean_attr_depth <= 0:
-                        j_raw = re.sub(r"\s+", " ", " ".join(r for r, _ in lean_attr_buf))
-                        j_str = re.sub(r"\s+", " ", " ".join(s for _, s in lean_attr_buf))
-                        if re.search(r"@\[[^\]]*\b(?:implemented_by|extern)\b", j_str) and not has_accepted_adr(j_raw, auth_ref):
-                            hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
-                        lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
-                        if close_pos >= 0:
-                            rem_lean = lean_str[close_pos + 1 :]
-                            if rem_lean.strip():
-                                hits.extend(scan_formal_proof_line(cur_file, line_no, rem_lean, auth_ref=auth_ref))
-                else:
-                    bal = 0
-                    for m_la in re.finditer(r"@\[", lean_str):
-                        d = _unclosed_delim_depth(lean_str, m_la.start(), "[", "]")
-                        if d > 0:
-                            bal = d
-                            break
-                    if bal > 0:
-                        lean_attr_depth, lean_attr_file, lean_attr_ln = bal, cur_file, line_no
-                        lean_attr_buf = [(code, lean_str)]
+                        if dfy_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
+                            if _DFY_VERIFY_FALSE_RE.search(j_str):
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
+                            if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                            dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
+                            if DAFNY_SPOOF_RE.search(code):
+                                hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
+                            if close_pos >= 0:
+                                rem_dfy = dfy_str[close_pos + 1 :]
+                                if rem_dfy.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, rem_dfy, auth_ref=auth_ref, _stripped=rem_dfy))
+                    else:
+                        bal = 0
+                        for m_da in _DFY_ATTR_OPEN_RE.finditer(dfy_str):
+                            d = _unclosed_delim_depth(dfy_str, m_da.start(), "{", "}")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            dfy_attr_depth, dfy_attr_file, dfy_attr_ln = bal, cur_file, line_no
+                            dfy_attr_buf = [(code, dfy_str)]
+                            defer_proof_attr = True
+                    if not defer_proof_attr:
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=dfy_str))
+            elif f_is_lean:
+                if lean_attr_depth > 0 or "sorry" in code or "admit" in code or "axiom" in code or "native_decide" in code or "@[" in code:
+                    lean_str = _strip_single_pass(LEAN_STRIP_RE, code)
+                    if lean_attr_depth > 0:
+                        lean_attr_depth, close_pos = _advance_delim_depth(lean_str, lean_attr_depth, "[", "]")
+                        lean_attr_buf.append((code, lean_str[: close_pos + 1] if close_pos >= 0 else lean_str))
                         defer_proof_attr = True
+                        if lean_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
+                            if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                            lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_lean = lean_str[close_pos + 1 :]
+                                if rem_lean.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, rem_lean, auth_ref=auth_ref, _stripped=rem_lean))
+                    else:
+                        bal = 0
+                        for m_la in _LEAN_ATTR_OPEN_RE.finditer(lean_str):
+                            d = _unclosed_delim_depth(lean_str, m_la.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            lean_attr_depth, lean_attr_file, lean_attr_ln = bal, cur_file, line_no
+                            lean_attr_buf = [(code, lean_str)]
+                            defer_proof_attr = True
+                    if not defer_proof_attr:
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=lean_str))
+            elif f_is_coq:
+                if "Admitted" in code or "admit" in code or "give_up" in code or "Axiom" in code or "Parameter" in code or "Conjecture" in code:
+                    hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref))
+            elif f_is_c:
+                c_str = ""
+                if active_code and (
+                    c_attr_depth > 0
+                    or prev_catch_open
+                    or "[[" in active_code
+                    or "/*" in active_code
+                    or "assume" in active_code
+                    or "NDEBUG" in active_code
+                    or "catch" in active_code
+                    or (f_is_test and "assert" in active_code)
+                    or ("[" in active_code and _C_ATTR_OPEN_RE.search(active_code))
+                    or f_rules_pre.search(active_code)
+                ):
+                    c_str = _strip_single_pass(C_STRIP_RE, active_code)
+                    if c_attr_depth > 0:
+                        c_attr_depth, close_pos = _advance_delim_depth(c_str, c_attr_depth, "[", "]")
+                        c_attr_buf.append((code, c_str[: close_pos + 1] if close_pos >= 0 else c_str))
+                        defer_proof_attr = True
+                        if c_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
+                            if "assume" in j_str and C_ASSUME_CHEAT_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
+                                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                            c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_c = c_str[close_pos + 1 :]
+                                if rem_c.strip():
+                                    hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=rem_c))
+                    elif "[" in c_str:
+                        bal = 0
+                        for m_ca in _C_ATTR_OPEN_RE.finditer(c_str):
+                            d = _unclosed_delim_depth(c_str, m_ca.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            c_attr_depth, c_attr_file, c_attr_ln = bal, cur_file, line_no
+                            c_attr_buf = [(code, c_str)]
+                            defer_proof_attr = True
+                    if not defer_proof_attr and c_str.strip():
+                        hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=c_str))
+                    if f_is_test and "assert" in c_str and C_TAUT_ASSERT_RE.search(c_str):
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        taut_hit = True
+                rules_code = c_str
+            elif f_is_blood:
+                blood_str = ""
+                if active_code and (
+                    blood_attr_depth > 0
+                    or prev_catch_open
+                    or "/*" in active_code
+                    or "skip" in active_code
+                    or "ignore" in active_code
+                    or "todo!" in active_code
+                    or "catch" in active_code
+                    or ("#" in active_code and "[" in active_code)
+                    or (f_is_test and "assert" in active_code)
+                    or f_rules_pre.search(active_code)
+                ):
+                    blood_str = _strip_single_pass(BLOOD_STRIP_RE, active_code)
+                    if blood_attr_depth > 0:
+                        blood_attr_depth, close_pos = _advance_delim_depth(blood_str, blood_attr_depth, "[", "]")
+                        blood_attr_buf.append((code, blood_str[: close_pos + 1] if close_pos >= 0 else blood_str))
+                        defer_proof_attr = True
+                        defer_suppression = True
+                        if blood_attr_depth <= 0:
+                            j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
+                            j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
+                            if BLOOD_SKIP_RE.search(j_str):
+                                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                                blood_skip_hit = True
+                            hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
+                            blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
+                            if close_pos >= 0:
+                                rem_bl = blood_str[close_pos + 1 :]
+                                if rem_bl.strip() and BLOOD_SKIP_RE.search(rem_bl):
+                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                    blood_skip_hit = True
+                    elif "#" in blood_str and "[" in blood_str:
+                        bal = 0
+                        for m_ba in _RS_ATTR_OPEN_RE.finditer(blood_str):
+                            d = _unclosed_delim_depth(blood_str, m_ba.start(), "[", "]")
+                            if d > 0:
+                                bal = d
+                                break
+                        if bal > 0:
+                            blood_attr_depth, blood_attr_file, blood_attr_ln = bal, cur_file, line_no
+                            blood_attr_buf = [(code, blood_str)]
+                            defer_proof_attr = True
+                            defer_suppression = True
+                    if not defer_proof_attr and BLOOD_SKIP_RE.search(blood_str):
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                        blood_skip_hit = True
+                    if f_is_test and "assert" in blood_str and BLOOD_TAUT_ASSERT_RE.search(blood_str):
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        taut_hit = True
+                rules_code = blood_str
 
-            if not defer_proof_attr:
-                hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref))
-            for label, rx in RULES:
-                if label == "leftover debug call" and is_test:
-                    continue
-                if label == "skipped/focused test" and not is_test:
-                    continue
-                if rx.search(code):
-                    hits.append(f"{cur_file}:{line_no}: {label}: {code.strip()[:100]}")
-            if low_f.endswith(".py"):
-                if PY_EXCEPT_INLINE_RE.match(code) and not has_valid_tracking(code, auth_ref):
-                    hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {code.strip()[:100]}")
-                    prev_py_except = False
-                elif prev_py_except and PY_PASS_ONLY_RE.match(code):
-                    if not prev_py_except_tracked and not has_valid_tracking(code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass block (handle error or cite T-nnn/D-nnn)")
-                    prev_py_except = False
-                elif PY_EXCEPT_HDR_RE.match(code):
-                    prev_py_except = True
-                    prev_py_except_tracked = has_valid_tracking(code, auth_ref)
-                elif code.strip() and not code.lstrip().startswith("#"):
-                    prev_py_except = False
+            if rules_code and f_rules_pre.search(rules_code):
+                for label, rx in RULES:
+                    if label == "leftover debug call" and f_is_test:
+                        continue
+                    if label == "skipped/focused test" and (not f_is_test or blood_skip_hit):
+                        continue
+                    if label == "tautological assert" and taut_hit:
+                        continue
+                    if rx.search(rules_code):
+                        hits.append(f"{cur_file}:{line_no}: {label}: {code.strip()[:100]}")
+            if f_is_py:
+                if prev_py_except or "except" in code:
+                    if PY_EXCEPT_INLINE_RE.match(code) and not has_valid_tracking(code, auth_ref):
+                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {code.strip()[:100]}")
+                        prev_py_except = False
+                    elif prev_py_except and PY_PASS_ONLY_RE.match(code):
+                        if not prev_py_except_tracked and not has_valid_tracking(code, auth_ref):
+                            hits.append(f"{cur_file}:{line_no}: silent Python except/pass block (handle error or cite T-nnn/D-nnn)")
+                        prev_py_except = False
+                    elif PY_EXCEPT_HDR_RE.match(code):
+                        prev_py_except = True
+                        prev_py_except_tracked = has_valid_tracking(code, auth_ref)
+                    elif not lstripped.startswith("#"):
+                        prev_py_except = False
             else:
-                if prev_catch_open and CLOSE_BRACE_ONLY_RE.match(code):
-                    if not prev_catch_tracked and not has_valid_tracking(code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: empty catch block (multiline)")
-                    prev_catch_open = False
-                elif CATCH_OPEN_RE.search(code):
-                    prev_catch_open = True
-                    prev_catch_tracked = has_valid_tracking(code, auth_ref)
-                elif code.strip() and not code.lstrip().startswith("//"):
-                    prev_catch_open = False
-            if low_f.endswith((".ts", ".tsx", ".mts", ".cts")) and not has_valid_tracking(code, auth_ref):
+                catch_line = rules_code if (f_is_c or f_is_blood) else code
+                if prev_catch_open or "catch" in catch_line:
+                    if prev_catch_open and CLOSE_BRACE_ONLY_RE.match(catch_line):
+                        if not prev_catch_tracked and not has_valid_tracking(code, auth_ref):
+                            hits.append(f"{cur_file}:{line_no}: empty catch block (multiline)")
+                        prev_catch_open = False
+                    elif CATCH_OPEN_RE.search(catch_line):
+                        prev_catch_open = True
+                        prev_catch_tracked = has_valid_tracking(code, auth_ref)
+                    elif catch_line.strip() and not lstripped.startswith("//"):
+                        prev_catch_open = False
+            if f_is_ts and "any" in code and not has_valid_tracking(code, auth_ref):
                 if TS_ANY_RE.search(_strip_single_pass(TS_STRIP_RE, code)):
                     hits.append(f"{cur_file}:{line_no}: untyped 'any' (fix type or cite T-nnn/D-nnn): {code.strip()[:100]}")
-            if not defer_suppression:
+            if not defer_suppression and low_hit:
                 hits.extend(_check_suppression_text(cur_file, line_no, code_for_single_sup, auth_ref))
-            if TEST_DEF_RE.search(code):
+            if lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
                 test_delta[cur_file] = test_delta.get(cur_file, 0) + 1
         elif ev == "del":
-            if cur_file not in SKIP_CODE_SCAN and not cur_file.lower().endswith(SKIP_EXTS) and TEST_DEF_RE.search(code):
-                test_delta[cur_file] = test_delta.get(cur_file, 0) - 1
+            if not f_skip_code:
+                lstripped = code.lstrip()
+                if lstripped and lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
+                    test_delta[cur_file] = test_delta.get(cur_file, 0) - 1
     _flush_multiline_state()
 
     for f, delta in sorted(test_delta.items()):
@@ -9193,16 +10199,25 @@ unified cross-artifact knowledge graph, deterministic Louvain clustering, Tarjan
 unified explain dossier, LEANE wire formatter, offline HTML5 Canvas explorer, and Reference-Coding corpora.
 Exit codes: 0 ok, 1 error/drift/bypass/license-blocked, 2 usage, 3 ambiguous, 4 not found or NEEDS_DECISION (shrink-guard)."""
 from __future__ import annotations
-import argparse, ast, datetime, hashlib, importlib, json, os, re, shutil, stat, subprocess, sys
+import argparse, ast, datetime, fnmatch, hashlib, importlib, json, os, pickle, re, shutil, stat, subprocess, sys, time
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
 import _smort_graph as G
-import _smort_viz as V
+
+_VIZ_MOD = None
+
+def _viz():
+    """Lazy-import _smort_viz only when rendering HTML or Mermaid/map explorer output."""
+    global _VIZ_MOD
+    if _VIZ_MOD is None:
+        import _smort_viz as _v
+        _VIZ_MOD = _v
+    return _VIZ_MOD
 
 try:
     import tomllib
@@ -9219,6 +10234,7 @@ LOCKFILE_NAMES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml", 
 CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".rs", ".go",
     ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".tf", ".hcl", ".sql", ".sh",
+    ".blood", ".zig", ".swift", ".rb", ".php",
 }
 MANIFEST_NAMES = frozenset({"package.json", "pyproject.toml", "Cargo.toml", "go.mod"})
 SKIP_DIRS_ANY = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
@@ -9255,279 +10271,515 @@ def sha256_bytes(data: bytes) -> str:
 def tokenize(text: str) -> list[str]:
     return G.tokenize_terms(text)
 
-def _js_regex_allowed(out: list[str]) -> bool:
-    j = len(out) - 1
-    while j >= 0 and out[j] in (" ", "\t", "\r", "\n"):
-        j -= 1
-    if j < 0:
+def _blank_nl(s: str) -> str:
+    """Replace every non-newline character with a space (exact 1:1 length and newline count)."""
+    if "\n" not in s:
+        return " " * len(s)
+    return "\n".join(" " * len(part) for part in s.split("\n"))
+
+def _blank_single_quoted(tok: str) -> str:
+    """Blank interior of a matched single/double/backtick literal with 1:1 length and newline parity."""
+    n = len(tok)
+    if n <= 1:
+        return tok
+    q = tok[0]
+    closed = False
+    if tok[-1] == q:
+        bs = 0
+        k = n - 2
+        while k >= 1 and tok[k] == "\\":
+            bs += 1
+            k -= 1
+        closed = (bs & 1) == 0
+    if closed:
+        if n == 2:
+            return tok
+        return q + _blank_nl(tok[1:-1]) + q
+    return q + _blank_nl(tok[1:])
+
+_PY_STRIP_RE = re.compile(
+    r'"""(?:\\[\s\S]?|[^"\\]|"(?!""))*(?:(?P<tdq>""")|\Z)'
+    r"|'''(?:\\[\s\S]?|[^'\\]|'(?!''))*(?:(?P<tsq>''')|\Z)"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|#[^\n]*"
+)
+_SH_STRIP_RE = re.compile(
+    r'"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|`(?:\\[\s\S]?|[^`\\])*(?:`|\Z)"
+    r"|#[^\n]*"
+)
+_RB_STRIP_RE = re.compile(
+    r"(?m)^=begin(?=[ \t\r\n]|$)[\s\S]*?(?:^=end[^\n]*|\Z)"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|`(?:\\[\s\S]?|[^`\\\n])*(?:`|(?=\n)|\Z)"
+    r"|#[^\n]*"
+)
+_SQL_STRIP_RE = re.compile(
+    r"'(?:''|[^'])*(?:(?P<sq>')|\Z)"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|`(?:\\[\s\S]?|[^`\\])*(?:`|\Z)"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r"|--[^\n]*"
+)
+_HCL_STRIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r"|#[^\n]*"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|`(?:\\[\s\S]?|[^`\\])*(?:`|\Z)"
+)
+_GO_STRIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r"|`[^`]*(?:(?P<bt>`)|\Z)"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+)
+_JK_STRIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r'|"""(?:\\[\s\S]?|[^"\\]|"(?!""))*(?:(?P<tdq>""")|\Z)'
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|`(?:\\[\s\S]?|[^`\\])*(?:`|\Z)"
+)
+_CS_STRIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r'|"""(?:[^"]|"(?!""))*(?:(?P<tdq>""")|\Z)'
+    r'|(?:@\$|\$@|@)"(?:""|[^"])*(?:(?P<vq>")|\Z)'
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+)
+_CPP_STRIP_RAW_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r'|(?<![A-Za-z0-9_])(?:u8|[uUL])?R"(?P<rd>[^\s()\\]{0,16})\([\s\S]*?(?:(?P<rc>\)(?P=rd)")|\Z)'
+    r"|(?<![A-Za-z0-9_])\d(?:[A-Za-z0-9]|'(?=[A-Za-z0-9]))*"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+)
+_CPP_STRIP_FAST_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r"|(?<![A-Za-z0-9_])\d(?:[A-Za-z0-9]|'(?=[A-Za-z0-9]))*"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+)
+_PHP_STRIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r"|#(?!\[)[^\n]*"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+)
+_ZIG_STRIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r"|\\\\[^\n]*"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+)
+_RS_BLOOD_TOK_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|(?<![A-Za-z0-9_])[bc]?r(?P<rsh>#*)"'
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
+)
+_SWIFT_TOK_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|(?P<sh3>#+)"""'
+    r'|"""(?:\\[\s\S]?|[^"\\]|"(?!""))*(?:(?P<tdq>""")|\Z)'
+    r'|(?P<sh1>#+)"'
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+)
+_BLK_DELIM_RE = re.compile(r"/\*|\*/")
+_JS_CODE_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|`"
+    r"|/"
+)
+_JS_TPL_EXPR_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?(?:(?P<bc>\*/)|\Z)"
+    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|`"
+    r"|[{}]"
+    r"|/"
+)
+_JS_TPL_BODY_RE = re.compile(r"\\[\s\S]?|\$\{|`")
+_JS_REGEX_PRE_KW = frozenset({"return", "case", "throw", "typeof", "in", "of", "delete", "void", "yield", "await", "else"})
+
+def _js_regex_allowed_chunks(out: list[str]) -> bool:
+    """Check whether `/` may start a JS/TS regex literal by inspecting the tail of chunk list `out`."""
+    ci = len(out) - 1
+    while ci >= 0:
+        seg = out[ci]
+        j = len(seg) - 1
+        while j >= 0 and seg[j] in (" ", "\t", "\r", "\n"):
+            j -= 1
+        if j >= 0:
+            break
+        ci -= 1
+    else:
         return True
-    prev = out[j]
-    if prev in ("+", "-") and j > 0 and out[j - 1] == prev:
-        return False
+    prev = out[ci][j]
+    if prev in ("+", "-"):
+        if j > 0:
+            prev2 = out[ci][j - 1]
+        else:
+            p_ci = ci - 1
+            while p_ci >= 0 and not out[p_ci]:
+                p_ci -= 1
+            prev2 = out[p_ci][-1] if p_ci >= 0 else ""
+        if prev2 == prev:
+            return False
     if prev in "=(,[!&|?:;{~+-*%^":
         return True
-    # Check preceding keyword like `return /re/` or `typeof /re/`
-    k = j
-    while k >= 0 and (out[k].isalnum() or out[k] == "_"):
-        k -= 1
-    word = "".join(out[k + 1 : j + 1])
-    return word in ("return", "case", "throw", "typeof", "in", "of", "delete", "void", "yield", "await", "else")
+    if not (prev.isalnum() or prev == "_"):
+        return False
+    wchars: list[str] = []
+    k, c_idx = j, ci
+    while c_idx >= 0:
+        seg = out[c_idx]
+        while k >= 0 and (seg[k].isalnum() or seg[k] == "_"):
+            wchars.append(seg[k])
+            k -= 1
+        if k >= 0:
+            break
+        c_idx -= 1
+        if c_idx >= 0:
+            k = len(out[c_idx]) - 1
+    return "".join(reversed(wchars)) in _JS_REGEX_PRE_KW
 
-def _is_cpp_digit_sep(text: str, i: int) -> bool:
-    if i <= 0 or i + 1 >= len(text):
-        return False
-    if not (text[i - 1].isalnum() and text[i + 1].isalnum()):
-        return False
-    k = i - 1
-    while k > 0 and (text[k - 1].isalnum() or text[k - 1] == "'"):
-        k -= 1
-    return text[k].isdigit()
+def _strip_js_ts(text: str, blank_strings: bool) -> list[str]:
+    """Regex-accelerated stateful JS/TS/TSX scanner preserving nested ${...} templates & regex literals."""
+    out: list[str] = []
+    pos, n = 0, len(text)
+    in_tpl = False
+    tpl_braces: list[int] = []
+    while pos < n:
+        if in_tpl:
+            m = _JS_TPL_BODY_RE.search(text, pos)
+            if m is None:
+                out.append(_blank_nl(text[pos:]))
+                break
+            if m.start() > pos:
+                out.append(_blank_nl(text[pos : m.start()]))
+            tok = m.group(0)
+            pos = m.end()
+            if tok == "${":
+                tpl_braces.append(1)
+                in_tpl = False
+                out.append("${")
+            elif tok == "`":
+                in_tpl = False
+                out.append("`")
+            else:
+                out.append("\n" if len(tok) == 2 and tok[1] == "\n" else " ")
+            continue
+        rx = _JS_TPL_EXPR_RE if tpl_braces else _JS_CODE_RE
+        m = rx.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        if m.start() > pos:
+            out.append(text[pos : m.start()])
+        tok = m.group(0)
+        ch = tok[0]
+        if ch == "/":
+            if len(tok) > 1:
+                if tok[1] == "/":
+                    pos = m.end()
+                else:
+                    nl = tok.count("\n")
+                    out.append(("\n" * nl + " ") if m.group("bc") else ("\n" * nl))
+                    pos = m.end()
+            else:
+                if _js_regex_allowed_chunks(out):
+                    j, in_cc, closed = m.start() + 1, False, False
+                    while j < n and text[j] != "\n":
+                        c = text[j]
+                        if c == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if c == "[":
+                            in_cc = True
+                        elif c == "]":
+                            in_cc = False
+                        elif c == "/" and not in_cc:
+                            closed = True
+                            j += 1
+                            while j < n and text[j].isalpha():
+                                j += 1
+                            break
+                        j += 1
+                    if closed:
+                        out.append("/re/")
+                        pos = j
+                        continue
+                out.append("/")
+                pos = m.end()
+        elif ch == "`":
+            in_tpl = True
+            out.append("`")
+            pos = m.end()
+        elif ch == "{":
+            tpl_braces[-1] += 1
+            out.append("{")
+            pos = m.end()
+        elif ch == "}":
+            tpl_braces[-1] -= 1
+            if tpl_braces[-1] == 0:
+                tpl_braces.pop()
+                in_tpl = True
+            out.append("}")
+            pos = m.end()
+        else:
+            out.append(_blank_single_quoted(tok) if blank_strings else tok)
+            pos = m.end()
+    return "".join(out).splitlines()
+
+def _strip_nested_slash_lang(text: str, blank_strings: bool, *, is_swift: bool = False) -> list[str]:
+    """Regex-accelerated scanner for nested /* /* */ */ block comments + raw strings (Rust, Blood, Swift)."""
+    out: list[str] = []
+    pos, n = 0, len(text)
+    rx = _SWIFT_TOK_RE if is_swift else _RS_BLOOD_TOK_RE
+    while pos < n:
+        m = rx.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        if m.start() > pos:
+            out.append(text[pos : m.start()])
+        tok = m.group(0)
+        if tok.startswith("//"):
+            pos = m.end()
+        elif tok == "/*":
+            depth = 1
+            blk_start = m.end()
+            scan = blk_start
+            while depth > 0:
+                bm = _BLK_DELIM_RE.search(text, scan)
+                if bm is None:
+                    out.append("\n" * text.count("\n", blk_start, n))
+                    pos = n
+                    break
+                depth += 1 if bm.group(0) == "/*" else -1
+                scan = bm.end()
+            else:
+                out.append("\n" * text.count("\n", blk_start, scan) + " ")
+                pos = scan
+        elif is_swift and tok.startswith("#"):
+            hashes = len(m.group("sh3") or m.group("sh1") or "")
+            is_triple = tok.endswith('"""')
+            q = '"""' if is_triple else '"'
+            end_delim = q + "#" * hashes
+            end_idx = text.find(end_delim, m.end())
+            if end_idx == -1:
+                out.append(q + _blank_nl(text[m.end():]))
+                pos = n
+            else:
+                out.append(q + _blank_nl(text[m.end():end_idx]) + q)
+                pos = end_idx + len(end_delim)
+        elif is_swift and tok.startswith('"""'):
+            inner = tok[3:-3] if m.group("tdq") else tok[3:]
+            out.append('"""' + _blank_nl(inner) + ('"""' if m.group("tdq") else ""))
+            pos = m.end()
+        elif (not is_swift) and tok[0] in ("r", "b", "c"):
+            hashes = len(m.group("rsh") or "")
+            end_delim = '"' + "#" * hashes
+            end_idx = text.find(end_delim, m.end())
+            if end_idx == -1:
+                out.append('"' + _blank_nl(text[m.end():]))
+                pos = n
+            else:
+                out.append('"' + _blank_nl(text[m.end():end_idx]) + '"')
+                pos = end_idx + len(end_delim)
+        elif tok[0] == "'":
+            if blank_strings and len(tok) >= 2:
+                out.append("'" + " " * (len(tok) - 2) + "'")
+            else:
+                out.append(tok)
+            pos = m.end()
+        else:
+            out.append(_blank_single_quoted(tok) if blank_strings else tok)
+            pos = m.end()
+    return "".join(out).splitlines()
 
 def strip_comments_preserve_lines(text: str, ext: str, blank_strings: bool = False) -> list[str]:
-    """Strip /*...*/, //, #, and -- comments outside strings/regexes while preserving exact line count.
+    """Strip /*...*/, //, #, --, and =begin/=end comments outside strings/regexes while preserving exact line count.
     When blank_strings=True, single-line string/char interiors are also blanked with spaces (1:1 length)."""
-    is_js = ext in JS_EXTS
-    is_rs = ext == ".rs"
-    is_cs = ext == ".cs"
-    is_cpp = ext in CPP_EXTS
-    slash_style = ext in (*JS_EXTS, ".rs", ".go", ".java", ".kt", *CPP_EXTS, ".cs", ".tf", ".hcl")
-    hash_style = ext in (".py", ".tf", ".hcl", ".sh")
-    sql_style = ext == ".sql"
-    triple_dq = ext in (".py", ".java", ".kt", ".cs")
-    triple_sq = ext == ".py"
-    go_raw_tick = ext == ".go"
-    out: list[str] = []
-    i, n = 0, len(text)
-    in_str, block_depth, rs_raw_hashes, cpp_raw_end = "", 0, -1, ""
-    in_cs_verbatim = False
-    tpl_braces: list[int] = []
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if block_depth > 0:
-            if is_rs and ch == "/" and nxt == "*":
-                block_depth += 1
-                i += 2
-            elif ch == "*" and nxt == "/":
-                block_depth -= 1
-                if block_depth == 0:
-                    out.append(" ")
-                i += 2
-            else:
-                if ch == "\n":
-                    out.append("\n")
-                i += 1
-            continue
-        if rs_raw_hashes >= 0:
-            if ch == '"' and text[i + 1 : i + 1 + rs_raw_hashes] == "#" * rs_raw_hashes:
-                out.append('"')
-                i += 1 + rs_raw_hashes
-                rs_raw_hashes = -1
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-            continue
-        if cpp_raw_end:
-            if text.startswith(cpp_raw_end, i):
-                out.append('"')
-                i += len(cpp_raw_end)
-                cpp_raw_end = ""
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-            continue
-        if in_cs_verbatim:
-            if ch == '"' and nxt == '"':
-                out.append("  ")
-                i += 2
-            elif ch == '"':
-                out.append('"')
-                in_cs_verbatim = False
-                i += 1
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-            continue
-        if in_str:
-            if len(in_str) == 3:
-                if text.startswith(in_str, i):
-                    out.append(in_str)
-                    in_str = ""
-                    i += 3
-                    continue
-                if not is_cs and ch == "\\" and nxt:
-                    out.append("\n" if nxt == "\n" else " ")
-                    i += 2
-                    continue
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-                continue
-            if is_js and in_str == "`":
-                # Blank static template-literal text while parsing nested ${...} expressions cleanly
-                if ch == "\\" and nxt:
-                    out.append("\n" if nxt == "\n" else " ")
-                    i += 2
-                    continue
-                if ch == "$" and nxt == "{":
-                    tpl_braces.append(1)
-                    in_str = ""
-                    out.append("$")
-                    out.append("{")
-                    i += 2
-                    continue
-                if ch == "`":
-                    out.append("`")
-                    in_str = ""
-                else:
-                    out.append("\n" if ch == "\n" else " ")
-                i += 1
-                continue
-            if go_raw_tick and in_str == "`":
-                if ch == "`":
-                    out.append("`")
-                    in_str = ""
-                else:
-                    out.append("\n" if ch == "\n" else " ")
-                i += 1
-                continue
-            if sql_style and in_str == "'":
-                if ch == "'" and nxt == "'":
-                    out.append(" ")
-                    out.append(" ")
-                    i += 2
-                    continue
-                if ch == "'":
-                    out.append("'")
-                    in_str = ""
-                else:
-                    out.append("\n" if ch == "\n" else " ")
-                i += 1
-                continue
-            if ch == "\\" and nxt:
-                if blank_strings:
-                    out.append(" \n" if nxt == "\n" else "  ")
-                else:
-                    out.append(ch)
-                    out.append(nxt)
-                i += 2
-                continue
-            if ch == in_str or (ch == "\n" and in_str != "`"):
-                out.append(ch)
-                in_str = ""
-            else:
-                out.append(" " if blank_strings else ch)
-            i += 1
-            continue
-        # Rust raw string r#"..."# / br#"..."# / cr#"..."# (zero-copy .match(text, i))
-        if is_rs and (ch == "r" or (ch in ("b", "c") and nxt == "r")):
-            m_raw = RS_RAW_RE.match(text, i)
-            if m_raw and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-                rs_raw_hashes = len(m_raw.group(1))
-                out.append('"')
-                i = m_raw.end()
-                continue
-        # C++ raw string R"delim(...)delim" (zero-copy)
-        if is_cpp and ch in ("R", "u", "U", "L"):
-            m_cpp = CPP_RAW_RE.match(text, i)
-            if m_cpp and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-                cpp_raw_end = f'){m_cpp.group(1)}"'
-                out.append('"')
-                i = m_cpp.end()
-                continue
-        # C# verbatim / interpolated verbatim strings (@"...", @$"...", $@"...")
-        if is_cs and ch == "@" and nxt == '"':
-            in_cs_verbatim = True
-            out.append('"')
-            i += 2
-            continue
-        if is_cs and ((ch == "@" and nxt == "$") or (ch == "$" and nxt == "@")) and i + 2 < n and text[i + 2] == '"':
-            in_cs_verbatim = True
-            out.append('"')
-            i += 3
-            continue
-        if triple_dq and text.startswith('"""', i):
-            in_str = '"""'
-            out.append(in_str)
-            i += 3
-            continue
-        if triple_sq and text.startswith("'''", i):
-            in_str = "'''"
-            out.append(in_str)
-            i += 3
-            continue
-        # Rust lifetime ('a, 'static, '_) vs char literal ('x', '\n') (zero-copy)
-        if is_rs and ch == "'":
-            m_char = RS_CHAR_RE.match(text, i)
-            if m_char:
-                tok_c = m_char.group(0)
-                if blank_strings and len(tok_c) >= 2:
-                    out.append("'" + " " * (len(tok_c) - 2) + "'")
-                else:
-                    out.append(tok_c)
-                i = m_char.end()
-                continue
-            out.append(ch)
-            i += 1
-            continue
-        # C++14 numeric digit separators (1'000, 0xFF'FF)
-        if is_cpp and ch == "'" and _is_cpp_digit_sep(text, i):
-            out.append(ch)
-            i += 1
-            continue
-        if ch in ('"', "'", "`"):
-            in_str = ch
-            out.append(ch)
-            i += 1
-            continue
-        if (slash_style or sql_style) and ch == "/" and nxt == "*":
-            block_depth = 1
-            i += 2
-            continue
-        if (slash_style and ch == "/" and nxt == "/") or (hash_style and ch == "#") or (sql_style and ch == "-" and nxt == "-"):
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if tpl_braces:
-            if ch == "{":
-                tpl_braces[-1] += 1
-                out.append("{")
-                i += 1
-                continue
-            if ch == "}":
-                tpl_braces[-1] -= 1
-                if tpl_braces[-1] == 0:
-                    tpl_braces.pop()
-                    in_str = "`"
-                out.append("}")
-                i += 1
-                continue
-        # JS/TS regex literal /.../ (must NOT be mistaken for /* or // comments!)
-        if is_js and ch == "/" and nxt not in ("/", "*") and _js_regex_allowed(out):
-            j, in_cc = i + 1, False
-            closed = False
-            while j < n and text[j] != "\n":
-                c = text[j]
-                if c == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if c == "[":
-                    in_cc = True
-                elif c == "]":
-                    in_cc = False
-                elif c == "/" and not in_cc:
-                    closed = True
-                    j += 1
-                    while j < n and text[j].isalpha():
-                        j += 1
-                    break
-                j += 1
-            if closed:
-                out.append("/re/")
-                i = j
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out).splitlines()
+    if not text:
+        return []
+    if ext in JS_EXTS:
+        return _strip_js_ts(text, blank_strings)
+    if ext in (".rs", ".blood"):
+        return _strip_nested_slash_lang(text, blank_strings, is_swift=False)
+    if ext == ".swift":
+        return _strip_nested_slash_lang(text, blank_strings, is_swift=True)
+
+    if ext == ".py":
+        def _sub_py(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok[0] == "#":
+                return ""
+            if tok.startswith('"""'):
+                closed = m.group("tdq") is not None
+                return '"""' + _blank_nl(tok[3:-3] if closed else tok[3:]) + ('"""' if closed else "")
+            if tok.startswith("'''"):
+                closed = m.group("tsq") is not None
+                return "'''" + _blank_nl(tok[3:-3] if closed else tok[3:]) + ("'''" if closed else "")
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _PY_STRIP_RE.sub(_sub_py, text).splitlines()
+
+    if ext == ".sql":
+        def _sub_sql(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith("--"):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            if tok[0] == "'":
+                closed = m.group("sq") is not None
+                return "'" + _blank_nl(tok[1:-1] if closed else tok[1:]) + ("'" if closed else "")
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _SQL_STRIP_RE.sub(_sub_sql, text).splitlines()
+
+    if ext == ".sh":
+        def _sub_sh(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok[0] == "#":
+                return ""
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _SH_STRIP_RE.sub(_sub_sh, text).splitlines()
+
+    if ext == ".rb":
+        def _sub_rb(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok[0] == "#":
+                return ""
+            if tok.startswith("=begin"):
+                return "\n" * tok.count("\n")
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _RB_STRIP_RE.sub(_sub_rb, text).splitlines()
+
+    if ext in (".tf", ".hcl"):
+        def _sub_hcl(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith(("//", "#")):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _HCL_STRIP_RE.sub(_sub_hcl, text).splitlines()
+
+    if ext == ".go":
+        def _sub_go(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            if tok[0] == "`":
+                closed = m.group("bt") is not None
+                return "`" + _blank_nl(tok[1:-1] if closed else tok[1:]) + ("`" if closed else "")
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _GO_STRIP_RE.sub(_sub_go, text).splitlines()
+
+    if ext in (".java", ".kt"):
+        def _sub_jk(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            if tok.startswith('"""'):
+                closed = m.group("tdq") is not None
+                return '"""' + _blank_nl(tok[3:-3] if closed else tok[3:]) + ('"""' if closed else "")
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _JK_STRIP_RE.sub(_sub_jk, text).splitlines()
+
+    if ext == ".cs":
+        def _sub_cs(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            if tok.startswith('"""'):
+                closed = m.group("tdq") is not None
+                return '"""' + _blank_nl(tok[3:-3] if closed else tok[3:]) + ('"""' if closed else "")
+            if tok[0] in ("@", "$"):
+                closed = m.group("vq") is not None
+                q_idx = tok.index('"')
+                inner = tok[q_idx + 1 : -1] if closed else tok[q_idx + 1 :]
+                return '"' + _blank_nl(inner) + ('"' if closed else "")
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _CS_STRIP_RE.sub(_sub_cs, text).splitlines()
+
+    if ext in CPP_EXTS:
+        cpp_rx = _CPP_STRIP_RAW_RE if 'R"' in text else _CPP_STRIP_FAST_RE
+        def _sub_cpp(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            if tok[0].isdigit():
+                return tok
+            if tok[0] in ("R", "u", "U", "L"):
+                rc = m.group("rc")
+                open_idx = tok.index("(")
+                inner = tok[open_idx + 1 : -len(rc)] if rc else tok[open_idx + 1 :]
+                return '"' + _blank_nl(inner) + ('"' if rc else "")
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return cpp_rx.sub(_sub_cpp, text).splitlines()
+
+    if ext == ".php":
+        def _sub_php(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith(("//", "#")):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _PHP_STRIP_RE.sub(_sub_php, text).splitlines()
+
+    if ext == ".zig":
+        def _sub_zig(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                return ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+            if tok.startswith("\\\\"):
+                return ("\\\\" + " " * (len(tok) - 2)) if blank_strings else tok
+            return _blank_single_quoted(tok) if blank_strings else tok
+        return _ZIG_STRIP_RE.sub(_sub_zig, text).splitlines()
+
+    # Generic fallback for unknown extensions: preserve lines, optionally blank quoted literals
+    if not blank_strings:
+        return text.splitlines()
+    return _SH_STRIP_RE.sub(lambda m: m.group(0) if m.group(0)[0] == "#" else _blank_single_quoted(m.group(0)), text).splitlines()
 
 def extract_python(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
@@ -9975,13 +11227,305 @@ def extract_shell(path: str, text: str) -> dict:
                 calls.append({"name": cm.group(1), "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
+_BLOOD_KW = frozenset({"if", "for", "while", "match", "fn", "return", "perform", "handle", "with", "Some", "Ok", "Err", "let", "mut", "pub"})
+_ZIG_KW = frozenset({
+    "if", "for", "while", "switch", "catch", "return", "fn", "struct", "enum", "union", "error",
+    "align", "addrspace", "linksection", "callconv", "comptime", "defer", "errdefer", "orelse",
+    "try", "suspend", "resume", "nosuspend", "asm", "test", "const", "var",
+})
+_SWIFT_KW = frozenset({
+    "if", "for", "while", "switch", "guard", "catch", "return", "func", "init", "deinit",
+    "throw", "try", "await", "repeat", "case", "defer", "super", "self", "Self", "where",
+    "let", "var", "in", "as", "is",
+})
+_RUBY_KW = frozenset({
+    "if", "unless", "for", "while", "until", "case", "when", "def", "class", "module",
+    "return", "yield", "super", "require", "require_relative", "include", "extend",
+    "raise", "rescue", "begin", "end", "puts", "print",
+})
+_PHP_KW = frozenset({
+    "if", "elseif", "for", "foreach", "while", "switch", "match", "catch", "return", "function",
+    "fn", "class", "interface", "trait", "enum", "array", "list", "isset", "empty", "unset",
+    "echo", "print", "require", "require_once", "include", "include_once", "new", "throw",
+    "yield", "eval", "die", "exit", "declare", "use", "namespace",
+})
+_BLOOD_USE_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?(use)\s+([^;]+);", re.S)
+
+def extract_blood(path: str, text: str) -> dict:
+    imports, symbols, calls = [], [], []
+    clean_lines = strip_comments_preserve_lines(text, ".blood")
+    blank_lines = strip_comments_preserve_lines(text, ".blood", blank_strings=True)
+    blank_text = "\n".join(blank_lines)
+    for m in _BLOOD_USE_RE.finditer(blank_text):
+        ln = blank_text.count("\n", 0, m.start(1)) + 1
+        for spec in _expand_rust_use_tree("", m.group(2)):
+            if spec:
+                imports.append({"spec": spec, "line": ln, "kind": "import"})
+    for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
+        s = line.strip()
+        bs = bline.strip()
+        if not bs:
+            continue
+        defined_here: set[str] = set()
+        # Quoted import: import "./util.blood"; or import "util.blood"
+        iq = re.match(r'^(?:pub(?:\([^)]*\))?\s+)?import\s+["\']([^"\']+)["\']', s)
+        if iq and bline.lstrip().startswith(("pub", "import")):
+            imports.append({"spec": iq.group(1), "line": ln, "kind": "import"})
+        else:
+            # Module-path import: import foo::bar; or import foo.bar;
+            im = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?import\s+([A-Za-z_][A-Za-z0-9_:.{} ,*]*?)(?:\s+as\s+[A-Za-z_]\w*)?\s*;?$", bs)
+            if im:
+                raw_imp = im.group(1).strip()
+                if "::" in raw_imp or "{" in raw_imp:
+                    for spec in _expand_rust_use_tree("", raw_imp):
+                        if spec:
+                            imports.append({"spec": spec, "line": ln, "kind": "import"})
+                elif raw_imp:
+                    imports.append({"spec": raw_imp, "line": ln, "kind": "import"})
+        mm_ext = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;", bs)
+        if mm_ext:
+            imports.append({"spec": f"self::{mm_ext.group(1)}", "line": ln, "kind": "import"})
+            symbols.append({"name": mm_ext.group(1), "kind": "mod", "line": ln, "bases": []})
+            defined_here.add(mm_ext.group(1))
+        else:
+            mm_in = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\b", bs)
+            if mm_in:
+                symbols.append({"name": mm_in.group(1), "kind": "mod", "line": ln, "bases": []})
+                defined_here.add(mm_in.group(1))
+        sm = re.match(
+            r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern(?:\s+\"[^\"]*\")?\s+)?"
+            r"(fn|struct|enum|trait|service|effect|type|handler)\s+([A-Za-z_]\w*)",
+            bs,
+        )
+        if sm:
+            symbols.append({"name": sm.group(2), "kind": sm.group(1), "line": ln, "bases": []})
+            defined_here.add(sm.group(2))
+        implm = re.match(r"^impl(?:<[^>]*>)?\s+([A-Za-z_]\w*)\s+for\s+([A-Za-z_]\w*)", bs)
+        if implm:
+            symbols.append({"name": implm.group(2), "kind": "impl", "line": ln, "bases": [implm.group(1)]})
+        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
+            cn = callm.group(1)
+            if cn not in _BLOOD_KW and cn not in defined_here:
+                calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls}
+
+def extract_zig(path: str, text: str) -> dict:
+    imports, symbols, calls = [], [], []
+    clean_lines = strip_comments_preserve_lines(text, ".zig")
+    blank_lines = strip_comments_preserve_lines(text, ".zig", blank_strings=True)
+    for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
+        bs = bline.strip()
+        if not bs:
+            continue
+        defined_here: set[str] = set()
+        for im in re.finditer(r'@import\s*\(\s*"([^"]+)"\s*\)', line):
+            if bline[im.start() : im.start() + 7] == "@import":
+                imports.append({"spec": im.group(1), "line": ln, "kind": "import"})
+        fm = re.match(
+            r"^(?:pub\s+)?(?:(?:export|inline|noinline|extern(?:\s+\"[^\"]*\")?)\s+)*fn\s+([A-Za-z_]\w*)\s*\(",
+            bs,
+        )
+        if fm:
+            symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
+            defined_here.add(fm.group(1))
+        tm = re.match(
+            r"^(?:pub\s+)?const\s+([A-Za-z_]\w*)\s*=\s*(?:(?:packed|extern)\s+)?(struct|enum|union|error)\b",
+            bs,
+        )
+        if tm:
+            symbols.append({"name": tm.group(1), "kind": tm.group(2), "line": ln, "bases": []})
+            defined_here.add(tm.group(1))
+        for callm in re.finditer(r"(?<!@)\b([A-Za-z_]\w*)\s*\(", bline):
+            cn = callm.group(1)
+            if cn not in _ZIG_KW and cn not in defined_here:
+                calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls}
+
+def extract_swift(path: str, text: str) -> dict:
+    imports, symbols, calls = [], [], []
+    blank_lines = strip_comments_preserve_lines(text, ".swift", blank_strings=True)
+    cur_type, type_depth, type_opened = "", 0, False
+    for ln, bline in enumerate(blank_lines, 1):
+        bs = bline.strip()
+        if not bs:
+            continue
+        defined_here: set[str] = set()
+        im = re.match(
+            r"^(?:@testable\s+)?(?:(?:public|internal|package|private|fileprivate)\s+)?import\s+"
+            r"(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?([A-Za-z_][A-Za-z0-9_.]*)",
+            bs,
+        )
+        if im:
+            imports.append({"spec": im.group(1), "line": ln, "kind": "import"})
+        tm = re.match(
+            r"^(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|fileprivate|internal|package|open|final|indirect|nonisolated|distributed)\s+)*"
+            r"(class|struct|enum|protocol|actor)\s+([A-Za-z_]\w*)(?:<[^>]*>)?(?:\s*:\s*([A-Za-z_]\w*))?",
+            bs,
+        )
+        extm = None if tm else re.match(r"^(?:(?:public|private|fileprivate|internal|package)\s+)?extension\s+([A-Za-z_]\w*)", bs)
+        if tm:
+            cur_type = tm.group(2)
+            opens = bline.count("{")
+            type_depth = opens - bline.count("}")
+            type_opened = opens > 0
+            symbols.append({"name": cur_type, "kind": tm.group(1), "line": ln, "bases": [tm.group(3)] if tm.group(3) else []})
+            defined_here.add(cur_type)
+            if type_opened and type_depth <= 0:
+                cur_type, type_depth, type_opened = "", 0, False
+        elif extm:
+            cur_type = extm.group(1)
+            opens = bline.count("{")
+            type_depth = opens - bline.count("}")
+            type_opened = opens > 0
+            if type_opened and type_depth <= 0:
+                cur_type, type_depth, type_opened = "", 0, False
+        else:
+            fm = re.match(
+                r"^(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|fileprivate|internal|package|open|static|class|override|final|mutating|nonmutating|async|nonisolated|distributed)\s+)*"
+                r"func\s+([A-Za-z_]\w*)",
+                bs,
+            )
+            if fm:
+                fn_nm = fm.group(1)
+                qname = f"{cur_type}.{fn_nm}" if (cur_type and type_opened and type_depth == 1) else fn_nm
+                symbols.append({"name": qname, "kind": "method" if "." in qname else "function", "line": ln, "bases": []})
+                defined_here.add(fn_nm)
+            if cur_type:
+                opens = bline.count("{")
+                if opens > 0:
+                    type_opened = True
+                type_depth += opens - bline.count("}")
+                if type_opened and type_depth <= 0:
+                    cur_type, type_depth, type_opened = "", 0, False
+        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
+            cn = callm.group(1)
+            if cn not in _SWIFT_KW and cn not in defined_here:
+                calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls}
+
+def extract_ruby(path: str, text: str) -> dict:
+    imports, symbols, calls = [], [], []
+    clean_lines = strip_comments_preserve_lines(text, ".rb")
+    blank_lines = strip_comments_preserve_lines(text, ".rb", blank_strings=True)
+    scope_stack: list[tuple[int, str]] = []
+    for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
+        s = line.strip()
+        bs = bline.strip()
+        if not bs:
+            continue
+        indent = len(bline) - len(bline.lstrip(" \t"))
+        if re.match(r"^end(?:\b|$)", bs):
+            while scope_stack and indent <= scope_stack[-1][0]:
+                scope_stack.pop()
+            continue
+        defined_here: set[str] = set()
+        rm = re.match(r"^(require_relative|require)\s*(?:\(\s*|\s+)['\"]([^'\"]+)['\"]", s)
+        if rm and bline.lstrip().startswith(rm.group(1)):
+            kw, raw_spec = rm.group(1), rm.group(2)
+            spec = (f"./{raw_spec}" if kw == "require_relative" and not raw_spec.startswith(".") else raw_spec)
+            imports.append({"spec": spec, "line": ln, "kind": "import"})
+        cm = re.match(r"^class\s+([A-Za-z_][A-Za-z0-9_:]*)(?:\s*<\s*([A-Za-z_][A-Za-z0-9_:]*))?", bs)
+        mm = None if cm else re.match(r"^module\s+([A-Za-z_][A-Za-z0-9_:]*)", bs)
+        if cm:
+            cname = cm.group(1)
+            base = cm.group(2).split("::")[-1] if cm.group(2) else ""
+            symbols.append({"name": cname, "kind": "class", "line": ln, "bases": [base] if base else []})
+            defined_here.add(cname)
+            if not re.search(r";\s*end\b", bs):
+                scope_stack.append((indent, cname))
+        elif mm:
+            mname = mm.group(1)
+            symbols.append({"name": mname, "kind": "module", "line": ln, "bases": []})
+            defined_here.add(mname)
+            if not re.search(r";\s*end\b", bs):
+                scope_stack.append((indent, mname))
+        else:
+            dm = re.match(r"^def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)", bs)
+            if dm:
+                fn = dm.group(1)
+                qname = f"{scope_stack[-1][1]}.{fn}" if scope_stack else fn
+                symbols.append({"name": qname, "kind": "method" if scope_stack else "function", "line": ln, "bases": []})
+                defined_here.add(fn)
+        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
+            cn = callm.group(1)
+            if cn not in _RUBY_KW and cn not in defined_here:
+                calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls}
+
+def extract_php(path: str, text: str) -> dict:
+    imports, symbols, calls, namespaces = [], [], [], []
+    clean_lines = strip_comments_preserve_lines(text, ".php")
+    blank_lines = strip_comments_preserve_lines(text, ".php", blank_strings=True)
+    cur_class, class_depth, class_opened = "", 0, False
+    for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
+        bs = bline.strip()
+        if not bs:
+            continue
+        defined_here: set[str] = set()
+        nm = re.match(r"^namespace\s+([A-Za-z_][A-Za-z0-9_\\]*)", bs)
+        if nm:
+            namespaces.append(nm.group(1).strip("\\"))
+        for rm in re.finditer(r"\b(require_once|require|include_once|include)\b\s*(?:\(\s*|\s+)(__DIR__\s*\.\s*)?['\"]([^'\"]+)['\"]", line):
+            if bline[rm.start(1) : rm.end(1)] == rm.group(1):
+                raw_p = rm.group(3)
+                if rm.group(2) and raw_p.startswith("/"):
+                    raw_p = "./" + raw_p.lstrip("/")
+                imports.append({"spec": raw_p, "line": ln, "kind": "import"})
+        ug = re.match(r"^use\s+(?:(?:function|const)\s+)?\\?([A-Za-z_][A-Za-z0-9_\\]*)\\\{([^}]+)\}\s*;", bs)
+        if ug:
+            pref = ug.group(1).strip("\\")
+            for part in ug.group(2).split(","):
+                item = re.split(r"\s+as\s+", part.strip(), maxsplit=1)[0].strip().strip("\\")
+                if item:
+                    imports.append({"spec": f"{pref}\\{item}", "line": ln, "kind": "import"})
+        else:
+            um = re.match(r"^use\s+(?:(?:function|const)\s+)?\\?([A-Za-z_][A-Za-z0-9_\\]*(?:\s*,\s*\\?[A-Za-z_][A-Za-z0-9_\\]*)*)(?:\s+as\s+[A-Za-z_]\w*)?\s*;", bs)
+            if um:
+                for part in um.group(1).split(","):
+                    item = part.strip().strip("\\")
+                    if item:
+                        imports.append({"spec": item, "line": ln, "kind": "import"})
+        cm = re.match(
+            r"^(?:(?:abstract|final|readonly)\s+)*(class|interface|trait|enum)\s+([A-Za-z_]\w*)(?:\s+extends\s+\\?([A-Za-z_][A-Za-z0-9_\\]*))?",
+            bs,
+        )
+        if cm:
+            cur_class = cm.group(2)
+            opens = bline.count("{")
+            class_depth = opens - bline.count("}")
+            class_opened = opens > 0
+            base = cm.group(3).split("\\")[-1] if cm.group(3) else ""
+            symbols.append({"name": cur_class, "kind": cm.group(1), "line": ln, "bases": [base] if base else []})
+            defined_here.add(cur_class)
+            if class_opened and class_depth <= 0:
+                cur_class, class_depth, class_opened = "", 0, False
+        else:
+            fm = re.match(r"^(?:(?:public|protected|private|static|final|abstract)\s+)*function\s+&?([A-Za-z_]\w*)\s*\(", bs)
+            if fm:
+                fn = fm.group(1)
+                qname = f"{cur_class}.{fn}" if (cur_class and class_opened and class_depth == 1) else fn
+                symbols.append({"name": qname, "kind": "method" if "." in qname else "function", "line": ln, "bases": []})
+                defined_here.add(fn)
+            if cur_class:
+                opens = bline.count("{")
+                if opens > 0:
+                    class_opened = True
+                class_depth += opens - bline.count("}")
+                if class_opened and class_depth <= 0:
+                    cur_class, class_depth, class_opened = "", 0, False
+        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
+            cn = callm.group(1)
+            if cn not in _PHP_KW and cn not in defined_here:
+                calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "namespaces": sorted(set(namespaces))}
+
 def _enrich_symbol_spans(text: str, ext: str, parsed: dict) -> dict:
     """Attach 1-line signatures, brace-tracked end_line, symbol-scoped callees, and lang metadata."""
     lines = text.splitlines()
     n = len(lines)
     syms = parsed.get("symbols") or []
     calls = parsed.get("calls") or []
-    brace_lang = ext in (*JS_EXTS, ".rs", ".go", ".java", ".kt", *CPP_EXTS, ".cs", ".sh")
+    brace_lang = ext in (*JS_EXTS, ".rs", ".go", ".java", ".kt", *CPP_EXTS, ".cs", ".sh", ".blood", ".zig", ".swift", ".php")
     for i, s in enumerate(syms):
         ln = max(1, min(n, int(s.get("line", 1)))) if n else 1
         if not s.get("signature") and n:
@@ -10017,6 +11561,7 @@ _TS_EXT_TO_LANG = {
     ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
     ".rs": "rust", ".go": "go", ".java": "java", ".kt": "kotlin",
     ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp", ".hpp": "cpp", ".cs": "c_sharp",
+    ".zig": "zig", ".swift": "swift", ".rb": "ruby", ".php": "php",
 }
 _TS_DEF_TYPES = frozenset({
     "function_declaration", "function_definition", "function_item", "method_declaration",
@@ -10114,6 +11659,16 @@ def extract_file(path: str, text: str) -> dict:
         res = extract_sql(path, text)
     elif ext == ".sh":
         res = extract_shell(path, text)
+    elif ext == ".blood":
+        res = extract_blood(path, text)
+    elif ext == ".zig":
+        res = extract_zig(path, text)
+    elif ext == ".swift":
+        res = extract_swift(path, text)
+    elif ext == ".rb":
+        res = extract_ruby(path, text)
+    elif ext == ".php":
+        res = extract_php(path, text)
     else:
         res = {"imports": [], "symbols": [], "calls": []}
     if _TS_STATE.get("enabled") and ext != ".py":
@@ -10207,21 +11762,27 @@ def _classify_corpus_kind(posix: str, is_code_file: bool) -> str:
 def discover_files_and_manifests(
     roots: list[str], max_depth: int = 3
 ) -> tuple[list[str], dict[str, tuple[int, int]], dict[str, list[int]], list[str], list[str], dict[str, tuple[int, int, str, int]], dict[str, str]]:
-    """Single git ls-files -z (+ untracked non-ignored files) + single os.lstat() per relevant file (rejects symlinks & secret paths)."""
-    res = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "-z"], capture_output=True)
+    """Single git ls-files -z -t (--cached + --others --exclude-standard) + single os.lstat() per relevant file (rejects symlinks & secret paths)."""
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"],
+        capture_output=True,
+    )
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
         print(f"ERROR: git ls-files failed: {err or 'not a git repository'}", file=sys.stderr)
         sys.exit(2)
-    tracked_cands = [s for s in res.stdout.decode("utf-8", errors="replace").split("\0") if s]
-    # Also include untracked non-ignored files (Day-0 code, tasks, ADRs, events, lessons) in the SQLite FTS5 corpus
+    tracked_set: set[str] = set()
     extra_cands: set[str] = set()
-    res_other = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard"],
-        capture_output=True,
-    )
-    if res_other.returncode == 0:
-        extra_cands = {s for s in res_other.stdout.decode("utf-8", errors="replace").split("\0") if s}
+    for entry in res.stdout.decode("utf-8", errors="replace").split("\0"):
+        if len(entry) < 3 or entry[1] != " ":
+            continue
+        tag, path_s = entry[0], entry[2:]
+        if not path_s:
+            continue
+        if tag == "?":
+            extra_cands.add(path_s)
+        else:
+            tracked_set.add(path_s)
 
     root_res = Path.cwd().resolve()
     files: list[str] = []
@@ -10232,8 +11793,7 @@ def discover_files_and_manifests(
     corpus_candidates: dict[str, tuple[int, int, str, int]] = {}
     skipped_files: dict[str, str] = {}
 
-    all_cands = sorted(set(tracked_cands) | extra_cands)
-    tracked_set = set(tracked_cands)
+    all_cands = sorted(tracked_set | extra_cands)
     for f in all_cands:
         p = Path(f)
         posix = p.as_posix()
@@ -10325,6 +11885,9 @@ def build_resolver(files: list[str], manifest_paths: list[str], file_infos: dict
     java_suffixes: dict[str, str] = {}
     java_pkg_suffixes: dict[str, str] = {}
     cs_namespaces: dict[str, list[str]] = {}
+    php_namespaces: dict[str, list[str]] = {}
+    php_suffixes: dict[str, str] = {}
+    swift_modules: dict[str, str] = {}
     js_barrels = {"index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "index.mts", "index.cts"}
 
     for f in files:
@@ -10339,7 +11902,7 @@ def build_resolver(files: list[str], manifest_paths: list[str], file_infos: dict
             if p.name in js_barrels:
                 js_lookup[p.parent.as_posix()] = f
                 lookup.setdefault(p.parent.as_posix(), f)
-        elif p.name in ("__init__.py", "mod.rs", "main.tf"):
+        elif p.name in ("__init__.py", "mod.rs", "main.tf", "mod.blood", "lib.blood"):
             lookup[p.parent.as_posix()] = f
         if ext in (".tf", ".hcl"):
             lookup.setdefault(p.parent.as_posix(), f)
@@ -10388,6 +11951,33 @@ def build_resolver(files: list[str], manifest_paths: list[str], file_infos: dict
                 cs_namespaces.setdefault(ns, []).append(f)
                 for sym in info.get("symbols") or []:
                     cs_namespaces.setdefault(f"{ns}.{sym['name']}", []).append(f)
+        elif ext == ".php":
+            info = (file_infos or {}).get(f) or {}
+            for ns in info.get("namespaces") or []:
+                php_namespaces.setdefault(ns, []).append(f)
+                for sym in info.get("symbols") or []:
+                    sname = sym["name"].split(".")[0]
+                    php_namespaces.setdefault(f"{ns}\\{sname}", []).append(f)
+            parts = no_ext.split("/")
+            for k in range(len(parts)):
+                php_suffixes.setdefault("/".join(parts[k:]), f)
+        elif ext == ".swift":
+            parts = p.parts
+            if "Sources" in parts:
+                s_idx = parts.index("Sources")
+                if s_idx + 2 < len(parts):
+                    swift_modules.setdefault(parts[s_idx + 1], f)
+            if len(parts) >= 2:
+                swift_modules.setdefault(parts[-2], f)
+            swift_modules.setdefault(p.stem, f)
+        elif ext == ".blood":
+            for pref in ("src/", "lib/"):
+                if no_ext.startswith(pref):
+                    lookup.setdefault(no_ext[len(pref):], f)
+        elif ext == ".rb":
+            for pref in ("lib/", "app/", "src/"):
+                if no_ext.startswith(pref):
+                    lookup.setdefault(no_ext[len(pref):], f)
 
     return {
         "lookup": lookup,
@@ -10397,6 +11987,9 @@ def build_resolver(files: list[str], manifest_paths: list[str], file_infos: dict
         "java_suffixes": java_suffixes,
         "java_pkg_suffixes": java_pkg_suffixes,
         "cs_namespaces": cs_namespaces,
+        "php_namespaces": php_namespaces,
+        "php_suffixes": php_suffixes,
+        "swift_modules": swift_modules,
     }
 
 def norm_rel(parent: Path, spec: str) -> str:
@@ -10687,10 +12280,101 @@ def resolve_import(src_file: str, spec: str, resolver: dict, ts_aliases: list[di
         cand = norm_rel(parent, spec)
         hit = lookup.get(cand) if cand else None
         return [hit] if hit else []
+    if ext == ".zig":
+        if spec in ("std", "builtin", "root"):
+            return []
+        cand = norm_rel(parent, spec)
+        for c in (cand, f"{cand}.zig" if cand and not cand.endswith(".zig") else "", spec, f"{spec}.zig" if not spec.endswith(".zig") else ""):
+            if c and c in lookup:
+                return [lookup[c]]
+        return []
+    if ext == ".blood":
+        if spec.startswith(".") or spec.endswith(".blood") or "/" in spec:
+            cand = norm_rel(parent, spec)
+            for c in (cand, f"{cand}.blood" if cand and not cand.endswith(".blood") else "", spec, f"{spec}.blood" if not spec.endswith(".blood") else ""):
+                if c and c in lookup:
+                    return [lookup[c]]
+        if spec.startswith("crate::"):
+            sub = spec[len("crate::"):].replace("::", "/")
+            crate_src = "src"
+            parts = Path(src_file).parts
+            if "src" in parts:
+                crate_src = "/".join(parts[: parts.index("src") + 1])
+            for c in (f"{crate_src}/{sub}", f"src/{sub}", sub, f"{crate_src}/{sub.rsplit('/', 1)[0]}"):
+                if c in lookup:
+                    return [lookup[c]]
+        elif spec.startswith("super::"):
+            is_dir_mod = Path(src_file).name in ("mod.blood", "lib.blood", "main.blood")
+            cur = parent if is_dir_mod else (parent / Path(src_file).stem)
+            rest = spec
+            while rest.startswith("super::"):
+                cur = cur.parent
+                rest = rest[len("super::"):]
+            sub = rest.replace("::", "/")
+            for c in ((cur / sub).as_posix(), (cur / sub.rsplit("/", 1)[0]).as_posix()):
+                norm = S.norm_rel_path(c)
+                if norm in lookup:
+                    return [lookup[norm]]
+        elif spec.startswith("self::"):
+            is_dir_mod = Path(src_file).name in ("mod.blood", "lib.blood", "main.blood")
+            cur = parent if is_dir_mod else (parent / Path(src_file).stem)
+            sub = spec[len("self::"):].replace("::", "/")
+            for c in ((cur / sub).as_posix(), (parent / sub).as_posix(), (cur / sub.rsplit("/", 1)[0]).as_posix()):
+                norm = S.norm_rel_path(c)
+                if norm in lookup:
+                    return [lookup[norm]]
+        else:
+            sub = spec.replace("::", "/").replace(".", "/")
+            rel_c = norm_rel(parent, sub)
+            for c in (rel_c, f"src/{sub}", sub, rel_c.rsplit("/", 1)[0] if "/" in rel_c else "", sub.rsplit("/", 1)[0] if "/" in sub else ""):
+                if c and c in lookup:
+                    return [lookup[c]]
+        return []
+    if ext == ".swift":
+        s_mods = resolver.get("swift_modules") or {}
+        top = spec.split(".", 1)[0]
+        slash = spec.replace(".", "/")
+        for c in (slash, f"Sources/{slash}", f"src/{slash}"):
+            if c in lookup:
+                return [lookup[c]]
+        hit = s_mods.get(top)
+        return [hit] if hit else []
+    if ext == ".rb":
+        if spec.startswith("."):
+            cand = norm_rel(parent, spec)
+            for c in (cand, f"{cand}.rb" if cand and not cand.endswith(".rb") else ""):
+                if c and c in lookup:
+                    return [lookup[c]]
+            return []
+        rel_c = norm_rel(parent, spec)
+        for c in (spec, f"{spec}.rb", f"lib/{spec}", f"app/{spec}", f"src/{spec}", rel_c, f"{rel_c}.rb" if rel_c else ""):
+            if c and c in lookup:
+                return [lookup[c]]
+        return []
+    if ext == ".php":
+        if spec.startswith(".") or "/" in spec or spec.endswith(".php"):
+            sp_clean = spec.lstrip("/") if spec.startswith("/") else spec
+            cand = norm_rel(parent, sp_clean)
+            for c in (cand, spec, sp_clean):
+                if c and c in lookup:
+                    return [lookup[c]]
+        php_ns = resolver.get("php_namespaces") or {}
+        hits = php_ns.get(spec)
+        if not hits and "\\" in spec:
+            hits = php_ns.get(spec.rsplit("\\", 1)[0])
+        if hits:
+            return sorted(set(hits))
+        slash = spec.replace("\\", "/")
+        php_s = resolver.get("php_suffixes") or {}
+        for c in (slash, slash.split("/", 1)[-1] if "/" in slash else ""):
+            if c:
+                hit = lookup.get(c) or php_s.get(c)
+                if hit:
+                    return [hit]
+        return []
     return []
 
-def cache_staleness_warning(data: dict, max_age_days: int) -> str:
-    raw_ts = data.get("built_at_utc", "")
+def _staleness_warning_from_ts(raw_ts: str, max_age_days: int) -> str:
     if not raw_ts or max_age_days <= 0:
         return ""
     try:
@@ -10701,6 +12385,169 @@ def cache_staleness_warning(data: dict, max_age_days: int) -> str:
     except Exception:
         pass
     return ""
+
+def cache_staleness_warning(data: dict, max_age_days: int) -> str:
+    return _staleness_warning_from_ts(str(data.get("built_at_utc") or ""), max_age_days)
+
+def _resolve_git_index_stat() -> list | None:
+    """Return [index_path, mtime_ns, size] for .git/index (or worktree gitdir/index) without spawning git."""
+    git_p = Path(".git")
+    idx_p: Path | None = None
+    try:
+        if git_p.is_dir():
+            idx_p = git_p / "index"
+        elif git_p.is_file():
+            lines = git_p.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines and lines[0].strip().startswith("gitdir:"):
+                gd = Path(lines[0].strip()[len("gitdir:"):].strip())
+                if not gd.is_absolute():
+                    gd = (Path.cwd() / gd).resolve()
+                idx_p = gd / "index"
+        if idx_p is not None:
+            st = os.lstat(idx_p)
+            if stat.S_ISREG(st.st_mode):
+                return [str(idx_p), st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+    return None
+
+def _collect_fast_dir_mtimes(db_path: Path, max_dirs: int = 2048) -> dict[str, list[int]] | None:
+    """Snapshot (mtime_ns, size) for all non-skipped repo directories so fresh read-only queries detect new files without git ls-files."""
+    cwd_res = Path.cwd().resolve()
+    skip_db_dir = ""
+    try:
+        db_parent_res = db_path.parent.resolve()
+        if db_parent_res.is_relative_to(cwd_res):
+            rel_db_dir = db_parent_res.relative_to(cwd_res).as_posix()
+            if rel_db_dir == ".":
+                return None
+            skip_db_dir = rel_db_dir
+    except OSError:
+        return None
+
+    out: dict[str, list[int]] = {}
+    try:
+        st_root = os.lstat(".")
+        out["."] = [st_root.st_mtime_ns, st_root.st_size]
+    except OSError:
+        return None
+
+    queue: deque[str] = deque(["."])
+    while queue:
+        cur = queue.popleft()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in SKIP_DIRS_ANY:
+                        continue
+                    if cur == "." and name in ("target", "dist", "build"):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        rel = name if cur == "." else f"{cur}/{name}"
+                        if rel == "verify/logs" or (skip_db_dir and rel == skip_db_dir):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    out[rel] = [st.st_mtime_ns, st.st_size]
+                    if len(out) > max_dirs:
+                        return None
+                    queue.append(rel)
+        except OSError:
+            continue
+    return out
+
+def _write_fast_meta(db_path: Path, roots: list[str]) -> None:
+    """Persist lightweight stat metadata in SQLite meta table for zero-JSON/zero-git fast read-only queries."""
+    if not db_path.is_file():
+        return
+    try:
+        dir_mtimes = _collect_fast_dir_mtimes(db_path)
+        git_idx = _resolve_git_index_stat()
+        conn = G.open_db(db_path, create=False)
+        try:
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('fast_roots', ?)", (json.dumps(roots, separators=(",", ":")),))
+                conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('fast_git_index', ?)", (json.dumps(git_idx, separators=(",", ":")),))
+                conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('fast_dir_mtimes', ?)", (json.dumps(dir_mtimes, separators=(",", ":")),))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+def _try_sqlite_fast_path(db_path: Path, roots: list[str], *, no_rebuild: bool, max_age_days: int) -> tuple[bool, str, bool]:
+    """Return (can_use_db_directly, stale_warn, verified_fresh) without reading code-index.json or running git ls-files."""
+    if not db_path.is_file():
+        return False, "", False
+    try:
+        conn = G.open_db(db_path, create=False)
+    except Exception:
+        return False, "", False
+    try:
+        ver_row = conn.execute("PRAGMA user_version").fetchone()
+        if not ver_row or int(ver_row[0]) != G.DB_SCHEMA_VERSION:
+            return False, "", False
+        meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
+        stale_warn = _staleness_warning_from_ts(meta.get("built_at_utc", ""), max_age_days)
+        if no_rebuild:
+            return True, stale_warn, False
+        if meta.get("fast_roots") != json.dumps(roots, separators=(",", ":")):
+            return False, "", False
+        raw_git = meta.get("fast_git_index")
+        if raw_git is None or raw_git != json.dumps(_resolve_git_index_stat(), separators=(",", ":")):
+            return False, "", False
+        raw_dirs = meta.get("fast_dir_mtimes")
+        if not raw_dirs:
+            return False, "", False
+        dir_mtimes = json.loads(raw_dirs)
+        if not isinstance(dir_mtimes, dict) or not dir_mtimes:
+            return False, "", False
+        for dpath, expected in dir_mtimes.items():
+            try:
+                st = os.lstat(dpath)
+            except OSError:
+                return False, "", False
+            if not stat.S_ISDIR(st.st_mode) or [st.st_mtime_ns, st.st_size] != expected:
+                return False, "", False
+        rows = conn.execute("SELECT path, mtime_ns, size FROM files WHERE skipped_reason = ''").fetchall()
+        for r in rows:
+            try:
+                st = os.lstat(r["path"])
+            except OSError:
+                return False, "", False
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return False, "", False
+            if st.st_mtime_ns != r["mtime_ns"] or st.st_size != r["size"]:
+                return False, "", False
+        skip_rows = conn.execute("SELECT path, skipped_reason FROM files WHERE skipped_reason IN ('too_large', 'symlink')").fetchall()
+        for r in skip_rows:
+            try:
+                st = os.lstat(r["path"])
+            except OSError:
+                return False, "", False
+            if r["skipped_reason"] == "too_large" and st.st_size <= MAX_INDEX_FILE_BYTES:
+                return False, "", False
+            if r["skipped_reason"] == "symlink" and not stat.S_ISLNK(st.st_mode):
+                return False, "", False
+        return True, stale_warn, True
+    except Exception:
+        return False, "", False
+    finally:
+        conn.close()
+
+def _extract_dirty_item(task: tuple[str, int, int, str, bool]) -> tuple[str, dict | None, str | None, int, int]:
+    """Top-level picklable worker for ThreadPoolExecutor / ProcessPoolExecutor file extraction."""
+    f, mtime_ns, size, old_sha, force = task
+    raw = Path(f).read_bytes()
+    h = sha256_bytes(raw)
+    if not force and old_sha and old_sha == h:
+        return f, None, None, mtime_ns, size
+    txt = raw.decode("utf-8", errors="replace")
+    parsed = extract_file(f, txt)
+    return f, {"sha256": h, "mtime_ns": mtime_ns, "size": size, "loc": len(txt.splitlines()), **parsed}, txt, mtime_ns, size
 
 def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool = False, no_rebuild: bool = False) -> dict:
     prev = {}
@@ -10737,39 +12584,49 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
         return prev
 
     new_files = {}
-    dirty_items = []
+    dirty_tasks: list[tuple[str, int, int, str, bool]] = []
     for f in files:
         mtime_ns, size = file_stats[f]
         old_entry = old_files.get(f)
         if not force and old_entry and old_entry.get("mtime_ns") == mtime_ns and old_entry.get("size") == size:
             new_files[f] = old_entry
             continue
-        dirty_items.append((f, mtime_ns, size, old_entry))
+        old_sha = "" if (force or not old_entry) else str(old_entry.get("sha256") or "")
+        dirty_tasks.append((f, mtime_ns, size, old_sha, force))
 
     decoded_cache: dict[str, str] = {}
-    def process_dirty(item):
-        f, mtime_ns, size, old_entry = item
-        raw = Path(f).read_bytes()
-        h = sha256_bytes(raw)
-        if not force and old_entry and old_entry.get("sha256") == h:
-            return f, {**old_entry, "mtime_ns": mtime_ns, "size": size}, None
-        txt = raw.decode("utf-8", errors="replace")
-        parsed = extract_file(f, txt)
-        return f, {"sha256": h, "mtime_ns": mtime_ns, "size": size, "loc": len(txt.splitlines()), **parsed}, txt
-
-    if len(dirty_items) >= 32:
-        workers = max(2, min(8, os.cpu_count() or 4))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for f, entry, txt in ex.map(process_dirty, dirty_items):
-                new_files[f] = entry
-                if txt is not None:
-                    decoded_cache[f] = txt
-    else:
-        for item in dirty_items:
-            f, entry, txt = process_dirty(item)
+    def _record_result(res_tuple: tuple[str, dict | None, str | None, int, int]) -> None:
+        f, entry, txt, mtime_ns, size = res_tuple
+        if entry is None:
+            new_files[f] = {**old_files[f], "mtime_ns": mtime_ns, "size": size}
+        else:
             new_files[f] = entry
-            if txt is not None:
-                decoded_cache[f] = txt
+        if txt is not None:
+            decoded_cache[f] = txt
+
+    n_dirty = len(dirty_tasks)
+    if n_dirty >= 32:
+        env_procs = os.environ.get("SMORT_INDEX_PROCS", "1").strip().lower()
+        workers = max(2, min(8, os.cpu_count() or 4))
+        if env_procs.isdigit() and int(env_procs) > 1:
+            workers = max(2, min(16, int(env_procs)))
+        used_mp = False
+        if n_dirty >= 128 and env_procs not in ("0", "false", "off") and not _TS_STATE.get("enabled"):
+            try:
+                chunk_sz = max(1, min(32, n_dirty // (workers * 2)))
+                with ProcessPoolExecutor(max_workers=workers) as ex:
+                    for item_res in ex.map(_extract_dirty_item, dirty_tasks, chunksize=chunk_sz):
+                        _record_result(item_res)
+                used_mp = True
+            except (OSError, PermissionError, RuntimeError, AttributeError, pickle.PicklingError):
+                used_mp = False
+        if not used_mp:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                for item_res in ex.map(_extract_dirty_item, dirty_tasks):
+                    _record_result(item_res)
+    else:
+        for task in dirty_tasks:
+            _record_result(_extract_dirty_item(task))
 
     # Also parse untracked Day-0 code files for DB symbol/chunk extraction (kept out of tracked `files` for --check-map)
     db_code_files = dict(new_files)
@@ -10837,6 +12694,7 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
         "dev_manifests": dev_manifests,
     }
     S.atomic_write_text(cache_path, json.dumps(data, separators=(",", ":")) + "\n")
+    _write_fast_meta(db_path, roots)
     return data
 
 def load_project_map_meta():
@@ -11478,6 +13336,199 @@ def cmd_verify_docs(data: dict, strict: bool):
         sys.exit(1)
     print(f"OK: verify-docs clean ({checked} documented symbol/path reference(s) verified live; not_shown: skipped_planned={skipped_planned}, skipped_placeholders_or_routes={skipped_non_syms}).")
 
+_ACCEL_CHOICES = ("auto", "off", "ftlc", "blood", "xerj")
+
+def detect_native_accelerators(root_dir: Path | None = None) -> dict[str, str | None]:
+    """Probe optional local native accelerators (bgrep, smort-accel, xerj) safely without executing them."""
+    root = (root_dir or Path.cwd()).resolve()
+    smort_accel: str | None = None
+    local_accel = root / "verify/logs/smort-accel"
+    try:
+        if not local_accel.is_symlink() and local_accel.is_file() and os.access(local_accel, os.X_OK):
+            smort_accel = str(local_accel)
+    except OSError:
+        smort_accel = None
+    if smort_accel is None:
+        smort_accel = shutil.which("smort-accel")
+    return {
+        "bgrep": shutil.which("bgrep"),
+        "smort_accel": smort_accel,
+        "xerj": shutil.which("xerj"),
+    }
+
+def _probe_smort_accel(accel_bin: str | None, op: str, payload: dict, *, timeout: float = 2.0) -> dict | None:
+    """Invoke optional FTLC smort-accel JSON bridge with secret redaction; always fails safe to None."""
+    if not accel_bin:
+        return None
+    try:
+        req = json.dumps({"op": op, **payload}, separators=(",", ":"))
+        res = subprocess.run(
+            [accel_bin],
+            input=req,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        parsed = json.loads(res.stdout)
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            return None
+        return parsed
+    except Exception:
+        return None
+
+def _bgrep_literal_floor(
+    bgrep_bin: str | None,
+    root_dir: Path,
+    terms: list[str],
+    *,
+    file_glob: str = "",
+    exclude_files: set[str] | None = None,
+    top_n: int = 5,
+    context_lines: int = 2,
+) -> list[dict] | None:
+    """Optional Blood `bgrep` literal-search accelerator with mandatory path & secret redaction. Returns None on fallback."""
+    if not bgrep_bin or not terms:
+        return None
+    needle = max(terms, key=len)
+    if not needle:
+        return None
+    try:
+        res = subprocess.run(
+            [bgrep_bin, "-n", "-i", "-F", "--", needle, "."],
+            cwd=str(root_dir),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if res.returncode not in (0, 1):
+            return None
+    except Exception:
+        return None
+    excl = exclude_files or set()
+    root_res = root_dir.resolve()
+    hits: list[tuple[float, dict]] = []
+    seen_files: set[str] = set()
+    for raw_line in (res.stdout or "").splitlines():
+        parts = raw_line.split(":", 2)
+        if len(parts) < 3 or not parts[1].isdigit():
+            continue
+        rel = S.norm_rel_path(parts[0])
+        if not rel or rel in excl or rel in seen_files:
+            continue
+        if rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")):
+            continue
+        p_obj = Path(rel)
+        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts):
+            continue
+        if file_glob and not (fnmatch.fnmatch(rel, file_glob) or fnmatch.fnmatch(p_obj.name, file_glob)):
+            continue
+        safe_p = S.safe_repo_path(rel, root_res, allow_secret=False)
+        if safe_p is None:
+            continue
+        try:
+            st = os.lstat(safe_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                continue
+            lines = safe_p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        lno = max(1, min(len(lines), int(parts[1]))) if lines else 1
+        ws = max(1, lno - context_lines)
+        we = min(len(lines), lno + context_lines) if lines else lno
+        win_txt = G.normalize_tech_text("\n".join(lines[ws - 1 : we])).lower() if lines else ""
+        sc = sum(1.0 + len(t) * 0.15 for t in terms if t in win_txt) or (1.0 + len(needle) * 0.15)
+        snip = "\n".join(S.redact_secrets(lines[i - 1]) for i in range(ws, we + 1)) if lines else S.redact_secrets(parts[2])
+        seen_files.add(rel)
+        hits.append((sc, {
+            "score": round(sc, 3),
+            "file": rel,
+            "kind": "code",
+            "title": f"{p_obj.name} [on disk]",
+            "start_line": ws,
+            "end_line": we,
+            "snippet_range": f"{rel}:L{ws}-L{we}",
+            "snippet": snip,
+            "symbols": [],
+            "source": "on_disk",
+        }))
+        if len(hits) >= max(top_n * 3, 15):
+            break
+    hits.sort(key=lambda x: (-x[0], x[1]["file"]))
+    return [h for _, h in hits[:top_n]]
+
+def _fresh_db_literal_floor(
+    db_path: Path,
+    root_dir: Path,
+    terms: list[str],
+    *,
+    file_glob: str = "",
+    exclude_files: set[str] | None = None,
+    max_ms: float = 120.0,
+    top_n: int = 5,
+    context_lines: int = 2,
+) -> list[dict]:
+    """Zero-git bounded literal scan using the verified-fresh SQLite files list (same scoring & redaction as G.literal_floor_scan)."""
+    if not terms or not db_path.is_file():
+        return []
+    t0 = time.monotonic()
+    try:
+        conn = G.open_db(db_path, create=False)
+        try:
+            cands = [r["path"] for r in conn.execute("SELECT path FROM files WHERE skipped_reason = '' ORDER BY path").fetchall()]
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    excl = exclude_files or set()
+    hits: list[tuple[float, dict]] = []
+    root_res = root_dir.resolve()
+    for rel in cands:
+        if (time.monotonic() - t0) * 1000.0 > max_ms:
+            break
+        if rel in excl or rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")) or S.is_secret_review_path(rel):
+            continue
+        if file_glob and not (fnmatch.fnmatch(rel, file_glob) or fnmatch.fnmatch(Path(rel).name, file_glob)):
+            continue
+        fp = root_res / rel
+        try:
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        low_all = G.normalize_tech_text(txt).lower()
+        matched_t = [t for t in terms if t in low_all]
+        if not matched_t:
+            continue
+        lines = txt.splitlines()
+        best_sc, best_ln = 0.0, 1
+        for idx, ln in enumerate(lines, 1):
+            win = G.normalize_tech_text("\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 2)])).lower()
+            sc = sum(1.0 + len(t) * 0.15 for t in matched_t if t in win)
+            if sc > best_sc:
+                best_sc, best_ln = sc, idx
+        if best_sc > 0:
+            ws = max(1, best_ln - context_lines)
+            we = min(len(lines), best_ln + context_lines)
+            snip = "\n".join(S.redact_secrets(lines[i - 1]) for i in range(ws, we + 1))
+            hits.append((best_sc, {
+                "score": round(best_sc, 3),
+                "file": rel,
+                "kind": "code",
+                "title": f"{Path(rel).name} [on disk]",
+                "start_line": ws,
+                "end_line": we,
+                "snippet_range": f"{rel}:L{ws}-L{we}",
+                "snippet": snip,
+                "symbols": [],
+                "source": "on_disk",
+            }))
+    hits.sort(key=lambda x: (-x[0], x[1]["file"]))
+    return [h for _, h in hits[:top_n]]
+
 def _run_xerj_backend(query: str, *, kind: str, file_glob: str, top_n: int, budget: int, as_json: bool, compact: bool):
     xerj_bin = shutil.which("xerj")
     if not xerj_bin:
@@ -11523,6 +13574,8 @@ def cmd_search(
     as_json: bool,
     stale_warn: str,
     include_graph: bool = False,
+    accel: str = "auto",
+    verified_fresh: bool = False,
 ):
     if top_n <= 0 or context_lines < 0 or budget <= 0:
         print("USAGE: --top > 0, --context >= 0, --budget > 0 required", file=sys.stderr)
@@ -11530,17 +13583,80 @@ def cmd_search(
     if kind not in CORPUS_KINDS:
         print(f"USAGE: --kind must be one of {', '.join(CORPUS_KINDS)}, got '{kind}'", file=sys.stderr)
         sys.exit(2)
-    if backend == "xerj" or (backend == "auto" and shutil.which("xerj")):
+    if backend == "xerj" or (backend == "auto" and shutil.which("xerj")) or (accel == "xerj" and shutil.which("xerj")):
         _run_xerj_backend(query, kind=kind, file_glob=file_glob, top_n=top_n, budget=budget, as_json=as_json, compact=compact)
         return
 
+    root_dir = Path.cwd()
     payload = G.search_db(
         db_path, query, kind=kind, file_glob=file_glob, top_n=top_n,
-        context_lines=context_lines, root_dir=Path.cwd(), enable_literal_floor=True,
+        context_lines=context_lines, root_dir=root_dir, enable_literal_floor=False,
         include_graph=include_graph,
     )
-    payload["staleness_warning"] = stale_warn or None
     results = payload["results"]
+    terms = payload.get("terms") or []
+    stale_files = payload.get("stale_files") or []
+    has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
+    if not has_explicit_bool and kind in ("all", "code") and terms and (not results or (stale_files and len(results) < top_n)):
+        excl_files = {r["file"] for r in results}
+        need_n = max(2, top_n - len(results))
+        floor_hits: list[dict] | None = None
+        if accel != "off":
+            accels = detect_native_accelerators(root_dir)
+            if accel in ("auto", "blood") and accels.get("bgrep"):
+                floor_hits = _bgrep_literal_floor(
+                    accels["bgrep"], root_dir, terms, file_glob=file_glob,
+                    exclude_files=excl_files, top_n=need_n, context_lines=context_lines,
+                )
+            elif accel in ("auto", "ftlc") and accels.get("smort_accel"):
+                probe = _probe_smort_accel(
+                    accels["smort_accel"], "literal_floor",
+                    {"terms": terms, "file_glob": file_glob, "top_n": need_n, "context_lines": context_lines},
+                )
+                if probe and isinstance(probe.get("results"), list):
+                    root_res = root_dir.resolve()
+                    clean_hits: list[dict] = []
+                    for item in probe["results"][:need_n]:
+                        if not isinstance(item, dict):
+                            continue
+                        fp_rel = S.norm_rel_path(str(item.get("file") or ""))
+                        if not fp_rel or fp_rel in excl_files or S.safe_repo_path(fp_rel, root_res, allow_secret=False) is None:
+                            continue
+                        sl = max(1, int(item.get("start_line") or 1))
+                        el = max(sl, int(item.get("end_line") or sl))
+                        clean_hits.append({
+                            "score": round(float(item.get("score") or 1.0), 3),
+                            "file": fp_rel,
+                            "kind": "code",
+                            "title": f"{Path(fp_rel).name} [on disk]",
+                            "start_line": sl,
+                            "end_line": el,
+                            "snippet_range": f"{fp_rel}:L{sl}-L{el}",
+                            "snippet": S.redact_secrets(str(item.get("snippet") or "")),
+                            "symbols": [],
+                            "source": "on_disk",
+                        })
+                    floor_hits = clean_hits
+        if floor_hits is None:
+            if verified_fresh:
+                floor_hits = _fresh_db_literal_floor(
+                    db_path, root_dir, terms, file_glob=file_glob,
+                    exclude_files=excl_files, top_n=need_n, context_lines=context_lines,
+                )
+            else:
+                floor_hits = G.literal_floor_scan(
+                    root_dir, terms, file_glob=file_glob,
+                    exclude_files=excl_files, top_n=need_n, context_lines=context_lines,
+                )
+        if floor_hits:
+            for fh in floor_hits:
+                if len(results) >= top_n:
+                    break
+                fh["rank"] = len(results) + 1
+                results.append(fh)
+            payload["total_hits"] = max(int(payload.get("total_hits") or 0), len(results))
+            payload["not_shown"]["hits_clipped"] = max(0, payload["total_hits"] - len(results))
+    payload["staleness_warning"] = stale_warn or None
     if not results:
         if as_json:
             print(json.dumps(payload, indent=2))
@@ -11746,7 +13862,7 @@ def cmd_map(data: dict, db_path: Path, *, out_path: str, fmt: str, want_html: bo
         if conn is None:
             print("ERROR: SQLite code-index DB not found; run code-index build first.", file=sys.stderr)
             sys.exit(1)
-        rendered = V.render_offline_html_explorer(conn, title="smort Codebase Explorer", appendix_data=app_data, struct_data=struct)
+        rendered = _viz().render_offline_html_explorer(conn, title="smort Codebase Explorer", appendix_data=app_data, struct_data=struct)
         conn.close()
         if out_path:
             safe_out = S.safe_repo_path(out_path, Path.cwd().resolve(), allow_secret=False)
@@ -11787,10 +13903,11 @@ def cmd_map(data: dict, db_path: Path, *, out_path: str, fmt: str, want_html: bo
         total_chunks = sum(v["chunks"] for v in corpus_by_kind.values())
         total_cfiles = sum(v["files"] for v in corpus_by_kind.values())
 
+    want_json = as_json or fmt == "json"
     top_hubs = (struct.get("fan_in") or [])[:10]
     cycles = find_runtime_cycles(data)
-    start_here = V.compute_start_here_order(conn, freshness, limit=10) if conn else []
-    mermaid_blk = V.render_mermaid_architecture(conn, freshness) if conn else ""
+    start_here = _viz().compute_start_here_order(conn, freshness, limit=10) if (conn and not compact) else []
+    mermaid_blk = _viz().render_mermaid_architecture(conn, freshness) if (conn and not compact and not want_json) else ""
     if conn is not None:
         conn.close()
 
@@ -11826,7 +13943,6 @@ def cmd_map(data: dict, db_path: Path, *, out_path: str, fmt: str, want_html: bo
         "staleness_warning": stale_warn or None,
     }
 
-    want_json = as_json or fmt == "json"
     if want_json:
         rendered = json.dumps(payload, indent=2) + "\n"
     elif compact:
@@ -12043,6 +14159,9 @@ def main():
     ap.add_argument("--file", dest="file_glob", default="", help="Path glob filter for search (e.g. 'src/auth/*' or '*.md')")
     ap.add_argument("--context", type=int, default=2, help="Context lines around matched snippet line for search/corpus search")
     ap.add_argument("--backend", choices=("auto", "builtin", "xerj"), default="builtin", help="Search backend (default builtin SQLite FTS5; optional xerj)")
+    env_accel = os.environ.get("SMORT_ACCEL", "auto").strip().lower()
+    default_accel = env_accel if env_accel in _ACCEL_CHOICES else "auto"
+    ap.add_argument("--accel", choices=_ACCEL_CHOICES, default=default_accel, help="Optional native accelerator hook (auto|off|ftlc|blood|xerj; env SMORT_ACCEL; fails safe to stdlib)")
     ap.add_argument("--parser", choices=("auto", "stdlib", "tree-sitter"), default="stdlib", help="Parser mode (default stdlib; optional tree-sitter hook)")
     ap.add_argument("--out", default="", help="Write map output atomically to a repo-relative file")
     ap.add_argument("--format", dest="fmt", choices=("md", "json", "leane", "html"), default="md", help="Output format (md|json|leane|html)")
@@ -12065,7 +14184,7 @@ def main():
         )
         return
 
-    if args.cmd == "search" and (args.backend == "xerj" or (args.backend == "auto" and shutil.which("xerj"))):
+    if args.cmd == "search" and (args.backend == "xerj" or (args.backend == "auto" and shutil.which("xerj")) or (args.accel == "xerj" and shutil.which("xerj"))):
         q_xerj = " ".join(args.rest).strip()
         if not q_xerj:
             sys.exit(2)
@@ -12075,10 +14194,41 @@ def main():
     roots = configured_roots(args.roots)
     cache_path = S.resolve_code_index_path(args.cache, args.worktree)
     db_path = S.resolve_code_index_db_path(args.cache, args.worktree)
-    data = load_or_build(cache_path, db_path, roots, force=args.force, no_rebuild=args.no_rebuild)
-    stale_warn = cache_staleness_warning(data, args.max_age_days)
     target = args.rest[0] if args.rest else ""
     query_str = " ".join(args.rest).strip()
+
+    # SQLite-first fast query path for read-only DB-backed commands (skips code-index.json & git ls-files when fresh or --no-rebuild!)
+    if args.cmd in ("search", "def", "callers", "explain", "path") and not args.force and db_path.is_file():
+        if args.cmd == "search" and not query_str:
+            sys.exit(2)
+        if args.cmd in ("def", "callers", "explain") and not target:
+            sys.exit(2)
+        if args.cmd == "path" and len(args.rest) < 2:
+            print("USAGE: code-index path <source> <target>", file=sys.stderr)
+            sys.exit(2)
+        fast_ok, fast_stale_warn, verified_fresh = _try_sqlite_fast_path(
+            db_path, roots, no_rebuild=args.no_rebuild, max_age_days=args.max_age_days,
+        )
+        if fast_ok:
+            if args.cmd == "search":
+                cmd_search(
+                    db_path, query_str, kind=args.kind, file_glob=args.file_glob, top_n=args.top,
+                    context_lines=args.context, budget=args.budget, backend=args.backend, fmt=args.fmt,
+                    compact=args.compact, as_json=args.json, stale_warn=fast_stale_warn,
+                    include_graph=args.graph, accel=args.accel, verified_fresh=verified_fresh,
+                )
+            elif args.cmd == "def":
+                cmd_def(db_path, target, args.json, args.compact)
+            elif args.cmd == "callers":
+                cmd_callers(db_path, target, args.json, args.compact)
+            elif args.cmd == "path":
+                cmd_path(db_path, args.rest[0], args.rest[1], args.json, args.compact)
+            elif args.cmd == "explain":
+                cmd_explain(db_path, target, args.json, args.compact)
+            return
+
+    data = load_or_build(cache_path, db_path, roots, force=args.force, no_rebuild=args.no_rebuild)
+    stale_warn = cache_staleness_warning(data, args.max_age_days)
 
     if args.cmd == "affected":
         if not target:
@@ -12097,7 +14247,7 @@ def main():
             db_path, query_str, kind=args.kind, file_glob=args.file_glob, top_n=args.top,
             context_lines=args.context, budget=args.budget, backend=args.backend, fmt=args.fmt,
             compact=args.compact, as_json=args.json, stale_warn=stale_warn,
-            include_graph=args.graph,
+            include_graph=args.graph, accel=args.accel, verified_fresh=not args.no_rebuild,
         )
         return
     if args.cmd == "def":
@@ -14456,7 +16606,7 @@ Reads Hot Set state (PROGRAM.md §0, AGENTS.md facts/rules, HANDOFF.md + handoff
 AUDIT.md §1 + latest AUDIT-LOG.md entry, live tasks-index --live --next --compact, live repo health/progress,
 and optional open PRs framed as untrusted external content) with explicit not_shown accounting."""
 from __future__ import annotations
-import argparse, json, re, shutil, subprocess, sys
+import argparse, contextlib, io, json, os, re, runpy, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14601,7 +16751,14 @@ def _parse_usage_alerts(usage_7d: dict, base_ref: str) -> list[str]:
                     alerts.append(f"SPEND_CAP WARNING: 7d cost=${used_usd:.2f} / cap=${cap_usd:.2f} ({pct:.0f}%)")
     return alerts
 
-def build_continuation_packet(branch: str, base_ref: str, agent_slug: str = "") -> dict | None:
+def build_continuation_packet(
+    branch: str,
+    base_ref: str,
+    agent_slug: str = "",
+    *,
+    dirty_cnt: int | None = None,
+    head_full: str | None = None,
+) -> dict | None:
     """When checked out on smort/T-nnn (or detached HEAD linked to an agent shard/task), assemble a mid-task Continuation Packet."""
     m = re.match(r"^smort/(T-\d+)", branch or "")
     detached = False
@@ -14634,9 +16791,11 @@ def build_continuation_packet(branch: str, base_ref: str, agent_slug: str = "") 
     last_rc = last_gate.get("rc") if last_gate else None
     last_reason = str(last_gate.get("reason") or "") if last_gate else ""
     last_log = str(last_gate.get("ref") or "") if last_gate else ""
-    head_full = S.rev_sha("HEAD") or ""
-    head_short = S.short_sha("HEAD", 7) or ""
-    dirty_cnt = len(S.is_dirty_tree())
+    if head_full is None:
+        head_full = S.rev_sha("HEAD") or ""
+    head_short = head_full[:7] if head_full else ""
+    if dirty_cnt is None:
+        dirty_cnt = len(S.is_dirty_tree())
     lg_stale = False
     if last_gate:
         lg_sha = str(last_gate.get("sha") or "").strip()
@@ -14702,19 +16861,141 @@ def _close_untrusted_if_open(text: str) -> str:
         return text + "\n</untrusted_source>"
     return text
 
+def _seed_branch_refs() -> set[str]:
+    """Read refs/heads + refs/remotes/origin and commit SHAs in 1 git call, seeding _GIT_MEMO."""
+    res = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(objecttype)", "refs/heads", "refs/remotes/origin"],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return S._known_branch_refs()
+    known: set[str] = set()
+    can_memo = hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)()
+    for ln in res.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 4:
+            continue
+        full_ref, short_ref, oid, objtype = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if not short_ref:
+            continue
+        known.add(short_ref)
+        if can_memo and objtype == "commit" and oid and full_ref != "refs/remotes/origin/HEAD":
+            S._git_memo_set("rev_sha", (short_ref,), oid)
+            S._git_memo_set("ref_exists", (short_ref,), True)
+    if can_memo:
+        S._git_memo_set("_known_branch_refs", (), known)
+    return known
+
+def _prefetch_git_pairs(pairs: list[tuple[str, str]]) -> set[str]:
+    """Batch-read (ref, rel_path) blobs in one git cat-file --batch call and seed _GIT_MEMO."""
+    valid = [(r, p) for r, p in pairs if r and p and S.ref_exists(r)]
+    if not valid:
+        return set()
+    refs = list(dict.fromkeys(r for r, _ in valid))
+    specs = refs + list(dict.fromkeys(f"{r}:{p}" for r, p in valid))
+    blobs = S.batch_git_cat_files(specs)
+    existing = {sp for sp in specs if sp in blobs}
+    if hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)():
+        max_chars = getattr(S, "_GIT_SHOW_MAX_CACHE_CHARS", 2_000_000)
+        for r, p in valid:
+            if r not in blobs:
+                continue
+            sp = f"{r}:{p}"
+            if sp in blobs:
+                val = blobs[sp]
+                if "\x00" not in val and len(val) <= max_chars:
+                    S._git_memo_set("git_show_text", (r, p), val)
+            else:
+                S._git_memo_set("git_show_text", (r, p), "")
+    return existing
+
+def _find_code_index_fast() -> Path | None:
+    p_default = Path("verify/code-index.json")
+    if p_default.is_file():
+        return p_default
+    p_iso = S.resolve_code_index_path("verify/code-index.json", "isolated")
+    if p_iso.is_file():
+        return p_iso
+    if Path(".git").is_dir() and not os.environ.get("GIT_DIR") and not os.environ.get("GIT_COMMON_DIR"):
+        return None
+    return S.find_existing_code_index_path()
+
+def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, str]:
+    """Execute a shipped Python verify script in-process so it shares _GIT_MEMO and avoids Python startup."""
+    try:
+        with script_path.open("rb") as fh:
+            first_line = fh.readline(256).decode("utf-8", errors="replace")
+    except OSError:
+        first_line = ""
+    if not (script_path.suffix == ".py" or (first_line.startswith("#!") and "python" in first_line.lower())):
+        res = subprocess.run([str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    old_argv = sys.argv[:]
+    old_path = sys.path[:]
+    old_dwb = sys.dont_write_bytecode
+    rc = 0
+    try:
+        sys.argv = [str(script_path), *argv]
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                runpy.run_path(str(script_path), run_name="__main__")
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    rc = 0
+                elif isinstance(code, int):
+                    rc = int(code)
+                else:
+                    err_buf.write(f"{code}\n")
+                    rc = 1
+    except Exception:
+        res = subprocess.run([sys.executable, str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    finally:
+        sys.argv = old_argv
+        sys.path[:] = old_path
+        sys.dont_write_bytecode = old_dwb
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+def _build_appendix_and_progress(base_ref: str, offline: bool) -> tuple[dict, dict]:
+    """Build codebase appendix and capture its dynamic progress rollup in a single compute_dynamic_progress() pass."""
+    build_fn = S.build_codebase_appendix
+    truth_ns = getattr(build_fn, "__globals__", None)
+    orig_cdp = truth_ns.get("compute_dynamic_progress") if isinstance(truth_ns, dict) else None
+    captured: list[dict] = []
+    if callable(orig_cdp):
+        def _capture_cdp(*a, **kw):
+            res = orig_cdp(*a, **kw)
+            captured.append(res)
+            return res
+        truth_ns["compute_dynamic_progress"] = _capture_cdp
+    try:
+        appendix_data = build_fn(base_ref, offline=offline, include_symbols=False)
+    finally:
+        if isinstance(truth_ns, dict) and orig_cdp is not None:
+            truth_ns["compute_dynamic_progress"] = orig_cdp
+    if captured:
+        dyn = captured[-1]
+    elif isinstance(appendix_data.get("progress"), dict):
+        dyn = appendix_data["progress"]
+    else:
+        dyn = S.compute_dynamic_progress(base_ref, live=True, offline=offline)
+    return appendix_data, dyn
+
 def run_tasks_next(lane: str, base: str = "", offline: bool = False) -> str:
     script = Path("scripts/verify/tasks-index")
     if not script.is_file() or not Path("tasks").is_dir():
         return "(no tasks/ directory yet)"
-    cmd = [sys.executable, str(script), "--live", "--next", "--compact"]
+    argv = ["--live", "--next", "--compact"]
     if offline:
-        cmd.append("--offline")
+        argv.append("--offline")
     if base and base != "unknown":
-        cmd += ["--base", base]
+        argv += ["--base", base]
     if lane and lane.lower() not in ROLE_LANES:
-        cmd += ["--lane", lane]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    combined = (res.stdout or "").strip() or (res.stderr or "").strip()
+        argv += ["--lane", lane]
+    _, out, err = _run_inproc_script(script, argv)
+    combined = (out or "").strip() or (err or "").strip()
     return combined or "(no ready tasks)"
 
 def fetch_open_prs(offline: bool) -> tuple[list[dict], str]:
@@ -14738,24 +17019,34 @@ def fetch_open_prs(offline: bool) -> tuple[list[dict], str]:
     except Exception:
         return [], "gh_parse_error"
 
-def collect_health_and_progress(known_refs: set[str], base_ref: str = "", offline: bool = False) -> tuple[dict, dict]:
-    dirty_cnt = len(S.is_dirty_tree())
+def collect_health_and_progress(
+    known_refs: set[str],
+    base_ref: str = "",
+    offline: bool = False,
+    *,
+    dirty_cnt: int | None = None,
+    dyn: dict | None = None,
+) -> tuple[dict, dict]:
+    if dirty_cnt is None:
+        dirty_cnt = len(S.is_dirty_tree())
 
     dev_ahead = 0
     main_ref = S.resolve_main_ref(known_refs=known_refs)
     dev_ref = "origin/smort/dev" if "origin/smort/dev" in known_refs else ("smort/dev" if "smort/dev" in known_refs else "")
     if main_ref and dev_ref and dev_ref != main_ref:
-        cnt_res = subprocess.run(["git", "rev-list", "--count", f"{main_ref}..{dev_ref}"], capture_output=True, text=True)
-        if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
-            dev_ahead = int(cnt_res.stdout.strip())
+        main_sha = S.rev_sha(main_ref)
+        dev_sha = S.rev_sha(dev_ref)
+        if not main_sha or not dev_sha or main_sha != dev_sha:
+            cnt_res = subprocess.run(["git", "rev-list", "--count", f"{main_ref}..{dev_ref}"], capture_output=True, text=True)
+            if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+                dev_ahead = int(cnt_res.stdout.strip())
 
-    hp_res = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True)
-    hooks_on = (
-        hp_res.returncode == 0 and hp_res.stdout.strip() == ".githooks"
-        and Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file()
-    )
+    hooks_on = False
+    if Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file():
+        hp_res = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True)
+        hooks_on = hp_res.returncode == 0 and hp_res.stdout.strip() == ".githooks"
 
-    ci_path = S.find_existing_code_index_path()
+    ci_path = _find_code_index_fast()
     if ci_path is None:
         ci_status = "missing"
     else:
@@ -14765,7 +17056,8 @@ def collect_health_and_progress(known_refs: set[str], base_ref: str = "", offlin
         else:
             ci_status = "stale" if age_d > 7.0 else "fresh"
 
-    dyn = S.compute_dynamic_progress(base_ref, live=True, offline=offline)
+    if dyn is None:
+        dyn = S.compute_dynamic_progress(base_ref, live=True, offline=offline)
     ms = dyn["must_summary"]
     if ms["total"] > 0:
         w_part = f", weighted {ms['weighted_pct']}%" if ms["weighted_pct"] != ms["strict_pct"] else ""
@@ -14819,18 +17111,41 @@ def main():
             sys.exit(2)
         agent_slug = S.safe_shard_slug(raw_agent)
 
-    known_refs = S._known_branch_refs()
-    branch = S.redact_secrets(S.current_branch() or "unknown")
-    sha = S.short_sha("HEAD", 7) or "no-git"
+    pr_ex = ThreadPoolExecutor(max_workers=1) if (not args.offline and shutil.which("gh")) else None
+    fp_pr = pr_ex.submit(fetch_open_prs, False) if pr_ex is not None else None
     try:
-        base = S.resolve_base_ref("", for_new_task=True, known_refs=known_refs, cur_branch=branch)
-    except ValueError:
-        base = "unknown"
-    base_ref = "" if base == "unknown" else base
+        snap = S.git_repo_snapshot() if hasattr(S, "git_repo_snapshot") else {"ok": False}
+        if snap.get("ok"):
+            branch = S.redact_secrets(snap.get("branch") or "unknown")
+            head_full = snap.get("head_sha") or ""
+            sha = head_full[:7] if head_full else "no-git"
+            dirty_cnt = len(snap.get("dirty_files") or [])
+        else:
+            branch = S.redact_secrets(S.current_branch() or "unknown")
+            head_full = S.rev_sha("HEAD") or ""
+            sha = head_full[:7] if head_full else "no-git"
+            dirty_cnt = len(S.is_dirty_tree())
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        ft = ex.submit(run_tasks_next, args.lane, base, args.offline)
-        fp_pr = None if (args.offline or not shutil.which("gh")) else ex.submit(fetch_open_prs, False)
+        known_refs = _seed_branch_refs()
+        try:
+            base = S.resolve_base_ref("", for_new_task=True, known_refs=known_refs, cur_branch=branch)
+        except ValueError:
+            base = "unknown"
+        base_ref = "" if base == "unknown" else base
+
+        if base_ref:
+            prefetch_pairs = [
+                (base_ref, "PROGRAM.md"),
+                (base_ref, "AGENTS.md"),
+                (base_ref, "PROJECT-MAP.md"),
+                (base_ref, "AUDIT.md"),
+                (base_ref, "verify/flaky.json"),
+            ]
+            if args.lane.lower() == "verifier":
+                prefetch_pairs.append((base_ref, "verify/review-rules.json"))
+                if head_full:
+                    prefetch_pairs.append(("HEAD", "verify/review-rules.json"))
+            _prefetch_git_pairs(prefetch_pairs)
 
         a0_flow = S.detect_a0_flow(ref=base_ref, known_refs=known_refs)
         lifecycle, freeze = S.check_program_pause(ref=base_ref)
@@ -14839,8 +17154,10 @@ def main():
         dnt = [S.redact_secrets(x) for x in S.load_do_not_touch(base_ref=base_ref)]
         vrep = S.version_report()
         tpl_ver = S.read_template_version(Path("AGENTS.md")) or vrep["installed_version"]
-        health, progress = collect_health_and_progress(known_refs, base_ref=base_ref, offline=args.offline)
-        appendix_data = S.build_codebase_appendix(base_ref, offline=args.offline, include_symbols=False)
+        appendix_data, dyn = _build_appendix_and_progress(base_ref, offline=args.offline)
+        health, progress = collect_health_and_progress(
+            known_refs, base_ref=base_ref, offline=args.offline, dirty_cnt=dirty_cnt, dyn=dyn,
+        )
         app_sum = appendix_data["summary"]
         app_attn = [
             f"{cid}:{c['truth_badge']}"
@@ -14849,7 +17166,7 @@ def main():
         ][:10]
         usage_7d = S.summarize_usage_7d(ref=base_ref)
         usage_alerts = _parse_usage_alerts(usage_7d, base_ref)
-        continuation = build_continuation_packet(branch, base_ref, agent_slug)
+        continuation = build_continuation_packet(branch, base_ref, agent_slug, dirty_cnt=dirty_cnt, head_full=head_full)
 
         agents_txt = read_file_safe(Path("AGENTS.md"))
         program_txt = read_file_safe(Path("PROGRAM.md"))
@@ -14860,11 +17177,14 @@ def main():
         audit_s1 = extract_md_section(read_file_safe(Path("AUDIT.md")), "1.")
         audit_latest = extract_latest_audit_entry(read_file_safe(Path("AUDIT-LOG.md")))
 
-        tasks_out = ft.result()
+        tasks_out = run_tasks_next(args.lane, base, args.offline)
         if fp_pr is not None:
             prs, pr_note = fp_pr.result()
         else:
             prs, pr_note = [], "offline_or_gh_missing"
+    finally:
+        if pr_ex is not None:
+            pr_ex.shutdown(wait=True)
 
     agents_facts = extract_md_section(agents_txt, "0.")
     agents_rules = extract_md_section(agents_txt, "1.")
@@ -17129,11 +19449,11 @@ if __name__ == "__main__":
 ~~~~python
 #!/usr/bin/env python3
 """1-command read-only health, installation & environment diagnostic for smort repos.
-Checks Python/Git/Bash versions, optional gh/gitleaks, all 24 shipped scripts & 3 JSON configs, verify/smort-manifest.json
+Checks Python/Git/Bash versions, optional gh/gitleaks, optional native accelerators, all 29 shipped scripts/lib & 3 JSON configs, verify/smort-manifest.json
 validity, pycache hygiene, leftover *.smort-new files, .gitignore cache entries, project-checks.sh wiring, .githooks status,
 hot-set size checks, Template version parity, and code-index freshness. Exit codes: 0 healthy, 1 errors, 2 warnings under --strict."""
 from __future__ import annotations
-import argparse, datetime, json, os, re, shutil, subprocess, sys
+import argparse, contextlib, datetime, importlib.util, io, json, os, re, runpy, shutil, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -17161,6 +19481,139 @@ def parse_git_version() -> tuple[int, int, str]:
     s = res.stdout.strip()
     m = re.search(r"(\d+)\.(\d+)", s)
     return (int(m.group(1)), int(m.group(2)), s) if m else (0, 0, s)
+
+def _seed_branch_refs_and_parked() -> tuple[set[str], list[str]]:
+    """Read branch refs + SHAs + refs/smort/parked/* in 1 git call and seed _GIT_MEMO."""
+    res = subprocess.run(
+        [
+            "git", "for-each-ref",
+            "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(objecttype)",
+            "refs/heads", "refs/remotes/origin", "refs/smort/parked/",
+        ],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return set(), []
+    known: set[str] = set()
+    parked: list[str] = []
+    can_memo = hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)()
+    for ln in res.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 4:
+            continue
+        full_ref, short_ref, oid, objtype = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if full_ref.startswith("refs/smort/parked/"):
+            parked.append(full_ref)
+            continue
+        if not short_ref:
+            continue
+        known.add(short_ref)
+        if can_memo and objtype == "commit" and oid and full_ref != "refs/remotes/origin/HEAD":
+            S._git_memo_set("rev_sha", (short_ref,), oid)
+            S._git_memo_set("ref_exists", (short_ref,), True)
+    if can_memo:
+        S._git_memo_set("_known_branch_refs", (), known)
+    return known, parked
+
+def _prefetch_git_pairs(pairs: list[tuple[str, str]]) -> set[str]:
+    """Batch-read (ref, rel_path) blobs in one git cat-file --batch call and seed _GIT_MEMO."""
+    valid = [(r, p) for r, p in pairs if r and p and S.ref_exists(r)]
+    if not valid:
+        return set()
+    refs = list(dict.fromkeys(r for r, _ in valid))
+    specs = refs + list(dict.fromkeys(f"{r}:{p}" for r, p in valid))
+    blobs = S.batch_git_cat_files(specs)
+    existing = {sp for sp in specs if sp in blobs}
+    if hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)():
+        max_chars = getattr(S, "_GIT_SHOW_MAX_CACHE_CHARS", 2_000_000)
+        for r, p in valid:
+            if r not in blobs:
+                continue
+            sp = f"{r}:{p}"
+            if sp in blobs:
+                val = blobs[sp]
+                if "\x00" not in val and len(val) <= max_chars:
+                    S._git_memo_set("git_show_text", (r, p), val)
+            else:
+                S._git_memo_set("git_show_text", (r, p), "")
+    return existing
+
+def _find_code_index_fast() -> Path | None:
+    p_default = Path("verify/code-index.json")
+    if p_default.is_file():
+        return p_default
+    p_iso = S.resolve_code_index_path("verify/code-index.json", "isolated")
+    if p_iso.is_file():
+        return p_iso
+    if Path(".git").is_dir() and not os.environ.get("GIT_DIR") and not os.environ.get("GIT_COMMON_DIR"):
+        return None
+    return S.find_existing_code_index_path()
+
+def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, str]:
+    """Run a shipped Python verify script in-process so it shares _GIT_MEMO and avoids Python startup."""
+    try:
+        with script_path.open("rb") as fh:
+            first_line = fh.readline(256).decode("utf-8", errors="replace")
+    except OSError:
+        first_line = ""
+    if not (script_path.suffix == ".py" or (first_line.startswith("#!") and "python" in first_line.lower())):
+        res = subprocess.run([str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    old_argv = sys.argv[:]
+    old_path = sys.path[:]
+    old_dwb = sys.dont_write_bytecode
+    rc = 0
+    try:
+        sys.argv = [str(script_path), *argv]
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                runpy.run_path(str(script_path), run_name="__main__")
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    rc = 0
+                elif isinstance(code, int):
+                    rc = int(code)
+                else:
+                    err_buf.write(f"{code}\n")
+                    rc = 1
+    except Exception:
+        res = subprocess.run([sys.executable, str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    finally:
+        sys.argv = old_argv
+        sys.path[:] = old_path
+        sys.dont_write_bytecode = old_dwb
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+def _probe_accel_backends() -> tuple[str, str]:
+    """Detect optional native accelerators and host C23 compiler without spawning subprocesses (always ok or info)."""
+    found: list[str] = []
+    local_accel = Path("verify/logs/smort-accel")
+    has_local_accel = False
+    try:
+        has_local_accel = (not local_accel.is_symlink()) and local_accel.is_file() and os.access(local_accel, os.X_OK)
+    except OSError:
+        has_local_accel = False
+    if has_local_accel:
+        found.append("smort-accel(verify/logs/smort-accel)")
+    elif shutil.which("smort-accel"):
+        found.append("smort-accel(PATH)")
+    for tool_name in ("ftlc", "blood", "bgrep", "xerj"):
+        if shutil.which(tool_name):
+            found.append(tool_name)
+    try:
+        has_ts = importlib.util.find_spec("tree_sitter") is not None
+    except (ImportError, ValueError, AttributeError):
+        has_ts = False
+    if has_ts:
+        found.append("tree-sitter")
+    c23_cc = [cc for cc in ("clang", "gcc") if shutil.which(cc)]
+    c23_str = ",".join(c23_cc) if c23_cc else "none"
+    if found:
+        return "ok", f"active: {', '.join(found)} (c23_cc={c23_str})"
+    return "info", f"none active — stdlib zero-dep mode (probed: ftlc, blood, bgrep, xerj, tree-sitter, smort-accel; c23_cc={c23_str})"
 
 def sync_audit_metrics() -> dict:
     """Auto-populate AUDIT.md §1 metrics from _smort_lib, refs/notes/smort-verify, and verify/events/."""
@@ -17289,8 +19742,40 @@ def main():
     def add(name: str, status: str, detail: str):
         checks.append({"check": name, "status": status, "detail": detail})
 
+    gmaj, gmin, graw = parse_git_version()
+    snap = S.git_repo_snapshot() if (gmaj > 0 and hasattr(S, "git_repo_snapshot")) else {"ok": False}
+    in_git_repo = bool(snap.get("ok")) or (gmaj > 0 and (gmaj, gmin) < (2, 11))
+    known_refs: set[str] = set()
+    pk_refs: list[str] = []
+    base_ref = ""
+    prefetched_specs: set[str] = set()
+    if in_git_repo:
+        known_refs, pk_refs = _seed_branch_refs_and_parked()
+        cur_branch = snap.get("branch", "") if snap.get("ok") else ""
+        try:
+            base_ref = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True, known_refs=known_refs, cur_branch=cur_branch)
+        except ValueError:
+            base_ref = ""
+        prefetch_pairs: list[tuple[str, str]] = []
+        if base_ref:
+            prefetch_pairs.extend([
+                (base_ref, "PROJECT-MAP.md"),
+                (base_ref, "AUDIT.md"),
+                (base_ref, "verify/flaky.json"),
+                (base_ref, "verify/review-rules.json"),
+                (base_ref, "PROGRAM.md"),
+                (base_ref, "AGENTS.md"),
+            ])
+        head_sha = snap.get("head_sha", "") if snap.get("ok") else (S.rev_sha("HEAD") or "")
+        if Path("TASKS.md").is_file() and head_sha:
+            prefetch_pairs.append(("HEAD", "TASKS.md"))
+            if base_ref and S.rev_sha(base_ref) != head_sha:
+                prefetch_pairs.append((base_ref, "TASKS.md"))
+        if prefetch_pairs:
+            prefetched_specs = _prefetch_git_pairs(prefetch_pairs)
+
     maturity_target = S.detect_maturity_target()
-    a0_flow = S.detect_a0_flow()
+    a0_flow = S.detect_a0_flow(known_refs=known_refs)
     install_profile = "full"
     _mf_probe = Path("verify/smort-manifest.json")
     if _mf_probe.is_file():
@@ -17304,7 +19789,6 @@ def main():
     # 1. Toolchain & T3 hardened prerequisites
     pv = sys.version_info
     add("python", "ok" if (pv.major, pv.minor) >= (3, 10) else "error", f"{pv.major}.{pv.minor}.{pv.micro}")
-    gmaj, gmin, graw = parse_git_version()
     if gmaj == 0:
         add("git", "error", "git not found")
     elif (gmaj, gmin) < (2, 38):
@@ -17322,6 +19806,8 @@ def main():
     has_xerj = bool(shutil.which("xerj"))
     fts_lbl = "builtin SQLite FTS5 + Okapi BM25 ready" if G.has_fts5() else "builtin Okapi BM25 ready"
     add("search_backend", "ok", fts_lbl + (" + xerj on PATH" if has_xerj else " (zero external deps)"))
+    accel_st, accel_det = _probe_accel_backends()
+    add("accel_backends", accel_st, accel_det)
 
     # 1b. PROGRAM.md unconfigured placeholders ({{MATURITY_TARGET}}, {{A0_FLOW}})
     prog_p = Path("PROGRAM.md")
@@ -17418,17 +19904,15 @@ def main():
     else:
         add("manifest", "info", "verify/smort-manifest.json not yet seeded (created on extract/smort-upgrade)")
 
-    base_ref = ""
-    if gmaj > 0:
-        try:
-            base_ref = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True)
-        except ValueError:
-            base_ref = ""
     rr_path = Path("verify/review-rules.json")
     if rr_path.is_file():
         rr_base = ""
-        if base_ref and subprocess.run(["git", "cat-file", "-e", f"{base_ref}:verify/review-rules.json"], capture_output=True).returncode == 0:
-            rr_base = base_ref
+        if base_ref:
+            rr_spec = f"{base_ref}:verify/review-rules.json"
+            if rr_spec in prefetched_specs:
+                rr_base = base_ref
+            elif not prefetched_specs and subprocess.run(["git", "cat-file", "-e", rr_spec], capture_output=True).returncode == 0:
+                rr_base = base_ref
         rr_rules, rr_err = S.load_review_rules(rr_path.as_posix(), base_ref=rr_base)
         if rr_err:
             add("review_rules", "error", rr_err)
@@ -17486,8 +19970,6 @@ def main():
 
     # 2c. refs/smort/parked/* count & tasks/draft-*.md backlog
     if gmaj > 0:
-        pk_res = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/smort/parked/"], capture_output=True, text=True)
-        pk_refs = [l.strip() for l in pk_res.stdout.splitlines() if l.strip()] if pk_res.returncode == 0 else []
         if len(pk_refs) >= 10:
             add("parked_refs", "warn", f"{len(pk_refs)} accumulated refs/smort/parked/* WIP refs (prune after recovery)")
         elif pk_refs:
@@ -17522,8 +20004,8 @@ def main():
         if not has_blockers_col:
             add("tasks_index", "warn", "TASKS.md §9 missing v26 'Blockers' column (run scripts/verify/tasks-index)")
         elif real_task_files and Path("scripts/verify/tasks-index").is_file():
-            ti_chk = subprocess.run([sys.executable, "scripts/verify/tasks-index", "--check"], capture_output=True, text=True)
-            if ti_chk.returncode != 0:
+            ti_rc, _, _ = _run_inproc_script(Path("scripts/verify/tasks-index"), ["--check"])
+            if ti_rc != 0:
                 add("tasks_index", "warn", "TASKS.md §9 drift detected (run scripts/verify/tasks-index)")
             else:
                 add("tasks_index", "ok", f"in sync ({len(real_task_files)} active task(s))")
@@ -17533,8 +20015,12 @@ def main():
     flaky_p = Path("verify/flaky.json")
     if flaky_p.is_file():
         flaky_base = ""
-        if base_ref and subprocess.run(["git", "cat-file", "-e", f"{base_ref}:verify/flaky.json"], capture_output=True).returncode == 0:
-            flaky_base = base_ref
+        if base_ref:
+            flaky_spec = f"{base_ref}:verify/flaky.json"
+            if flaky_spec in prefetched_specs:
+                flaky_base = base_ref
+            elif not prefetched_specs and subprocess.run(["git", "cat-file", "-e", flaky_spec], capture_output=True).returncode == 0:
+                flaky_base = base_ref
         active_flaky, flaky_errs = S.check_flaky_quarantine(flaky_p.as_posix(), base_ref=flaky_base)
         if flaky_errs:
             add("flaky_quarantine", "error", "; ".join(flaky_errs[:3]))
@@ -17573,16 +20059,16 @@ def main():
 
     # 6. .githooks status (SHA-256 verified via install-hooks --check when active)
     hp = ""
-    if gmaj > 0:
+    if in_git_repo:
         hp = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True).stdout.strip()
     if hp == ".githooks":
         ih_script = Path("scripts/verify/install-hooks")
         if ih_script.is_file():
-            ih_res = subprocess.run([sys.executable, str(ih_script), "--check"], capture_output=True, text=True)
-            if ih_res.returncode == 0:
+            ih_rc, ih_out, ih_err = _run_inproc_script(ih_script, ["--check"])
+            if ih_rc == 0:
                 add("githooks", "ok", "active & SHA-256 verified (.githooks)")
             else:
-                detail = "; ".join(ln.strip() for ln in (ih_res.stderr or ih_res.stdout).splitlines() if ln.strip())
+                detail = "; ".join(ln.strip() for ln in (ih_err or ih_out).splitlines() if ln.strip())
                 add("githooks", "error", detail or "install-hooks --check failed")
         else:
             hooks_ok = Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file()
@@ -17594,14 +20080,14 @@ def main():
     rc_script = Path("scripts/verify/ratchet-check")
     if rc_script.is_file() and Path("verify/budgets.json").is_file():
         if Path("verify/ratchet.json").is_file():
-            rc_args = [sys.executable, str(rc_script), "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
+            rc_argv = ["--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
         elif install_profile == "lite":
-            rc_args = [sys.executable, str(rc_script), "--budgets", "verify/budgets.json", "--check-hot-set"]
+            rc_argv = ["--budgets", "verify/budgets.json", "--check-hot-set"]
         else:
-            rc_args = [sys.executable, str(rc_script), "--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
-        rr = subprocess.run(rc_args, capture_output=True, text=True)
-        msg_lines = (rr.stdout.strip() or rr.stderr.strip() or f"exit={rr.returncode}").splitlines()
-        add("hot_set_budgets", "ok" if rr.returncode == 0 else "error", msg_lines[0])
+            rc_argv = ["--verify-config", "--budgets", "verify/budgets.json", "--check-hot-set"]
+        rr_rc, rr_out, rr_err = _run_inproc_script(rc_script, rc_argv)
+        msg_lines = (rr_out.strip() or rr_err.strip() or f"exit={rr_rc}").splitlines()
+        add("hot_set_budgets", "ok" if rr_rc == 0 else "error", msg_lines[0])
     else:
         add("hot_set_budgets", "error", "ratchet-check or verify/budgets.json missing")
 
@@ -17623,7 +20109,7 @@ def main():
         add("read_first", "info", f"{n} B (§0–§6, reported, not capped)")
 
     # 9. Code-index cache & SQLite FTS5 status (worktree-aware)
-    ci = S.find_existing_code_index_path()
+    ci = _find_code_index_fast()
     if ci is None:
         add("code_index", "info", "not built yet (run scripts/verify/code-index build)")
     else:
@@ -21362,7 +23848,7 @@ deterministic Louvain clustering, Tarjan articulation/bridge analysis, hub-penal
 LEANE wire formatter with locator-degrading token budgets, and live on-disk literal floor.
 Internal helper imported by code-index, project-map, smort-resume, smort-doctor, and smort."""
 from __future__ import annotations
-import datetime, fnmatch, hashlib, heapq, json, math, os, re, sqlite3, stat, subprocess, sys, time
+import contextlib, datetime, fnmatch, hashlib, heapq, json, math, os, re, sqlite3, stat, subprocess, sys, time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -21528,15 +24014,30 @@ def build_fts5_queries(raw_query: str) -> tuple[str, str, list[str]]:
     uniq_terms = list(dict.fromkeys(t for t in plain_terms if t))
     return strict_q, relaxed_q, uniq_terms
 
-def open_db(db_path: Path, create: bool = True) -> sqlite3.Connection:
-    if create:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=15.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    if create:
+def open_db(db_path: Path, create: bool = True, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only:
+        if not db_path.is_file():
+            raise FileNotFoundError(f"SQLite DB not found: {db_path}")
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("PRAGMA query_only=ON")
+    else:
+        if create:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+    for pragma in (
+        "PRAGMA synchronous=NORMAL",
+        "PRAGMA temp_store=MEMORY",
+        "PRAGMA cache_size=-32000",
+        "PRAGMA mmap_size=67108864",
+    ):
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute(pragma)
+    if create and not read_only:
         ensure_schema(conn)
     return conn
 
@@ -21641,21 +24142,225 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
     conn.commit()
 
+def is_db_fresh_fast(db_path: Path, root_dir: Path, max_sample: int = 2000) -> bool:
+    """Fast DB freshness check: verifies DB exists, schema_version matches DB_SCHEMA_VERSION,
+    and indexed tracked files match on-disk (mtime_ns, size) via os.lstat without spawning git or parsing JSON."""
+    db_p = Path(db_path)
+    if not db_p.is_file():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_db(db_p, create=False, read_only=True)
+        conn.row_factory = None
+        ver_row = conn.execute("PRAGMA user_version").fetchone()
+        if not ver_row or int(ver_row[0]) != DB_SCHEMA_VERSION:
+            return False
+        limit = int(max_sample)
+        if limit > 0:
+            rows = conn.execute(
+                "SELECT path, mtime_ns, size FROM files "
+                "WHERE tracked = 1 AND skipped_reason = '' ORDER BY mtime_ns DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT path, mtime_ns, size FROM files "
+                "WHERE tracked = 1 AND skipped_reason = '' ORDER BY mtime_ns DESC"
+            ).fetchall()
+        if not rows:
+            built_row = conn.execute("SELECT v FROM meta WHERE k = 'built_at_utc'").fetchone()
+            if not built_row:
+                return False
+            if limit > 0:
+                rows = conn.execute(
+                    "SELECT path, mtime_ns, size FROM files "
+                    "WHERE skipped_reason = '' ORDER BY mtime_ns DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT path, mtime_ns, size FROM files "
+                    "WHERE skipped_reason = '' ORDER BY mtime_ns DESC"
+                ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+    root_str = os.fspath(Path(root_dir))
+    join = os.path.join
+    lstat = os.lstat
+    is_reg = stat.S_ISREG
+    for rel_path, mtime_ns, size in rows:
+        try:
+            st = lstat(join(root_str, rel_path))
+        except OSError:
+            return False
+        if not is_reg(st.st_mode) or st.st_mtime_ns != mtime_ns or st.st_size != size:
+            return False
+    return True
+
+
+class WarmDbHandle:
+    """Persistent read-only SQLite handle that caches (st_ino, st_mtime_ns, st_size) of the DB and its -wal sidecar
+    and transparently closes/reopens only when the fingerprint changes."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self._db_path = Path(db_path)
+        self._wal_path = Path(f"{self._db_path}-wal")
+        self._conn: sqlite3.Connection | None = None
+        self._fp: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    @staticmethod
+    def _stat_fp(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _fingerprint(self) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
+        return (self._stat_fp(self._db_path), self._stat_fp(self._wal_path))
+
+    def get(self) -> sqlite3.Connection:
+        fp = self._fingerprint()
+        if fp[0] is None:
+            self.close()
+            raise FileNotFoundError(f"SQLite DB not found: {self._db_path}")
+        if self._conn is not None and fp == self._fp:
+            return self._conn
+        self.close()
+        conn = open_db(self._db_path, create=False, read_only=True)
+        self._conn = conn
+        self._fp = self._fingerprint()
+        return conn
+
+    def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._fp = None
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+    def __enter__(self) -> WarmDbHandle:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _delete_files_rows(conn: sqlite3.Connection, paths: list[str], fts_on: bool) -> None:
+    if not paths:
+        return
+    for i in range(0, len(paths), 500):
+        batch = paths[i : i + 500]
+        ph = ",".join("?" for _ in batch)
+        if fts_on:
+            rows = conn.execute(
+                f"SELECT id, symbol, sym_split, title, file, text_redacted FROM chunks WHERE file IN ({ph})",
+                batch,
+            ).fetchall()
+            if rows:
+                conn.executemany(
+                    "INSERT INTO chunks_fts(chunks_fts, rowid, symbol, sym_split, title, path, body) "
+                    "VALUES('delete', ?, ?, ?, ?, ?, ?)",
+                    [
+                        (
+                            r["id"],
+                            r["symbol"],
+                            r["sym_split"],
+                            r["title"],
+                            normalize_tech_text(r["file"]),
+                            r["text_redacted"],
+                        )
+                        for r in rows
+                    ],
+                )
+        conn.execute(f"DELETE FROM chunks WHERE file IN ({ph})", batch)
+        conn.execute(f"DELETE FROM symbols WHERE file IN ({ph})", batch)
+        conn.execute(f"DELETE FROM files WHERE path IN ({ph})", batch)
+
+
 def _delete_file_rows(conn: sqlite3.Connection, path: str, fts_on: bool) -> None:
-    if fts_on:
-        rows = conn.execute(
-            "SELECT id, symbol, sym_split, title, file, text_redacted FROM chunks WHERE file = ?",
-            (path,),
-        ).fetchall()
-        for r in rows:
-            conn.execute(
-                "INSERT INTO chunks_fts(chunks_fts, rowid, symbol, sym_split, title, path, body) "
-                "VALUES('delete', ?, ?, ?, ?, ?, ?)",
-                (r["id"], r["symbol"], r["sym_split"], r["title"], r["file"], r["text_redacted"]),
-            )
-    conn.execute("DELETE FROM chunks WHERE file = ?", (path,))
-    conn.execute("DELETE FROM symbols WHERE file = ?", (path,))
-    conn.execute("DELETE FROM files WHERE path = ?", (path,))
+    _delete_files_rows(conn, [path], fts_on)
+
+
+def _next_chunk_id(conn: sqlite3.Connection) -> int:
+    max_row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM chunks").fetchone()
+    max_id = int(max_row[0]) if max_row and max_row[0] else 0
+    seq = 0
+    try:
+        seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'chunks'").fetchone()
+        if seq_row and seq_row[0]:
+            seq = int(seq_row[0])
+    except sqlite3.OperationalError:
+        seq = 0
+    return max(max_id, seq) + 1
+
+
+def _prepare_chunk_fields(
+    *,
+    file: str,
+    kind: str,
+    title: str,
+    symbol: str,
+    start_line: int,
+    end_line: int,
+    raw_text: str,
+) -> tuple[str, str, str, str, int, int, str, str, str]:
+    # Mandatory pre-insert redaction: raw secrets must NEVER be persisted to SQLite!
+    red_body = normalize_tech_text(S.redact_secrets(raw_text))
+    red_title = normalize_tech_text(S.redact_secrets(title)[:160])
+    red_sym = S.redact_secrets(symbol)[:160]
+    sym_split = split_camel_snake(f"{red_sym} {red_title} {file}")
+    norm_file = normalize_tech_text(file)
+    return file, kind, red_title, red_sym, start_line, end_line, red_body, sym_split, norm_file
+
+
+def _flush_ingestion_batch(
+    conn: sqlite3.Connection,
+    fts_on: bool,
+    files_rows: list[tuple],
+    symbols_rows: list[tuple],
+    chunks_rows: list[tuple],
+    fts_rows: list[tuple],
+) -> None:
+    if files_rows:
+        conn.executemany(
+            "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            files_rows,
+        )
+        files_rows.clear()
+    if symbols_rows:
+        conn.executemany(
+            "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            symbols_rows,
+        )
+        symbols_rows.clear()
+    if chunks_rows:
+        conn.executemany(
+            "INSERT INTO chunks(id, file, kind, title, symbol, start_line, end_line, text_redacted, sym_split) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            chunks_rows,
+        )
+        chunks_rows.clear()
+    if fts_on and fts_rows:
+        conn.executemany(
+            "INSERT INTO chunks_fts(rowid, symbol, sym_split, title, path, body) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            fts_rows,
+        )
+        fts_rows.clear()
+
 
 def _insert_chunk(
     conn: sqlite3.Connection,
@@ -21669,20 +24374,24 @@ def _insert_chunk(
     end_line: int,
     raw_text: str,
 ) -> None:
-    # Mandatory pre-insert redaction: raw secrets must NEVER be persisted to SQLite!
-    red_body = normalize_tech_text(S.redact_secrets(raw_text))
-    red_title = normalize_tech_text(S.redact_secrets(title)[:160])
-    red_sym = S.redact_secrets(symbol)[:160]
-    sym_split = split_camel_snake(f"{red_sym} {red_title} {file}")
+    f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split, norm_file = _prepare_chunk_fields(
+        file=file,
+        kind=kind,
+        title=title,
+        symbol=symbol,
+        start_line=start_line,
+        end_line=end_line,
+        raw_text=raw_text,
+    )
     cur = conn.execute(
         "INSERT INTO chunks(file, kind, title, symbol, start_line, end_line, text_redacted, sym_split) "
         "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-        (file, kind, red_title, red_sym, start_line, end_line, red_body, sym_split),
+        (f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split),
     )
     if fts_on:
         conn.execute(
             "INSERT INTO chunks_fts(rowid, symbol, sym_split, title, path, body) VALUES(?, ?, ?, ?, ?, ?)",
-            (cur.lastrowid, red_sym, sym_split, red_title, normalize_tech_text(file), red_body),
+            (cur.lastrowid, red_sym, sym_split, red_title, norm_file, red_body),
         )
 
 def chunk_text_for_db(
@@ -22125,111 +24834,129 @@ def sync_repo_db(
 ) -> dict:
     """Incrementally sync files, declarations, FTS5 chunks, and unified cross-artifact graph into SQLite WAL DB."""
     conn = open_db(db_path, create=True)
-    fts_on = has_fts5(conn)
-    existing = {
-        r["path"]: (r["mtime_ns"], r["size"], r["kind"], r["tracked"], r["skipped_reason"])
-        for r in conn.execute("SELECT path, mtime_ns, size, kind, tracked, skipped_reason FROM files").fetchall()
-    }
-    desired_paths = set(corpus_candidates.keys()) | set(skipped_files.keys())
-    removed = sorted(set(existing.keys()) - desired_paths)
-    dirty_paths: list[str] = []
+    try:
+        fts_on = has_fts5(conn)
+        existing = {
+            r["path"]: (r["mtime_ns"], r["size"], r["kind"], r["tracked"], r["skipped_reason"])
+            for r in conn.execute("SELECT path, mtime_ns, size, kind, tracked, skipped_reason FROM files").fetchall()
+        }
+        desired_paths = set(corpus_candidates.keys()) | set(skipped_files.keys())
+        removed = sorted(set(existing.keys()) - desired_paths)
+        dirty_paths: list[str] = []
 
-    for p, (mns, sz, kind, tracked) in sorted(corpus_candidates.items()):
-        old = existing.get(p)
-        if force or old != (mns, sz, kind, tracked, ""):
-            dirty_paths.append(p)
-    for p, reason in sorted(skipped_files.items()):
-        old = existing.get(p)
-        if force or old is None or old[4] != reason:
-            dirty_paths.append(p)
+        for p, (mns, sz, kind, tracked) in sorted(corpus_candidates.items()):
+            old = existing.get(p)
+            expected = (mns, sz, "skipped", tracked, "secret_path") if S.is_secret_review_path(p) else (mns, sz, kind, tracked, "")
+            if force or old != expected:
+                dirty_paths.append(p)
+        for p, reason in sorted(skipped_files.items()):
+            old = existing.get(p)
+            if force or old is None or old[4] != reason:
+                dirty_paths.append(p)
+        dirty_paths = list(dict.fromkeys(dirty_paths))
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    with conn:
-        for rp in removed:
-            _delete_file_rows(conn, rp, fts_on)
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with conn:
+            to_delete = list(removed)
+            if existing and dirty_paths:
+                to_delete.extend(p for p in dirty_paths if p in existing)
+            if to_delete:
+                _delete_files_rows(conn, to_delete, fts_on)
 
-        for p in dirty_paths:
-            _delete_file_rows(conn, p, fts_on)
-            if p in skipped_files:
-                conn.execute(
-                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                    "VALUES(?, 'skipped', '', '', 0, 0, '', 1, 0, ?)",
-                    (p, skipped_files[p]),
-                )
-                continue
-            mns, sz, kind, tracked = corpus_candidates[p]
-            if S.is_secret_review_path(p):
-                conn.execute(
-                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                    "VALUES(?, 'skipped', '', '', ?, ?, '', ?, 0, 'secret_path')",
-                    (p, mns, sz, tracked),
-                )
-                continue
-            txt = decoded_cache.get(p)
-            if txt is None:
-                try:
-                    raw_b = (root_dir / p).read_bytes()
-                    txt = raw_b.decode("utf-8", errors="replace")
-                    sha = hashlib.sha256(raw_b).hexdigest()
-                except OSError:
+            next_cid = _next_chunk_id(conn)
+            files_rows: list[tuple] = []
+            symbols_rows: list[tuple] = []
+            chunks_rows: list[tuple] = []
+            fts_rows: list[tuple] = []
+            batch_file_limit = 1000
+
+            for p in dirty_paths:
+                if p in skipped_files:
+                    files_rows.append((p, "skipped", "", "", 0, 0, "", 1, 0, skipped_files[p]))
+                    if len(files_rows) >= batch_file_limit:
+                        _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
                     continue
-            else:
-                sha = code_files.get(p, {}).get("sha256") or hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()
-            cinfo = code_files.get(p) or {}
-            lang = str(cinfo.get("lang") or Path(p).suffix.lstrip(".").lower())
-            cid = S.file_to_leaf(p, leaves) if leaves else ""
-            loc = int(cinfo.get("loc") or len(txt.splitlines()))
-            conn.execute(
-                "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-                (p, kind, lang, cid, mns, sz, sha, tracked, loc),
-            )
-            syms = cinfo.get("symbols") or []
-            for s in syms:
-                nm = str(s.get("name") or "")
-                conn.execute(
-                    "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
+                mns, sz, kind, tracked = corpus_candidates[p]
+                if S.is_secret_review_path(p):
+                    files_rows.append((p, "skipped", "", "", mns, sz, "", tracked, 0, "secret_path"))
+                    if len(files_rows) >= batch_file_limit:
+                        _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
+                    continue
+                txt = decoded_cache.get(p)
+                if txt is None:
+                    try:
+                        raw_b = (root_dir / p).read_bytes()
+                        txt = raw_b.decode("utf-8", errors="replace")
+                        sha = hashlib.sha256(raw_b).hexdigest()
+                    except OSError:
+                        continue
+                else:
+                    sha = code_files.get(p, {}).get("sha256") or hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()
+                cinfo = code_files.get(p) or {}
+                lang = str(cinfo.get("lang") or Path(p).suffix.lstrip(".").lower())
+                cid_leaf = S.file_to_leaf(p, leaves) if leaves else ""
+                loc = int(cinfo.get("loc") or len(txt.splitlines()))
+                files_rows.append((p, kind, lang, cid_leaf, mns, sz, sha, tracked, loc, ""))
+                syms = cinfo.get("symbols") or []
+                for s in syms:
+                    nm = str(s.get("name") or "")
+                    short_nm = nm.split(".")[-1]
+                    symbols_rows.append((
                         p,
-                        nm.split(".")[-1],
+                        short_nm,
                         nm,
                         str(s.get("kind") or "sym"),
                         int(s.get("line", 1)),
                         int(s.get("end_line") or s.get("line", 1)),
                         S.redact_secrets(str(s.get("signature") or ""))[:200],
                         S.redact_secrets(str(s.get("doc") or ""))[:200],
-                        0 if nm.split(".")[-1].startswith("_") else 1,
+                        0 if short_nm.startswith("_") else 1,
                         json.dumps(s.get("callees") or [], separators=(",", ":")),
                         json.dumps(s.get("bases") or [], separators=(",", ":")),
-                    ),
-                )
-            for ch in chunk_text_for_db(p, kind, txt, symbols=syms if kind == "code" else None):
-                _insert_chunk(
-                    conn, fts_on, file=p, kind=kind, title=ch["title"],
-                    symbol=ch["symbol"], start_line=ch["start_line"], end_line=ch["end_line"], raw_text=ch["text"],
+                    ))
+                for ch in chunk_text_for_db(p, kind, txt, symbols=syms if kind == "code" else None):
+                    f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split, norm_file = _prepare_chunk_fields(
+                        file=p,
+                        kind=kind,
+                        title=ch["title"],
+                        symbol=ch["symbol"],
+                        start_line=ch["start_line"],
+                        end_line=ch["end_line"],
+                        raw_text=ch["text"],
+                    )
+                    chunk_id = next_cid
+                    next_cid += 1
+                    chunks_rows.append((chunk_id, f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split))
+                    if fts_on:
+                        fts_rows.append((chunk_id, red_sym, sym_split, red_title, norm_file, red_body))
+                if len(files_rows) >= batch_file_limit:
+                    _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
+
+            _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
+
+            if removed or dirty_paths or force or conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0:
+                topo_h = _extract_cross_artifact_graph(conn, code_files, code_edges, leaves, pm_edges, feats, root_dir)
+                old_topo = conn.execute("SELECT v FROM meta WHERE k = 'topology_hash'").fetchone()
+                if force or not old_topo or old_topo["v"] != topo_h or conn.execute("SELECT COUNT(*) FROM communities").fetchone()[0] == 0:
+                    compute_louvain_communities(conn, topo_h)
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)",
+                    [("built_at_utc", now_utc), ("fts5", "1" if fts_on else "0")],
                 )
 
-        if removed or dirty_paths or force or conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0:
-            topo_h = _extract_cross_artifact_graph(conn, code_files, code_edges, leaves, pm_edges, feats, root_dir)
-            old_topo = conn.execute("SELECT v FROM meta WHERE k = 'topology_hash'").fetchone()
-            if force or not old_topo or old_topo["v"] != topo_h or conn.execute("SELECT COUNT(*) FROM communities").fetchone()[0] == 0:
-                compute_louvain_communities(conn, topo_h)
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('built_at_utc', ?)", (now_utc,))
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('fts5', ?)", ("1" if fts_on else "0",))
-
-    stats = {
-        "db_path": db_path.as_posix(),
-        "fts5": fts_on,
-        "updated_files": len(dirty_paths),
-        "removed_files": len(removed),
-        "total_chunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
-        "total_nodes": conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0],
-        "total_edges": conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
-        "skipped_files": conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0],
-    }
-    conn.close()
-    return stats
+        stats = {
+            "db_path": db_path.as_posix(),
+            "fts5": fts_on,
+            "updated_files": len(dirty_paths),
+            "removed_files": len(removed),
+            "total_chunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
+            "total_nodes": conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0],
+            "total_edges": conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
+            "skipped_files": conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0],
+        }
+        return stats
+    finally:
+        conn.close()
 
 # ---------------------------------------------------------------------------
 # Wave 2 Core: Deterministic Pure-Python Louvain Community Detection
@@ -22238,52 +24965,123 @@ def _louvain_partition(n: int, adj: list[list[tuple[int, float]]]) -> list[int]:
     """Deterministic integer-indexed Louvain modularity optimization (zero external deps)."""
     if n <= 0:
         return []
-    m2 = sum(w for nbrs in adj for _, w in nbrs)
+    m2 = 0.0
+    sigma_tot = [0.0] * n
+    active: list[tuple[int, float, list[tuple[int, float]]]] = []
+    append_active = active.append
+    for u, nbrs in enumerate(adj):
+        if not nbrs:
+            continue
+        ku = 0.0
+        has_self = False
+        for v, w in nbrs:
+            ku += w
+            m2 += w
+            if v == u:
+                has_self = True
+        sigma_tot[u] = ku
+        if ku > 0.0:
+            if has_self:
+                nbrs = [(v, w) for v, w in nbrs if v != u]
+                if not nbrs:
+                    continue
+            append_active((u, ku, nbrs))
     if m2 <= 0.0:
         return list(range(n))
 
     comm = list(range(n))
-    k_node = [sum(w for _, w in adj[u]) for u in range(n)]
-    sigma_tot = list(k_node)
+    w_to_comm: dict[int, float] = {}
+    w_clear = w_to_comm.clear
+    w_get = w_to_comm.get
+    w_popitem = w_to_comm.popitem
+    sorted_fn = sorted
+    eps = 1e-12
 
     # Phase 1: greedy local moves (canonical node order 0..n-1 -> 100% deterministic)
     for _ in range(20):
         moved = False
-        for u in range(n):
-            ku = k_node[u]
-            if ku <= 0.0:
-                continue
+        for u, ku, nbrs in active:
             cu = comm[u]
-            w_to_comm: dict[int, float] = {}
-            for v, w in adj[u]:
-                if v != u:
-                    cv = comm[v]
-                    w_to_comm[cv] = w_to_comm.get(cv, 0.0) + w
-            sigma_tot[cu] -= ku
-            k_in_cur = w_to_comm.get(cu, 0.0)
-            best_c = cu
-            best_gain = k_in_cur - (sigma_tot[cu] * ku) / m2
-            for c_cand in sorted(w_to_comm):
-                if c_cand == cu:
+            if len(nbrs) == 1:
+                v0, w0 = nbrs[0]
+                cv = comm[v0]
+                if cv == cu:
                     continue
-                gain = w_to_comm[c_cand] - (sigma_tot[c_cand] * ku) / m2
-                if gain > best_gain + 1e-12:
+                sigma_cu = sigma_tot[cu] - ku
+                best_gain = -(sigma_cu * ku) / m2
+                gain = w0 - (sigma_tot[cv] * ku) / m2
+                if gain > best_gain + eps:
+                    sigma_tot[cu] = sigma_cu
+                    comm[u] = cv
+                    sigma_tot[cv] += ku
+                    moved = True
+                continue
+
+            k_in_cur = 0.0
+            has_ext = False
+            for v, w in nbrs:
+                cv = comm[v]
+                if cv == cu:
+                    k_in_cur += w
+                else:
+                    if not has_ext:
+                        if w_to_comm:
+                            w_clear()
+                        has_ext = True
+                    w_to_comm[cv] = w_get(cv, 0.0) + w
+
+            if not has_ext:
+                continue
+
+            sigma_cu = sigma_tot[cu] - ku
+            best_c = cu
+            best_gain = k_in_cur - (sigma_cu * ku) / m2
+            best_thresh = best_gain + eps
+
+            n_ext = len(w_to_comm)
+            if n_ext == 1:
+                c0, w0 = w_popitem()
+                if w0 - (sigma_tot[c0] * ku) / m2 > best_thresh:
+                    best_c = c0
+            elif n_ext == 2:
+                c1, w1 = w_popitem()
+                c0, w0 = w_popitem()
+                if c0 > c1:
+                    c0, w0, c1, w1 = c1, w1, c0, w0
+                gain = w0 - (sigma_tot[c0] * ku) / m2
+                if gain > best_thresh:
                     best_gain = gain
-                    best_c = c_cand
-            comm[u] = best_c
-            sigma_tot[best_c] += ku
+                    best_thresh = gain + eps
+                    best_c = c0
+                if w1 - (sigma_tot[c1] * ku) / m2 > best_thresh:
+                    best_c = c1
+            else:
+                for c_cand in sorted_fn(w_to_comm):
+                    gain = w_to_comm[c_cand] - (sigma_tot[c_cand] * ku) / m2
+                    if gain > best_thresh:
+                        best_gain = gain
+                        best_thresh = gain + eps
+                        best_c = c_cand
+
             if best_c != cu:
+                sigma_tot[cu] = sigma_cu
+                comm[u] = best_c
+                sigma_tot[best_c] += ku
                 moved = True
         if not moved:
             break
 
     # Renumber communities deterministically by smallest member index
-    remap: dict[int, int] = {}
+    remap = [-1] * n
     out = [0] * n
+    nxt = 0
     for u, c in enumerate(comm):
-        if c not in remap:
-            remap[c] = len(remap)
-        out[u] = remap[c]
+        rc = remap[c]
+        if rc < 0:
+            remap[c] = nxt
+            rc = nxt
+            nxt += 1
+        out[u] = rc
     return out
 
 def _split_community_once(members: list[int], adj: list[list[tuple[int, float]]]) -> list[list[int]]:
@@ -22364,7 +25162,8 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
     refined: list[list[int]] = []
     for g in groups:
         m_cnt = len(g)
-        intra = sum(1 for u in g for v, _ in full_adj[u] if v in set(g) and u < v)
+        gset_chk = set(g)
+        intra = sum(1 for u in g for v, _ in full_adj[u] if v in gset_chk and u < v)
         cohesion = (2.0 * intra / (m_cnt * (m_cnt - 1))) if m_cnt > 1 else 1.0
         if (m_cnt >= 10 and m_cnt > 0.25 * n) or (m_cnt >= 12 and cohesion < 0.05):
             refined.extend(_split_community_once(g, full_adj))
@@ -22373,6 +25172,8 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
 
     refined.sort(key=lambda g: (-len(g), node_ids[g[0]]))
     out_comms: list[dict] = []
+    comm_rows: list[tuple] = []
+    node_comm_updates: list[tuple[int, str]] = []
     for cid, g in enumerate(refined):
         gset = set(g)
         m_cnt = len(g)
@@ -22384,16 +25185,20 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
         top_dir = dirs.most_common(1)[0][0] if dirs else "."
         label = Path(hub_path).stem if top_dir in (".", "") else f"{top_dir}/{Path(hub_path).stem}"
         member_paths = [node_ids[u].removeprefix("file:") for u in g]
-        conn.execute(
-            "INSERT INTO communities(community_id, label, node_count, cohesion, hub_node, members_json) VALUES(?, ?, ?, ?, ?, ?)",
-            (cid, label, m_cnt, cohesion, hub_path, json.dumps(member_paths, separators=(",", ":"))),
-        )
+        comm_rows.append((cid, label, m_cnt, cohesion, hub_path, json.dumps(member_paths, separators=(",", ":"))))
         for u in g:
-            conn.execute("UPDATE nodes SET community_id = ? WHERE id = ?", (cid, node_ids[u]))
+            node_comm_updates.append((cid, node_ids[u]))
         out_comms.append({
             "id": cid, "label": label, "node_count": m_cnt, "cohesion": cohesion,
             "hub_node": hub_path, "members": member_paths,
         })
+    if comm_rows:
+        conn.executemany(
+            "INSERT INTO communities(community_id, label, node_count, cohesion, hub_node, members_json) VALUES(?, ?, ?, ?, ?, ?)",
+            comm_rows,
+        )
+    if node_comm_updates:
+        conn.executemany("UPDATE nodes SET community_id = ? WHERE id = ?", node_comm_updates)
     conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('topology_hash', ?)", (topology_hash,))
     return out_comms
 
@@ -22903,136 +25708,142 @@ def search_db(
     root_dir: Path = Path.cwd(),
     enable_literal_floor: bool = True,
     include_graph: bool = False,
+    conn: sqlite3.Connection | None = None,
 ) -> dict:
     """Weighted FTS5 BM25F search (with pure-Python fallback), glossary synonym expansion,
     span dedup, optional 1-hop graph neighborhood, and bounded on-disk literal floor."""
-    conn = open_db(db_path, create=False)
-    fts_on = has_fts5(conn)
-    strict_q, relaxed_q, terms = build_fts5_queries(query)
-    has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
-    total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    raw_hits: list[dict] = []
-    seen_ids: set[int] = set()
-    glossary_expanded: list[str] = []
+    owns_conn = conn is None
+    if conn is None:
+        conn = open_db(db_path, create=False)
+    try:
+        fts_on = has_fts5(conn)
+        strict_q, relaxed_q, terms = build_fts5_queries(query)
+        has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
+        total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        raw_hits: list[dict] = []
+        seen_ids: set[int] = set()
+        glossary_expanded: list[str] = []
 
-    def _run_fts(match_expr: str, boost: float = 1.0):
-        if not match_expr:
-            return
-        sql = """
-            SELECT c.id, c.file, c.kind, c.title, c.symbol, c.start_line, c.end_line, c.text_redacted,
-                   -bm25(chunks_fts, 10.0, 5.0, 5.0, 3.0, 1.0) AS score
-            FROM chunks_fts
-            JOIN chunks c ON c.id = chunks_fts.rowid
-            WHERE chunks_fts MATCH ?
-        """
-        params: list = [match_expr]
-        if kind and kind != "all":
-            sql += " AND c.kind = ?"
-            params.append(kind)
-        sql += " ORDER BY score DESC LIMIT ?"
-        params.append(max(top_n * 6, 60))
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            return
-        for r in rows:
-            if r["id"] in seen_ids:
-                continue
-            fp = r["file"]
-            if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
-                continue
-            seen_ids.add(r["id"])
-            sc = max(0.01, float(r["score"])) * boost
-            if r["symbol"] and r["symbol"].lower() == query.strip().lower():
-                sc += 15.0
-            raw_hits.append({
-                "score": round(sc, 3),
-                "file": fp,
-                "kind": r["kind"],
-                "title": r["title"],
-                "start_line": int(r["start_line"]),
-                "end_line": int(r["end_line"]),
-                "symbol": r["symbol"],
-                "fallback_text": r["text_redacted"],
-                "source": "fts5",
-            })
-
-    if fts_on and strict_q:
-        _run_fts(strict_q, boost=1.35)
-        if len(raw_hits) < top_n and relaxed_q:
-            _run_fts(relaxed_q, boost=1.0)
-        # Zero-dep glossary synonym expansion for conceptual queries when direct FTS hits are sparse
-        if not has_explicit_bool and len(raw_hits) < top_n and terms:
-            q_terms = [t for t in terms if len(t) >= 3 and t not in FTS_STOPWORDS][:8]
-            if q_terms:
-                try:
-                    ph = ",".join("?" for _ in q_terms)
-                    grows = conn.execute(f"SELECT term, target_tokens FROM glossary WHERE term IN ({ph})", q_terms).fetchall()
-                except sqlite3.OperationalError:
-                    grows = []
-                if grows:
-                    tok_votes: Counter[str] = Counter()
-                    q_set = set(q_terms)
-                    for gr in grows:
-                        for tk in str(gr["target_tokens"] or "").split():
-                            if tk and tk not in q_set and re.fullmatch(r"[a-z0-9_]+", tk):
-                                tok_votes[tk] += 1
-                    glossary_expanded = [tk for tk, _ in tok_votes.most_common(6)]
-                    if glossary_expanded:
-                        _run_fts(" OR ".join(glossary_expanded), boost=0.65)
-    elif terms:
-        # Pure-Python BM25 fallback when host sqlite3 was compiled without ENABLE_FTS5
-        sql = "SELECT id, file, kind, title, symbol, start_line, end_line, text_redacted, sym_split FROM chunks"
-        params = []
-        if kind and kind != "all":
-            sql += " WHERE kind = ?"
-            params.append(kind)
-        rows = conn.execute(sql, params).fetchall()
-        for r in rows:
-            fp = r["file"]
-            if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
-                continue
-            hay = f"{r['symbol']} {r['sym_split']} {r['title']} {fp} {r['text_redacted']}".lower()
-            sc = sum(2.0 if t in (r["symbol"] or "").lower() else (1.0 if t in hay else 0.0) for t in terms)
-            if sc > 0:
+        def _run_fts(match_expr: str, boost: float = 1.0):
+            if not match_expr:
+                return
+            sql = """
+                SELECT c.id, c.file, c.kind, c.title, c.symbol, c.start_line, c.end_line, c.text_redacted,
+                       -bm25(chunks_fts, 10.0, 5.0, 5.0, 3.0, 1.0) AS score
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.rowid
+                WHERE chunks_fts MATCH ?
+            """
+            params: list = [match_expr]
+            if kind and kind != "all":
+                sql += " AND c.kind = ?"
+                params.append(kind)
+            sql += " ORDER BY score DESC LIMIT ?"
+            params.append(max(top_n * 6, 60))
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                return
+            for r in rows:
+                if r["id"] in seen_ids:
+                    continue
+                fp = r["file"]
+                if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
+                    continue
+                seen_ids.add(r["id"])
+                sc = max(0.01, float(r["score"])) * boost
+                if r["symbol"] and r["symbol"].lower() == query.strip().lower():
+                    sc += 15.0
                 raw_hits.append({
-                    "score": round(sc, 3), "file": fp, "kind": r["kind"], "title": r["title"],
-                    "start_line": int(r["start_line"]), "end_line": int(r["end_line"]),
-                    "symbol": r["symbol"], "fallback_text": r["text_redacted"], "source": "fallback",
+                    "score": round(sc, 3),
+                    "file": fp,
+                    "kind": r["kind"],
+                    "title": r["title"],
+                    "start_line": int(r["start_line"]),
+                    "end_line": int(r["end_line"]),
+                    "symbol": r["symbol"],
+                    "fallback_text": r["text_redacted"],
+                    "source": "fts5",
                 })
 
-    raw_hits.sort(key=lambda x: (-x["score"], x["file"], x["start_line"]))
-    deduped = dedup_overlapping_hits(raw_hits)
+        if fts_on and strict_q:
+            _run_fts(strict_q, boost=1.35)
+            if len(raw_hits) < top_n and relaxed_q:
+                _run_fts(relaxed_q, boost=1.0)
+            # Zero-dep glossary synonym expansion for conceptual queries when direct FTS hits are sparse
+            if not has_explicit_bool and len(raw_hits) < top_n and terms:
+                q_terms = [t for t in terms if len(t) >= 3 and t not in FTS_STOPWORDS][:8]
+                if q_terms:
+                    try:
+                        ph = ",".join("?" for _ in q_terms)
+                        grows = conn.execute(f"SELECT term, target_tokens FROM glossary WHERE term IN ({ph})", q_terms).fetchall()
+                    except sqlite3.OperationalError:
+                        grows = []
+                    if grows:
+                        tok_votes: Counter[str] = Counter()
+                        q_set = set(q_terms)
+                        for gr in grows:
+                            for tk in str(gr["target_tokens"] or "").split():
+                                if tk and tk not in q_set and re.fullmatch(r"[a-z0-9_]+", tk):
+                                    tok_votes[tk] += 1
+                        glossary_expanded = [tk for tk, _ in tok_votes.most_common(6)]
+                        if glossary_expanded:
+                            _run_fts(" OR ".join(glossary_expanded), boost=0.65)
+        elif terms:
+            # Pure-Python BM25 fallback when host sqlite3 was compiled without ENABLE_FTS5
+            sql = "SELECT id, file, kind, title, symbol, start_line, end_line, text_redacted, sym_split FROM chunks"
+            params = []
+            if kind and kind != "all":
+                sql += " WHERE kind = ?"
+                params.append(kind)
+            rows = conn.execute(sql, params).fetchall()
+            for r in rows:
+                fp = r["file"]
+                if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
+                    continue
+                hay = f"{r['symbol']} {r['sym_split']} {r['title']} {fp} {r['text_redacted']}".lower()
+                sc = sum(2.0 if t in (r["symbol"] or "").lower() else (1.0 if t in hay else 0.0) for t in terms)
+                if sc > 0:
+                    raw_hits.append({
+                        "score": round(sc, 3), "file": fp, "kind": r["kind"], "title": r["title"],
+                        "start_line": int(r["start_line"]), "end_line": int(r["end_line"]),
+                        "symbol": r["symbol"], "fallback_text": r["text_redacted"], "source": "fallback",
+                    })
 
-    # Bounded live on-disk literal floor when FTS has sparse results (disabled on explicit boolean/phrase queries
-    # so NOT / AND / "exact phrase" semantics are never overridden by naive substring fallback!)
-    if enable_literal_floor and not has_explicit_bool and kind in ("all", "code") and len(deduped) < top_n and terms:
-        floor_hits = literal_floor_scan(
-            root_dir, terms, file_glob=file_glob,
-            exclude_files={h["file"] for h in deduped[:top_n]},
-            top_n=max(2, top_n - len(deduped)), context_lines=context_lines,
-        )
-        for fh in floor_hits:
-            deduped.append(fh)
+        raw_hits.sort(key=lambda x: (-x["score"], x["file"], x["start_line"]))
+        deduped = dedup_overlapping_hits(raw_hits)
 
-    graph_edges: list[dict] = []
-    if include_graph and deduped:
-        seed_nodes = [f"file:{h['file']}" for h in deduped[:6]]
-        ph_g = ",".join("?" for _ in seed_nodes)
-        for er in conn.execute(
-            f"SELECT src, dst, rel, confidence, source_file, line FROM edges "
-            f"WHERE (src IN ({ph_g}) OR dst IN ({ph_g})) AND rel IN ('imports', 'calls', 'tests', 'governs') "
-            f"ORDER BY source_file, line LIMIT 25",
-            seed_nodes + seed_nodes,
-        ).fetchall():
-            graph_edges.append({
-                "from": er["src"], "rel": er["rel"], "to": er["dst"],
-                "confidence": er["confidence"], "source_file": er["source_file"], "line": int(er["line"]),
-            })
+        # Bounded live on-disk literal floor when FTS has sparse results (disabled on explicit boolean/phrase queries
+        # so NOT / AND / "exact phrase" semantics are never overridden by naive substring fallback!)
+        if enable_literal_floor and not has_explicit_bool and kind in ("all", "code") and len(deduped) < top_n and terms:
+            floor_hits = literal_floor_scan(
+                root_dir, terms, file_glob=file_glob,
+                exclude_files={h["file"] for h in deduped[:top_n]},
+                top_n=max(2, top_n - len(deduped)), context_lines=context_lines,
+            )
+            for fh in floor_hits:
+                deduped.append(fh)
 
-    stale_paths = check_fast_staleness(conn, root_dir)
-    skipped_cnt = conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0]
-    conn.close()
+        graph_edges: list[dict] = []
+        if include_graph and deduped:
+            seed_nodes = [f"file:{h['file']}" for h in deduped[:6]]
+            ph_g = ",".join("?" for _ in seed_nodes)
+            for er in conn.execute(
+                f"SELECT src, dst, rel, confidence, source_file, line FROM edges "
+                f"WHERE (src IN ({ph_g}) OR dst IN ({ph_g})) AND rel IN ('imports', 'calls', 'tests', 'governs') "
+                f"ORDER BY source_file, line LIMIT 25",
+                seed_nodes + seed_nodes,
+            ).fetchall():
+                graph_edges.append({
+                    "from": er["src"], "rel": er["rel"], "to": er["dst"],
+                    "confidence": er["confidence"], "source_file": er["source_file"], "line": int(er["line"]),
+                })
+
+        stale_paths = check_fast_staleness(conn, root_dir)
+        skipped_cnt = conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0]
+    finally:
+        if owns_conn:
+            conn.close()
 
     results: list[dict] = []
     for rank, h in enumerate(deduped[:top_n], 1):
@@ -23281,96 +26092,136 @@ def corpus_index_db(
 
     dbp = corpus_db_path(slug)
     conn = open_db(dbp, create=True)
-    fts_on = has_fts5(conn)
-    existing = {r["path"]: (r["mtime_ns"], r["size"], r["kind"]) for r in conn.execute("SELECT path, mtime_ns, size, kind FROM files").fetchall()}
-    seen: set[str] = set()
-    updated, skipped = 0, 0
-    sha_manifest: dict[str, str] = {}
+    try:
+        fts_on = has_fts5(conn)
+        existing = {r["path"]: (r["mtime_ns"], r["size"], r["kind"]) for r in conn.execute("SELECT path, mtime_ns, size, kind FROM files").fetchall()}
+        seen: set[str] = set()
+        updated, skipped = 0, 0
+        sha_manifest: dict[str, str] = {}
 
-    with conn:
-        for cur, dirs, fns in os.walk(src_dir, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(cur) / d).is_symlink())
-            for fn in sorted(fns):
-                fp = Path(cur) / fn
-                try:
-                    st = os.lstat(fp)
-                except OSError:
-                    skipped += 1
-                    continue
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DB_FILE_BYTES:
-                    skipped += 1
-                    continue
-                try:
-                    fp_res = fp.resolve()
-                    if not fp_res.is_relative_to(src_dir):
+        with conn:
+            next_cid = _next_chunk_id(conn)
+            to_delete_batch: list[str] = []
+            files_rows: list[tuple] = []
+            symbols_rows: list[tuple] = []
+            chunks_rows: list[tuple] = []
+            fts_rows: list[tuple] = []
+            batch_file_limit = 1000
+
+            for cur, dirs, fns in os.walk(src_dir, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(cur) / d).is_symlink())
+                for fn in sorted(fns):
+                    fp = Path(cur) / fn
+                    try:
+                        st = os.lstat(fp)
+                    except OSError:
                         skipped += 1
                         continue
-                    rel = fp_res.relative_to(src_dir).as_posix()
-                except ValueError:
-                    skipped += 1
-                    continue
-                if S.is_secret_review_path(rel) or fn in lockfiles:
-                    skipped += 1
-                    continue
-                ext = fp.suffix.lower()
-                if ext in code_exts:
-                    ckind = "code"
-                elif ext in doc_exts:
-                    ckind = "doc"
-                elif fn in config_names:
-                    ckind = "config"
-                else:
-                    continue
-                seen.add(rel)
-                if existing.get(rel) == (st.st_mtime_ns, st.st_size, ckind):
-                    continue
-                try:
-                    raw_b = fp_res.read_bytes()
-                    txt = raw_b.decode("utf-8", errors="replace")
-                except OSError:
-                    skipped += 1
-                    continue
-                fsha = hashlib.sha256(raw_b).hexdigest()
-                sha_manifest[rel] = fsha
-                _delete_file_rows(conn, rel, fts_on)
-                c_info = extract_fn(rel, txt) if ckind == "code" else {}
-                syms = c_info.get("symbols") or []
-                conn.execute(
-                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                    "VALUES(?, ?, ?, '', ?, ?, ?, 1, ?, '')",
-                    (rel, ckind, ext.lstrip("."), st.st_mtime_ns, st.st_size, fsha, len(txt.splitlines())),
-                )
-                for s in syms:
-                    nm = str(s.get("name") or "")
-                    conn.execute(
-                        "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', '[]')",
-                        (rel, nm.split(".")[-1], nm, str(s.get("kind") or "sym"), int(s.get("line", 1)), int(s.get("end_line") or s.get("line", 1)), S.redact_secrets(str(s.get("signature") or ""))[:200], ""),
-                    )
-                for ch in chunk_text_for_db(rel, ckind, txt, symbols=syms if ckind == "code" else None):
-                    _insert_chunk(conn, fts_on, file=rel, kind=ckind, title=ch["title"], symbol=ch["symbol"], start_line=ch["start_line"], end_line=ch["end_line"], raw_text=ch["text"])
-                updated += 1
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DB_FILE_BYTES:
+                        skipped += 1
+                        continue
+                    try:
+                        fp_res = fp.resolve()
+                        if not fp_res.is_relative_to(src_dir):
+                            skipped += 1
+                            continue
+                        rel = fp_res.relative_to(src_dir).as_posix()
+                    except ValueError:
+                        skipped += 1
+                        continue
+                    if S.is_secret_review_path(rel) or fn in lockfiles:
+                        skipped += 1
+                        continue
+                    ext = fp.suffix.lower()
+                    if ext in code_exts:
+                        ckind = "code"
+                    elif ext in doc_exts:
+                        ckind = "doc"
+                    elif fn in config_names:
+                        ckind = "config"
+                    else:
+                        continue
+                    if rel in seen:
+                        continue
+                    seen.add(rel)
+                    if existing.get(rel) == (st.st_mtime_ns, st.st_size, ckind):
+                        continue
+                    try:
+                        raw_b = fp_res.read_bytes()
+                        txt = raw_b.decode("utf-8", errors="replace")
+                    except OSError:
+                        skipped += 1
+                        continue
+                    fsha = hashlib.sha256(raw_b).hexdigest()
+                    sha_manifest[rel] = fsha
+                    if rel in existing:
+                        to_delete_batch.append(rel)
+                    c_info = extract_fn(rel, txt) if ckind == "code" else {}
+                    syms = c_info.get("symbols") or []
+                    files_rows.append((rel, ckind, ext.lstrip("."), "", st.st_mtime_ns, st.st_size, fsha, 1, len(txt.splitlines()), ""))
+                    for s in syms:
+                        nm = str(s.get("name") or "")
+                        symbols_rows.append((
+                            rel,
+                            nm.split(".")[-1],
+                            nm,
+                            str(s.get("kind") or "sym"),
+                            int(s.get("line", 1)),
+                            int(s.get("end_line") or s.get("line", 1)),
+                            S.redact_secrets(str(s.get("signature") or ""))[:200],
+                            "",
+                            1,
+                            "[]",
+                            "[]",
+                        ))
+                    for ch in chunk_text_for_db(rel, ckind, txt, symbols=syms if ckind == "code" else None):
+                        f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split, norm_file = _prepare_chunk_fields(
+                            file=rel,
+                            kind=ckind,
+                            title=ch["title"],
+                            symbol=ch["symbol"],
+                            start_line=ch["start_line"],
+                            end_line=ch["end_line"],
+                            raw_text=ch["text"],
+                        )
+                        chunk_id = next_cid
+                        next_cid += 1
+                        chunks_rows.append((chunk_id, f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split))
+                        if fts_on:
+                            fts_rows.append((chunk_id, red_sym, sym_split, red_title, norm_file, red_body))
+                    updated += 1
+                    if len(files_rows) >= batch_file_limit:
+                        if to_delete_batch:
+                            _delete_files_rows(conn, to_delete_batch, fts_on)
+                            to_delete_batch.clear()
+                        _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
 
-        for dead in sorted(set(existing.keys()) - seen):
-            _delete_file_rows(conn, dead, fts_on)
+            if to_delete_batch:
+                _delete_files_rows(conn, to_delete_batch, fts_on)
+                to_delete_batch.clear()
+            _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
 
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        tree_hash = hashlib.sha256("\n".join(f"{r['sha256']}  {r['path']}" for r in conn.execute("SELECT path, sha256 FROM files ORDER BY path")).encode("utf-8")).hexdigest()
-        meta_kv = {
-            "corpus_name": slug,
-            "source_dir": str(src_dir),
-            "license_spdx": spdx,
-            "license_class": lic_class,
-            "license_override": "1" if (allow_license and lic_class in ("copyleft", "unknown")) else "0",
-            "built_at_utc": now_utc,
-            "sha256_tree": tree_hash,
-        }
-        for k, v in meta_kv.items():
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (k, v))
+            dead = sorted(set(existing.keys()) - seen)
+            if dead:
+                _delete_files_rows(conn, dead, fts_on)
 
-    file_cnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-    chunk_cnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    conn.close()
+            now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tree_hash = hashlib.sha256("\n".join(f"{r['sha256']}  {r['path']}" for r in conn.execute("SELECT path, sha256 FROM files ORDER BY path")).encode("utf-8")).hexdigest()
+            meta_kv = {
+                "corpus_name": slug,
+                "source_dir": str(src_dir),
+                "license_spdx": spdx,
+                "license_class": lic_class,
+                "license_override": "1" if (allow_license and lic_class in ("copyleft", "unknown")) else "0",
+                "built_at_utc": now_utc,
+                "sha256_tree": tree_hash,
+            }
+            conn.executemany("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", list(meta_kv.items()))
+
+        file_cnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        chunk_cnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    finally:
+        conn.close()
     return 0, {
         "schema_version": DB_SCHEMA_VERSION,
         "corpus_name": slug,
@@ -24157,18 +27008,39 @@ def render_unified_dashboard(
 #!/usr/bin/env python3
 """Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
 Usage:
-  scripts/verify/smort <verb> [args...]   (routes cleanly to scripts/verify/*)
-  scripts/verify/smort mcp                (pure-stdlib stdio MCP server, <=8 read-only tools, <5 KB schema)"""
+  scripts/verify/smort <verb> [args...]   (dispatches Python verbs in-process; SMORT_SUBPROCESS=1 forces subprocess)
+  scripts/verify/smort bench [--iterations N] [--json]
+  scripts/verify/smort mcp                (pure-stdlib warm stdio MCP server, <=8 read-only tools, <5 KB schema)"""
 from __future__ import annotations
-import json, re, subprocess, sys
+import contextlib, io, json, os, re, runpy, subprocess, sys, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 import _smort_lib as S
-import _smort_graph as G
-import _smort_viz as V
+
+_GRAPH_MOD = None
+_VIZ_MOD = None
+_WARM_DB_HANDLE = None
+_APPENDIX_CACHE: dict[tuple, tuple[tuple, dict]] = {}
+
+def _graph():
+    """Lazy-import _smort_graph only when needed (mcp, dashboard, bench)."""
+    global _GRAPH_MOD
+    if _GRAPH_MOD is None:
+        import _smort_graph as _g
+        _GRAPH_MOD = _g
+    return _GRAPH_MOD
+
+def _viz():
+    """Lazy-import _smort_viz only when rendering the unified offline dashboard."""
+    global _VIZ_MOD
+    if _VIZ_MOD is None:
+        import _smort_viz as _v
+        _VIZ_MOD = _v
+    return _VIZ_MOD
 
 VERB_MAP: dict[str, tuple[str, list[str]]] = {
     "resume": ("smort-resume", []),
@@ -24289,11 +27161,40 @@ MCP_TOOLS: list[dict] = [
 ]
 ALLOWED_MCP_TOOLS = {t["name"] for t in MCP_TOOLS}
 
+def _exec_verb_inproc(target: Path, cli_args: list[str]) -> int:
+    """Execute a scripts/verify/* Python script in-process via runpy, avoiding double-Python startup."""
+    sd = str(SCRIPT_DIR)
+    prev_argv = sys.argv
+    prev_path = list(sys.path)
+    prev_dwb = sys.dont_write_bytecode
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    try:
+        sys.argv = [str(target), *cli_args]
+        runpy.run_path(str(target), run_name="__main__")
+        return 0
+    except SystemExit as exc:
+        if exc.code is None:
+            return 0
+        if isinstance(exc.code, int):
+            return int(exc.code)
+        print(exc.code, file=sys.stderr)
+        return 1
+    finally:
+        sys.argv = prev_argv
+        sys.path[:] = prev_path
+        if sd not in sys.path:
+            sys.path.insert(0, sd)
+        sys.dont_write_bytecode = prev_dwb
+
 def _run_readonly_script(script_name: str, extra_args: list[str]) -> tuple[int, str]:
     target = SCRIPT_DIR / script_name
     if not target.is_file():
         return 1, f"ERROR: missing script {script_name}"
-    cmd = [sys.executable, "-B", str(target)] + extra_args
+    if script_name.endswith(".sh"):
+        cmd = [str(target)] + extra_args
+    else:
+        cmd = [sys.executable, "-B", str(target)] + extra_args
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
@@ -24305,13 +27206,137 @@ def _run_readonly_script(script_name: str, extra_args: list[str]) -> tuple[int, 
         combined = f"{out}\n{err}"
     return res.returncode, combined or f"(exit {res.returncode})"
 
+def _run_inproc_script(script_name: str, extra_args: list[str], *, force_inproc: bool = False) -> tuple[int, str]:
+    """Run a Python scripts/verify/* target in-process capturing stdout/stderr and redacting secrets."""
+    target = SCRIPT_DIR / script_name
+    if not target.is_file():
+        return 1, f"ERROR: missing script {script_name}"
+    if script_name.endswith(".sh") or (not force_inproc and os.environ.get("SMORT_SUBPROCESS") == "1"):
+        return _run_readonly_script(script_name, extra_args)
+    sd = str(SCRIPT_DIR)
+    prev_argv = sys.argv
+    prev_path = list(sys.path)
+    prev_dwb = sys.dont_write_bytecode
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    rc = 0
+    try:
+        sys.argv = [str(target), *extra_args]
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                runpy.run_path(str(target), run_name="__main__")
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int):
+                    rc = int(exc.code)
+                else:
+                    err_buf.write(f"{exc.code}\n")
+                    rc = 1
+    except Exception as exc:
+        err_buf.write(f"ERROR: {script_name} failed: {exc}\n")
+        rc = 1
+    finally:
+        sys.argv = prev_argv
+        sys.path[:] = prev_path
+        if sd not in sys.path:
+            sys.path.insert(0, sd)
+        sys.dont_write_bytecode = prev_dwb
+    out = S.redact_secrets(out_buf.getvalue().strip())
+    err = S.redact_secrets(err_buf.getvalue().strip())
+    combined = out if out else err
+    if rc != 0 and err and out:
+        combined = f"{out}\n{err}"
+    return rc, combined or f"(exit {rc})"
+
+def _close_warm_db_handle() -> None:
+    """Close and clear the persistent read-only SQLite WarmDbHandle."""
+    global _WARM_DB_HANDLE
+    handle = _WARM_DB_HANDLE
+    _WARM_DB_HANDLE = None
+    _APPENDIX_CACHE.clear()
+    if handle is not None:
+        with contextlib.suppress(Exception):
+            handle.close()
+
+def _appendix_state_sig(include_symbols: bool) -> tuple:
+    """Fast filesystem + git-ref signature so warm MCP smort_appendix skips redundant rebuilds without ever serving stale truth."""
+    cwd = os.getcwd()
+    git_sig_fn = getattr(S, "_git_state_sig", None)
+    git_sig = git_sig_fn(cwd) if callable(git_sig_fn) else None
+    watched = [
+        "PROJECT-MAP.md", "AUDIT.md", "PROGRAM.md", "verify/flaky.json",
+        "tasks", "tasks/archive", "verify/events", "docs/decisions",
+    ]
+    if include_symbols:
+        ci_p = S.find_existing_code_index_path()
+        if ci_p is not None:
+            watched.append(ci_p.as_posix())
+    entries: list[tuple[str, int, int]] = []
+    for rel in watched:
+        try:
+            st = os.stat(rel)
+            entries.append((rel, st.st_mtime_ns, st.st_size))
+        except OSError:
+            entries.append((rel, -1, -1))
+    for drel in ("tasks", "verify/events"):
+        dp = Path(drel)
+        if dp.is_dir():
+            for fp in sorted(dp.iterdir())[:200]:
+                try:
+                    st = fp.stat()
+                    entries.append((fp.as_posix(), st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+    return (cwd, git_sig, tuple(entries))
+
+def _get_warm_appendix(*, offline: bool, include_symbols: bool) -> dict:
+    """Return fingerprint-validated cached Living Codebase Appendix for warm MCP calls."""
+    sig = _appendix_state_sig(include_symbols)
+    key = (sig[0], bool(offline), bool(include_symbols))
+    hit = _APPENDIX_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    app = S.build_codebase_appendix("", offline=offline, include_symbols=include_symbols)
+    if len(_APPENDIX_CACHE) > 8:
+        _APPENDIX_CACHE.clear()
+    _APPENDIX_CACHE[key] = (sig, app)
+    return app
+
 def _ensure_warm_db() -> Path | None:
     """Return existing SQLite code-index DB without spawning a subprocess; build lazily only if absent."""
     db_path = S.resolve_code_index_db_path()
     if db_path.is_file():
         return db_path
-    _run_readonly_script("code-index", ["build", "--quiet"])
+    _run_inproc_script("code-index", ["build", "--quiet"])
     return db_path if db_path.is_file() else None
+
+def _get_warm_db_conn() -> tuple[Path | None, object | None]:
+    """Return (db_path, persistent read-only SQLite connection) backed by G.WarmDbHandle.
+    Re-creates handle only when db_path changes; auto-reloads transparently when DB/WAL changes."""
+    global _WARM_DB_HANDLE
+    dbp = _ensure_warm_db()
+    if dbp is None:
+        _close_warm_db_handle()
+        return None, None
+    import sqlite3
+    G = _graph()
+    resolved = dbp.resolve()
+    if _WARM_DB_HANDLE is None or _WARM_DB_HANDLE.db_path != resolved:
+        _close_warm_db_handle()
+        _WARM_DB_HANDLE = G.WarmDbHandle(resolved)
+    try:
+        conn = _WARM_DB_HANDLE.get()
+    except (FileNotFoundError, sqlite3.Error):
+        _close_warm_db_handle()
+        dbp2 = _ensure_warm_db()
+        if dbp2 is None:
+            return None, None
+        resolved = dbp2.resolve()
+        _WARM_DB_HANDLE = G.WarmDbHandle(resolved)
+        conn = _WARM_DB_HANDLE.get()
+    return resolved, conn
 
 def _inproc_section(heading: str, file_opt: str = "", max_chars: int = 8000) -> tuple[int, str]:
     """Warm in-process Markdown heading reader (zero subprocess spawn, safe_repo_path + redact_secrets)."""
@@ -24378,19 +27403,21 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         return True, f"Refused: unknown or non-read-only tool '{name}'."
     args = arguments if isinstance(arguments, dict) else {}
     if name == "smort_resume":
+        getattr(S, "invalidate_git_cache", lambda: None)()
         cli = ["--lane", str(args.get("lane") or "solo"), "--compact"]
         if args.get("agent"):
             cli += ["--agent", str(args["agent"])]
         if args.get("offline", True):
             cli.append("--offline")
-        rc, out = _run_readonly_script("smort-resume", cli)
+        rc, out = _run_inproc_script("smort-resume", cli)
         return rc != 0, out
     if name == "smort_search":
+        G = _graph()
         q = str(args.get("query") or "").strip()
         if not q:
             return True, "Missing required argument 'query'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
         kind = str(args.get("kind") or "all")
         if kind not in G.CORPUS_KINDS:
@@ -24401,7 +27428,7 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         payload = G.search_db(
             dbp, q, kind=kind, file_glob=str(args.get("file") or ""),
             top_n=top_n, context_lines=2, root_dir=Path.cwd(),
-            enable_literal_floor=True, include_graph=inc_g,
+            enable_literal_floor=True, include_graph=inc_g, conn=conn,
         )
         out = G.format_leane(payload, max_bytes=budget)
         if inc_g and payload.get("graph_edges"):
@@ -24411,15 +27438,14 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
             ) + "\n"
         return False, out.strip()
     if name == "smort_def":
+        G = _graph()
         sym = str(args.get("symbol") or "").strip()
         if not sym:
             return True, "Missing required argument 'symbol'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        conn = G.open_db(dbp, create=False)
         rc, defs = G.query_def(conn, sym)
-        conn.close()
         if rc != 0:
             return False, f'@no sym="{S.compact_escape(sym)}" why=not-found'
         lines = [
@@ -24428,14 +27454,13 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         ]
         return False, "\n".join(lines)
     if name == "smort_affected":
+        G = _graph()
         tgt = str(args.get("target") or "").strip()
         if not tgt:
             return True, "Missing required argument 'target'."
-        dbp = _ensure_warm_db()
-        if dbp is not None:
-            conn = G.open_db(dbp, create=False)
+        dbp, conn = _get_warm_db_conn()
+        if dbp is not None and conn is not None:
             rc, res = G.explain_target(conn, tgt)
-            conn.close()
             if rc == 0 and res["node"]["id"].startswith("file:"):
                 fp = res["node"]["path"]
                 down = res.get("downstream") or []
@@ -24445,18 +27470,17 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
                     if items:
                         lines.append(f"@{bkt}s {','.join(it['id'] for it in items[:8])}")
                 return False, "\n".join(lines)
-        rc, out = _run_readonly_script("code-index", ["affected", tgt, "--compact"])
+        rc, out = _run_inproc_script("code-index", ["affected", tgt, "--compact"])
         return rc not in (0, 3, 4), out
     if name == "smort_explain":
+        G = _graph()
         tgt = str(args.get("target") or "").strip()
         if not tgt:
             return True, "Missing required argument 'target'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        conn = G.open_db(dbp, create=False)
         rc, res = G.explain_target(conn, tgt)
-        conn.close()
         if rc != 0:
             return False, res.get("error", f"NOT FOUND: '{tgt}'")
         nd = res["node"]
@@ -24478,16 +27502,15 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
                 out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:70] for x in res[key][:6]))
         return False, "\n".join(out_ls)
     if name == "smort_path":
+        G = _graph()
         src = str(args.get("source") or "").strip()
         dst = str(args.get("target") or "").strip()
         if not src or not dst:
             return True, "Missing required arguments 'source' and 'target'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        conn = G.open_db(dbp, create=False)
         rc, res = G.find_shortest_path(conn, src, dst)
-        conn.close()
         if rc != 0:
             return False, res.get("error", "NOT FOUND")
         out_ls = [f"Path {res['source']} -> {res['target']} ({len(res['hops'])} hop(s), weakest={res['weakest_confidence']}, cost={res['cost']}):"]
@@ -24497,7 +27520,7 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
     if name == "smort_appendix":
         offline = bool(args.get("offline", True))
         compact = bool(args.get("compact", False))
-        app = S.build_codebase_appendix("", offline=offline, include_symbols=not compact)
+        app = _get_warm_appendix(offline=offline, include_symbols=not compact)
         s = app["summary"]
         if compact:
             consts = app.get("constituents") or {}
@@ -24558,53 +27581,56 @@ def _write_jsonrpc_message(obj: dict, framed: bool) -> None:
     sys.stdout.flush()
 
 def run_mcp_server() -> None:
-    """Strictly read-only stdio JSON-RPC 2.0 MCP server (zero external deps)."""
-    while True:
-        msg, framed = _read_jsonrpc_message(sys.stdin)
-        if msg is None:
-            break
-        if not isinstance(msg, dict):
-            continue
-        req_id = msg.get("id")
-        method = str(msg.get("method") or "")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-
-        # Notifications have no id -> never reply
-        if req_id is None and method.startswith("notifications/"):
-            continue
-        if method == "initialize":
-            _write_jsonrpc_message({
-                "jsonrpc": "2.0", "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "smort", "version": "13.0"},
-                },
-            }, framed)
-        elif method == "ping":
-            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {}}, framed)
-        elif method == "tools/list":
-            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}, framed)
-        elif method == "tools/call":
-            tname = str(params.get("name") or "")
-            targs = params.get("arguments") or {}
-            if tname not in ALLOWED_MCP_TOOLS:
-                _write_jsonrpc_message({
-                    "jsonrpc": "2.0", "id": req_id,
-                    "error": {"code": -32601, "message": f"Unknown or non-read-only tool: {tname}"},
-                }, framed)
+    """Strictly read-only stdio JSON-RPC 2.0 MCP server (zero external deps, persistent warm DB handle)."""
+    try:
+        while True:
+            msg, framed = _read_jsonrpc_message(sys.stdin)
+            if msg is None:
+                break
+            if not isinstance(msg, dict):
                 continue
-            is_err, text = _dispatch_mcp_tool(tname, targs)
-            _write_jsonrpc_message({
-                "jsonrpc": "2.0", "id": req_id,
-                "result": {"content": [{"type": "text", "text": S.redact_secrets(text)}], "isError": bool(is_err)},
-            }, framed)
-        else:
-            if req_id is not None:
+            req_id = msg.get("id")
+            method = str(msg.get("method") or "")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+            # Notifications have no id -> never reply
+            if req_id is None and method.startswith("notifications/"):
+                continue
+            if method == "initialize":
                 _write_jsonrpc_message({
                     "jsonrpc": "2.0", "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "smort", "version": "13.0"},
+                    },
                 }, framed)
+            elif method == "ping":
+                _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {}}, framed)
+            elif method == "tools/list":
+                _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}, framed)
+            elif method == "tools/call":
+                tname = str(params.get("name") or "")
+                targs = params.get("arguments") or {}
+                if tname not in ALLOWED_MCP_TOOLS:
+                    _write_jsonrpc_message({
+                        "jsonrpc": "2.0", "id": req_id,
+                        "error": {"code": -32601, "message": f"Unknown or non-read-only tool: {tname}"},
+                    }, framed)
+                    continue
+                is_err, text = _dispatch_mcp_tool(tname, targs)
+                _write_jsonrpc_message({
+                    "jsonrpc": "2.0", "id": req_id,
+                    "result": {"content": [{"type": "text", "text": S.redact_secrets(text)}], "isError": bool(is_err)},
+                }, framed)
+            else:
+                if req_id is not None:
+                    _write_jsonrpc_message({
+                        "jsonrpc": "2.0", "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }, framed)
+    finally:
+        _close_warm_db_handle()
 
 def run_dashboard_cli(args: list[str]) -> int:
     out_path = "verify/logs/dashboard.html"
@@ -24628,20 +27654,435 @@ def run_dashboard_cli(args: list[str]) -> int:
     if safe_out is None:
         print(f"ERROR: refusing to write dashboard to '{out_path}' (outside repo root or secret path).", file=sys.stderr)
         return 2
+    G = _graph()
+    V = _viz()
     dbp = _ensure_warm_db()
-    conn = G.open_db(dbp, create=False) if (dbp is not None and dbp.is_file()) else None
-    app = S.build_codebase_appendix("", offline=offline, include_symbols=False)
-    html_out = V.render_unified_dashboard(conn, title="smort Cockpit Dashboard", appendix_data=app, root_dir=Path.cwd())
-    if conn is not None:
-        conn.close()
+    conn = G.open_db(dbp, create=False, read_only=True) if (dbp is not None and dbp.is_file()) else None
+    try:
+        app = S.build_codebase_appendix("", offline=offline, include_symbols=False)
+        html_out = V.render_unified_dashboard(conn, title="smort Cockpit Dashboard", appendix_data=app, root_dir=Path.cwd())
+    finally:
+        if conn is not None:
+            conn.close()
     S.atomic_write_text(safe_out, html_out)
     print(f"OK: wrote unified offline smort dashboard to {out_path} ({len(html_out.encode('utf-8')):,} B).")
+    return 0
+
+def _summarize_ms(samples: list[float]) -> dict:
+    import statistics
+    if not samples:
+        return {"count": 0, "median_ms": None, "mean_ms": None, "min_ms": None, "max_ms": None, "samples_ms": []}
+    vals = [round(x, 3) for x in samples]
+    return {
+        "count": len(vals),
+        "median_ms": round(statistics.median(vals), 3),
+        "mean_ms": round(statistics.fmean(vals), 3),
+        "min_ms": round(min(vals), 3),
+        "max_ms": round(max(vals), 3),
+        "samples_ms": vals,
+    }
+
+def _detect_bench_accelerators(root: Path) -> dict[str, dict]:
+    """Detect optional native accelerators and compilers; probe smort-accel version when present."""
+    import importlib.util, shutil
+    accels: dict[str, dict] = {}
+    for tool_name in ("ftlc", "blood", "bgrep", "xerj", "clang", "gcc"):
+        found = shutil.which(tool_name)
+        accels[tool_name] = {"available": bool(found), "path": found}
+
+    accel_path: str | None = None
+    accel_source: str | None = None
+    local_rel = "verify/logs/smort-accel"
+    local_raw = root / local_rel
+    try:
+        safe_local = S.safe_repo_path(local_rel, root, allow_secret=False)
+        if safe_local is not None and not local_raw.is_symlink() and safe_local.is_file() and os.access(safe_local, os.X_OK):
+            accel_path = str(safe_local)
+            accel_source = local_rel
+    except OSError:
+        accel_path = None
+    if accel_path is None:
+        path_accel = shutil.which("smort-accel")
+        if path_accel:
+            accel_path = path_accel
+            accel_source = "PATH"
+
+    version_probe: dict | None = None
+    if accel_path is not None:
+        try:
+            pres = subprocess.run([accel_path, "version"], capture_output=True, text=True, timeout=2.0)
+            raw_out = S.redact_secrets((pres.stdout or "").strip())
+            raw_err = S.redact_secrets((pres.stderr or "").strip())
+            if pres.returncode == 0 and raw_out:
+                try:
+                    parsed = json.loads(raw_out)
+                    version_probe = {"ok": True, "rc": 0, "data": parsed}
+                except Exception:
+                    version_probe = {"ok": True, "rc": 0, "raw": raw_out[:300]}
+            else:
+                version_probe = {"ok": False, "rc": pres.returncode, "output": (raw_err or raw_out)[:300]}
+        except Exception as exc:
+            version_probe = {"ok": False, "rc": -1, "output": S.redact_secrets(str(exc))[:300]}
+
+    accels["smort_accel"] = {
+        "available": accel_path is not None,
+        "source": accel_source,
+        "path": accel_path,
+        "version_probe": version_probe,
+    }
+    try:
+        has_ts = importlib.util.find_spec("tree_sitter") is not None
+    except (ImportError, ValueError, AttributeError):
+        has_ts = False
+    accels["tree_sitter"] = {"available": bool(has_ts)}
+    return accels
+
+def _pick_bench_query(conn) -> str:
+    """Pick an existing indexed identifier token so SQLite search benchmark performs real work."""
+    import sqlite3
+    try:
+        for row in conn.execute("SELECT name FROM symbols WHERE length(name) >= 3 ORDER BY id LIMIT 50"):
+            cand = str(row[0] or "").strip()
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,40}", cand):
+                return cand
+        for row in conn.execute("SELECT title FROM chunks WHERE length(title) >= 3 ORDER BY id LIMIT 50"):
+            toks = re.findall(r"[A-Za-z][A-Za-z0-9_]{2,40}", str(row[0] or ""))
+            if toks:
+                return toks[0]
+    except sqlite3.Error:
+        pass
+    return "main"
+
+def run_bench_cli(args: list[str]) -> int:
+    """Read-only PLAYBOOK §4.4 alternating A/B performance & accelerator benchmark harness."""
+    iterations = 3
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort bench [--iterations N] [--json]")
+            return 0
+        if a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--iterations" and i + 1 < len(args):
+            try:
+                iterations = int(args[i + 1])
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{args[i + 1]}'", file=sys.stderr)
+                return 2
+            i += 2
+        elif a.startswith("--iterations="):
+            val_s = a.split("=", 1)[1]
+            try:
+                iterations = int(val_s)
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{val_s}'", file=sys.stderr)
+                return 2
+            i += 1
+        else:
+            print(f"USAGE: unknown bench flag '{a}'", file=sys.stderr)
+            return 2
+    if iterations < 1:
+        print(f"USAGE: --iterations must be >= 1, got {iterations}", file=sys.stderr)
+        return 2
+
+    import platform, sqlite3
+    root = Path.cwd().resolve()
+    os_str = f"{platform.system()} {platform.release()}"
+    arch_str = platform.machine() or "unknown"
+    py_str = platform.python_version()
+    cpus = os.cpu_count() or 1
+    measured_on = f"{os_str} ({arch_str}), Python {py_str}, {cpus} CPUs"
+
+    # 1. Python startup floor (python3 -B -c pass)
+    py_samples: list[float] = []
+    py_rc_ok = True
+    for _ in range(iterations):
+        t0 = time.perf_counter()
+        res = subprocess.run([sys.executable, "-B", "-c", "pass"], capture_output=True)
+        py_samples.append((time.perf_counter() - t0) * 1000.0)
+        if res.returncode != 0:
+            py_rc_ok = False
+    py_summary = _summarize_ms(py_samples)
+
+    # 2. Warm in-process SQLite search_db vs cold CLI code-index search --no-rebuild (read-only)
+    G = _graph()
+    dbp = S.resolve_code_index_db_path()
+    search_bench: dict
+    if dbp.is_file():
+        handle = G.WarmDbHandle(dbp.resolve())
+        try:
+            init_conn = handle.get()
+            query = _pick_bench_query(init_conn)
+            # Single untimed warmup query so SQLite page cache & FTS5 tables are primed fairly
+            G.search_db(dbp, query, top_n=10, context_lines=2, root_dir=root, enable_literal_floor=False, conn=init_conn)
+            warm_samples: list[float] = []
+            cold_samples: list[float] = []
+            warm_hits_list: list[int] = []
+            cold_hits_list: list[int] = []
+            warm_ok, cold_ok = True, True
+
+            def _step_warm() -> None:
+                nonlocal warm_ok
+                t0 = time.perf_counter()
+                try:
+                    c = handle.get()
+                    pl = G.search_db(
+                        dbp, query, top_n=10, context_lines=2,
+                        root_dir=root, enable_literal_floor=False, conn=c,
+                    )
+                    warm_hits_list.append(len(pl.get("results") or []))
+                except Exception:
+                    warm_ok = False
+                    warm_hits_list.append(-1)
+                warm_samples.append((time.perf_counter() - t0) * 1000.0)
+
+            def _step_cold() -> None:
+                nonlocal cold_ok
+                t0 = time.perf_counter()
+                res = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT_DIR / "code-index"), "search", query,
+                     "--no-rebuild", "--backend", "builtin", "--accel", "off", "--json"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                cold_samples.append((time.perf_counter() - t0) * 1000.0)
+                if res.returncode not in (0, 4):
+                    cold_ok = False
+                    cold_hits_list.append(-1)
+                    return
+                try:
+                    parsed = json.loads(res.stdout or "{}")
+                    cold_res = parsed.get("results") or []
+                    cold_hits_list.append(sum(1 for r in cold_res if r.get("source") != "on_disk"))
+                except Exception:
+                    cold_ok = False
+                    cold_hits_list.append(-1)
+
+            for idx in range(iterations):
+                if idx % 2 == 0:
+                    _step_warm()
+                    _step_cold()
+                else:
+                    _step_cold()
+                    _step_warm()
+        finally:
+            handle.close()
+        warm_s = _summarize_ms(warm_samples)
+        cold_s = _summarize_ms(cold_samples)
+        speedup_s = (
+            round(cold_s["median_ms"] / warm_s["median_ms"], 2)
+            if (warm_s["median_ms"] and cold_s["median_ms"] and warm_s["median_ms"] > 0)
+            else None
+        )
+        warm_hits_val = warm_hits_list[-1] if warm_hits_list else 0
+        cold_hits_val = cold_hits_list[-1] if cold_hits_list else 0
+        search_bench = {
+            "mode": "db_ab",
+            "db_available": True,
+            "query": query,
+            "warm_inproc": warm_s,
+            "cold_cli": cold_s,
+            "speedup": speedup_s,
+            "sanity": {
+                "warm_hits": warm_hits_val,
+                "cold_hits": cold_hits_val,
+                "hits_match": warm_hits_list == cold_hits_list,
+                "all_rc_ok": warm_ok and cold_ok,
+            },
+        }
+    else:
+        # Strictly read-only fallback when no code-index SQLite DB exists yet
+        mem_conn = sqlite3.connect(":memory:")
+        mem_conn.row_factory = sqlite3.Row
+        warm_samples = []
+        warm_hits_list = []
+        warm_ok = True
+        try:
+            G.ensure_schema(mem_conn)
+            fts_on = G.has_fts5(mem_conn)
+            G._insert_chunk(
+                mem_conn, fts_on, file="bench_probe.py", kind="code",
+                title="smort_bench_probe", symbol="smort_bench_probe",
+                start_line=1, end_line=1, raw_text="def smort_bench_probe(): return 1",
+            )
+            mem_conn.commit()
+            for _ in range(iterations):
+                t0 = time.perf_counter()
+                pl = G.search_db(
+                    Path(":memory:"), "smort_bench_probe", top_n=5, context_lines=1,
+                    root_dir=root, enable_literal_floor=False, conn=mem_conn,
+                )
+                warm_samples.append((time.perf_counter() - t0) * 1000.0)
+                warm_hits_list.append(len(pl.get("results") or []))
+        except Exception:
+            warm_ok = False
+        finally:
+            mem_conn.close()
+        search_bench = {
+            "mode": "in_memory_check",
+            "db_available": False,
+            "query": "smort_bench_probe",
+            "warm_inproc": _summarize_ms(warm_samples),
+            "cold_cli": None,
+            "speedup": None,
+            "note": "code-index SQLite DB absent; ran read-only in-memory SQLite check (run 'scripts/verify/smort index' for full A/B).",
+            "sanity": {
+                "warm_hits": warm_hits_list[-1] if warm_hits_list else 0,
+                "cold_hits": None,
+                "hits_match": True,
+                "all_rc_ok": warm_ok and all(h >= 1 for h in warm_hits_list),
+            },
+        }
+
+    # 3. Alternating A/B: in-process vs subprocess smort-resume --offline --compact (fallback smort-doctor --json)
+    if (SCRIPT_DIR / "smort-resume").is_file():
+        cli_target, cli_args = "smort-resume", ["--offline", "--compact"]
+    else:
+        cli_target, cli_args = "smort-doctor", ["--json"]
+    inproc_samples: list[float] = []
+    subproc_samples: list[float] = []
+    inproc_rcs: list[int] = []
+    subproc_rcs: list[int] = []
+    inproc_lines: list[int] = []
+    subproc_lines: list[int] = []
+
+    def _step_cli_inproc() -> None:
+        getattr(S, "invalidate_git_cache", lambda: None)()
+        t0 = time.perf_counter()
+        rc, out = _run_inproc_script(cli_target, cli_args, force_inproc=True)
+        inproc_samples.append((time.perf_counter() - t0) * 1000.0)
+        inproc_rcs.append(rc)
+        inproc_lines.append(len(out.splitlines()))
+
+    def _step_cli_subproc() -> None:
+        t0 = time.perf_counter()
+        rc, out = _run_readonly_script(cli_target, cli_args)
+        subproc_samples.append((time.perf_counter() - t0) * 1000.0)
+        subproc_rcs.append(rc)
+        subproc_lines.append(len(out.splitlines()))
+
+    for idx in range(iterations):
+        if idx % 2 == 0:
+            _step_cli_inproc()
+            _step_cli_subproc()
+        else:
+            _step_cli_subproc()
+            _step_cli_inproc()
+
+    inproc_s = _summarize_ms(inproc_samples)
+    subproc_s = _summarize_ms(subproc_samples)
+    cli_speedup = (
+        round(subproc_s["median_ms"] / inproc_s["median_ms"], 2)
+        if (inproc_s["median_ms"] and subproc_s["median_ms"] and inproc_s["median_ms"] > 0)
+        else None
+    )
+    cli_bench = {
+        "command": f"{cli_target} {' '.join(cli_args)}",
+        "inproc": inproc_s,
+        "subprocess": subproc_s,
+        "speedup": cli_speedup,
+        "sanity": {
+            "inproc_rc": inproc_rcs[-1] if inproc_rcs else None,
+            "subprocess_rc": subproc_rcs[-1] if subproc_rcs else None,
+            "inproc_lines": inproc_lines[-1] if inproc_lines else 0,
+            "subprocess_lines": subproc_lines[-1] if subproc_lines else 0,
+            "rc_match": inproc_rcs == subproc_rcs,
+            "lines_match": inproc_lines == subproc_lines,
+            "all_rc_ok": all(rc in (0, 2) for rc in inproc_rcs + subproc_rcs),
+        },
+    }
+
+    # 4. Optional native accelerators & compilers
+    accelerators = _detect_bench_accelerators(root)
+
+    all_sanity_ok = bool(
+        py_rc_ok
+        and search_bench["sanity"]["all_rc_ok"]
+        and search_bench["sanity"]["hits_match"]
+        and cli_bench["sanity"]["all_rc_ok"]
+        and cli_bench["sanity"]["rc_match"]
+    )
+
+    report = {
+        "measured_on": measured_on,
+        "host": {"os": os_str, "arch": arch_str, "python": py_str, "cpus": cpus},
+        "iterations": iterations,
+        "order": "alternating_AB",
+        "read_only": True,
+        "timings": {
+            "python_startup_floor": {**py_summary, "sanity": {"all_rc_ok": py_rc_ok}},
+            "search_sqlite_ab": search_bench,
+            "cli_dispatch_ab": cli_bench,
+        },
+        "accelerators": accelerators,
+        "playbook_4_4": {
+            "alternating_ab": True,
+            "recommended_min_iterations": 5,
+            "iterations_run": iterations,
+            "read_only": True,
+            "all_sanity_ok": all_sanity_ok,
+        },
+    }
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print(f"smort bench (PLAYBOOK §4.4 alternating A/B, iterations={iterations}, read-only)")
+    print(f"Measured on: {measured_on}")
+    print(
+        f"  Python startup floor (python3 -B -c pass): "
+        f"median={py_summary['median_ms']} ms (min={py_summary['min_ms']}, max={py_summary['max_ms']}) [ok={py_rc_ok}]"
+    )
+    if search_bench["db_available"]:
+        ws = search_bench["warm_inproc"]
+        cs = search_bench["cold_cli"]
+        sn = search_bench["sanity"]
+        print(
+            f"  SQLite search A/B (query={search_bench['query']!r}): "
+            f"warm={ws['median_ms']} ms vs cold={cs['median_ms']} ms ({search_bench['speedup']}x) "
+            f"[hits: warm={sn['warm_hits']}, cold={sn['cold_hits']}, match={sn['hits_match']}]"
+        )
+    else:
+        ws = search_bench["warm_inproc"]
+        sn = search_bench["sanity"]
+        print(
+            f"  SQLite search check (in-memory, DB absent): "
+            f"median={ws['median_ms']} ms [hits={sn['warm_hits']}, ok={sn['all_rc_ok']}]"
+        )
+    cs_in = cli_bench["inproc"]
+    cs_sp = cli_bench["subprocess"]
+    cs_sn = cli_bench["sanity"]
+    print(
+        f"  CLI dispatch A/B ({cli_bench['command']}): "
+        f"in-proc={cs_in['median_ms']} ms vs subproc={cs_sp['median_ms']} ms ({cli_bench['speedup']}x) "
+        f"[rc={cs_sn['inproc_rc']}/{cs_sn['subprocess_rc']}, lines={cs_sn['inproc_lines']}/{cs_sn['subprocess_lines']}]"
+    )
+    accel_parts: list[str] = []
+    for k in ("ftlc", "blood", "bgrep", "xerj", "smort_accel", "tree_sitter", "clang", "gcc"):
+        info = accelerators[k]
+        state = "present" if info["available"] else "absent"
+        if k == "smort_accel" and info["available"]:
+            vp = info.get("version_probe") or {}
+            if vp.get("ok") and isinstance(vp.get("data"), dict):
+                eng = vp["data"].get("engine", "smort-accel")
+                lang = vp["data"].get("lang", "")
+                ops = len(vp["data"].get("ops") or [])
+                state = f"present ({info['source']}; probe={eng}/{lang}, {ops} ops)"
+            else:
+                state = f"present ({info['source']}; probe_rc={vp.get('rc')})"
+        accel_parts.append(f"{k}={state}")
+    print("  Accelerators: " + ", ".join(accel_parts))
+    note_iter = " (use --iterations 5+ for publishable PLAYBOOK §4.4 claims)" if iterations < 5 else ""
+    print(f"  PLAYBOOK §4.4 sanity: ok={all_sanity_ok}, alternating_AB=True, read_only=True{note_iter}")
     return 0
 
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard"]))
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench"]))
         print("smort — unified zero-dependency CLI & read-only stdio MCP server")
         print(f"Verbs: {verbs}")
         print("Examples:")
@@ -24650,6 +28091,7 @@ def main() -> None:
         print("  scripts/verify/smort explain src/auth/guard.py")
         print("  scripts/verify/smort path src/api/routes.py src/db/repo.py")
         print("  scripts/verify/smort dashboard --out verify/logs/dashboard.html")
+        print("  scripts/verify/smort bench --iterations 3")
         print("  scripts/verify/smort mcp")
         sys.exit(0)
     verb = args[0].lower()
@@ -24658,6 +28100,8 @@ def main() -> None:
         return
     if verb == "dashboard":
         sys.exit(run_dashboard_cli(args[1:]))
+    if verb == "bench":
+        sys.exit(run_bench_cli(args[1:]))
     if verb not in VERB_MAP:
         print(f"USAGE: unknown smort verb '{verb}'. Run 'scripts/verify/smort --help' for available verbs.", file=sys.stderr)
         sys.exit(2)
@@ -24666,12 +28110,15 @@ def main() -> None:
     if not target.is_file():
         print(f"ERROR: missing target script {target}", file=sys.stderr)
         sys.exit(1)
-    if script_name.endswith(".sh"):
-        cmd = [str(target)] + prefix + args[1:]
-    else:
-        cmd = [sys.executable, "-B", str(target)] + prefix + args[1:]
-    res = subprocess.run(cmd)
-    sys.exit(res.returncode)
+    cli_args = prefix + args[1:]
+    if script_name.endswith(".sh") or os.environ.get("SMORT_SUBPROCESS") == "1":
+        if script_name.endswith(".sh"):
+            cmd = [str(target)] + cli_args
+        else:
+            cmd = [sys.executable, "-B", str(target)] + cli_args
+        res = subprocess.run(cmd)
+        sys.exit(res.returncode)
+    sys.exit(_exec_verb_inproc(target, cli_args))
 
 if __name__ == "__main__":
     main()
@@ -24681,7 +28128,7 @@ if __name__ == "__main__":
 
 ~~~~python
 #!/usr/bin/env python3
-"""Zero-dependency 13-manifest runtime dependency parser & new-dependency detector for smort.
+"""Zero-dependency multi-manifest runtime dependency parser & new-dependency detector for smort.
 Re-exported via _smort_lib.py so all scripts keep stable `import _smort_lib as S` compatibility."""
 from __future__ import annotations
 import json, re, subprocess, sys
@@ -24693,20 +28140,42 @@ try:
 except ImportError:
     tomllib = None
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _smort_lib import (
-    DEP_MANIFEST_NAMES,
-    batch_git_cat_files,
-    git_diff_names,
-    norm_rel_path,
-)
+_BASE_DEP_MANIFEST_NAMES = frozenset({
+    "package.json", "pyproject.toml", "requirements.txt", "requirements-prod.txt",
+    "requirements.in", "cargo.toml", "go.mod", "pom.xml", "build.gradle",
+    "build.gradle.kts", "gemfile", "composer.json", "deno.json", "deno.jsonc",
+    "directory.packages.props",
+})
+EXTRA_DEP_MANIFEST_NAMES = frozenset({
+    "workspace.blood", "blood.toml", "package.blood",
+    "build.zig.zon",
+    "ftlc.toml", "vcpkg.json",
+})
+DEP_MANIFEST_NAMES = _BASE_DEP_MANIFEST_NAMES | EXTRA_DEP_MANIFEST_NAMES
+
+def _lib():
+    """Lazily import _smort_lib on demand to eliminate top-level circular imports."""
+    self_dir = str(Path(__file__).resolve().parent)
+    if self_dir not in sys.path:
+        sys.path.insert(0, self_dir)
+    import _smort_lib
+    return _smort_lib
+
+def norm_rel_path(path: str) -> str:
+    """Normalize a repository-relative POSIX path without stripping leading dots from dotfiles."""
+    p = (path or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
 
 def _is_dep_manifest(path: str) -> bool:
     norm = norm_rel_path(path).lower()
     if not norm:
         return False
     name = Path(norm).name
-    if name in DEP_MANIFEST_NAMES or name.endswith(".csproj"):
+    lib_mod = sys.modules.get("_smort_lib")
+    lib_names = getattr(lib_mod, "DEP_MANIFEST_NAMES", ()) if lib_mod is not None else ()
+    if name in DEP_MANIFEST_NAMES or name in lib_names or name.endswith(".csproj"):
         return True
     if re.fullmatch(r"requirements(?:[-_.].+)?\.(?:txt|in)", name):
         return True
@@ -24920,6 +28389,695 @@ def _parse_cargo_fallback(text: str) -> set[str]:
                 crate = (km.group(1) or km.group(2) or "").strip().lower()
                 if crate:
                     deps.add(crate)
+    return deps
+
+_BLOOD_RUNTIME_SECTIONS = frozenset({"deps", "dependencies"})
+_BLOOD_IGNORED_SECTIONS = frozenset({
+    "dev_dependencies", "dev-dependencies", "dev_deps", "dev-deps",
+    "test_dependencies", "test-dependencies", "test_deps", "test-deps",
+    "devdependencies", "testdependencies",
+})
+_BLOOD_CONTAINER_BLOCKS = frozenset({
+    "workspace", "package", "project", "manifest", "module", "target",
+})
+
+def _clean_dep_token(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(@?[A-Za-z0-9][A-Za-z0-9._/-]*)", s)
+    if not m:
+        return ""
+    name = m.group(1)
+    at_idx = name.find("@", 1)
+    if at_idx != -1:
+        name = name[:at_idx]
+    return name.strip().lower()
+
+def _brace_delta_outside_strings(s: str) -> int:
+    delta, in_q, i, n = 0, "", 0, len(s)
+    while i < n:
+        ch = s[i]
+        if in_q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_q = ""
+        elif in_q == "'":
+            if ch == "'":
+                in_q = ""
+        elif ch in ('"', "'"):
+            in_q = ch
+        elif ch == "{":
+            delta += 1
+        elif ch == "}":
+            delta -= 1
+        i += 1
+    return delta
+
+def _strip_blood_comments(text: str, *, strip_hash: bool = True, toml_literal_single_quotes: bool = False) -> str:
+    """Strip //, /* */, and optionally # comments outside string literals while preserving newlines."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'") and text[i : i + 3] == ch * 3:
+            q3 = ch * 3
+            out.append(q3)
+            i += 3
+            while i < n:
+                if ch == '"' and text[i] == "\\" and i + 1 < n:
+                    out.append(text[i : i + 2])
+                    i += 2
+                    continue
+                if text[i : i + 3] == q3:
+                    out.append(q3)
+                    i += 3
+                    break
+                out.append(text[i])
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            out.append(q)
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n and (q == '"' or (not toml_literal_single_quotes and text[i + 1] in ("'", "\\"))):
+                    out.append(text[i : i + 2])
+                    i += 2
+                    continue
+                out.append(c)
+                i += 1
+                if c == q or c == "\n":
+                    break
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            out.append(" ")
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 2)
+            continue
+        if strip_hash and ch == "#":
+            i += 1
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+def _tokenize_blood(text: str) -> list[tuple[str, str]]:
+    cleaned = _strip_blood_comments(text, strip_hash=True)
+    toks: list[tuple[str, str]] = []
+    i, n = 0, len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch == "\n":
+            toks.append(("NL", "\n"))
+            i += 1
+            continue
+        if ch in (" ", "\t", "\r", "\f", "\v"):
+            i += 1
+            continue
+        if ch in ('"', "'") and cleaned[i : i + 3] == ch * 3:
+            q3 = ch * 3
+            i += 3
+            buf: list[str] = []
+            while i < n:
+                if ch == '"' and cleaned[i] == "\\" and i + 1 < n:
+                    buf.append(cleaned[i + 1])
+                    i += 2
+                    continue
+                if cleaned[i : i + 3] == q3:
+                    i += 3
+                    break
+                buf.append(cleaned[i])
+                i += 1
+            toks.append(("STR", "".join(buf)))
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            buf = []
+            while i < n:
+                c = cleaned[i]
+                if c == "\\" and i + 1 < n and (q == '"' or cleaned[i + 1] in ("'", "\\")):
+                    buf.append(cleaned[i + 1])
+                    i += 2
+                    continue
+                if c == q:
+                    i += 1
+                    break
+                if c == "\n":
+                    break
+                buf.append(c)
+                i += 1
+            toks.append(("STR", "".join(buf)))
+            continue
+        if ch in ("{", "}", "[", "]", "(", ")", "=", ":", ",", ";", "."):
+            toks.append(("SYM", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (cleaned[i].isalnum() or cleaned[i] in ("_", "-")):
+                i += 1
+            toks.append(("IDENT", cleaned[start:i]))
+            continue
+        start = i
+        i += 1
+        while i < n and not cleaned[i].isspace() and cleaned[i] not in ('"', "'", "{", "}", "[", "]", "(", ")", "=", ":", ",", ";", "."):
+            i += 1
+        toks.append(("OTHER", cleaned[start:i]))
+    return toks
+
+def _skip_balanced_tokens(toks: list[tuple[str, str]], i: int, open_ch: str, close_ch: str) -> int:
+    n = len(toks)
+    if i >= n or toks[i] != ("SYM", open_ch):
+        return i
+    depth = 1
+    i += 1
+    while i < n and depth > 0:
+        if toks[i] == ("SYM", open_ch):
+            depth += 1
+        elif toks[i] == ("SYM", close_ch):
+            depth -= 1
+        i += 1
+    return i
+
+def _skip_blood_value(toks: list[tuple[str, str]], i: int) -> int:
+    n = len(toks)
+    while i < n:
+        kind, val = toks[i]
+        if kind == "NL" or (kind == "SYM" and val in (",", ";", "}", "]", ")")):
+            break
+        if kind == "SYM" and val == "{":
+            return _skip_balanced_tokens(toks, i, "{", "}")
+        if kind == "SYM" and val == "[":
+            return _skip_balanced_tokens(toks, i, "[", "]")
+        if kind == "SYM" and val == "(":
+            i = _skip_balanced_tokens(toks, i, "(", ")")
+            continue
+        i += 1
+    return i
+
+def _extract_blood_array_deps(toks: list[tuple[str, str]], i: int, deps: set[str]) -> int:
+    n = len(toks)
+    if i >= n or toks[i] != ("SYM", "["):
+        return i
+    i += 1
+    while i < n:
+        kind, val = toks[i]
+        if kind == "SYM" and val == "]":
+            return i + 1
+        if kind == "STR":
+            nm = _clean_dep_token(val)
+            if nm:
+                deps.add(nm)
+            i += 1
+            continue
+        if kind == "SYM" and val == "{":
+            end_i = _skip_balanced_tokens(toks, i, "{", "}")
+            obj_depth = 0
+            j = i + 1
+            while j < end_i - 1:
+                tk, tv = toks[j]
+                if tk == "SYM" and tv == "{":
+                    obj_depth += 1
+                    j += 1
+                    continue
+                if tk == "SYM" and tv == "}":
+                    obj_depth = max(0, obj_depth - 1)
+                    j += 1
+                    continue
+                if (
+                    obj_depth == 0
+                    and tk in ("IDENT", "STR")
+                    and tv.lower() == "name"
+                    and j + 2 < end_i - 1
+                    and toks[j + 1][0] == "SYM"
+                    and toks[j + 1][1] in ("=", ":")
+                    and toks[j + 2][0] == "STR"
+                ):
+                    nm = _clean_dep_token(toks[j + 2][1])
+                    if nm:
+                        deps.add(nm)
+                    j += 3
+                    continue
+                j += 1
+            i = end_i
+            continue
+        if kind == "SYM" and val == "[":
+            i = _skip_balanced_tokens(toks, i, "[", "]")
+            continue
+        i += 1
+    return i
+
+def _extract_blood_toml_dict(data: dict) -> set[str]:
+    deps: set[str] = set()
+    def _collect(val) -> None:
+        if isinstance(val, dict):
+            for k in val:
+                ks = str(k).strip().lower()
+                if ks:
+                    deps.add(ks)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str):
+                    nm = _clean_dep_token(item)
+                    if nm:
+                        deps.add(nm)
+                elif isinstance(item, dict):
+                    nm_raw = item.get("name")
+                    if isinstance(nm_raw, str):
+                        nm = _clean_dep_token(nm_raw)
+                        if nm:
+                            deps.add(nm)
+    for sec in ("dependencies", "deps"):
+        _collect(data.get(sec))
+    for parent in ("workspace", "package"):
+        sub = data.get(parent)
+        if isinstance(sub, dict):
+            for sec in ("dependencies", "deps"):
+                _collect(sub.get(sec))
+    tgt = data.get("target")
+    if isinstance(tgt, dict):
+        for cfg_v in tgt.values():
+            if isinstance(cfg_v, dict):
+                for sec in ("dependencies", "deps"):
+                    _collect(cfg_v.get(sec))
+    return deps
+
+def _parse_blood_dsl(text: str) -> set[str]:
+    """Parse workspace.blood, package.blood, or blood.toml (brace blocks, TOML sections, dep declarations)."""
+    toks = _tokenize_blood(text)
+    deps: set[str] = set()
+    block_stack: list[str] = []
+    toml_section_mode = "none"
+    at_line_start = True
+    i, n = 0, len(toks)
+    while i < n:
+        kind, val = toks[i]
+        if kind == "NL":
+            at_line_start = True
+            i += 1
+            continue
+        if kind == "SYM" and val in (",", ";"):
+            at_line_start = False
+            i += 1
+            continue
+        if kind == "SYM" and val == "}":
+            if block_stack:
+                block_stack.pop()
+            at_line_start = False
+            i += 1
+            continue
+        cur_block = block_stack[-1] if block_stack else None
+        if cur_block in ("ignored", "value"):
+            if kind == "SYM" and val == "{":
+                i = _skip_balanced_tokens(toks, i, "{", "}")
+            else:
+                i += 1
+            at_line_start = False
+            continue
+        if not block_stack and at_line_start and kind == "SYM" and val == "[":
+            if i + 1 < n and toks[i + 1] == ("SYM", "["):
+                toml_section_mode = "none"
+                while i < n and toks[i][0] != "NL":
+                    i += 1
+                at_line_start = False
+                continue
+            parts: list[str] = []
+            j = i + 1
+            valid_hdr = False
+            while j < n and toks[j][0] != "NL":
+                if toks[j] == ("SYM", "]"):
+                    valid_hdr = True
+                    break
+                if toks[j][0] in ("IDENT", "STR") or (
+                    toks[j][0] == "OTHER" and re.fullmatch(r"[A-Za-z0-9_-]+", toks[j][1])
+                ):
+                    parts.append(toks[j][1])
+                elif toks[j] != ("SYM", "."):
+                    break
+                j += 1
+            if valid_hdr and parts:
+                parts_l = [p.lower() for p in parts]
+                if any(p in _BLOOD_IGNORED_SECTIONS for p in parts_l):
+                    toml_section_mode = "ignored"
+                elif parts_l in (
+                    ["dependencies"], ["deps"],
+                    ["workspace", "dependencies"], ["workspace", "deps"],
+                    ["package", "dependencies"], ["package", "deps"],
+                ) or (len(parts_l) == 3 and parts_l[0] == "target" and parts_l[2] in _BLOOD_RUNTIME_SECTIONS):
+                    toml_section_mode = "runtime"
+                elif len(parts_l) >= 2 and parts_l[-2] in _BLOOD_RUNTIME_SECTIONS and (
+                    len(parts_l) == 2 or parts_l[0] in ("workspace", "package", "target")
+                ):
+                    nm = _clean_dep_token(parts[-1])
+                    if nm:
+                        deps.add(nm)
+                    toml_section_mode = "subtable"
+                else:
+                    toml_section_mode = "none"
+                i = j + 1
+                at_line_start = False
+                continue
+        if cur_block == "runtime" or (cur_block is None and toml_section_mode == "runtime"):
+            mode = "runtime"
+        elif cur_block is None and toml_section_mode in ("ignored", "subtable"):
+            mode = "ignored"
+        else:
+            mode = "root"
+        if mode == "ignored":
+            if kind == "SYM" and val == "{":
+                i = _skip_balanced_tokens(toks, i, "{", "}")
+            elif kind == "SYM" and val == "[":
+                i = _skip_balanced_tokens(toks, i, "[", "]")
+            else:
+                i += 1
+            at_line_start = False
+            continue
+        at_line_start = False
+        # Handle explicit `dep "name" ...` / `dep("name", ...)` / `dep name ...` declarations
+        if kind == "IDENT" and val.lower() == "dep":
+            nxt = toks[i + 1] if i + 1 < n else None
+            if nxt is not None and nxt not in (("SYM", "="), ("SYM", ":"), ("SYM", ".")):
+                j = i + 1
+                if toks[j] == ("SYM", "("):
+                    if j + 1 < n and toks[j + 1][0] in ("STR", "IDENT"):
+                        nm = _clean_dep_token(toks[j + 1][1])
+                        if nm:
+                            deps.add(nm)
+                    i = _skip_balanced_tokens(toks, j, "(", ")")
+                    continue
+                if toks[j][0] in ("STR", "IDENT"):
+                    nm = _clean_dep_token(toks[j][1])
+                    if nm:
+                        deps.add(nm)
+                    i = _skip_blood_value(toks, j + 1)
+                    continue
+        if mode == "runtime":
+            if kind in ("IDENT", "STR") or (kind == "OTHER" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", val)):
+                j = i + 1
+                while j + 1 < n and toks[j] == ("SYM", ".") and toks[j + 1][0] in ("IDENT", "STR", "OTHER"):
+                    j += 2
+                if j < n and toks[j][0] == "SYM" and toks[j][1] in ("=", ":"):
+                    nm = _clean_dep_token(val)
+                    if nm:
+                        deps.add(nm)
+                    i = _skip_blood_value(toks, j + 1)
+                    continue
+                if j < n and toks[j] == ("SYM", "{"):
+                    nm = _clean_dep_token(val)
+                    if nm:
+                        deps.add(nm)
+                    i = _skip_balanced_tokens(toks, j, "{", "}")
+                    continue
+                if kind == "STR":
+                    nm = _clean_dep_token(val)
+                    if nm:
+                        deps.add(nm)
+                    i = _skip_blood_value(toks, i + 1)
+                    continue
+            if kind == "SYM" and val == "{":
+                i = _skip_balanced_tokens(toks, i, "{", "}")
+                continue
+            i += 1
+            continue
+        # mode == "root"
+        if kind in ("IDENT", "STR"):
+            parts = [val]
+            j = i + 1
+            while j + 1 < n and toks[j] == ("SYM", ".") and toks[j + 1][0] in ("IDENT", "STR"):
+                parts.append(toks[j + 1][1])
+                j += 2
+            last_l = parts[-1].lower()
+            any_ignored = any(p.lower() in _BLOOD_IGNORED_SECTIONS for p in parts)
+            has_assign = j < n and toks[j][0] == "SYM" and toks[j][1] in ("=", ":")
+            k = j + 1 if has_assign else j
+            if any_ignored or last_l in _BLOOD_RUNTIME_SECTIONS:
+                k_nl = k
+                while k_nl < n and toks[k_nl][0] == "NL":
+                    k_nl += 1
+                if k_nl < n and toks[k_nl] in (("SYM", "{"), ("SYM", "[")):
+                    k = k_nl
+            if any_ignored:
+                if k < n and toks[k] == ("SYM", "{"):
+                    block_stack.append("ignored")
+                    i = k + 1
+                    continue
+                if k < n and toks[k] == ("SYM", "["):
+                    i = _skip_balanced_tokens(toks, k, "[", "]")
+                    continue
+                if has_assign:
+                    i = _skip_blood_value(toks, k)
+                    continue
+                i = k
+                continue
+            if last_l in _BLOOD_RUNTIME_SECTIONS:
+                if k < n and toks[k] == ("SYM", "{"):
+                    block_stack.append("runtime")
+                    i = k + 1
+                    continue
+                if k < n and toks[k] == ("SYM", "["):
+                    i = _extract_blood_array_deps(toks, k, deps)
+                    continue
+                if has_assign:
+                    i = _skip_blood_value(toks, k)
+                    continue
+                i = k
+                continue
+            if len(parts) == 1 and parts[0].lower() in _BLOOD_CONTAINER_BLOCKS:
+                m = k
+                while m < n and toks[m][0] != "NL" and toks[m] not in (("SYM", "{"), ("SYM", "}")):
+                    if toks[m] == ("SYM", "("):
+                        m = _skip_balanced_tokens(toks, m, "(", ")")
+                    elif toks[m] == ("SYM", "["):
+                        m = _skip_balanced_tokens(toks, m, "[", "]")
+                    else:
+                        m += 1
+                if m < n and toks[m] == ("SYM", "{"):
+                    block_stack.append("root")
+                    i = m + 1
+                    continue
+                i = m
+                continue
+            if has_assign:
+                i = _skip_blood_value(toks, k)
+                continue
+            if k < n and toks[k] == ("SYM", "{"):
+                block_stack.append("value")
+                i = k + 1
+                continue
+            if k + 1 < n and toks[k][0] in ("STR", "IDENT") and toks[k + 1] == ("SYM", "{"):
+                block_stack.append("value")
+                i = k + 2
+                continue
+        if kind == "SYM" and val == "{":
+            block_stack.append("value")
+            i += 1
+            continue
+        i += 1
+    return deps
+
+def _tokenize_zig_zon(text: str) -> list[tuple[str, str]]:
+    """Tokenize Zig ZON text, stripping // comments and handling strings, \\\\ multiline strings, and @\"...\" idents."""
+    toks: list[tuple[str, str]] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\\":
+            i += 2
+            start = i
+            while i < n and text[i] != "\n":
+                i += 1
+            toks.append(("STR", text[start:i]))
+            continue
+        if ch == "@" and i + 1 < n and text[i + 1] == '"':
+            i += 2
+            buf: list[str] = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            toks.append(("QIDENT", "".join(buf)))
+            continue
+        if ch == '"':
+            i += 1
+            buf = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            toks.append(("STR", "".join(buf)))
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+                if c == "'":
+                    break
+            toks.append(("CHAR", ""))
+            continue
+        if ch in (".", "{", "}", "=", ","):
+            toks.append(("SYM", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] == "_"):
+                i += 1
+            toks.append(("IDENT", text[start:i]))
+            continue
+        start = i
+        i += 1
+        while i < n and not text[i].isspace() and text[i] not in (".", "{", "}", "=", ",", '"', "'", "/", "\\", "@"):
+            i += 1
+        toks.append(("OTHER", text[start:i]))
+    return toks
+
+def _parse_zig_zon(text: str) -> set[str]:
+    """Extract top-level dependency keys inside `.dependencies = .{ ... }` of build.zig.zon."""
+    toks = _tokenize_zig_zon(text)
+    deps: set[str] = set()
+    n = len(toks)
+    if not n:
+        return deps
+    root_depth = 1 if (n >= 2 and toks[0] == ("SYM", ".") and toks[1] == ("SYM", "{")) else 0
+    brace_depth = 0
+    i = 0
+    while i < n:
+        kind, val = toks[i]
+        if kind == "SYM" and val == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if kind == "SYM" and val == "}":
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if (
+            brace_depth == root_depth
+            and kind == "SYM"
+            and val == "."
+            and i + 2 < n
+            and toks[i + 1][0] in ("IDENT", "QIDENT")
+            and toks[i + 1][1] == "dependencies"
+            and toks[i + 2] == ("SYM", "=")
+        ):
+            j = i + 3
+            if j < n and toks[j] == ("SYM", "."):
+                j += 1
+            if j < n and toks[j] == ("SYM", "{"):
+                brace_depth += 1
+                dep_depth = brace_depth
+                j += 1
+                while j < n and brace_depth >= dep_depth:
+                    tk, tv = toks[j]
+                    if tk == "SYM" and tv == "{":
+                        brace_depth += 1
+                        j += 1
+                        continue
+                    if tk == "SYM" and tv == "}":
+                        brace_depth -= 1
+                        j += 1
+                        if brace_depth < dep_depth:
+                            break
+                        continue
+                    if (
+                        brace_depth == dep_depth
+                        and tk == "SYM"
+                        and tv == "."
+                        and j + 2 < n
+                        and toks[j + 1][0] in ("IDENT", "QIDENT", "STR")
+                        and toks[j + 2] == ("SYM", "=")
+                    ):
+                        pkg = toks[j + 1][1].strip().lower()
+                        if pkg:
+                            deps.add(pkg)
+                        j += 3
+                        continue
+                    j += 1
+                i = j
+                continue
+        i += 1
+    return deps
+
+def _parse_ftlc_fallback(text: str) -> set[str]:
+    deps: set[str] = set()
+    in_dep_table = False
+    brace_depth = 0
+    for raw in text.splitlines():
+        s = _strip_toml_comment(raw).strip()
+        if not s:
+            continue
+        if brace_depth > 0:
+            brace_depth = max(0, brace_depth + _brace_delta_outside_strings(s))
+            continue
+        if s.startswith("[") and s.endswith("]") and not s.startswith("[["):
+            hdr = re.sub(r"\s+", "", s[1:-1]).strip()
+            hdr_l = hdr.lower()
+            in_dep_table = False
+            if hdr_l in ("dependencies", "workspace.dependencies"):
+                in_dep_table = True
+            else:
+                sm = re.match(
+                    r"""^(?:workspace\.)?dependencies\.(?:["']([^"']+)["']|([A-Za-z0-9._-]+))$""",
+                    hdr,
+                    re.I,
+                )
+                if sm:
+                    pkg = (sm.group(1) or sm.group(2) or "").strip().lower()
+                    if pkg:
+                        deps.add(pkg)
+            continue
+        if in_dep_table:
+            km = re.match(r"""^(?:["']([^"']+)["']|([A-Za-z0-9_-]+)(?:\.[A-Za-z0-9._-]+)?)\s*=""", s)
+            if km:
+                pkg = (km.group(1) or km.group(2) or "").strip().lower()
+                if pkg:
+                    deps.add(pkg)
+                rhs = s.split("=", 1)[1]
+                brace_depth = max(0, _brace_delta_outside_strings(rhs))
     return deps
 
 def _extract_manifest_deps(path: str, text: str) -> set[str]:
@@ -25179,6 +29337,63 @@ def _extract_manifest_deps(path: str, text: str) -> set[str]:
                         deps |= {str(k).strip().lower() for k in sc_val if str(k).strip()}
         except Exception:
             return {"<parse-error>"}
+    elif name == "blood.toml":
+        parsed_toml = None
+        if tomllib is not None:
+            try:
+                parsed_toml = tomllib.loads(text)
+            except Exception:
+                cleaned = _strip_blood_comments(text, strip_hash=False, toml_literal_single_quotes=True)
+                try:
+                    parsed_toml = tomllib.loads(cleaned)
+                except Exception:
+                    parsed_toml = None
+        if isinstance(parsed_toml, dict):
+            deps |= _extract_blood_toml_dict(parsed_toml)
+        else:
+            deps |= _parse_blood_dsl(text)
+    elif name in ("workspace.blood", "package.blood"):
+        deps |= _parse_blood_dsl(text)
+    elif name == "build.zig.zon":
+        deps |= _parse_zig_zon(text)
+    elif name == "ftlc.toml":
+        if tomllib is not None:
+            try:
+                data = tomllib.loads(text)
+            except Exception:
+                return {"<parse-error>"}
+            raw_deps = data.get("dependencies")
+            if isinstance(raw_deps, dict):
+                deps |= {str(k).strip().lower() for k in raw_deps if str(k).strip()}
+            elif isinstance(raw_deps, list):
+                for item in raw_deps:
+                    if isinstance(item, str):
+                        nm = _clean_dep_token(item)
+                        if nm:
+                            deps.add(nm)
+            ws = data.get("workspace")
+            if isinstance(ws, dict) and isinstance(ws.get("dependencies"), dict):
+                deps |= {str(k).strip().lower() for k in ws["dependencies"] if str(k).strip()}
+        else:
+            deps |= _parse_ftlc_fallback(text)
+    elif name == "vcpkg.json":
+        try:
+            obj = json.loads(text)
+            if not isinstance(obj, dict):
+                return {"<parse-error>"}
+            raw_deps = obj.get("dependencies")
+            if isinstance(raw_deps, list):
+                for item in raw_deps:
+                    if isinstance(item, str):
+                        s = item.strip().lower()
+                        if s:
+                            deps.add(s)
+                    elif isinstance(item, dict):
+                        nm = item.get("name")
+                        if isinstance(nm, str) and nm.strip():
+                            deps.add(nm.strip().lower())
+        except Exception:
+            return {"<parse-error>"}
     return deps
 
 def detect_new_runtime_deps(base: str, head: str = "HEAD", changed_files: list[str] | None = None) -> list[str]:
@@ -25187,7 +29402,7 @@ def detect_new_runtime_deps(base: str, head: str = "HEAD", changed_files: list[s
         return []
     files = changed_files
     if files is None:
-        files, err = git_diff_names(base, head)
+        files, err = _lib().git_diff_names(base, head)
         if err:
             return [f"<git-diff-error>:{err}"]
     manifests = [p for p in files if _is_dep_manifest(p)]
@@ -25198,7 +29413,7 @@ def detect_new_runtime_deps(base: str, head: str = "HEAD", changed_files: list[s
     if mb.returncode == 0 and mb.stdout.strip():
         compare_base = mb.stdout.strip()
     specs = [f"{compare_base}:{p}" for p in manifests] + [f"{head}:{p}" for p in manifests]
-    blobs = batch_git_cat_files(specs)
+    blobs = _lib().batch_git_cat_files(specs)
     added: list[str] = []
     for p in manifests:
         old_raw = blobs.get(f"{compare_base}:{p}", "")

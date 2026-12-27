@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Focused tests for in-process smort CLI dispatch, lazy imports, warm end-to-end MCP
+(persistent WarmDbHandle + in-process smort_resume), and read-only PLAYBOOK §4.4 smort bench."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_FILES = REPO_ROOT / "src" / "files"
+SMORT_SCRIPT = SRC_FILES / "scripts" / "verify" / "smort"
+
+
+def _run(
+    cmd: list[str],
+    cwd: Path,
+    *,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
+    full_env = dict(os.environ)
+    full_env.pop("SMORT_SUBPROCESS", None)
+    if env:
+        full_env.update(env)
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=full_env,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _setup_temp_repo(work: Path) -> None:
+    """Copy src/files/ into a temp git repo seeded with sample code, docs, and tasks/T-001.md."""
+    shutil.copytree(SRC_FILES, work, dirs_exist_ok=True)
+    verify_dir = work / "scripts" / "verify"
+    for p in verify_dir.iterdir():
+        if p.is_file() and not p.name.endswith(".py"):
+            p.chmod(0o755)
+
+    _run(["git", "init", "-b", "main"], work, check=True)
+    _run(["git", "config", "user.name", "Test Bot"], work, check=True)
+    _run(["git", "config", "user.email", "test@example.com"], work, check=True)
+
+    (work / "src" / "auth").mkdir(parents=True, exist_ok=True)
+    (work / "src" / "api").mkdir(parents=True, exist_ok=True)
+    (work / "tests").mkdir(parents=True, exist_ok=True)
+    (work / "tasks").mkdir(parents=True, exist_ok=True)
+    (work / "docs").mkdir(parents=True, exist_ok=True)
+
+    (work / "src" / "auth" / "core.py").write_text(
+        '"""Authentication helpers."""\n'
+        "def validate_jwt(token: str) -> bool:\n"
+        '    """Validate JWT signature."""\n'
+        "    return bool(token and token.startswith('jwt_'))\n",
+        encoding="utf-8",
+    )
+    (work / "src" / "api" / "routes.py").write_text(
+        "from src.auth.core import validate_jwt\n\n"
+        "def handle_login(tok: str) -> bool:\n"
+        '    """Authenticate login route."""\n'
+        "    return validate_jwt(tok)\n",
+        encoding="utf-8",
+    )
+    (work / "tests" / "test_auth.py").write_text(
+        "from src.auth.core import validate_jwt\n\n"
+        "def test_validate_jwt() -> None:\n"
+        "    assert validate_jwt('jwt_ok')\n",
+        encoding="utf-8",
+    )
+    (work / "docs" / "SECRET_DOC.md").write_text(
+        "# Secret Safety Section\n\n"
+        "Canary secret: ghp_1234567890abcdef1234567890abcdef1234\n",
+        encoding="utf-8",
+    )
+    (work / "PROJECT-MAP.md").write_text(
+        "# PROJECT-MAP.md\n\n"
+        "<!-- PROJECT-MAP:ROOTS: src -->\n\n"
+        "<!-- PROJECT-MAP:FEATURES:START -->\n"
+        "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| F-001 | Auth | Must | FR-001 | S1.C1, S1.C2 | `src/api/routes.py` | in-progress |\n"
+        "<!-- PROJECT-MAP:FEATURES:END -->\n\n"
+        "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n"
+        "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n"
+        "|---|---|---|---|---|---|---|---|---|\n"
+        "| S1 | Core | Subsystem | L0 | backend | in-progress | `src` | `tests` | FR-001 |\n"
+        "| S1.C1 | Auth | Component | L0 | backend | in-progress | `src/auth` | `tests/test_auth.py` | FR-001 |\n"
+        "| S1.C2 | API | Component | L1 | backend | in-progress | `src/api` | `tests/test_auth.py` | FR-001 |\n"
+        "<!-- PROJECT-MAP:CONSTITUENTS:END -->\n\n"
+        "<!-- PROJECT-MAP:TOC:START -->\n<!-- PROJECT-MAP:TOC:END -->\n\n"
+        "<!-- PROJECT-MAP:EDGES:START -->\n"
+        "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| E-001 | S1.C2 | S1.C1 | runtime | EXTRACTED | validate_jwt | 401 | yes |\n"
+        "<!-- PROJECT-MAP:EDGES:END -->\n\n"
+        "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+        encoding="utf-8",
+    )
+    (work / "AGENTS.md").write_text(
+        "# AGENTS.md\n\n"
+        "smort edition: v13.\n"
+        "Template version: 2026-12-27.v1.\n\n"
+        "## 0. Repo facts\n"
+        "- Stack: python\n\n"
+        "## 1. Hard rules\n"
+        "- 1.1 Never commit secrets.\n",
+        encoding="utf-8",
+    )
+    (work / "PROGRAM.md").write_text(
+        "# PROGRAM.md\n\n"
+        "## 0. Settings\n"
+        "| Setting | Value |\n"
+        "|---|---|\n"
+        "| Maturity target | production |\n"
+        "| A0 flow | auto-merge-main |\n"
+        "| Lifecycle | active |\n"
+        "| Release freeze | off |\n",
+        encoding="utf-8",
+    )
+    (work / "HANDOFF.md").write_text(
+        "# HANDOFF.md\n\n"
+        "Updated: 2026-12-27T00:00:00Z\n"
+        "- **Next:** Continue auth task T-001.\n",
+        encoding="utf-8",
+    )
+    (work / "tasks" / "T-001.md").write_text(
+        "---\n"
+        "id: T-001\n"
+        "title: Harden JWT verification\n"
+        "feature: F-001\n"
+        "constituents: [S1.C1]\n"
+        "lane: backend\n"
+        "approval: A0\n"
+        "priority: P1\n"
+        "estimate: S\n"
+        "status: ready\n"
+        "depends_on: []\n"
+        "touch_set: [src/auth/**]\n"
+        "---\n\n"
+        "## Context\n"
+        "Sample task T-001.\n",
+        encoding="utf-8",
+    )
+    (work / ".gitignore").write_text(
+        "verify/logs/\nverify/code-index*.json\nverify/code-index*.db*\n",
+        encoding="utf-8",
+    )
+
+    _run(["git", "add", "-A"], work, check=True)
+    _run(["git", "commit", "-m", "feat: seed sample smort repo"], work, check=True)
+
+
+def test_static_invariants() -> None:
+    src = SMORT_SCRIPT.read_text(encoding="utf-8")
+    assert "sys.dont_write_bytecode = True" in src, "Missing sys.dont_write_bytecode = True"
+    assert os.access(SMORT_SCRIPT, os.X_OK), "scripts/verify/smort must remain executable"
+    assert '.lstrip("./")' not in src and ".lstrip('./')" not in src, "Forbidden .lstrip('./') found"
+    assert ("~" * 4) not in src, "Forbidden raw four-tilde fence found"
+
+    tree = ast.parse(src, filename="smort")
+    allowed = set(sys.stdlib_module_names) | {
+        "_smort_lib",
+        "_smort_deps",
+        "_smort_truth",
+        "_smort_graph",
+        "_smort_viz",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".")[0]
+                assert root_mod in allowed, f"Non-stdlib import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_mod = node.module.split(".")[0]
+            assert root_mod in allowed, f"Non-stdlib from-import: {node.module}"
+
+    # Verify _smort_graph and _smort_viz are NOT imported at top level
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            names = {a.name.split(".")[0] for a in node.names}
+            assert "_smort_graph" not in names, "Eager top-level _smort_graph import forbidden"
+            assert "_smort_viz" not in names, "Eager top-level _smort_viz import forbidden"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_mod = node.module.split(".")[0]
+            assert root_mod not in ("_smort_graph", "_smort_viz"), f"Eager top-level {root_mod} import forbidden"
+
+
+def test_inproc_cli_dispatch_and_lazy_imports() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+
+        # --help exits 0 and documents bench, mcp, dashboard
+        r_help = _run(["scripts/verify/smort", "--help"], work)
+        assert r_help.returncode == 0, r_help.stderr
+        assert "bench" in r_help.stdout and "mcp" in r_help.stdout and "dashboard" in r_help.stdout
+
+        # Unknown verb exits 2
+        r_unk = _run(["scripts/verify/smort", "nonexistent-verb-xyz"], work)
+        assert r_unk.returncode == 2, f"Expected exit 2, got {r_unk.returncode}"
+        assert "unknown smort verb" in r_unk.stderr.lower()
+
+        # Index first (in-process)
+        r_idx = _run(["scripts/verify/smort", "index"], work)
+        assert r_idx.returncode == 0, f"smort index failed:\n{r_idx.stdout}\n{r_idx.stderr}"
+        assert "OK: code-index clean" in r_idx.stdout
+
+        # Compare in-process vs SMORT_SUBPROCESS=1 across verbs & error exit codes
+        cases = [
+            (["index"], (0,)),
+            (["search", "validate_jwt", "--format", "leane"], (0,)),
+            (["def", "validate_jwt", "--compact"], (0,)),
+            (["def", "no_such_symbol_xyz", "--compact"], (4,)),
+            (["resume", "--offline", "--compact"], (0,)),
+            (["doctor", "--json"], (0, 2)),
+        ]
+        for verb_args, allowed_rcs in cases:
+            r_in = _run(["scripts/verify/smort", *verb_args], work)
+            r_sub = _run(["scripts/verify/smort", *verb_args], work, env={"SMORT_SUBPROCESS": "1"})
+            assert r_in.returncode in allowed_rcs, f"{verb_args} unexpected rc={r_in.returncode}: {r_in.stderr}"
+            assert r_in.returncode == r_sub.returncode, (
+                f"rc mismatch for {verb_args}: inproc={r_in.returncode} vs subproc={r_sub.returncode}"
+            )
+            assert r_in.stdout == r_sub.stdout, (
+                f"stdout mismatch for {verb_args}:\n--- INPROC ---\n{r_in.stdout}\n--- SUBPROC ---\n{r_sub.stdout}"
+            )
+            assert r_in.stderr == r_sub.stderr, (
+                f"stderr mismatch for {verb_args}:\n--- INPROC ---\n{r_in.stderr}\n--- SUBPROC ---\n{r_sub.stderr}"
+            )
+
+        # Verify lazy imports: _smort_viz NOT loaded on smort search or smort resume,
+        # and neither _smort_graph nor _smort_viz loaded on smort resume / smort --help.
+        probe_code = (
+            "import contextlib, io, json, runpy, sys\n"
+            "sys.argv = ['scripts/verify/smort', *sys.argv[1:]]\n"
+            "buf_out, buf_err = io.StringIO(), io.StringIO()\n"
+            "rc = 0\n"
+            "with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):\n"
+            "    try:\n"
+            "        runpy.run_path('scripts/verify/smort', run_name='__main__')\n"
+            "    except SystemExit as e:\n"
+            "        rc = 0 if e.code is None else int(e.code)\n"
+            "print(json.dumps({\n"
+            "    'rc': rc,\n"
+            "    'has_graph': '_smort_graph' in sys.modules,\n"
+            "    'has_viz': '_smort_viz' in sys.modules,\n"
+            "    'out_len': len(buf_out.getvalue()),\n"
+            "}))\n"
+        )
+
+        r_p_help = _run([sys.executable, "-B", "-c", probe_code, "--help"], work)
+        assert r_p_help.returncode == 0, r_p_help.stderr
+        d_help = json.loads(r_p_help.stdout)
+        assert d_help["rc"] == 0 and not d_help["has_graph"] and not d_help["has_viz"], d_help
+
+        r_p_res = _run([sys.executable, "-B", "-c", probe_code, "resume", "--offline", "--compact"], work)
+        assert r_p_res.returncode == 0, r_p_res.stderr
+        d_res = json.loads(r_p_res.stdout)
+        assert d_res["rc"] == 0 and not d_res["has_graph"] and not d_res["has_viz"] and d_res["out_len"] > 0, d_res
+
+        r_p_src = _run([sys.executable, "-B", "-c", probe_code, "search", "validate_jwt", "--format", "leane"], work)
+        assert r_p_src.returncode == 0, r_p_src.stderr
+        d_src = json.loads(r_p_src.stdout)
+        assert d_src["rc"] == 0 and not d_src["has_viz"] and d_src["out_len"] > 0, d_src
+
+        assert not (work / "scripts" / "verify" / "__pycache__").exists(), "Unexpected __pycache__ created!"
+
+
+def test_warm_mcp_stdio_and_framing() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+        assert _run(["scripts/verify/smort", "index"], work).returncode == 0
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "smort_resume", "arguments": {"lane": "solo", "offline": True}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "smort_search", "arguments": {"query": "validate_jwt", "graph": True}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "smort_def", "arguments": {"symbol": "validate_jwt"}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "smort_affected", "arguments": {"target": "src/auth/core.py"}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "smort_explain", "arguments": {"target": "src/auth/core.py"}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "smort_path", "arguments": {"source": "src/api/routes.py", "target": "src/auth/core.py"}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "smort_appendix", "arguments": {"offline": True, "compact": True}}},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "smort_section", "arguments": {"heading": "Secret Safety Section", "file": "docs/SECRET_DOC.md"}}},
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "smort_integrate", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 13, "method": "unknown/method", "params": {}},
+        ]
+        ndjson_in = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        r_mcp = _run(["scripts/verify/smort", "mcp"], work, input_text=ndjson_in)
+        assert r_mcp.returncode == 0, f"smort mcp failed:\n{r_mcp.stderr}"
+        resps = [json.loads(line) for line in r_mcp.stdout.splitlines() if line.strip()]
+        assert len(resps) == 13, f"Expected 13 responses (notification silent), got {len(resps)}"
+        by_id = {r["id"]: r for r in resps}
+
+        assert by_id[1]["result"]["serverInfo"]["name"] == "smort"
+        assert by_id[2]["result"] == {}
+
+        tools = by_id[3]["result"]["tools"]
+        assert len(tools) <= 8 and len(tools) == 8, tools
+        schema_bytes = len(json.dumps(tools).encode("utf-8"))
+        assert schema_bytes < 5120, f"MCP schema exceeds 5 KB: {schema_bytes} B"
+        tool_names = {t["name"] for t in tools}
+        assert not any(w in n for n in tool_names for w in ("write", "integrate", "claim", "apply", "delete", "exec")), tool_names
+
+        for rid in range(4, 12):
+            res_obj = by_id[rid]["result"]
+            assert res_obj["isError"] is False, f"Tool id={rid} errored: {res_obj}"
+            txt = res_obj["content"][0]["text"]
+            assert txt, f"Empty text for id={rid}"
+            assert "ghp_1234567890abcdef1234567890abcdef1234" not in txt, "Raw secret leaked!"
+
+        assert "@state " in by_id[4]["result"]["content"][0]["text"]
+        assert "validate_jwt" in by_id[5]["result"]["content"][0]["text"]
+        assert "@def " in by_id[6]["result"]["content"][0]["text"]
+        assert "src/api/routes.py" in by_id[7]["result"]["content"][0]["text"]
+        assert "Explain file:src/auth/core.py" in by_id[8]["result"]["content"][0]["text"]
+        assert "src/api/routes.py" in by_id[9]["result"]["content"][0]["text"]
+        assert "@ok " in by_id[10]["result"]["content"][0]["text"]
+        assert "[redacted]" in by_id[11]["result"]["content"][0]["text"]
+        assert by_id[12]["error"]["code"] == -32601
+        assert by_id[13]["error"]["code"] == -32601
+
+        # Content-Length framing support
+        ping_raw = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode("utf-8")
+        framed_in = f"Content-Length: {len(ping_raw)}\r\n\r\n" + ping_raw.decode("utf-8")
+        r_fr = _run(["scripts/verify/smort", "mcp"], work, input_text=framed_in)
+        assert r_fr.returncode == 0 and "Content-Length:" in r_fr.stdout and '"id":77' in r_fr.stdout, r_fr.stdout
+
+
+def test_warm_db_handle_reuse_reload_and_inproc_resume() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+        assert _run(["scripts/verify/smort", "index"], work).returncode == 0
+
+        # Execute inside a fresh Python process rooted in `work` to inspect WarmDbHandle identity,
+        # open_db call count, transparent reload on DB change, and in-process smort_resume git refresh.
+        driver = """
+import importlib.machinery, importlib.util, json, subprocess, sys
+from pathlib import Path
+
+smort_path = Path("scripts/verify/smort").resolve()
+loader = importlib.machinery.SourceFileLoader("_smort_test_mod", str(smort_path))
+spec = importlib.util.spec_from_loader("_smort_test_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+G = mod._graph()
+
+# Spy on G.open_db to verify persistent connection reuse
+open_calls = []
+orig_open_db = G.open_db
+def spy_open_db(*a, **kw):
+    open_calls.append((str(a[0]) if a else "", kw.get("read_only")))
+    return orig_open_db(*a, **kw)
+G.open_db = spy_open_db
+
+# Spy on mod._run_readonly_script to verify smort_resume runs IN-PROCESS (never spawns subprocess!)
+subproc_calls = []
+orig_readonly = mod._run_readonly_script
+def spy_readonly(name, extra_args):
+    subproc_calls.append((name, list(extra_args)))
+    return orig_readonly(name, extra_args)
+mod._run_readonly_script = spy_readonly
+
+dispatch = mod._dispatch_mcp_tool
+
+# 1. Multiple DB-backed MCP tool calls MUST share the exact same persistent WarmDbHandle & connection
+err1, out1 = dispatch("smort_def", {"symbol": "validate_jwt"})
+h1 = mod._WARM_DB_HANDLE
+c1 = h1._conn if h1 is not None else None
+assert not err1 and "@def " in out1, (err1, out1)
+assert h1 is not None and c1 is not None
+
+for tname, targs in (
+    ("smort_search", {"query": "validate_jwt", "graph": True}),
+    ("smort_affected", {"target": "src/auth/core.py"}),
+    ("smort_explain", {"target": "src/auth/core.py"}),
+    ("smort_path", {"source": "src/api/routes.py", "target": "src/auth/core.py"}),
+    ("smort_def", {"symbol": "handle_login"}),
+):
+    err_i, out_i = dispatch(tname, targs)
+    assert not err_i and out_i, (tname, err_i, out_i)
+    assert mod._WARM_DB_HANDLE is h1, f"Handle recreated unexpectedly on {tname}"
+    assert h1._conn is c1, f"SQLite connection reopened unexpectedly on {tname}"
+
+opens_after_reuse = len(open_calls)
+assert opens_after_reuse == 1, f"Expected exactly 1 open_db across 6 calls, got {open_calls}"
+assert open_calls[0][1] is True, f"Expected read_only=True open, got {open_calls[0]}"
+
+# 2. Modify source + rebuild DB externally -> WarmDbHandle transparently reloads new connection!
+auth_p = Path("src/auth/core.py")
+auth_p.write_text(
+    auth_p.read_text(encoding="utf-8")
+    + "\\ndef brand_new_reloaded_symbol(x: int) -> int:\\n    return x + 42\\n",
+    encoding="utf-8",
+)
+r_reb = subprocess.run([sys.executable, "-B", "scripts/verify/code-index", "build", "--quiet"], capture_output=True, text=True)
+assert r_reb.returncode == 0, r_reb.stderr
+
+err_new, out_new = dispatch("smort_def", {"symbol": "brand_new_reloaded_symbol"})
+c2 = mod._WARM_DB_HANDLE._conn
+assert not err_new and "brand_new_reloaded_symbol" in out_new, (err_new, out_new)
+assert c2 is not c1, "Expected WarmDbHandle to reload connection after DB change"
+assert len(open_calls) == 2, f"Expected exactly 2 open_db calls after reload, got {open_calls}"
+
+# Next query reuses the reloaded connection c2 without reopening again
+err_s2, out_s2 = dispatch("smort_search", {"query": "brand_new_reloaded_symbol"})
+assert not err_s2 and "brand_new_reloaded_symbol" in out_s2, (err_s2, out_s2)
+assert mod._WARM_DB_HANDLE._conn is c2
+assert len(open_calls) == 2
+
+# 3. smort_resume runs in-process AND refreshes git cache across new commits!
+err_r1, out_r1 = dispatch("smort_resume", {"lane": "solo", "offline": True})
+assert not err_r1 and "@state " in out_r1, (err_r1, out_r1)
+assert not any(n == "smort-resume" for n, _ in subproc_calls), f"smort_resume used subprocess: {subproc_calls}"
+sha1 = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+assert f"sha={sha1}" in out_r1, (sha1, out_r1)
+
+subprocess.run(["git", "add", "src/auth/core.py"], check=True)
+subprocess.run(["git", "commit", "-m", "feat: add brand_new_reloaded_symbol"], capture_output=True, text=True, check=True)
+sha2 = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+assert sha2 != sha1
+
+err_r2, out_r2 = dispatch("smort_resume", {"lane": "solo", "offline": True})
+assert not err_r2 and f"sha={sha2}" in out_r2, (sha2, out_r2)
+assert not any(n == "smort-resume" for n, _ in subproc_calls), f"smort_resume used subprocess: {subproc_calls}"
+
+# 4. Clean handle shutdown
+mod._close_warm_db_handle()
+assert mod._WARM_DB_HANDLE is None
+
+print(json.dumps({
+    "ok": True,
+    "opens_after_reuse": opens_after_reuse,
+    "opens_after_reload": len(open_calls),
+    "sha1": sha1,
+    "sha2": sha2,
+}))
+"""
+        r_drv = _run([sys.executable, "-B", "-c", driver], work)
+        assert r_drv.returncode == 0, f"Warm DB handle test failed:\n{r_drv.stdout}\n{r_drv.stderr}"
+        res = json.loads(r_drv.stdout)
+        assert res["ok"] is True and res["opens_after_reuse"] == 1 and res["opens_after_reload"] == 2, res
+
+
+def test_bench_cli() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+
+        # 1. Read-only check when SQLite DB does NOT exist yet
+        status_before = _run(["git", "status", "--porcelain"], work, check=True).stdout
+        r_nodb = _run(["scripts/verify/smort", "bench", "--iterations", "1", "--json"], work)
+        assert r_nodb.returncode == 0, f"smort bench (no db) failed:\n{r_nodb.stdout}\n{r_nodb.stderr}"
+        j_nodb = json.loads(r_nodb.stdout)
+        assert j_nodb["read_only"] is True
+        assert j_nodb["timings"]["search_sqlite_ab"]["db_available"] is False
+        assert j_nodb["timings"]["search_sqlite_ab"]["mode"] == "in_memory_check"
+        assert j_nodb["timings"]["search_sqlite_ab"]["sanity"]["all_rc_ok"] is True
+        assert _run(["git", "status", "--porcelain"], work, check=True).stdout == status_before
+        assert not (work / "verify" / "code-index.db").exists(), "bench must stay strictly read-only!"
+
+        # 2. Index the repo, then run full alternating A/B bench --iterations 2 --json
+        assert _run(["scripts/verify/smort", "index"], work).returncode == 0
+        r_bj = _run(["scripts/verify/smort", "bench", "--iterations", "2", "--json"], work)
+        assert r_bj.returncode == 0, f"smort bench --json failed:\n{r_bj.stdout}\n{r_bj.stderr}"
+        bj = json.loads(r_bj.stdout)
+
+        assert isinstance(bj.get("measured_on"), str) and "Python" in bj["measured_on"] and "CPUs" in bj["measured_on"], bj
+        assert bj["iterations"] == 2 and bj["order"] == "alternating_AB" and bj["read_only"] is True
+        timings = bj["timings"]
+        assert timings["python_startup_floor"]["count"] == 2 and timings["python_startup_floor"]["median_ms"] > 0
+        sab = timings["search_sqlite_ab"]
+        assert sab["db_available"] is True and sab["mode"] == "db_ab"
+        assert sab["warm_inproc"]["count"] == 2 and sab["cold_cli"]["count"] == 2
+        assert sab["sanity"]["warm_hits"] >= 1 and sab["sanity"]["hits_match"] is True and sab["sanity"]["all_rc_ok"] is True
+        cab = timings["cli_dispatch_ab"]
+        assert cab["inproc"]["count"] == 2 and cab["subprocess"]["count"] == 2
+        assert cab["sanity"]["rc_match"] is True and cab["sanity"]["all_rc_ok"] is True
+
+        accels = bj["accelerators"]
+        for k in ("ftlc", "blood", "bgrep", "xerj", "smort_accel", "tree_sitter", "clang", "gcc"):
+            assert k in accels and "available" in accels[k], (k, accels)
+
+        # 3. Human-readable bench output includes "Measured on:" and "Accelerators:"
+        r_txt = _run(["scripts/verify/smort", "bench", "--iterations", "1"], work)
+        assert r_txt.returncode == 0, r_txt.stderr
+        assert "Measured on:" in r_txt.stdout and "Accelerators:" in r_txt.stdout, r_txt.stdout
+
+        # 4. Optional verify/logs/smort-accel version probe
+        fake_accel = work / "verify" / "logs" / "smort-accel"
+        fake_accel.parent.mkdir(parents=True, exist_ok=True)
+        fake_accel.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'version':\n"
+            "    print(json.dumps({'engine': 'smort-accel', 'lang': 'c23', 'ops': ['version', 'sha256']}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        fake_accel.chmod(0o755)
+        r_ac = _run(["scripts/verify/smort", "bench", "--iterations", "1", "--json"], work)
+        assert r_ac.returncode == 0, r_ac.stderr
+        ac_info = json.loads(r_ac.stdout)["accelerators"]["smort_accel"]
+        assert ac_info["available"] is True and ac_info["source"] == "verify/logs/smort-accel", ac_info
+        assert ac_info["version_probe"]["ok"] is True and ac_info["version_probe"]["data"]["engine"] == "smort-accel", ac_info
+
+        # 5. Usage error handling
+        assert _run(["scripts/verify/smort", "bench", "--iterations", "0"], work).returncode == 2
+        assert _run(["scripts/verify/smort", "bench", "--bogus-flag"], work).returncode == 2
+        assert _run(["scripts/verify/smort", "bench", "--help"], work).returncode == 0
+
+        # Tracked repo files untouched
+        assert _run(["git", "status", "--porcelain"], work, check=True).stdout == status_before
+
+
+def main() -> int:
+    tests = [
+        ("1. Static invariants (dont_write_bytecode, AST stdlib-only, lazy graph/viz, no bad patterns)", test_static_invariants),
+        ("2. In-process CLI verb dispatch, SMORT_SUBPROCESS=1 parity & lazy import isolation", test_inproc_cli_dispatch_and_lazy_imports),
+        ("3. Warm stdio JSON-RPC MCP server (<=8 tools, <5 KB schema, redaction, framing)", test_warm_mcp_stdio_and_framing),
+        ("4. Persistent WarmDbHandle connection reuse, DB-change reload & in-proc smort_resume git refresh", test_warm_db_handle_reuse_reload_and_inproc_resume),
+        ("5. Read-only PLAYBOOK §4.4 smort bench (no-DB check, alternating A/B, accelerators & smort-accel probe)", test_bench_cli),
+    ]
+    passed, failed = 0, 0
+    for name, fn in tests:
+        t0 = time.perf_counter()
+        try:
+            fn()
+            dt = (time.perf_counter() - t0) * 1000.0
+            print(f"[PASS] {name} ({dt:.1f} ms)")
+            passed += 1
+        except Exception as exc:
+            import traceback
+            print(f"[FAIL] {name}: {exc}")
+            traceback.print_exc()
+            failed += 1
+    print(f"\nSummary: {passed}/{len(tests)} tests passed, {failed} failed.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4,7 +4,7 @@ deterministic Louvain clustering, Tarjan articulation/bridge analysis, hub-penal
 LEANE wire formatter with locator-degrading token budgets, and live on-disk literal floor.
 Internal helper imported by code-index, project-map, smort-resume, smort-doctor, and smort."""
 from __future__ import annotations
-import datetime, fnmatch, hashlib, heapq, json, math, os, re, sqlite3, stat, subprocess, sys, time
+import contextlib, datetime, fnmatch, hashlib, heapq, json, math, os, re, sqlite3, stat, subprocess, sys, time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -170,15 +170,30 @@ def build_fts5_queries(raw_query: str) -> tuple[str, str, list[str]]:
     uniq_terms = list(dict.fromkeys(t for t in plain_terms if t))
     return strict_q, relaxed_q, uniq_terms
 
-def open_db(db_path: Path, create: bool = True) -> sqlite3.Connection:
-    if create:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=15.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    if create:
+def open_db(db_path: Path, create: bool = True, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only:
+        if not db_path.is_file():
+            raise FileNotFoundError(f"SQLite DB not found: {db_path}")
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("PRAGMA query_only=ON")
+    else:
+        if create:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+    for pragma in (
+        "PRAGMA synchronous=NORMAL",
+        "PRAGMA temp_store=MEMORY",
+        "PRAGMA cache_size=-32000",
+        "PRAGMA mmap_size=67108864",
+    ):
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute(pragma)
+    if create and not read_only:
         ensure_schema(conn)
     return conn
 
@@ -283,21 +298,225 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
     conn.commit()
 
+def is_db_fresh_fast(db_path: Path, root_dir: Path, max_sample: int = 2000) -> bool:
+    """Fast DB freshness check: verifies DB exists, schema_version matches DB_SCHEMA_VERSION,
+    and indexed tracked files match on-disk (mtime_ns, size) via os.lstat without spawning git or parsing JSON."""
+    db_p = Path(db_path)
+    if not db_p.is_file():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_db(db_p, create=False, read_only=True)
+        conn.row_factory = None
+        ver_row = conn.execute("PRAGMA user_version").fetchone()
+        if not ver_row or int(ver_row[0]) != DB_SCHEMA_VERSION:
+            return False
+        limit = int(max_sample)
+        if limit > 0:
+            rows = conn.execute(
+                "SELECT path, mtime_ns, size FROM files "
+                "WHERE tracked = 1 AND skipped_reason = '' ORDER BY mtime_ns DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT path, mtime_ns, size FROM files "
+                "WHERE tracked = 1 AND skipped_reason = '' ORDER BY mtime_ns DESC"
+            ).fetchall()
+        if not rows:
+            built_row = conn.execute("SELECT v FROM meta WHERE k = 'built_at_utc'").fetchone()
+            if not built_row:
+                return False
+            if limit > 0:
+                rows = conn.execute(
+                    "SELECT path, mtime_ns, size FROM files "
+                    "WHERE skipped_reason = '' ORDER BY mtime_ns DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT path, mtime_ns, size FROM files "
+                    "WHERE skipped_reason = '' ORDER BY mtime_ns DESC"
+                ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+    root_str = os.fspath(Path(root_dir))
+    join = os.path.join
+    lstat = os.lstat
+    is_reg = stat.S_ISREG
+    for rel_path, mtime_ns, size in rows:
+        try:
+            st = lstat(join(root_str, rel_path))
+        except OSError:
+            return False
+        if not is_reg(st.st_mode) or st.st_mtime_ns != mtime_ns or st.st_size != size:
+            return False
+    return True
+
+
+class WarmDbHandle:
+    """Persistent read-only SQLite handle that caches (st_ino, st_mtime_ns, st_size) of the DB and its -wal sidecar
+    and transparently closes/reopens only when the fingerprint changes."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self._db_path = Path(db_path)
+        self._wal_path = Path(f"{self._db_path}-wal")
+        self._conn: sqlite3.Connection | None = None
+        self._fp: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    @staticmethod
+    def _stat_fp(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _fingerprint(self) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
+        return (self._stat_fp(self._db_path), self._stat_fp(self._wal_path))
+
+    def get(self) -> sqlite3.Connection:
+        fp = self._fingerprint()
+        if fp[0] is None:
+            self.close()
+            raise FileNotFoundError(f"SQLite DB not found: {self._db_path}")
+        if self._conn is not None and fp == self._fp:
+            return self._conn
+        self.close()
+        conn = open_db(self._db_path, create=False, read_only=True)
+        self._conn = conn
+        self._fp = self._fingerprint()
+        return conn
+
+    def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._fp = None
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+    def __enter__(self) -> WarmDbHandle:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _delete_files_rows(conn: sqlite3.Connection, paths: list[str], fts_on: bool) -> None:
+    if not paths:
+        return
+    for i in range(0, len(paths), 500):
+        batch = paths[i : i + 500]
+        ph = ",".join("?" for _ in batch)
+        if fts_on:
+            rows = conn.execute(
+                f"SELECT id, symbol, sym_split, title, file, text_redacted FROM chunks WHERE file IN ({ph})",
+                batch,
+            ).fetchall()
+            if rows:
+                conn.executemany(
+                    "INSERT INTO chunks_fts(chunks_fts, rowid, symbol, sym_split, title, path, body) "
+                    "VALUES('delete', ?, ?, ?, ?, ?, ?)",
+                    [
+                        (
+                            r["id"],
+                            r["symbol"],
+                            r["sym_split"],
+                            r["title"],
+                            normalize_tech_text(r["file"]),
+                            r["text_redacted"],
+                        )
+                        for r in rows
+                    ],
+                )
+        conn.execute(f"DELETE FROM chunks WHERE file IN ({ph})", batch)
+        conn.execute(f"DELETE FROM symbols WHERE file IN ({ph})", batch)
+        conn.execute(f"DELETE FROM files WHERE path IN ({ph})", batch)
+
+
 def _delete_file_rows(conn: sqlite3.Connection, path: str, fts_on: bool) -> None:
-    if fts_on:
-        rows = conn.execute(
-            "SELECT id, symbol, sym_split, title, file, text_redacted FROM chunks WHERE file = ?",
-            (path,),
-        ).fetchall()
-        for r in rows:
-            conn.execute(
-                "INSERT INTO chunks_fts(chunks_fts, rowid, symbol, sym_split, title, path, body) "
-                "VALUES('delete', ?, ?, ?, ?, ?, ?)",
-                (r["id"], r["symbol"], r["sym_split"], r["title"], r["file"], r["text_redacted"]),
-            )
-    conn.execute("DELETE FROM chunks WHERE file = ?", (path,))
-    conn.execute("DELETE FROM symbols WHERE file = ?", (path,))
-    conn.execute("DELETE FROM files WHERE path = ?", (path,))
+    _delete_files_rows(conn, [path], fts_on)
+
+
+def _next_chunk_id(conn: sqlite3.Connection) -> int:
+    max_row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM chunks").fetchone()
+    max_id = int(max_row[0]) if max_row and max_row[0] else 0
+    seq = 0
+    try:
+        seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'chunks'").fetchone()
+        if seq_row and seq_row[0]:
+            seq = int(seq_row[0])
+    except sqlite3.OperationalError:
+        seq = 0
+    return max(max_id, seq) + 1
+
+
+def _prepare_chunk_fields(
+    *,
+    file: str,
+    kind: str,
+    title: str,
+    symbol: str,
+    start_line: int,
+    end_line: int,
+    raw_text: str,
+) -> tuple[str, str, str, str, int, int, str, str, str]:
+    # Mandatory pre-insert redaction: raw secrets must NEVER be persisted to SQLite!
+    red_body = normalize_tech_text(S.redact_secrets(raw_text))
+    red_title = normalize_tech_text(S.redact_secrets(title)[:160])
+    red_sym = S.redact_secrets(symbol)[:160]
+    sym_split = split_camel_snake(f"{red_sym} {red_title} {file}")
+    norm_file = normalize_tech_text(file)
+    return file, kind, red_title, red_sym, start_line, end_line, red_body, sym_split, norm_file
+
+
+def _flush_ingestion_batch(
+    conn: sqlite3.Connection,
+    fts_on: bool,
+    files_rows: list[tuple],
+    symbols_rows: list[tuple],
+    chunks_rows: list[tuple],
+    fts_rows: list[tuple],
+) -> None:
+    if files_rows:
+        conn.executemany(
+            "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            files_rows,
+        )
+        files_rows.clear()
+    if symbols_rows:
+        conn.executemany(
+            "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            symbols_rows,
+        )
+        symbols_rows.clear()
+    if chunks_rows:
+        conn.executemany(
+            "INSERT INTO chunks(id, file, kind, title, symbol, start_line, end_line, text_redacted, sym_split) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            chunks_rows,
+        )
+        chunks_rows.clear()
+    if fts_on and fts_rows:
+        conn.executemany(
+            "INSERT INTO chunks_fts(rowid, symbol, sym_split, title, path, body) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            fts_rows,
+        )
+        fts_rows.clear()
+
 
 def _insert_chunk(
     conn: sqlite3.Connection,
@@ -311,20 +530,24 @@ def _insert_chunk(
     end_line: int,
     raw_text: str,
 ) -> None:
-    # Mandatory pre-insert redaction: raw secrets must NEVER be persisted to SQLite!
-    red_body = normalize_tech_text(S.redact_secrets(raw_text))
-    red_title = normalize_tech_text(S.redact_secrets(title)[:160])
-    red_sym = S.redact_secrets(symbol)[:160]
-    sym_split = split_camel_snake(f"{red_sym} {red_title} {file}")
+    f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split, norm_file = _prepare_chunk_fields(
+        file=file,
+        kind=kind,
+        title=title,
+        symbol=symbol,
+        start_line=start_line,
+        end_line=end_line,
+        raw_text=raw_text,
+    )
     cur = conn.execute(
         "INSERT INTO chunks(file, kind, title, symbol, start_line, end_line, text_redacted, sym_split) "
         "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-        (file, kind, red_title, red_sym, start_line, end_line, red_body, sym_split),
+        (f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split),
     )
     if fts_on:
         conn.execute(
             "INSERT INTO chunks_fts(rowid, symbol, sym_split, title, path, body) VALUES(?, ?, ?, ?, ?, ?)",
-            (cur.lastrowid, red_sym, sym_split, red_title, normalize_tech_text(file), red_body),
+            (cur.lastrowid, red_sym, sym_split, red_title, norm_file, red_body),
         )
 
 def chunk_text_for_db(
@@ -767,111 +990,129 @@ def sync_repo_db(
 ) -> dict:
     """Incrementally sync files, declarations, FTS5 chunks, and unified cross-artifact graph into SQLite WAL DB."""
     conn = open_db(db_path, create=True)
-    fts_on = has_fts5(conn)
-    existing = {
-        r["path"]: (r["mtime_ns"], r["size"], r["kind"], r["tracked"], r["skipped_reason"])
-        for r in conn.execute("SELECT path, mtime_ns, size, kind, tracked, skipped_reason FROM files").fetchall()
-    }
-    desired_paths = set(corpus_candidates.keys()) | set(skipped_files.keys())
-    removed = sorted(set(existing.keys()) - desired_paths)
-    dirty_paths: list[str] = []
+    try:
+        fts_on = has_fts5(conn)
+        existing = {
+            r["path"]: (r["mtime_ns"], r["size"], r["kind"], r["tracked"], r["skipped_reason"])
+            for r in conn.execute("SELECT path, mtime_ns, size, kind, tracked, skipped_reason FROM files").fetchall()
+        }
+        desired_paths = set(corpus_candidates.keys()) | set(skipped_files.keys())
+        removed = sorted(set(existing.keys()) - desired_paths)
+        dirty_paths: list[str] = []
 
-    for p, (mns, sz, kind, tracked) in sorted(corpus_candidates.items()):
-        old = existing.get(p)
-        if force or old != (mns, sz, kind, tracked, ""):
-            dirty_paths.append(p)
-    for p, reason in sorted(skipped_files.items()):
-        old = existing.get(p)
-        if force or old is None or old[4] != reason:
-            dirty_paths.append(p)
+        for p, (mns, sz, kind, tracked) in sorted(corpus_candidates.items()):
+            old = existing.get(p)
+            expected = (mns, sz, "skipped", tracked, "secret_path") if S.is_secret_review_path(p) else (mns, sz, kind, tracked, "")
+            if force or old != expected:
+                dirty_paths.append(p)
+        for p, reason in sorted(skipped_files.items()):
+            old = existing.get(p)
+            if force or old is None or old[4] != reason:
+                dirty_paths.append(p)
+        dirty_paths = list(dict.fromkeys(dirty_paths))
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    with conn:
-        for rp in removed:
-            _delete_file_rows(conn, rp, fts_on)
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with conn:
+            to_delete = list(removed)
+            if existing and dirty_paths:
+                to_delete.extend(p for p in dirty_paths if p in existing)
+            if to_delete:
+                _delete_files_rows(conn, to_delete, fts_on)
 
-        for p in dirty_paths:
-            _delete_file_rows(conn, p, fts_on)
-            if p in skipped_files:
-                conn.execute(
-                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                    "VALUES(?, 'skipped', '', '', 0, 0, '', 1, 0, ?)",
-                    (p, skipped_files[p]),
-                )
-                continue
-            mns, sz, kind, tracked = corpus_candidates[p]
-            if S.is_secret_review_path(p):
-                conn.execute(
-                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                    "VALUES(?, 'skipped', '', '', ?, ?, '', ?, 0, 'secret_path')",
-                    (p, mns, sz, tracked),
-                )
-                continue
-            txt = decoded_cache.get(p)
-            if txt is None:
-                try:
-                    raw_b = (root_dir / p).read_bytes()
-                    txt = raw_b.decode("utf-8", errors="replace")
-                    sha = hashlib.sha256(raw_b).hexdigest()
-                except OSError:
+            next_cid = _next_chunk_id(conn)
+            files_rows: list[tuple] = []
+            symbols_rows: list[tuple] = []
+            chunks_rows: list[tuple] = []
+            fts_rows: list[tuple] = []
+            batch_file_limit = 1000
+
+            for p in dirty_paths:
+                if p in skipped_files:
+                    files_rows.append((p, "skipped", "", "", 0, 0, "", 1, 0, skipped_files[p]))
+                    if len(files_rows) >= batch_file_limit:
+                        _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
                     continue
-            else:
-                sha = code_files.get(p, {}).get("sha256") or hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()
-            cinfo = code_files.get(p) or {}
-            lang = str(cinfo.get("lang") or Path(p).suffix.lstrip(".").lower())
-            cid = S.file_to_leaf(p, leaves) if leaves else ""
-            loc = int(cinfo.get("loc") or len(txt.splitlines()))
-            conn.execute(
-                "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-                (p, kind, lang, cid, mns, sz, sha, tracked, loc),
-            )
-            syms = cinfo.get("symbols") or []
-            for s in syms:
-                nm = str(s.get("name") or "")
-                conn.execute(
-                    "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
+                mns, sz, kind, tracked = corpus_candidates[p]
+                if S.is_secret_review_path(p):
+                    files_rows.append((p, "skipped", "", "", mns, sz, "", tracked, 0, "secret_path"))
+                    if len(files_rows) >= batch_file_limit:
+                        _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
+                    continue
+                txt = decoded_cache.get(p)
+                if txt is None:
+                    try:
+                        raw_b = (root_dir / p).read_bytes()
+                        txt = raw_b.decode("utf-8", errors="replace")
+                        sha = hashlib.sha256(raw_b).hexdigest()
+                    except OSError:
+                        continue
+                else:
+                    sha = code_files.get(p, {}).get("sha256") or hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()
+                cinfo = code_files.get(p) or {}
+                lang = str(cinfo.get("lang") or Path(p).suffix.lstrip(".").lower())
+                cid_leaf = S.file_to_leaf(p, leaves) if leaves else ""
+                loc = int(cinfo.get("loc") or len(txt.splitlines()))
+                files_rows.append((p, kind, lang, cid_leaf, mns, sz, sha, tracked, loc, ""))
+                syms = cinfo.get("symbols") or []
+                for s in syms:
+                    nm = str(s.get("name") or "")
+                    short_nm = nm.split(".")[-1]
+                    symbols_rows.append((
                         p,
-                        nm.split(".")[-1],
+                        short_nm,
                         nm,
                         str(s.get("kind") or "sym"),
                         int(s.get("line", 1)),
                         int(s.get("end_line") or s.get("line", 1)),
                         S.redact_secrets(str(s.get("signature") or ""))[:200],
                         S.redact_secrets(str(s.get("doc") or ""))[:200],
-                        0 if nm.split(".")[-1].startswith("_") else 1,
+                        0 if short_nm.startswith("_") else 1,
                         json.dumps(s.get("callees") or [], separators=(",", ":")),
                         json.dumps(s.get("bases") or [], separators=(",", ":")),
-                    ),
-                )
-            for ch in chunk_text_for_db(p, kind, txt, symbols=syms if kind == "code" else None):
-                _insert_chunk(
-                    conn, fts_on, file=p, kind=kind, title=ch["title"],
-                    symbol=ch["symbol"], start_line=ch["start_line"], end_line=ch["end_line"], raw_text=ch["text"],
+                    ))
+                for ch in chunk_text_for_db(p, kind, txt, symbols=syms if kind == "code" else None):
+                    f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split, norm_file = _prepare_chunk_fields(
+                        file=p,
+                        kind=kind,
+                        title=ch["title"],
+                        symbol=ch["symbol"],
+                        start_line=ch["start_line"],
+                        end_line=ch["end_line"],
+                        raw_text=ch["text"],
+                    )
+                    chunk_id = next_cid
+                    next_cid += 1
+                    chunks_rows.append((chunk_id, f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split))
+                    if fts_on:
+                        fts_rows.append((chunk_id, red_sym, sym_split, red_title, norm_file, red_body))
+                if len(files_rows) >= batch_file_limit:
+                    _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
+
+            _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
+
+            if removed or dirty_paths or force or conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0:
+                topo_h = _extract_cross_artifact_graph(conn, code_files, code_edges, leaves, pm_edges, feats, root_dir)
+                old_topo = conn.execute("SELECT v FROM meta WHERE k = 'topology_hash'").fetchone()
+                if force or not old_topo or old_topo["v"] != topo_h or conn.execute("SELECT COUNT(*) FROM communities").fetchone()[0] == 0:
+                    compute_louvain_communities(conn, topo_h)
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)",
+                    [("built_at_utc", now_utc), ("fts5", "1" if fts_on else "0")],
                 )
 
-        if removed or dirty_paths or force or conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0:
-            topo_h = _extract_cross_artifact_graph(conn, code_files, code_edges, leaves, pm_edges, feats, root_dir)
-            old_topo = conn.execute("SELECT v FROM meta WHERE k = 'topology_hash'").fetchone()
-            if force or not old_topo or old_topo["v"] != topo_h or conn.execute("SELECT COUNT(*) FROM communities").fetchone()[0] == 0:
-                compute_louvain_communities(conn, topo_h)
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('built_at_utc', ?)", (now_utc,))
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('fts5', ?)", ("1" if fts_on else "0",))
-
-    stats = {
-        "db_path": db_path.as_posix(),
-        "fts5": fts_on,
-        "updated_files": len(dirty_paths),
-        "removed_files": len(removed),
-        "total_chunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
-        "total_nodes": conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0],
-        "total_edges": conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
-        "skipped_files": conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0],
-    }
-    conn.close()
-    return stats
+        stats = {
+            "db_path": db_path.as_posix(),
+            "fts5": fts_on,
+            "updated_files": len(dirty_paths),
+            "removed_files": len(removed),
+            "total_chunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
+            "total_nodes": conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0],
+            "total_edges": conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0],
+            "skipped_files": conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0],
+        }
+        return stats
+    finally:
+        conn.close()
 
 # ---------------------------------------------------------------------------
 # Wave 2 Core: Deterministic Pure-Python Louvain Community Detection
@@ -880,52 +1121,123 @@ def _louvain_partition(n: int, adj: list[list[tuple[int, float]]]) -> list[int]:
     """Deterministic integer-indexed Louvain modularity optimization (zero external deps)."""
     if n <= 0:
         return []
-    m2 = sum(w for nbrs in adj for _, w in nbrs)
+    m2 = 0.0
+    sigma_tot = [0.0] * n
+    active: list[tuple[int, float, list[tuple[int, float]]]] = []
+    append_active = active.append
+    for u, nbrs in enumerate(adj):
+        if not nbrs:
+            continue
+        ku = 0.0
+        has_self = False
+        for v, w in nbrs:
+            ku += w
+            m2 += w
+            if v == u:
+                has_self = True
+        sigma_tot[u] = ku
+        if ku > 0.0:
+            if has_self:
+                nbrs = [(v, w) for v, w in nbrs if v != u]
+                if not nbrs:
+                    continue
+            append_active((u, ku, nbrs))
     if m2 <= 0.0:
         return list(range(n))
 
     comm = list(range(n))
-    k_node = [sum(w for _, w in adj[u]) for u in range(n)]
-    sigma_tot = list(k_node)
+    w_to_comm: dict[int, float] = {}
+    w_clear = w_to_comm.clear
+    w_get = w_to_comm.get
+    w_popitem = w_to_comm.popitem
+    sorted_fn = sorted
+    eps = 1e-12
 
     # Phase 1: greedy local moves (canonical node order 0..n-1 -> 100% deterministic)
     for _ in range(20):
         moved = False
-        for u in range(n):
-            ku = k_node[u]
-            if ku <= 0.0:
-                continue
+        for u, ku, nbrs in active:
             cu = comm[u]
-            w_to_comm: dict[int, float] = {}
-            for v, w in adj[u]:
-                if v != u:
-                    cv = comm[v]
-                    w_to_comm[cv] = w_to_comm.get(cv, 0.0) + w
-            sigma_tot[cu] -= ku
-            k_in_cur = w_to_comm.get(cu, 0.0)
-            best_c = cu
-            best_gain = k_in_cur - (sigma_tot[cu] * ku) / m2
-            for c_cand in sorted(w_to_comm):
-                if c_cand == cu:
+            if len(nbrs) == 1:
+                v0, w0 = nbrs[0]
+                cv = comm[v0]
+                if cv == cu:
                     continue
-                gain = w_to_comm[c_cand] - (sigma_tot[c_cand] * ku) / m2
-                if gain > best_gain + 1e-12:
+                sigma_cu = sigma_tot[cu] - ku
+                best_gain = -(sigma_cu * ku) / m2
+                gain = w0 - (sigma_tot[cv] * ku) / m2
+                if gain > best_gain + eps:
+                    sigma_tot[cu] = sigma_cu
+                    comm[u] = cv
+                    sigma_tot[cv] += ku
+                    moved = True
+                continue
+
+            k_in_cur = 0.0
+            has_ext = False
+            for v, w in nbrs:
+                cv = comm[v]
+                if cv == cu:
+                    k_in_cur += w
+                else:
+                    if not has_ext:
+                        if w_to_comm:
+                            w_clear()
+                        has_ext = True
+                    w_to_comm[cv] = w_get(cv, 0.0) + w
+
+            if not has_ext:
+                continue
+
+            sigma_cu = sigma_tot[cu] - ku
+            best_c = cu
+            best_gain = k_in_cur - (sigma_cu * ku) / m2
+            best_thresh = best_gain + eps
+
+            n_ext = len(w_to_comm)
+            if n_ext == 1:
+                c0, w0 = w_popitem()
+                if w0 - (sigma_tot[c0] * ku) / m2 > best_thresh:
+                    best_c = c0
+            elif n_ext == 2:
+                c1, w1 = w_popitem()
+                c0, w0 = w_popitem()
+                if c0 > c1:
+                    c0, w0, c1, w1 = c1, w1, c0, w0
+                gain = w0 - (sigma_tot[c0] * ku) / m2
+                if gain > best_thresh:
                     best_gain = gain
-                    best_c = c_cand
-            comm[u] = best_c
-            sigma_tot[best_c] += ku
+                    best_thresh = gain + eps
+                    best_c = c0
+                if w1 - (sigma_tot[c1] * ku) / m2 > best_thresh:
+                    best_c = c1
+            else:
+                for c_cand in sorted_fn(w_to_comm):
+                    gain = w_to_comm[c_cand] - (sigma_tot[c_cand] * ku) / m2
+                    if gain > best_thresh:
+                        best_gain = gain
+                        best_thresh = gain + eps
+                        best_c = c_cand
+
             if best_c != cu:
+                sigma_tot[cu] = sigma_cu
+                comm[u] = best_c
+                sigma_tot[best_c] += ku
                 moved = True
         if not moved:
             break
 
     # Renumber communities deterministically by smallest member index
-    remap: dict[int, int] = {}
+    remap = [-1] * n
     out = [0] * n
+    nxt = 0
     for u, c in enumerate(comm):
-        if c not in remap:
-            remap[c] = len(remap)
-        out[u] = remap[c]
+        rc = remap[c]
+        if rc < 0:
+            remap[c] = nxt
+            rc = nxt
+            nxt += 1
+        out[u] = rc
     return out
 
 def _split_community_once(members: list[int], adj: list[list[tuple[int, float]]]) -> list[list[int]]:
@@ -1006,7 +1318,8 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
     refined: list[list[int]] = []
     for g in groups:
         m_cnt = len(g)
-        intra = sum(1 for u in g for v, _ in full_adj[u] if v in set(g) and u < v)
+        gset_chk = set(g)
+        intra = sum(1 for u in g for v, _ in full_adj[u] if v in gset_chk and u < v)
         cohesion = (2.0 * intra / (m_cnt * (m_cnt - 1))) if m_cnt > 1 else 1.0
         if (m_cnt >= 10 and m_cnt > 0.25 * n) or (m_cnt >= 12 and cohesion < 0.05):
             refined.extend(_split_community_once(g, full_adj))
@@ -1015,6 +1328,8 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
 
     refined.sort(key=lambda g: (-len(g), node_ids[g[0]]))
     out_comms: list[dict] = []
+    comm_rows: list[tuple] = []
+    node_comm_updates: list[tuple[int, str]] = []
     for cid, g in enumerate(refined):
         gset = set(g)
         m_cnt = len(g)
@@ -1026,16 +1341,20 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
         top_dir = dirs.most_common(1)[0][0] if dirs else "."
         label = Path(hub_path).stem if top_dir in (".", "") else f"{top_dir}/{Path(hub_path).stem}"
         member_paths = [node_ids[u].removeprefix("file:") for u in g]
-        conn.execute(
-            "INSERT INTO communities(community_id, label, node_count, cohesion, hub_node, members_json) VALUES(?, ?, ?, ?, ?, ?)",
-            (cid, label, m_cnt, cohesion, hub_path, json.dumps(member_paths, separators=(",", ":"))),
-        )
+        comm_rows.append((cid, label, m_cnt, cohesion, hub_path, json.dumps(member_paths, separators=(",", ":"))))
         for u in g:
-            conn.execute("UPDATE nodes SET community_id = ? WHERE id = ?", (cid, node_ids[u]))
+            node_comm_updates.append((cid, node_ids[u]))
         out_comms.append({
             "id": cid, "label": label, "node_count": m_cnt, "cohesion": cohesion,
             "hub_node": hub_path, "members": member_paths,
         })
+    if comm_rows:
+        conn.executemany(
+            "INSERT INTO communities(community_id, label, node_count, cohesion, hub_node, members_json) VALUES(?, ?, ?, ?, ?, ?)",
+            comm_rows,
+        )
+    if node_comm_updates:
+        conn.executemany("UPDATE nodes SET community_id = ? WHERE id = ?", node_comm_updates)
     conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('topology_hash', ?)", (topology_hash,))
     return out_comms
 
@@ -1545,136 +1864,142 @@ def search_db(
     root_dir: Path = Path.cwd(),
     enable_literal_floor: bool = True,
     include_graph: bool = False,
+    conn: sqlite3.Connection | None = None,
 ) -> dict:
     """Weighted FTS5 BM25F search (with pure-Python fallback), glossary synonym expansion,
     span dedup, optional 1-hop graph neighborhood, and bounded on-disk literal floor."""
-    conn = open_db(db_path, create=False)
-    fts_on = has_fts5(conn)
-    strict_q, relaxed_q, terms = build_fts5_queries(query)
-    has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
-    total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    raw_hits: list[dict] = []
-    seen_ids: set[int] = set()
-    glossary_expanded: list[str] = []
+    owns_conn = conn is None
+    if conn is None:
+        conn = open_db(db_path, create=False)
+    try:
+        fts_on = has_fts5(conn)
+        strict_q, relaxed_q, terms = build_fts5_queries(query)
+        has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
+        total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        raw_hits: list[dict] = []
+        seen_ids: set[int] = set()
+        glossary_expanded: list[str] = []
 
-    def _run_fts(match_expr: str, boost: float = 1.0):
-        if not match_expr:
-            return
-        sql = """
-            SELECT c.id, c.file, c.kind, c.title, c.symbol, c.start_line, c.end_line, c.text_redacted,
-                   -bm25(chunks_fts, 10.0, 5.0, 5.0, 3.0, 1.0) AS score
-            FROM chunks_fts
-            JOIN chunks c ON c.id = chunks_fts.rowid
-            WHERE chunks_fts MATCH ?
-        """
-        params: list = [match_expr]
-        if kind and kind != "all":
-            sql += " AND c.kind = ?"
-            params.append(kind)
-        sql += " ORDER BY score DESC LIMIT ?"
-        params.append(max(top_n * 6, 60))
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            return
-        for r in rows:
-            if r["id"] in seen_ids:
-                continue
-            fp = r["file"]
-            if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
-                continue
-            seen_ids.add(r["id"])
-            sc = max(0.01, float(r["score"])) * boost
-            if r["symbol"] and r["symbol"].lower() == query.strip().lower():
-                sc += 15.0
-            raw_hits.append({
-                "score": round(sc, 3),
-                "file": fp,
-                "kind": r["kind"],
-                "title": r["title"],
-                "start_line": int(r["start_line"]),
-                "end_line": int(r["end_line"]),
-                "symbol": r["symbol"],
-                "fallback_text": r["text_redacted"],
-                "source": "fts5",
-            })
-
-    if fts_on and strict_q:
-        _run_fts(strict_q, boost=1.35)
-        if len(raw_hits) < top_n and relaxed_q:
-            _run_fts(relaxed_q, boost=1.0)
-        # Zero-dep glossary synonym expansion for conceptual queries when direct FTS hits are sparse
-        if not has_explicit_bool and len(raw_hits) < top_n and terms:
-            q_terms = [t for t in terms if len(t) >= 3 and t not in FTS_STOPWORDS][:8]
-            if q_terms:
-                try:
-                    ph = ",".join("?" for _ in q_terms)
-                    grows = conn.execute(f"SELECT term, target_tokens FROM glossary WHERE term IN ({ph})", q_terms).fetchall()
-                except sqlite3.OperationalError:
-                    grows = []
-                if grows:
-                    tok_votes: Counter[str] = Counter()
-                    q_set = set(q_terms)
-                    for gr in grows:
-                        for tk in str(gr["target_tokens"] or "").split():
-                            if tk and tk not in q_set and re.fullmatch(r"[a-z0-9_]+", tk):
-                                tok_votes[tk] += 1
-                    glossary_expanded = [tk for tk, _ in tok_votes.most_common(6)]
-                    if glossary_expanded:
-                        _run_fts(" OR ".join(glossary_expanded), boost=0.65)
-    elif terms:
-        # Pure-Python BM25 fallback when host sqlite3 was compiled without ENABLE_FTS5
-        sql = "SELECT id, file, kind, title, symbol, start_line, end_line, text_redacted, sym_split FROM chunks"
-        params = []
-        if kind and kind != "all":
-            sql += " WHERE kind = ?"
-            params.append(kind)
-        rows = conn.execute(sql, params).fetchall()
-        for r in rows:
-            fp = r["file"]
-            if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
-                continue
-            hay = f"{r['symbol']} {r['sym_split']} {r['title']} {fp} {r['text_redacted']}".lower()
-            sc = sum(2.0 if t in (r["symbol"] or "").lower() else (1.0 if t in hay else 0.0) for t in terms)
-            if sc > 0:
+        def _run_fts(match_expr: str, boost: float = 1.0):
+            if not match_expr:
+                return
+            sql = """
+                SELECT c.id, c.file, c.kind, c.title, c.symbol, c.start_line, c.end_line, c.text_redacted,
+                       -bm25(chunks_fts, 10.0, 5.0, 5.0, 3.0, 1.0) AS score
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.rowid
+                WHERE chunks_fts MATCH ?
+            """
+            params: list = [match_expr]
+            if kind and kind != "all":
+                sql += " AND c.kind = ?"
+                params.append(kind)
+            sql += " ORDER BY score DESC LIMIT ?"
+            params.append(max(top_n * 6, 60))
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                return
+            for r in rows:
+                if r["id"] in seen_ids:
+                    continue
+                fp = r["file"]
+                if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
+                    continue
+                seen_ids.add(r["id"])
+                sc = max(0.01, float(r["score"])) * boost
+                if r["symbol"] and r["symbol"].lower() == query.strip().lower():
+                    sc += 15.0
                 raw_hits.append({
-                    "score": round(sc, 3), "file": fp, "kind": r["kind"], "title": r["title"],
-                    "start_line": int(r["start_line"]), "end_line": int(r["end_line"]),
-                    "symbol": r["symbol"], "fallback_text": r["text_redacted"], "source": "fallback",
+                    "score": round(sc, 3),
+                    "file": fp,
+                    "kind": r["kind"],
+                    "title": r["title"],
+                    "start_line": int(r["start_line"]),
+                    "end_line": int(r["end_line"]),
+                    "symbol": r["symbol"],
+                    "fallback_text": r["text_redacted"],
+                    "source": "fts5",
                 })
 
-    raw_hits.sort(key=lambda x: (-x["score"], x["file"], x["start_line"]))
-    deduped = dedup_overlapping_hits(raw_hits)
+        if fts_on and strict_q:
+            _run_fts(strict_q, boost=1.35)
+            if len(raw_hits) < top_n and relaxed_q:
+                _run_fts(relaxed_q, boost=1.0)
+            # Zero-dep glossary synonym expansion for conceptual queries when direct FTS hits are sparse
+            if not has_explicit_bool and len(raw_hits) < top_n and terms:
+                q_terms = [t for t in terms if len(t) >= 3 and t not in FTS_STOPWORDS][:8]
+                if q_terms:
+                    try:
+                        ph = ",".join("?" for _ in q_terms)
+                        grows = conn.execute(f"SELECT term, target_tokens FROM glossary WHERE term IN ({ph})", q_terms).fetchall()
+                    except sqlite3.OperationalError:
+                        grows = []
+                    if grows:
+                        tok_votes: Counter[str] = Counter()
+                        q_set = set(q_terms)
+                        for gr in grows:
+                            for tk in str(gr["target_tokens"] or "").split():
+                                if tk and tk not in q_set and re.fullmatch(r"[a-z0-9_]+", tk):
+                                    tok_votes[tk] += 1
+                        glossary_expanded = [tk for tk, _ in tok_votes.most_common(6)]
+                        if glossary_expanded:
+                            _run_fts(" OR ".join(glossary_expanded), boost=0.65)
+        elif terms:
+            # Pure-Python BM25 fallback when host sqlite3 was compiled without ENABLE_FTS5
+            sql = "SELECT id, file, kind, title, symbol, start_line, end_line, text_redacted, sym_split FROM chunks"
+            params = []
+            if kind and kind != "all":
+                sql += " WHERE kind = ?"
+                params.append(kind)
+            rows = conn.execute(sql, params).fetchall()
+            for r in rows:
+                fp = r["file"]
+                if file_glob and not (fnmatch.fnmatch(fp, file_glob) or fnmatch.fnmatch(Path(fp).name, file_glob)):
+                    continue
+                hay = f"{r['symbol']} {r['sym_split']} {r['title']} {fp} {r['text_redacted']}".lower()
+                sc = sum(2.0 if t in (r["symbol"] or "").lower() else (1.0 if t in hay else 0.0) for t in terms)
+                if sc > 0:
+                    raw_hits.append({
+                        "score": round(sc, 3), "file": fp, "kind": r["kind"], "title": r["title"],
+                        "start_line": int(r["start_line"]), "end_line": int(r["end_line"]),
+                        "symbol": r["symbol"], "fallback_text": r["text_redacted"], "source": "fallback",
+                    })
 
-    # Bounded live on-disk literal floor when FTS has sparse results (disabled on explicit boolean/phrase queries
-    # so NOT / AND / "exact phrase" semantics are never overridden by naive substring fallback!)
-    if enable_literal_floor and not has_explicit_bool and kind in ("all", "code") and len(deduped) < top_n and terms:
-        floor_hits = literal_floor_scan(
-            root_dir, terms, file_glob=file_glob,
-            exclude_files={h["file"] for h in deduped[:top_n]},
-            top_n=max(2, top_n - len(deduped)), context_lines=context_lines,
-        )
-        for fh in floor_hits:
-            deduped.append(fh)
+        raw_hits.sort(key=lambda x: (-x["score"], x["file"], x["start_line"]))
+        deduped = dedup_overlapping_hits(raw_hits)
 
-    graph_edges: list[dict] = []
-    if include_graph and deduped:
-        seed_nodes = [f"file:{h['file']}" for h in deduped[:6]]
-        ph_g = ",".join("?" for _ in seed_nodes)
-        for er in conn.execute(
-            f"SELECT src, dst, rel, confidence, source_file, line FROM edges "
-            f"WHERE (src IN ({ph_g}) OR dst IN ({ph_g})) AND rel IN ('imports', 'calls', 'tests', 'governs') "
-            f"ORDER BY source_file, line LIMIT 25",
-            seed_nodes + seed_nodes,
-        ).fetchall():
-            graph_edges.append({
-                "from": er["src"], "rel": er["rel"], "to": er["dst"],
-                "confidence": er["confidence"], "source_file": er["source_file"], "line": int(er["line"]),
-            })
+        # Bounded live on-disk literal floor when FTS has sparse results (disabled on explicit boolean/phrase queries
+        # so NOT / AND / "exact phrase" semantics are never overridden by naive substring fallback!)
+        if enable_literal_floor and not has_explicit_bool and kind in ("all", "code") and len(deduped) < top_n and terms:
+            floor_hits = literal_floor_scan(
+                root_dir, terms, file_glob=file_glob,
+                exclude_files={h["file"] for h in deduped[:top_n]},
+                top_n=max(2, top_n - len(deduped)), context_lines=context_lines,
+            )
+            for fh in floor_hits:
+                deduped.append(fh)
 
-    stale_paths = check_fast_staleness(conn, root_dir)
-    skipped_cnt = conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0]
-    conn.close()
+        graph_edges: list[dict] = []
+        if include_graph and deduped:
+            seed_nodes = [f"file:{h['file']}" for h in deduped[:6]]
+            ph_g = ",".join("?" for _ in seed_nodes)
+            for er in conn.execute(
+                f"SELECT src, dst, rel, confidence, source_file, line FROM edges "
+                f"WHERE (src IN ({ph_g}) OR dst IN ({ph_g})) AND rel IN ('imports', 'calls', 'tests', 'governs') "
+                f"ORDER BY source_file, line LIMIT 25",
+                seed_nodes + seed_nodes,
+            ).fetchall():
+                graph_edges.append({
+                    "from": er["src"], "rel": er["rel"], "to": er["dst"],
+                    "confidence": er["confidence"], "source_file": er["source_file"], "line": int(er["line"]),
+                })
+
+        stale_paths = check_fast_staleness(conn, root_dir)
+        skipped_cnt = conn.execute("SELECT COUNT(*) FROM files WHERE skipped_reason != ''").fetchone()[0]
+    finally:
+        if owns_conn:
+            conn.close()
 
     results: list[dict] = []
     for rank, h in enumerate(deduped[:top_n], 1):
@@ -1923,96 +2248,136 @@ def corpus_index_db(
 
     dbp = corpus_db_path(slug)
     conn = open_db(dbp, create=True)
-    fts_on = has_fts5(conn)
-    existing = {r["path"]: (r["mtime_ns"], r["size"], r["kind"]) for r in conn.execute("SELECT path, mtime_ns, size, kind FROM files").fetchall()}
-    seen: set[str] = set()
-    updated, skipped = 0, 0
-    sha_manifest: dict[str, str] = {}
+    try:
+        fts_on = has_fts5(conn)
+        existing = {r["path"]: (r["mtime_ns"], r["size"], r["kind"]) for r in conn.execute("SELECT path, mtime_ns, size, kind FROM files").fetchall()}
+        seen: set[str] = set()
+        updated, skipped = 0, 0
+        sha_manifest: dict[str, str] = {}
 
-    with conn:
-        for cur, dirs, fns in os.walk(src_dir, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(cur) / d).is_symlink())
-            for fn in sorted(fns):
-                fp = Path(cur) / fn
-                try:
-                    st = os.lstat(fp)
-                except OSError:
-                    skipped += 1
-                    continue
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DB_FILE_BYTES:
-                    skipped += 1
-                    continue
-                try:
-                    fp_res = fp.resolve()
-                    if not fp_res.is_relative_to(src_dir):
+        with conn:
+            next_cid = _next_chunk_id(conn)
+            to_delete_batch: list[str] = []
+            files_rows: list[tuple] = []
+            symbols_rows: list[tuple] = []
+            chunks_rows: list[tuple] = []
+            fts_rows: list[tuple] = []
+            batch_file_limit = 1000
+
+            for cur, dirs, fns in os.walk(src_dir, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(cur) / d).is_symlink())
+                for fn in sorted(fns):
+                    fp = Path(cur) / fn
+                    try:
+                        st = os.lstat(fp)
+                    except OSError:
                         skipped += 1
                         continue
-                    rel = fp_res.relative_to(src_dir).as_posix()
-                except ValueError:
-                    skipped += 1
-                    continue
-                if S.is_secret_review_path(rel) or fn in lockfiles:
-                    skipped += 1
-                    continue
-                ext = fp.suffix.lower()
-                if ext in code_exts:
-                    ckind = "code"
-                elif ext in doc_exts:
-                    ckind = "doc"
-                elif fn in config_names:
-                    ckind = "config"
-                else:
-                    continue
-                seen.add(rel)
-                if existing.get(rel) == (st.st_mtime_ns, st.st_size, ckind):
-                    continue
-                try:
-                    raw_b = fp_res.read_bytes()
-                    txt = raw_b.decode("utf-8", errors="replace")
-                except OSError:
-                    skipped += 1
-                    continue
-                fsha = hashlib.sha256(raw_b).hexdigest()
-                sha_manifest[rel] = fsha
-                _delete_file_rows(conn, rel, fts_on)
-                c_info = extract_fn(rel, txt) if ckind == "code" else {}
-                syms = c_info.get("symbols") or []
-                conn.execute(
-                    "INSERT INTO files(path, kind, lang, constituent, mtime_ns, size, sha256, tracked, loc, skipped_reason) "
-                    "VALUES(?, ?, ?, '', ?, ?, ?, 1, ?, '')",
-                    (rel, ckind, ext.lstrip("."), st.st_mtime_ns, st.st_size, fsha, len(txt.splitlines())),
-                )
-                for s in syms:
-                    nm = str(s.get("name") or "")
-                    conn.execute(
-                        "INSERT INTO symbols(file, name, qualname, kind, line, end_line, signature, doc, exported, callees_json, bases_json) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', '[]')",
-                        (rel, nm.split(".")[-1], nm, str(s.get("kind") or "sym"), int(s.get("line", 1)), int(s.get("end_line") or s.get("line", 1)), S.redact_secrets(str(s.get("signature") or ""))[:200], ""),
-                    )
-                for ch in chunk_text_for_db(rel, ckind, txt, symbols=syms if ckind == "code" else None):
-                    _insert_chunk(conn, fts_on, file=rel, kind=ckind, title=ch["title"], symbol=ch["symbol"], start_line=ch["start_line"], end_line=ch["end_line"], raw_text=ch["text"])
-                updated += 1
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DB_FILE_BYTES:
+                        skipped += 1
+                        continue
+                    try:
+                        fp_res = fp.resolve()
+                        if not fp_res.is_relative_to(src_dir):
+                            skipped += 1
+                            continue
+                        rel = fp_res.relative_to(src_dir).as_posix()
+                    except ValueError:
+                        skipped += 1
+                        continue
+                    if S.is_secret_review_path(rel) or fn in lockfiles:
+                        skipped += 1
+                        continue
+                    ext = fp.suffix.lower()
+                    if ext in code_exts:
+                        ckind = "code"
+                    elif ext in doc_exts:
+                        ckind = "doc"
+                    elif fn in config_names:
+                        ckind = "config"
+                    else:
+                        continue
+                    if rel in seen:
+                        continue
+                    seen.add(rel)
+                    if existing.get(rel) == (st.st_mtime_ns, st.st_size, ckind):
+                        continue
+                    try:
+                        raw_b = fp_res.read_bytes()
+                        txt = raw_b.decode("utf-8", errors="replace")
+                    except OSError:
+                        skipped += 1
+                        continue
+                    fsha = hashlib.sha256(raw_b).hexdigest()
+                    sha_manifest[rel] = fsha
+                    if rel in existing:
+                        to_delete_batch.append(rel)
+                    c_info = extract_fn(rel, txt) if ckind == "code" else {}
+                    syms = c_info.get("symbols") or []
+                    files_rows.append((rel, ckind, ext.lstrip("."), "", st.st_mtime_ns, st.st_size, fsha, 1, len(txt.splitlines()), ""))
+                    for s in syms:
+                        nm = str(s.get("name") or "")
+                        symbols_rows.append((
+                            rel,
+                            nm.split(".")[-1],
+                            nm,
+                            str(s.get("kind") or "sym"),
+                            int(s.get("line", 1)),
+                            int(s.get("end_line") or s.get("line", 1)),
+                            S.redact_secrets(str(s.get("signature") or ""))[:200],
+                            "",
+                            1,
+                            "[]",
+                            "[]",
+                        ))
+                    for ch in chunk_text_for_db(rel, ckind, txt, symbols=syms if ckind == "code" else None):
+                        f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split, norm_file = _prepare_chunk_fields(
+                            file=rel,
+                            kind=ckind,
+                            title=ch["title"],
+                            symbol=ch["symbol"],
+                            start_line=ch["start_line"],
+                            end_line=ch["end_line"],
+                            raw_text=ch["text"],
+                        )
+                        chunk_id = next_cid
+                        next_cid += 1
+                        chunks_rows.append((chunk_id, f_p, c_kind, red_title, red_sym, sl, el, red_body, sym_split))
+                        if fts_on:
+                            fts_rows.append((chunk_id, red_sym, sym_split, red_title, norm_file, red_body))
+                    updated += 1
+                    if len(files_rows) >= batch_file_limit:
+                        if to_delete_batch:
+                            _delete_files_rows(conn, to_delete_batch, fts_on)
+                            to_delete_batch.clear()
+                        _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
 
-        for dead in sorted(set(existing.keys()) - seen):
-            _delete_file_rows(conn, dead, fts_on)
+            if to_delete_batch:
+                _delete_files_rows(conn, to_delete_batch, fts_on)
+                to_delete_batch.clear()
+            _flush_ingestion_batch(conn, fts_on, files_rows, symbols_rows, chunks_rows, fts_rows)
 
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        tree_hash = hashlib.sha256("\n".join(f"{r['sha256']}  {r['path']}" for r in conn.execute("SELECT path, sha256 FROM files ORDER BY path")).encode("utf-8")).hexdigest()
-        meta_kv = {
-            "corpus_name": slug,
-            "source_dir": str(src_dir),
-            "license_spdx": spdx,
-            "license_class": lic_class,
-            "license_override": "1" if (allow_license and lic_class in ("copyleft", "unknown")) else "0",
-            "built_at_utc": now_utc,
-            "sha256_tree": tree_hash,
-        }
-        for k, v in meta_kv.items():
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (k, v))
+            dead = sorted(set(existing.keys()) - seen)
+            if dead:
+                _delete_files_rows(conn, dead, fts_on)
 
-    file_cnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-    chunk_cnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    conn.close()
+            now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tree_hash = hashlib.sha256("\n".join(f"{r['sha256']}  {r['path']}" for r in conn.execute("SELECT path, sha256 FROM files ORDER BY path")).encode("utf-8")).hexdigest()
+            meta_kv = {
+                "corpus_name": slug,
+                "source_dir": str(src_dir),
+                "license_spdx": spdx,
+                "license_class": lic_class,
+                "license_override": "1" if (allow_license and lic_class in ("copyleft", "unknown")) else "0",
+                "built_at_utc": now_utc,
+                "sha256_tree": tree_hash,
+            }
+            conn.executemany("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", list(meta_kv.items()))
+
+        file_cnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        chunk_cnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    finally:
+        conn.close()
     return 0, {
         "schema_version": DB_SCHEMA_VERSION,
         "corpus_name": slug,

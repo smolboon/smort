@@ -11,9 +11,9 @@ Repo template version: 2026-12-13.v26
 > - **BOOTSTRAP** — zero markers: §3 → §4.1 (optional non-mergeable `spike/<slug>`, §4.3).
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 42`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
+> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 44`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
 
-Single-file, zero-dependency OS (42 artifacts, 27 scripts/lib) for gated multi-agent engineering. `main` stays untouched between slots.
+Single-file, zero-dependency OS (44 artifacts, 29 scripts/lib) for gated multi-agent engineering. `main` stays untouched between slots.
 
 > **EXECUTION LAW — AUTONOMOUS-FIRST, ZERO-WAIT:**
 > 1. **Never pause in chat** to ask for approval, settings, or *"Should I proceed?"*.
