@@ -4,7 +4,7 @@ Reads Hot Set state (PROGRAM.md §0, AGENTS.md facts/rules, HANDOFF.md + handoff
 AUDIT.md §1 + latest AUDIT-LOG.md entry, live tasks-index --live --next --compact, live repo health/progress,
 and optional open PRs framed as untrusted external content) with explicit not_shown accounting."""
 from __future__ import annotations
-import argparse, json, re, shutil, subprocess, sys
+import argparse, contextlib, io, json, os, re, runpy, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -149,7 +149,14 @@ def _parse_usage_alerts(usage_7d: dict, base_ref: str) -> list[str]:
                     alerts.append(f"SPEND_CAP WARNING: 7d cost=${used_usd:.2f} / cap=${cap_usd:.2f} ({pct:.0f}%)")
     return alerts
 
-def build_continuation_packet(branch: str, base_ref: str, agent_slug: str = "") -> dict | None:
+def build_continuation_packet(
+    branch: str,
+    base_ref: str,
+    agent_slug: str = "",
+    *,
+    dirty_cnt: int | None = None,
+    head_full: str | None = None,
+) -> dict | None:
     """When checked out on smort/T-nnn (or detached HEAD linked to an agent shard/task), assemble a mid-task Continuation Packet."""
     m = re.match(r"^smort/(T-\d+)", branch or "")
     detached = False
@@ -182,9 +189,11 @@ def build_continuation_packet(branch: str, base_ref: str, agent_slug: str = "") 
     last_rc = last_gate.get("rc") if last_gate else None
     last_reason = str(last_gate.get("reason") or "") if last_gate else ""
     last_log = str(last_gate.get("ref") or "") if last_gate else ""
-    head_full = S.rev_sha("HEAD") or ""
-    head_short = S.short_sha("HEAD", 7) or ""
-    dirty_cnt = len(S.is_dirty_tree())
+    if head_full is None:
+        head_full = S.rev_sha("HEAD") or ""
+    head_short = head_full[:7] if head_full else ""
+    if dirty_cnt is None:
+        dirty_cnt = len(S.is_dirty_tree())
     lg_stale = False
     if last_gate:
         lg_sha = str(last_gate.get("sha") or "").strip()
@@ -250,19 +259,141 @@ def _close_untrusted_if_open(text: str) -> str:
         return text + "\n</untrusted_source>"
     return text
 
+def _seed_branch_refs() -> set[str]:
+    """Read refs/heads + refs/remotes/origin and commit SHAs in 1 git call, seeding _GIT_MEMO."""
+    res = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(objecttype)", "refs/heads", "refs/remotes/origin"],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return S._known_branch_refs()
+    known: set[str] = set()
+    can_memo = hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)()
+    for ln in res.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 4:
+            continue
+        full_ref, short_ref, oid, objtype = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if not short_ref:
+            continue
+        known.add(short_ref)
+        if can_memo and objtype == "commit" and oid and full_ref != "refs/remotes/origin/HEAD":
+            S._git_memo_set("rev_sha", (short_ref,), oid)
+            S._git_memo_set("ref_exists", (short_ref,), True)
+    if can_memo:
+        S._git_memo_set("_known_branch_refs", (), known)
+    return known
+
+def _prefetch_git_pairs(pairs: list[tuple[str, str]]) -> set[str]:
+    """Batch-read (ref, rel_path) blobs in one git cat-file --batch call and seed _GIT_MEMO."""
+    valid = [(r, p) for r, p in pairs if r and p and S.ref_exists(r)]
+    if not valid:
+        return set()
+    refs = list(dict.fromkeys(r for r, _ in valid))
+    specs = refs + list(dict.fromkeys(f"{r}:{p}" for r, p in valid))
+    blobs = S.batch_git_cat_files(specs)
+    existing = {sp for sp in specs if sp in blobs}
+    if hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)():
+        max_chars = getattr(S, "_GIT_SHOW_MAX_CACHE_CHARS", 2_000_000)
+        for r, p in valid:
+            if r not in blobs:
+                continue
+            sp = f"{r}:{p}"
+            if sp in blobs:
+                val = blobs[sp]
+                if "\x00" not in val and len(val) <= max_chars:
+                    S._git_memo_set("git_show_text", (r, p), val)
+            else:
+                S._git_memo_set("git_show_text", (r, p), "")
+    return existing
+
+def _find_code_index_fast() -> Path | None:
+    p_default = Path("verify/code-index.json")
+    if p_default.is_file():
+        return p_default
+    p_iso = S.resolve_code_index_path("verify/code-index.json", "isolated")
+    if p_iso.is_file():
+        return p_iso
+    if Path(".git").is_dir() and not os.environ.get("GIT_DIR") and not os.environ.get("GIT_COMMON_DIR"):
+        return None
+    return S.find_existing_code_index_path()
+
+def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, str]:
+    """Execute a shipped Python verify script in-process so it shares _GIT_MEMO and avoids Python startup."""
+    try:
+        with script_path.open("rb") as fh:
+            first_line = fh.readline(256).decode("utf-8", errors="replace")
+    except OSError:
+        first_line = ""
+    if not (script_path.suffix == ".py" or (first_line.startswith("#!") and "python" in first_line.lower())):
+        res = subprocess.run([str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    old_argv = sys.argv[:]
+    old_path = sys.path[:]
+    old_dwb = sys.dont_write_bytecode
+    rc = 0
+    try:
+        sys.argv = [str(script_path), *argv]
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                runpy.run_path(str(script_path), run_name="__main__")
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    rc = 0
+                elif isinstance(code, int):
+                    rc = int(code)
+                else:
+                    err_buf.write(f"{code}\n")
+                    rc = 1
+    except Exception:
+        res = subprocess.run([sys.executable, str(script_path), *argv], capture_output=True, text=True)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    finally:
+        sys.argv = old_argv
+        sys.path[:] = old_path
+        sys.dont_write_bytecode = old_dwb
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+def _build_appendix_and_progress(base_ref: str, offline: bool) -> tuple[dict, dict]:
+    """Build codebase appendix and capture its dynamic progress rollup in a single compute_dynamic_progress() pass."""
+    build_fn = S.build_codebase_appendix
+    truth_ns = getattr(build_fn, "__globals__", None)
+    orig_cdp = truth_ns.get("compute_dynamic_progress") if isinstance(truth_ns, dict) else None
+    captured: list[dict] = []
+    if callable(orig_cdp):
+        def _capture_cdp(*a, **kw):
+            res = orig_cdp(*a, **kw)
+            captured.append(res)
+            return res
+        truth_ns["compute_dynamic_progress"] = _capture_cdp
+    try:
+        appendix_data = build_fn(base_ref, offline=offline, include_symbols=False)
+    finally:
+        if isinstance(truth_ns, dict) and orig_cdp is not None:
+            truth_ns["compute_dynamic_progress"] = orig_cdp
+    if captured:
+        dyn = captured[-1]
+    elif isinstance(appendix_data.get("progress"), dict):
+        dyn = appendix_data["progress"]
+    else:
+        dyn = S.compute_dynamic_progress(base_ref, live=True, offline=offline)
+    return appendix_data, dyn
+
 def run_tasks_next(lane: str, base: str = "", offline: bool = False) -> str:
     script = Path("scripts/verify/tasks-index")
     if not script.is_file() or not Path("tasks").is_dir():
         return "(no tasks/ directory yet)"
-    cmd = [sys.executable, str(script), "--live", "--next", "--compact"]
+    argv = ["--live", "--next", "--compact"]
     if offline:
-        cmd.append("--offline")
+        argv.append("--offline")
     if base and base != "unknown":
-        cmd += ["--base", base]
+        argv += ["--base", base]
     if lane and lane.lower() not in ROLE_LANES:
-        cmd += ["--lane", lane]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    combined = (res.stdout or "").strip() or (res.stderr or "").strip()
+        argv += ["--lane", lane]
+    _, out, err = _run_inproc_script(script, argv)
+    combined = (out or "").strip() or (err or "").strip()
     return combined or "(no ready tasks)"
 
 def fetch_open_prs(offline: bool) -> tuple[list[dict], str]:
@@ -286,24 +417,34 @@ def fetch_open_prs(offline: bool) -> tuple[list[dict], str]:
     except Exception:
         return [], "gh_parse_error"
 
-def collect_health_and_progress(known_refs: set[str], base_ref: str = "", offline: bool = False) -> tuple[dict, dict]:
-    dirty_cnt = len(S.is_dirty_tree())
+def collect_health_and_progress(
+    known_refs: set[str],
+    base_ref: str = "",
+    offline: bool = False,
+    *,
+    dirty_cnt: int | None = None,
+    dyn: dict | None = None,
+) -> tuple[dict, dict]:
+    if dirty_cnt is None:
+        dirty_cnt = len(S.is_dirty_tree())
 
     dev_ahead = 0
     main_ref = S.resolve_main_ref(known_refs=known_refs)
     dev_ref = "origin/smort/dev" if "origin/smort/dev" in known_refs else ("smort/dev" if "smort/dev" in known_refs else "")
     if main_ref and dev_ref and dev_ref != main_ref:
-        cnt_res = subprocess.run(["git", "rev-list", "--count", f"{main_ref}..{dev_ref}"], capture_output=True, text=True)
-        if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
-            dev_ahead = int(cnt_res.stdout.strip())
+        main_sha = S.rev_sha(main_ref)
+        dev_sha = S.rev_sha(dev_ref)
+        if not main_sha or not dev_sha or main_sha != dev_sha:
+            cnt_res = subprocess.run(["git", "rev-list", "--count", f"{main_ref}..{dev_ref}"], capture_output=True, text=True)
+            if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+                dev_ahead = int(cnt_res.stdout.strip())
 
-    hp_res = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True)
-    hooks_on = (
-        hp_res.returncode == 0 and hp_res.stdout.strip() == ".githooks"
-        and Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file()
-    )
+    hooks_on = False
+    if Path(".githooks/pre-commit").is_file() and Path(".githooks/pre-push").is_file():
+        hp_res = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True)
+        hooks_on = hp_res.returncode == 0 and hp_res.stdout.strip() == ".githooks"
 
-    ci_path = S.find_existing_code_index_path()
+    ci_path = _find_code_index_fast()
     if ci_path is None:
         ci_status = "missing"
     else:
@@ -313,7 +454,8 @@ def collect_health_and_progress(known_refs: set[str], base_ref: str = "", offlin
         else:
             ci_status = "stale" if age_d > 7.0 else "fresh"
 
-    dyn = S.compute_dynamic_progress(base_ref, live=True, offline=offline)
+    if dyn is None:
+        dyn = S.compute_dynamic_progress(base_ref, live=True, offline=offline)
     ms = dyn["must_summary"]
     if ms["total"] > 0:
         w_part = f", weighted {ms['weighted_pct']}%" if ms["weighted_pct"] != ms["strict_pct"] else ""
@@ -367,18 +509,41 @@ def main():
             sys.exit(2)
         agent_slug = S.safe_shard_slug(raw_agent)
 
-    known_refs = S._known_branch_refs()
-    branch = S.redact_secrets(S.current_branch() or "unknown")
-    sha = S.short_sha("HEAD", 7) or "no-git"
+    pr_ex = ThreadPoolExecutor(max_workers=1) if (not args.offline and shutil.which("gh")) else None
+    fp_pr = pr_ex.submit(fetch_open_prs, False) if pr_ex is not None else None
     try:
-        base = S.resolve_base_ref("", for_new_task=True, known_refs=known_refs, cur_branch=branch)
-    except ValueError:
-        base = "unknown"
-    base_ref = "" if base == "unknown" else base
+        snap = S.git_repo_snapshot() if hasattr(S, "git_repo_snapshot") else {"ok": False}
+        if snap.get("ok"):
+            branch = S.redact_secrets(snap.get("branch") or "unknown")
+            head_full = snap.get("head_sha") or ""
+            sha = head_full[:7] if head_full else "no-git"
+            dirty_cnt = len(snap.get("dirty_files") or [])
+        else:
+            branch = S.redact_secrets(S.current_branch() or "unknown")
+            head_full = S.rev_sha("HEAD") or ""
+            sha = head_full[:7] if head_full else "no-git"
+            dirty_cnt = len(S.is_dirty_tree())
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        ft = ex.submit(run_tasks_next, args.lane, base, args.offline)
-        fp_pr = None if (args.offline or not shutil.which("gh")) else ex.submit(fetch_open_prs, False)
+        known_refs = _seed_branch_refs()
+        try:
+            base = S.resolve_base_ref("", for_new_task=True, known_refs=known_refs, cur_branch=branch)
+        except ValueError:
+            base = "unknown"
+        base_ref = "" if base == "unknown" else base
+
+        if base_ref:
+            prefetch_pairs = [
+                (base_ref, "PROGRAM.md"),
+                (base_ref, "AGENTS.md"),
+                (base_ref, "PROJECT-MAP.md"),
+                (base_ref, "AUDIT.md"),
+                (base_ref, "verify/flaky.json"),
+            ]
+            if args.lane.lower() == "verifier":
+                prefetch_pairs.append((base_ref, "verify/review-rules.json"))
+                if head_full:
+                    prefetch_pairs.append(("HEAD", "verify/review-rules.json"))
+            _prefetch_git_pairs(prefetch_pairs)
 
         a0_flow = S.detect_a0_flow(ref=base_ref, known_refs=known_refs)
         lifecycle, freeze = S.check_program_pause(ref=base_ref)
@@ -387,8 +552,10 @@ def main():
         dnt = [S.redact_secrets(x) for x in S.load_do_not_touch(base_ref=base_ref)]
         vrep = S.version_report()
         tpl_ver = S.read_template_version(Path("AGENTS.md")) or vrep["installed_version"]
-        health, progress = collect_health_and_progress(known_refs, base_ref=base_ref, offline=args.offline)
-        appendix_data = S.build_codebase_appendix(base_ref, offline=args.offline, include_symbols=False)
+        appendix_data, dyn = _build_appendix_and_progress(base_ref, offline=args.offline)
+        health, progress = collect_health_and_progress(
+            known_refs, base_ref=base_ref, offline=args.offline, dirty_cnt=dirty_cnt, dyn=dyn,
+        )
         app_sum = appendix_data["summary"]
         app_attn = [
             f"{cid}:{c['truth_badge']}"
@@ -397,7 +564,7 @@ def main():
         ][:10]
         usage_7d = S.summarize_usage_7d(ref=base_ref)
         usage_alerts = _parse_usage_alerts(usage_7d, base_ref)
-        continuation = build_continuation_packet(branch, base_ref, agent_slug)
+        continuation = build_continuation_packet(branch, base_ref, agent_slug, dirty_cnt=dirty_cnt, head_full=head_full)
 
         agents_txt = read_file_safe(Path("AGENTS.md"))
         program_txt = read_file_safe(Path("PROGRAM.md"))
@@ -408,11 +575,14 @@ def main():
         audit_s1 = extract_md_section(read_file_safe(Path("AUDIT.md")), "1.")
         audit_latest = extract_latest_audit_entry(read_file_safe(Path("AUDIT-LOG.md")))
 
-        tasks_out = ft.result()
+        tasks_out = run_tasks_next(args.lane, base, args.offline)
         if fp_pr is not None:
             prs, pr_note = fp_pr.result()
         else:
             prs, pr_note = [], "offline_or_gh_missing"
+    finally:
+        if pr_ex is not None:
+            pr_ex.shutdown(wait=True)
 
     agents_facts = extract_md_section(agents_txt, "0.")
     agents_rules = extract_md_section(agents_txt, "1.")

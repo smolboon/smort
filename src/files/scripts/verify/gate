@@ -4,17 +4,23 @@ Pure Python port (eliminates Bash/shell-quoting surface, runs natively on macOS/
 Exit codes: 0 pass, 1 fail/tamper, 2 usage/invalid-base/unverifiable, 4 NEEDS_DECISION."""
 from __future__ import annotations
 
+import contextlib
 import datetime
+import io
 import json
 import os
 import platform
 import re
+import runpy
+import selectors
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -29,12 +35,30 @@ USAGE_TEXT = (
     "Usage: scripts/verify/gate [--fast|--full] [--task T-nnn|--no-task] [--base REF] [--lane builder|integration]\n"
     "                           [--red-sha SHA [--verify-red-cmd CMD]] [--max-lines N] [--allow-large] [--allow-dirty]\n"
     "                           [--skip-ac] [--record-event] [--emit-pow] [--emit-pr] [--dry-run] [--sequential]\n"
-    "                           [--fail-fast] [--require-gitleaks] [-h|--help]"
+    "                           [--fail-fast] [--require-gitleaks] [--subprocess-checks] [-h|--help]"
 )
 
 INTEGRATION_BRANCHES = frozenset({"main", "master", "smort/dev", "smort/install", "smort/ops-audit"})
 INTEGRATION_REFS = INTEGRATION_BRANCHES | {f"origin/{b}" for b in INTEGRATION_BRANCHES}
 ALLOWED_SCANNERS = frozenset({"gitleaks", "trufflehog", "detect-secrets", "ggshield", "semgrep", "trivy"})
+INPROC_STATIC_TOOLS = frozenset({
+    "touch-set-check",
+    "fake-work-scan",
+    "tasks-index",
+    "project-map",
+    "claim-check",
+    "ratchet-check",
+    "ci-guard",
+    "lessons-reflect",
+    "code-index",
+})
+GIT_HEAVY_STATIC_TOOLS = frozenset({
+    "touch-set-check",
+    "fake-work-scan",
+    "project-map",
+    "claim-check",
+})
+_INPROC_LOCK = threading.Lock()
 
 
 def _safe_token(raw: str, default: str = "none") -> str:
@@ -62,6 +86,7 @@ def _parse_args(argv: list[str]) -> dict:
         "require_gitleaks": False,
         "skip_ac": False,
         "record_event": os.environ.get("SMORT_RECORD_EVENTS", "0") == "1",
+        "subprocess_checks": os.environ.get("SMORT_GATE_SUBPROCESS", "0") == "1",
     }
     i = 0
     n = len(argv)
@@ -117,6 +142,8 @@ def _parse_args(argv: list[str]) -> dict:
             cfg["skip_ac"] = True
         elif a == "--record-event":
             cfg["record_event"] = True
+        elif a == "--subprocess-checks":
+            cfg["subprocess_checks"] = True
         else:
             print(f"Unknown arg: {a}", file=sys.stderr)
             sys.exit(2)
@@ -313,9 +340,37 @@ def _run_shell_cmd(workdir: Path, cmd: str, timeout_s: int) -> tuple[int, str]:
         return 125, f"ERROR: verify-red-cmd launch failed: {exc}\n"
 
 
-def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False) -> dict:
-    base = S.resolve_base_ref(requested_base)
-    base_sha = S.rev_sha(base)
+def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False, cur_branch: str = "") -> dict:
+    req = (requested_base or "").strip()
+    ref_shas: dict[str, str] = {}
+    known_refs: set[str] | None = None
+    memo_set = getattr(S, "_git_memo_set", None)
+    if not req or req.lower() == "auto":
+        r_refs = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname:short)\t%(objecttype)\t%(objectname)", "refs/heads", "refs/remotes/origin"],
+            capture_output=True,
+            text=True,
+        )
+        known_refs = set()
+        if r_refs.returncode == 0:
+            for ln in r_refs.stdout.splitlines():
+                parts = ln.split("\t")
+                if len(parts) >= 3 and parts[0].strip():
+                    rname = parts[0].strip()
+                    known_refs.add(rname)
+                    if parts[1].strip() == "commit" and parts[2].strip():
+                        ref_shas[rname] = parts[2].strip()
+            if callable(memo_set):
+                memo_set("_known_branch_refs", (), known_refs)
+
+    base = S.resolve_base_ref(requested_base, known_refs=known_refs, cur_branch=cur_branch)
+    if base in ref_shas:
+        base_sha = ref_shas[base]
+        if callable(memo_set):
+            memo_set("rev_sha", (base,), base_sha)
+            memo_set("ref_exists", (base,), True)
+    else:
+        base_sha = S.rev_sha(base)
     res = subprocess.run(
         ["git", *S.GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--numstat", "-z", f"{base}...HEAD"],
         capture_output=True,
@@ -338,6 +393,10 @@ def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False) -
     immut = [p for p in changed if S.is_policy_or_immutable(p, base_ref=base)]
     sens_cnt = 0
     if compute_sens and changed:
+        if callable(memo_set) and os.environ.get("SMORT_NO_GIT_CACHE") != "1":
+            blobs = S.batch_git_cat_files([f"{base}:AGENTS.md", f"{base}:PROGRAM.md"])
+            for fn in ("AGENTS.md", "PROGRAM.md"):
+                memo_set("git_show_text", (base, fn), blobs.get(f"{base}:{fn}", ""))
         toks = S.load_a1_sensitive_paths(base_ref=base)
         sens_cnt = sum(1 for p in changed if S.hits_sensitive_path(p, toks))
     return {
@@ -345,6 +404,7 @@ def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False) -
         "base_sha": base_sha,
         "code_lines": code_lines,
         "file_cnt": len(changed),
+        "changed": changed,
         "workflow_touched": wf_touched,
         "sens_cnt": sens_cnt,
         "immut": immut,
@@ -368,6 +428,302 @@ def _invoke_tool(tool_path: Path, args: list[str], extra_env: dict[str, str] | N
         return 126, f"ERROR launching {tool_path}: {exc}\n"
 
 
+def _can_run_inproc(tool_path: Path) -> bool:
+    """Only allow allowlisted pure-Python static scripts resolving directly under SCRIPT_DIR."""
+    if tool_path.name not in INPROC_STATIC_TOOLS or tool_path.suffix == ".sh":
+        return False
+    try:
+        resolved = tool_path.resolve()
+    except OSError:
+        return False
+    return resolved.parent == SCRIPT_DIR and resolved.name == tool_path.name
+
+
+def _invoke_tool_inproc(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Run an allowlisted pure-Python static tool under SCRIPT_DIR in-process with strict sys.path/env/stdio isolation."""
+    if not _can_run_inproc(tool_path):
+        return _invoke_tool(tool_path, args, extra_env=extra_env)
+    resolved_tp = tool_path.resolve()
+    with _INPROC_LOCK:
+        saved_argv = sys.argv[:]
+        saved_sys_path = sys.path[:]
+        saved_stdin = sys.stdin
+        saved_cwd = os.getcwd()
+        saved_dont_write = sys.dont_write_bytecode
+        saved_env: dict[str, str | None] = {}
+
+        eff_env: dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
+        if tool_path.name == "code-index":
+            # ProcessPoolExecutor cannot pickle runpy-defined __main__ functions under spawn; ThreadPoolExecutor stays fast in-process.
+            eff_env["SMORT_INDEX_PROCS"] = "0"
+        if extra_env:
+            eff_env.update(extra_env)
+
+        cwd_res = Path(saved_cwd).resolve()
+        target_verify_res = (cwd_res / "scripts" / "verify").resolve()
+        script_dir_str = str(SCRIPT_DIR)
+        cleaned_path: list[str] = [script_dir_str]
+        for entry in saved_sys_path:
+            if entry in ("", ".", script_dir_str):
+                continue
+            try:
+                ep = Path(entry).resolve()
+            except OSError:
+                cleaned_path.append(entry)
+                continue
+            if ep == SCRIPT_DIR or ep == cwd_res or ep == target_verify_res:
+                continue
+            if SCRIPT_DIR != target_verify_res and ep.is_relative_to(target_verify_res):
+                continue
+            cleaned_path.append(entry)
+
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        rc = 0
+        try:
+            for k, v in eff_env.items():
+                saved_env[k] = os.environ.get(k)
+                os.environ[k] = v
+            sys.dont_write_bytecode = True
+            sys.path[:] = cleaned_path
+            sys.argv = [str(tool_path), *args]
+            sys.stdin = io.StringIO("")
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                runpy.run_path(str(resolved_tp), run_name="__main__")
+        except SystemExit as exc:
+            code = exc.code
+            if code is None:
+                rc = 0
+            elif isinstance(code, int):
+                rc = int(code)
+            else:
+                buf_err.write(f"{code}\n")
+                rc = 1
+        except Exception:
+            buf_err.write(traceback.format_exc())
+            rc = 1
+        finally:
+            sys.argv = saved_argv
+            sys.path[:] = saved_sys_path
+            sys.stdin = saved_stdin
+            sys.dont_write_bytecode = saved_dont_write
+            if os.getcwd() != saved_cwd:
+                os.chdir(saved_cwd)
+            for k, old_v in saved_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
+        return rc, buf_out.getvalue() + buf_err.getvalue()
+
+
+def _prewarm_gate_git_blobs(base: str, task: str) -> str:
+    """Batch-fetch common base/HEAD control-plane & task blobs in 1 git cat-file call to warm _GIT_MEMO."""
+    task_rel = ""
+    if task:
+        tf = S.find_task_file(task)
+        if tf and tf.is_file():
+            try:
+                task_rel = tf.resolve().relative_to(Path.cwd().resolve()).as_posix()
+            except ValueError:
+                task_rel = S.norm_rel_path(tf.as_posix())
+            if not task_rel.startswith("tasks/"):
+                task_rel = ""
+    memo_set = getattr(S, "_git_memo_set", None)
+    if not base or not callable(memo_set) or os.environ.get("SMORT_NO_GIT_CACHE") == "1":
+        return task_rel
+    specs = [
+        f"{base}:AGENTS.md",
+        f"{base}:PROGRAM.md",
+        f"{base}:PROJECT-MAP.md",
+        f"{base}:verify/review-rules.json",
+        "HEAD:verify/review-rules.json",
+        f"{base}:verify/allowed_signers",
+        f"{base}:scripts/verify/project-checks.sh",
+    ]
+    if task_rel:
+        specs.extend([f"{base}:{task_rel}", f"HEAD:{task_rel}"])
+    blobs = S.batch_git_cat_files(specs)
+    for sp in specs:
+        ref, rel = sp.split(":", 1)
+        val = blobs.get(sp, "")
+        if len(val) <= 2_000_000:
+            memo_set("git_show_text", (ref, rel), val)
+    return task_rel
+
+
+def _run_static_jobs_inproc(static_jobs: list[tuple[str, Path, list[str]]]) -> list[tuple[str, str, int, str]]:
+    """Run static_jobs via warm CoW fork for git-heavy checks overlapped with fast in-process local checks."""
+    indexed = list(enumerate(static_jobs))
+    heavy = [
+        (idx, name, tp, t_args)
+        for idx, (name, tp, t_args) in indexed
+        if tp.name in GIT_HEAVY_STATIC_TOOLS and _can_run_inproc(tp)
+    ]
+    light = [
+        (idx, name, tp, t_args)
+        for idx, (name, tp, t_args) in indexed
+        if not (tp.name in GIT_HEAVY_STATIC_TOOLS and _can_run_inproc(tp))
+    ]
+
+    use_fork = hasattr(os, "fork") and threading.active_count() == 1 and len(heavy) >= 2
+    results: dict[int, tuple[int, str]] = {}
+
+    if use_fork:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        sel = selectors.DefaultSelector()
+        kids: dict[int, tuple[int, str]] = {}
+        bufs: dict[int, bytearray] = {}
+        open_read_fds: list[int] = []
+        unforked: list[tuple[int, str, Path, list[str]]] = []
+
+        for idx, name, tp, t_args in heavy:
+            r_fd, w_fd = os.pipe()
+            try:
+                pid = os.fork()
+            except OSError:
+                os.close(r_fd)
+                os.close(w_fd)
+                unforked.append((idx, name, tp, t_args))
+                continue
+            if pid == 0:
+                os.close(r_fd)
+                for pfd in open_read_fds:
+                    try:
+                        os.close(pfd)
+                    except OSError:
+                        pass
+                try:
+                    rc_j, out_j = _invoke_tool_inproc(tp, t_args)
+                    payload = json.dumps({"rc": rc_j, "out": out_j}).encode("utf-8")
+                except BaseException as exc:
+                    payload = json.dumps({"rc": 1, "out": f"ERROR in worker {name}: {exc}\n"}).encode("utf-8")
+                try:
+                    view = memoryview(payload)
+                    off = 0
+                    while off < len(view):
+                        n = os.write(w_fd, view[off:])
+                        if n <= 0:
+                            break
+                        off += n
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+                    os._exit(0)
+            os.close(w_fd)
+            os.set_blocking(r_fd, False)
+            sel.register(r_fd, selectors.EVENT_READ, data=idx)
+            open_read_fds.append(r_fd)
+            kids[idx] = (pid, name)
+            bufs[idx] = bytearray()
+
+        for idx, name, tp, t_args in light + unforked:
+            if _can_run_inproc(tp):
+                results[idx] = _invoke_tool_inproc(tp, t_args)
+            else:
+                results[idx] = _invoke_tool(tp, t_args)
+
+        try:
+            while sel.get_map():
+                for key, _ in sel.select():
+                    fd = key.fileobj
+                    idx = key.data
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if chunk:
+                        bufs[idx].extend(chunk)
+                    else:
+                        sel.unregister(fd)
+                        os.close(fd)
+        finally:
+            for key in list(sel.get_map().values()):
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
+                try:
+                    os.close(key.fileobj)
+                except OSError:
+                    pass
+            sel.close()
+
+        for idx, (pid, name) in kids.items():
+            _, status = os.waitpid(pid, 0)
+            raw = bufs[idx].decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+                results[idx] = (int(data["rc"]), str(data["out"]))
+            except Exception:
+                results[idx] = (1, f"ERROR: in-process worker for {name} exited abnormally (status={status})\n")
+    else:
+        for idx, name, tp, t_args in indexed:
+            if _can_run_inproc(tp):
+                results[idx] = _invoke_tool_inproc(tp, t_args)
+            else:
+                results[idx] = _invoke_tool(tp, t_args)
+
+    ordered: list[tuple[str, str, int, str]] = []
+    for idx, (name, tp, t_args) in indexed:
+        cmd_str = " ".join([str(tp)] + t_args)
+        rc_j, out_j = results[idx]
+        ordered.append((name, cmd_str, rc_j, out_j))
+    return ordered
+
+
+def _chdir_repo_root() -> None:
+    """Chdir to git toplevel without spawning git when already at the repository/worktree root."""
+    if not os.environ.get("GIT_DIR") and not os.environ.get("GIT_WORK_TREE"):
+        dot_git = Path(".git")
+        if not dot_git.is_symlink():
+            if dot_git.is_dir() and (dot_git / "HEAD").is_file():
+                return
+            if dot_git.is_file():
+                try:
+                    if dot_git.read_text(encoding="utf-8", errors="replace").lstrip().lower().startswith("gitdir:"):
+                        return
+                except OSError:
+                    pass
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode == 0 and top.stdout.strip() and Path(top.stdout.strip()).is_dir():
+        os.chdir(top.stdout.strip())
+
+
+def _read_repo_preflight() -> tuple[str, str, str]:
+    """Read (full_sha, branch, dirty_pre) in 1 git subprocess via S.git_repo_snapshot() with safe fallback."""
+    snap_fn = getattr(S, "git_repo_snapshot", None)
+    if callable(snap_fn):
+        snap = snap_fn(untracked="normal", populate_cache=True)
+        if snap.get("ok"):
+            full_sha = str(snap.get("head_sha") or "") or "no-git"
+            branch = str(snap.get("branch") or "") or "unknown"
+            dirty_pre = "\n".join(snap.get("dirty_files") or ())
+            return full_sha, branch, dirty_pre
+        find_gd = getattr(S, "_find_git_dirs", None)
+        if callable(find_gd) and find_gd(os.getcwd()) is None:
+            return "no-git", "unknown", ""
+
+    r_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    full_sha = r_head.stdout.strip() if r_head.returncode == 0 and r_head.stdout.strip() else "no-git"
+    r_br = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
+    if r_br.returncode == 0 and r_br.stdout.strip():
+        branch = r_br.stdout.strip()
+    else:
+        r_ab = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
+        branch = r_ab.stdout.strip() if r_ab.returncode == 0 and r_ab.stdout.strip() else "unknown"
+    r_st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], capture_output=True, text=True)
+    dirty_pre = r_st.stdout.rstrip("\n") if r_st.returncode == 0 else ""
+    return full_sha, branch, dirty_pre
+
+
 def _is_tool_ready(tool_path: Path) -> bool:
     if not tool_path.is_file():
         return False
@@ -377,11 +733,9 @@ def _is_tool_ready(tool_path: Path) -> bool:
 
 
 def main() -> int:
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if top.returncode == 0 and top.stdout.strip() and Path(top.stdout.strip()).is_dir():
-        os.chdir(top.stdout.strip())
-
     cfg = _parse_args(sys.argv[1:])
+    _chdir_repo_root()
+
     mode: str = cfg["mode"]
     task: str = cfg["task"]
     lane: str = cfg["lane"]
@@ -396,17 +750,11 @@ def main() -> int:
     require_gitleaks: bool = cfg["require_gitleaks"]
     skip_ac: bool = cfg["skip_ac"]
     record_event: bool = cfg["record_event"]
+    subprocess_checks: bool = cfg["subprocess_checks"]
 
     start_epoch = time.time()
-    r_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
-    full_sha = r_head.stdout.strip() if r_head.returncode == 0 and r_head.stdout.strip() else "no-git"
+    full_sha, branch, dirty_pre = _read_repo_preflight()
     sha = full_sha[:7]
-    r_br = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
-    if r_br.returncode == 0 and r_br.stdout.strip():
-        branch = r_br.stdout.strip()
-    else:
-        r_ab = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
-        branch = r_ab.stdout.strip() if r_ab.returncode == 0 and r_ab.stdout.strip() else "unknown"
     safe_branch = _safe_token(branch, "unknown")
 
     if lane == "integration":
@@ -450,7 +798,7 @@ def main() -> int:
                 fh.write(line + "\n")
 
     try:
-        meta = _compute_gate_meta_inproc(cfg["base"], compute_sens=dry_run)
+        meta = _compute_gate_meta_inproc(cfg["base"], compute_sens=dry_run, cur_branch=branch)
     except ValueError as exc:
         print(f"[FAIL] base-resolve: unable to resolve base ref '{cfg['base'] or 'auto'}' ({exc})", file=sys.stderr)
         emit_done(2, "invalid-base", 1, 0)
@@ -469,9 +817,6 @@ def main() -> int:
             print(f"[FAIL] base-resolve: base '{base}' equals HEAD on '{safe_branch}' (pass real integration base)", file=sys.stderr)
             emit_done(2, "invalid-base", 1, 0)
             return 2
-
-    r_st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], capture_output=True, text=True)
-    dirty_pre = r_st.stdout.rstrip("\n") if r_st.returncode == 0 else ""
 
     if dry_run:
         dirty_cnt = len([ln for ln in dirty_pre.splitlines() if ln.strip()])
@@ -542,9 +887,14 @@ def main() -> int:
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
 
+    def _invoke_static_or_subproc(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+        if not subprocess_checks and _can_run_inproc(tool_path):
+            return _invoke_tool_inproc(tool_path, args, extra_env=extra_env)
+        return _invoke_tool(tool_path, args, extra_env=extra_env)
+
     def run_step(name: str, tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
         cmd_str = " ".join([str(tool_path)] + args)
-        rc, out = _invoke_tool(tool_path, args, extra_env=extra_env)
+        rc, out = _invoke_static_or_subproc(tool_path, args, extra_env=extra_env)
         record_step_result(name, cmd_str, rc, out)
         return rc, out
 
@@ -677,13 +1027,19 @@ def main() -> int:
         queue_static("lessons-reflect", "lessons-reflect", ["--check"])
 
     if static_jobs:
-        with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
-            futs = [
-                (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
-                for name, tp, t_args in static_jobs
-            ]
-            for name, cmd_str, fut in futs:
-                rc_j, out_j = fut.result()
+        if subprocess_checks:
+            with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
+                futs = [
+                    (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
+                    for name, tp, t_args in static_jobs
+                ]
+                for name, cmd_str, fut in futs:
+                    rc_j, out_j = fut.result()
+                    record_step_result(name, cmd_str, rc_j, out_j)
+        else:
+            for name, tp, t_args in static_jobs:
+                cmd_str = " ".join([str(tp)] + t_args)
+                rc_j, out_j = _invoke_static_or_subproc(tp, t_args)
                 record_step_result(name, cmd_str, rc_j, out_j)
 
     # 4a. Detached-worktree red->green mechanical proof
@@ -1053,7 +1409,7 @@ def main() -> int:
             diff_files, _ = S.git_diff_names(base, "HEAD")
             c_files = [p for p in diff_files if not p.startswith(S.META_PREFIXES) and not p.lower().endswith(".md")]
             for cf in c_files[:8]:
-                prc, pout = _invoke_tool(ci_bin, ["affected", cf, "--compact"])
+                prc, pout = _invoke_static_or_subproc(ci_bin, ["affected", cf, "--compact"])
                 out_l = pout.strip().splitlines()
                 if prc == 0 and out_l:
                     blast_lines.append(f"- `{cf}`: {out_l[0]}")

@@ -1,18 +1,39 @@
 #!/usr/bin/env python3
 """Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
 Usage:
-  scripts/verify/smort <verb> [args...]   (routes cleanly to scripts/verify/*)
-  scripts/verify/smort mcp                (pure-stdlib stdio MCP server, <=8 read-only tools, <5 KB schema)"""
+  scripts/verify/smort <verb> [args...]   (dispatches Python verbs in-process; SMORT_SUBPROCESS=1 forces subprocess)
+  scripts/verify/smort bench [--iterations N] [--json]
+  scripts/verify/smort mcp                (pure-stdlib warm stdio MCP server, <=8 read-only tools, <5 KB schema)"""
 from __future__ import annotations
-import json, re, subprocess, sys
+import contextlib, io, json, os, re, runpy, subprocess, sys, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 import _smort_lib as S
-import _smort_graph as G
-import _smort_viz as V
+
+_GRAPH_MOD = None
+_VIZ_MOD = None
+_WARM_DB_HANDLE = None
+_APPENDIX_CACHE: dict[tuple, tuple[tuple, dict]] = {}
+
+def _graph():
+    """Lazy-import _smort_graph only when needed (mcp, dashboard, bench)."""
+    global _GRAPH_MOD
+    if _GRAPH_MOD is None:
+        import _smort_graph as _g
+        _GRAPH_MOD = _g
+    return _GRAPH_MOD
+
+def _viz():
+    """Lazy-import _smort_viz only when rendering the unified offline dashboard."""
+    global _VIZ_MOD
+    if _VIZ_MOD is None:
+        import _smort_viz as _v
+        _VIZ_MOD = _v
+    return _VIZ_MOD
 
 VERB_MAP: dict[str, tuple[str, list[str]]] = {
     "resume": ("smort-resume", []),
@@ -133,11 +154,40 @@ MCP_TOOLS: list[dict] = [
 ]
 ALLOWED_MCP_TOOLS = {t["name"] for t in MCP_TOOLS}
 
+def _exec_verb_inproc(target: Path, cli_args: list[str]) -> int:
+    """Execute a scripts/verify/* Python script in-process via runpy, avoiding double-Python startup."""
+    sd = str(SCRIPT_DIR)
+    prev_argv = sys.argv
+    prev_path = list(sys.path)
+    prev_dwb = sys.dont_write_bytecode
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    try:
+        sys.argv = [str(target), *cli_args]
+        runpy.run_path(str(target), run_name="__main__")
+        return 0
+    except SystemExit as exc:
+        if exc.code is None:
+            return 0
+        if isinstance(exc.code, int):
+            return int(exc.code)
+        print(exc.code, file=sys.stderr)
+        return 1
+    finally:
+        sys.argv = prev_argv
+        sys.path[:] = prev_path
+        if sd not in sys.path:
+            sys.path.insert(0, sd)
+        sys.dont_write_bytecode = prev_dwb
+
 def _run_readonly_script(script_name: str, extra_args: list[str]) -> tuple[int, str]:
     target = SCRIPT_DIR / script_name
     if not target.is_file():
         return 1, f"ERROR: missing script {script_name}"
-    cmd = [sys.executable, "-B", str(target)] + extra_args
+    if script_name.endswith(".sh"):
+        cmd = [str(target)] + extra_args
+    else:
+        cmd = [sys.executable, "-B", str(target)] + extra_args
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
@@ -149,13 +199,137 @@ def _run_readonly_script(script_name: str, extra_args: list[str]) -> tuple[int, 
         combined = f"{out}\n{err}"
     return res.returncode, combined or f"(exit {res.returncode})"
 
+def _run_inproc_script(script_name: str, extra_args: list[str], *, force_inproc: bool = False) -> tuple[int, str]:
+    """Run a Python scripts/verify/* target in-process capturing stdout/stderr and redacting secrets."""
+    target = SCRIPT_DIR / script_name
+    if not target.is_file():
+        return 1, f"ERROR: missing script {script_name}"
+    if script_name.endswith(".sh") or (not force_inproc and os.environ.get("SMORT_SUBPROCESS") == "1"):
+        return _run_readonly_script(script_name, extra_args)
+    sd = str(SCRIPT_DIR)
+    prev_argv = sys.argv
+    prev_path = list(sys.path)
+    prev_dwb = sys.dont_write_bytecode
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    rc = 0
+    try:
+        sys.argv = [str(target), *extra_args]
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                runpy.run_path(str(target), run_name="__main__")
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int):
+                    rc = int(exc.code)
+                else:
+                    err_buf.write(f"{exc.code}\n")
+                    rc = 1
+    except Exception as exc:
+        err_buf.write(f"ERROR: {script_name} failed: {exc}\n")
+        rc = 1
+    finally:
+        sys.argv = prev_argv
+        sys.path[:] = prev_path
+        if sd not in sys.path:
+            sys.path.insert(0, sd)
+        sys.dont_write_bytecode = prev_dwb
+    out = S.redact_secrets(out_buf.getvalue().strip())
+    err = S.redact_secrets(err_buf.getvalue().strip())
+    combined = out if out else err
+    if rc != 0 and err and out:
+        combined = f"{out}\n{err}"
+    return rc, combined or f"(exit {rc})"
+
+def _close_warm_db_handle() -> None:
+    """Close and clear the persistent read-only SQLite WarmDbHandle."""
+    global _WARM_DB_HANDLE
+    handle = _WARM_DB_HANDLE
+    _WARM_DB_HANDLE = None
+    _APPENDIX_CACHE.clear()
+    if handle is not None:
+        with contextlib.suppress(Exception):
+            handle.close()
+
+def _appendix_state_sig(include_symbols: bool) -> tuple:
+    """Fast filesystem + git-ref signature so warm MCP smort_appendix skips redundant rebuilds without ever serving stale truth."""
+    cwd = os.getcwd()
+    git_sig_fn = getattr(S, "_git_state_sig", None)
+    git_sig = git_sig_fn(cwd) if callable(git_sig_fn) else None
+    watched = [
+        "PROJECT-MAP.md", "AUDIT.md", "PROGRAM.md", "verify/flaky.json",
+        "tasks", "tasks/archive", "verify/events", "docs/decisions",
+    ]
+    if include_symbols:
+        ci_p = S.find_existing_code_index_path()
+        if ci_p is not None:
+            watched.append(ci_p.as_posix())
+    entries: list[tuple[str, int, int]] = []
+    for rel in watched:
+        try:
+            st = os.stat(rel)
+            entries.append((rel, st.st_mtime_ns, st.st_size))
+        except OSError:
+            entries.append((rel, -1, -1))
+    for drel in ("tasks", "verify/events"):
+        dp = Path(drel)
+        if dp.is_dir():
+            for fp in sorted(dp.iterdir())[:200]:
+                try:
+                    st = fp.stat()
+                    entries.append((fp.as_posix(), st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+    return (cwd, git_sig, tuple(entries))
+
+def _get_warm_appendix(*, offline: bool, include_symbols: bool) -> dict:
+    """Return fingerprint-validated cached Living Codebase Appendix for warm MCP calls."""
+    sig = _appendix_state_sig(include_symbols)
+    key = (sig[0], bool(offline), bool(include_symbols))
+    hit = _APPENDIX_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    app = S.build_codebase_appendix("", offline=offline, include_symbols=include_symbols)
+    if len(_APPENDIX_CACHE) > 8:
+        _APPENDIX_CACHE.clear()
+    _APPENDIX_CACHE[key] = (sig, app)
+    return app
+
 def _ensure_warm_db() -> Path | None:
     """Return existing SQLite code-index DB without spawning a subprocess; build lazily only if absent."""
     db_path = S.resolve_code_index_db_path()
     if db_path.is_file():
         return db_path
-    _run_readonly_script("code-index", ["build", "--quiet"])
+    _run_inproc_script("code-index", ["build", "--quiet"])
     return db_path if db_path.is_file() else None
+
+def _get_warm_db_conn() -> tuple[Path | None, object | None]:
+    """Return (db_path, persistent read-only SQLite connection) backed by G.WarmDbHandle.
+    Re-creates handle only when db_path changes; auto-reloads transparently when DB/WAL changes."""
+    global _WARM_DB_HANDLE
+    dbp = _ensure_warm_db()
+    if dbp is None:
+        _close_warm_db_handle()
+        return None, None
+    import sqlite3
+    G = _graph()
+    resolved = dbp.resolve()
+    if _WARM_DB_HANDLE is None or _WARM_DB_HANDLE.db_path != resolved:
+        _close_warm_db_handle()
+        _WARM_DB_HANDLE = G.WarmDbHandle(resolved)
+    try:
+        conn = _WARM_DB_HANDLE.get()
+    except (FileNotFoundError, sqlite3.Error):
+        _close_warm_db_handle()
+        dbp2 = _ensure_warm_db()
+        if dbp2 is None:
+            return None, None
+        resolved = dbp2.resolve()
+        _WARM_DB_HANDLE = G.WarmDbHandle(resolved)
+        conn = _WARM_DB_HANDLE.get()
+    return resolved, conn
 
 def _inproc_section(heading: str, file_opt: str = "", max_chars: int = 8000) -> tuple[int, str]:
     """Warm in-process Markdown heading reader (zero subprocess spawn, safe_repo_path + redact_secrets)."""
@@ -222,19 +396,21 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         return True, f"Refused: unknown or non-read-only tool '{name}'."
     args = arguments if isinstance(arguments, dict) else {}
     if name == "smort_resume":
+        getattr(S, "invalidate_git_cache", lambda: None)()
         cli = ["--lane", str(args.get("lane") or "solo"), "--compact"]
         if args.get("agent"):
             cli += ["--agent", str(args["agent"])]
         if args.get("offline", True):
             cli.append("--offline")
-        rc, out = _run_readonly_script("smort-resume", cli)
+        rc, out = _run_inproc_script("smort-resume", cli)
         return rc != 0, out
     if name == "smort_search":
+        G = _graph()
         q = str(args.get("query") or "").strip()
         if not q:
             return True, "Missing required argument 'query'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
         kind = str(args.get("kind") or "all")
         if kind not in G.CORPUS_KINDS:
@@ -245,7 +421,7 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         payload = G.search_db(
             dbp, q, kind=kind, file_glob=str(args.get("file") or ""),
             top_n=top_n, context_lines=2, root_dir=Path.cwd(),
-            enable_literal_floor=True, include_graph=inc_g,
+            enable_literal_floor=True, include_graph=inc_g, conn=conn,
         )
         out = G.format_leane(payload, max_bytes=budget)
         if inc_g and payload.get("graph_edges"):
@@ -255,15 +431,14 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
             ) + "\n"
         return False, out.strip()
     if name == "smort_def":
+        G = _graph()
         sym = str(args.get("symbol") or "").strip()
         if not sym:
             return True, "Missing required argument 'symbol'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        conn = G.open_db(dbp, create=False)
         rc, defs = G.query_def(conn, sym)
-        conn.close()
         if rc != 0:
             return False, f'@no sym="{S.compact_escape(sym)}" why=not-found'
         lines = [
@@ -272,14 +447,13 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         ]
         return False, "\n".join(lines)
     if name == "smort_affected":
+        G = _graph()
         tgt = str(args.get("target") or "").strip()
         if not tgt:
             return True, "Missing required argument 'target'."
-        dbp = _ensure_warm_db()
-        if dbp is not None:
-            conn = G.open_db(dbp, create=False)
+        dbp, conn = _get_warm_db_conn()
+        if dbp is not None and conn is not None:
             rc, res = G.explain_target(conn, tgt)
-            conn.close()
             if rc == 0 and res["node"]["id"].startswith("file:"):
                 fp = res["node"]["path"]
                 down = res.get("downstream") or []
@@ -289,18 +463,17 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
                     if items:
                         lines.append(f"@{bkt}s {','.join(it['id'] for it in items[:8])}")
                 return False, "\n".join(lines)
-        rc, out = _run_readonly_script("code-index", ["affected", tgt, "--compact"])
+        rc, out = _run_inproc_script("code-index", ["affected", tgt, "--compact"])
         return rc not in (0, 3, 4), out
     if name == "smort_explain":
+        G = _graph()
         tgt = str(args.get("target") or "").strip()
         if not tgt:
             return True, "Missing required argument 'target'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        conn = G.open_db(dbp, create=False)
         rc, res = G.explain_target(conn, tgt)
-        conn.close()
         if rc != 0:
             return False, res.get("error", f"NOT FOUND: '{tgt}'")
         nd = res["node"]
@@ -322,16 +495,15 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
                 out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:70] for x in res[key][:6]))
         return False, "\n".join(out_ls)
     if name == "smort_path":
+        G = _graph()
         src = str(args.get("source") or "").strip()
         dst = str(args.get("target") or "").strip()
         if not src or not dst:
             return True, "Missing required arguments 'source' and 'target'."
-        dbp = _ensure_warm_db()
-        if dbp is None:
+        dbp, conn = _get_warm_db_conn()
+        if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        conn = G.open_db(dbp, create=False)
         rc, res = G.find_shortest_path(conn, src, dst)
-        conn.close()
         if rc != 0:
             return False, res.get("error", "NOT FOUND")
         out_ls = [f"Path {res['source']} -> {res['target']} ({len(res['hops'])} hop(s), weakest={res['weakest_confidence']}, cost={res['cost']}):"]
@@ -341,7 +513,7 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
     if name == "smort_appendix":
         offline = bool(args.get("offline", True))
         compact = bool(args.get("compact", False))
-        app = S.build_codebase_appendix("", offline=offline, include_symbols=not compact)
+        app = _get_warm_appendix(offline=offline, include_symbols=not compact)
         s = app["summary"]
         if compact:
             consts = app.get("constituents") or {}
@@ -402,53 +574,56 @@ def _write_jsonrpc_message(obj: dict, framed: bool) -> None:
     sys.stdout.flush()
 
 def run_mcp_server() -> None:
-    """Strictly read-only stdio JSON-RPC 2.0 MCP server (zero external deps)."""
-    while True:
-        msg, framed = _read_jsonrpc_message(sys.stdin)
-        if msg is None:
-            break
-        if not isinstance(msg, dict):
-            continue
-        req_id = msg.get("id")
-        method = str(msg.get("method") or "")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-
-        # Notifications have no id -> never reply
-        if req_id is None and method.startswith("notifications/"):
-            continue
-        if method == "initialize":
-            _write_jsonrpc_message({
-                "jsonrpc": "2.0", "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "smort", "version": "13.0"},
-                },
-            }, framed)
-        elif method == "ping":
-            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {}}, framed)
-        elif method == "tools/list":
-            _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}, framed)
-        elif method == "tools/call":
-            tname = str(params.get("name") or "")
-            targs = params.get("arguments") or {}
-            if tname not in ALLOWED_MCP_TOOLS:
-                _write_jsonrpc_message({
-                    "jsonrpc": "2.0", "id": req_id,
-                    "error": {"code": -32601, "message": f"Unknown or non-read-only tool: {tname}"},
-                }, framed)
+    """Strictly read-only stdio JSON-RPC 2.0 MCP server (zero external deps, persistent warm DB handle)."""
+    try:
+        while True:
+            msg, framed = _read_jsonrpc_message(sys.stdin)
+            if msg is None:
+                break
+            if not isinstance(msg, dict):
                 continue
-            is_err, text = _dispatch_mcp_tool(tname, targs)
-            _write_jsonrpc_message({
-                "jsonrpc": "2.0", "id": req_id,
-                "result": {"content": [{"type": "text", "text": S.redact_secrets(text)}], "isError": bool(is_err)},
-            }, framed)
-        else:
-            if req_id is not None:
+            req_id = msg.get("id")
+            method = str(msg.get("method") or "")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+            # Notifications have no id -> never reply
+            if req_id is None and method.startswith("notifications/"):
+                continue
+            if method == "initialize":
                 _write_jsonrpc_message({
                     "jsonrpc": "2.0", "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "smort", "version": "13.0"},
+                    },
                 }, framed)
+            elif method == "ping":
+                _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {}}, framed)
+            elif method == "tools/list":
+                _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}, framed)
+            elif method == "tools/call":
+                tname = str(params.get("name") or "")
+                targs = params.get("arguments") or {}
+                if tname not in ALLOWED_MCP_TOOLS:
+                    _write_jsonrpc_message({
+                        "jsonrpc": "2.0", "id": req_id,
+                        "error": {"code": -32601, "message": f"Unknown or non-read-only tool: {tname}"},
+                    }, framed)
+                    continue
+                is_err, text = _dispatch_mcp_tool(tname, targs)
+                _write_jsonrpc_message({
+                    "jsonrpc": "2.0", "id": req_id,
+                    "result": {"content": [{"type": "text", "text": S.redact_secrets(text)}], "isError": bool(is_err)},
+                }, framed)
+            else:
+                if req_id is not None:
+                    _write_jsonrpc_message({
+                        "jsonrpc": "2.0", "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }, framed)
+    finally:
+        _close_warm_db_handle()
 
 def run_dashboard_cli(args: list[str]) -> int:
     out_path = "verify/logs/dashboard.html"
@@ -472,20 +647,435 @@ def run_dashboard_cli(args: list[str]) -> int:
     if safe_out is None:
         print(f"ERROR: refusing to write dashboard to '{out_path}' (outside repo root or secret path).", file=sys.stderr)
         return 2
+    G = _graph()
+    V = _viz()
     dbp = _ensure_warm_db()
-    conn = G.open_db(dbp, create=False) if (dbp is not None and dbp.is_file()) else None
-    app = S.build_codebase_appendix("", offline=offline, include_symbols=False)
-    html_out = V.render_unified_dashboard(conn, title="smort Cockpit Dashboard", appendix_data=app, root_dir=Path.cwd())
-    if conn is not None:
-        conn.close()
+    conn = G.open_db(dbp, create=False, read_only=True) if (dbp is not None and dbp.is_file()) else None
+    try:
+        app = S.build_codebase_appendix("", offline=offline, include_symbols=False)
+        html_out = V.render_unified_dashboard(conn, title="smort Cockpit Dashboard", appendix_data=app, root_dir=Path.cwd())
+    finally:
+        if conn is not None:
+            conn.close()
     S.atomic_write_text(safe_out, html_out)
     print(f"OK: wrote unified offline smort dashboard to {out_path} ({len(html_out.encode('utf-8')):,} B).")
+    return 0
+
+def _summarize_ms(samples: list[float]) -> dict:
+    import statistics
+    if not samples:
+        return {"count": 0, "median_ms": None, "mean_ms": None, "min_ms": None, "max_ms": None, "samples_ms": []}
+    vals = [round(x, 3) for x in samples]
+    return {
+        "count": len(vals),
+        "median_ms": round(statistics.median(vals), 3),
+        "mean_ms": round(statistics.fmean(vals), 3),
+        "min_ms": round(min(vals), 3),
+        "max_ms": round(max(vals), 3),
+        "samples_ms": vals,
+    }
+
+def _detect_bench_accelerators(root: Path) -> dict[str, dict]:
+    """Detect optional native accelerators and compilers; probe smort-accel version when present."""
+    import importlib.util, shutil
+    accels: dict[str, dict] = {}
+    for tool_name in ("ftlc", "blood", "bgrep", "xerj", "clang", "gcc"):
+        found = shutil.which(tool_name)
+        accels[tool_name] = {"available": bool(found), "path": found}
+
+    accel_path: str | None = None
+    accel_source: str | None = None
+    local_rel = "verify/logs/smort-accel"
+    local_raw = root / local_rel
+    try:
+        safe_local = S.safe_repo_path(local_rel, root, allow_secret=False)
+        if safe_local is not None and not local_raw.is_symlink() and safe_local.is_file() and os.access(safe_local, os.X_OK):
+            accel_path = str(safe_local)
+            accel_source = local_rel
+    except OSError:
+        accel_path = None
+    if accel_path is None:
+        path_accel = shutil.which("smort-accel")
+        if path_accel:
+            accel_path = path_accel
+            accel_source = "PATH"
+
+    version_probe: dict | None = None
+    if accel_path is not None:
+        try:
+            pres = subprocess.run([accel_path, "version"], capture_output=True, text=True, timeout=2.0)
+            raw_out = S.redact_secrets((pres.stdout or "").strip())
+            raw_err = S.redact_secrets((pres.stderr or "").strip())
+            if pres.returncode == 0 and raw_out:
+                try:
+                    parsed = json.loads(raw_out)
+                    version_probe = {"ok": True, "rc": 0, "data": parsed}
+                except Exception:
+                    version_probe = {"ok": True, "rc": 0, "raw": raw_out[:300]}
+            else:
+                version_probe = {"ok": False, "rc": pres.returncode, "output": (raw_err or raw_out)[:300]}
+        except Exception as exc:
+            version_probe = {"ok": False, "rc": -1, "output": S.redact_secrets(str(exc))[:300]}
+
+    accels["smort_accel"] = {
+        "available": accel_path is not None,
+        "source": accel_source,
+        "path": accel_path,
+        "version_probe": version_probe,
+    }
+    try:
+        has_ts = importlib.util.find_spec("tree_sitter") is not None
+    except (ImportError, ValueError, AttributeError):
+        has_ts = False
+    accels["tree_sitter"] = {"available": bool(has_ts)}
+    return accels
+
+def _pick_bench_query(conn) -> str:
+    """Pick an existing indexed identifier token so SQLite search benchmark performs real work."""
+    import sqlite3
+    try:
+        for row in conn.execute("SELECT name FROM symbols WHERE length(name) >= 3 ORDER BY id LIMIT 50"):
+            cand = str(row[0] or "").strip()
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,40}", cand):
+                return cand
+        for row in conn.execute("SELECT title FROM chunks WHERE length(title) >= 3 ORDER BY id LIMIT 50"):
+            toks = re.findall(r"[A-Za-z][A-Za-z0-9_]{2,40}", str(row[0] or ""))
+            if toks:
+                return toks[0]
+    except sqlite3.Error:
+        pass
+    return "main"
+
+def run_bench_cli(args: list[str]) -> int:
+    """Read-only PLAYBOOK §4.4 alternating A/B performance & accelerator benchmark harness."""
+    iterations = 3
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort bench [--iterations N] [--json]")
+            return 0
+        if a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--iterations" and i + 1 < len(args):
+            try:
+                iterations = int(args[i + 1])
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{args[i + 1]}'", file=sys.stderr)
+                return 2
+            i += 2
+        elif a.startswith("--iterations="):
+            val_s = a.split("=", 1)[1]
+            try:
+                iterations = int(val_s)
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{val_s}'", file=sys.stderr)
+                return 2
+            i += 1
+        else:
+            print(f"USAGE: unknown bench flag '{a}'", file=sys.stderr)
+            return 2
+    if iterations < 1:
+        print(f"USAGE: --iterations must be >= 1, got {iterations}", file=sys.stderr)
+        return 2
+
+    import platform, sqlite3
+    root = Path.cwd().resolve()
+    os_str = f"{platform.system()} {platform.release()}"
+    arch_str = platform.machine() or "unknown"
+    py_str = platform.python_version()
+    cpus = os.cpu_count() or 1
+    measured_on = f"{os_str} ({arch_str}), Python {py_str}, {cpus} CPUs"
+
+    # 1. Python startup floor (python3 -B -c pass)
+    py_samples: list[float] = []
+    py_rc_ok = True
+    for _ in range(iterations):
+        t0 = time.perf_counter()
+        res = subprocess.run([sys.executable, "-B", "-c", "pass"], capture_output=True)
+        py_samples.append((time.perf_counter() - t0) * 1000.0)
+        if res.returncode != 0:
+            py_rc_ok = False
+    py_summary = _summarize_ms(py_samples)
+
+    # 2. Warm in-process SQLite search_db vs cold CLI code-index search --no-rebuild (read-only)
+    G = _graph()
+    dbp = S.resolve_code_index_db_path()
+    search_bench: dict
+    if dbp.is_file():
+        handle = G.WarmDbHandle(dbp.resolve())
+        try:
+            init_conn = handle.get()
+            query = _pick_bench_query(init_conn)
+            # Single untimed warmup query so SQLite page cache & FTS5 tables are primed fairly
+            G.search_db(dbp, query, top_n=10, context_lines=2, root_dir=root, enable_literal_floor=False, conn=init_conn)
+            warm_samples: list[float] = []
+            cold_samples: list[float] = []
+            warm_hits_list: list[int] = []
+            cold_hits_list: list[int] = []
+            warm_ok, cold_ok = True, True
+
+            def _step_warm() -> None:
+                nonlocal warm_ok
+                t0 = time.perf_counter()
+                try:
+                    c = handle.get()
+                    pl = G.search_db(
+                        dbp, query, top_n=10, context_lines=2,
+                        root_dir=root, enable_literal_floor=False, conn=c,
+                    )
+                    warm_hits_list.append(len(pl.get("results") or []))
+                except Exception:
+                    warm_ok = False
+                    warm_hits_list.append(-1)
+                warm_samples.append((time.perf_counter() - t0) * 1000.0)
+
+            def _step_cold() -> None:
+                nonlocal cold_ok
+                t0 = time.perf_counter()
+                res = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT_DIR / "code-index"), "search", query,
+                     "--no-rebuild", "--backend", "builtin", "--accel", "off", "--json"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                cold_samples.append((time.perf_counter() - t0) * 1000.0)
+                if res.returncode not in (0, 4):
+                    cold_ok = False
+                    cold_hits_list.append(-1)
+                    return
+                try:
+                    parsed = json.loads(res.stdout or "{}")
+                    cold_res = parsed.get("results") or []
+                    cold_hits_list.append(sum(1 for r in cold_res if r.get("source") != "on_disk"))
+                except Exception:
+                    cold_ok = False
+                    cold_hits_list.append(-1)
+
+            for idx in range(iterations):
+                if idx % 2 == 0:
+                    _step_warm()
+                    _step_cold()
+                else:
+                    _step_cold()
+                    _step_warm()
+        finally:
+            handle.close()
+        warm_s = _summarize_ms(warm_samples)
+        cold_s = _summarize_ms(cold_samples)
+        speedup_s = (
+            round(cold_s["median_ms"] / warm_s["median_ms"], 2)
+            if (warm_s["median_ms"] and cold_s["median_ms"] and warm_s["median_ms"] > 0)
+            else None
+        )
+        warm_hits_val = warm_hits_list[-1] if warm_hits_list else 0
+        cold_hits_val = cold_hits_list[-1] if cold_hits_list else 0
+        search_bench = {
+            "mode": "db_ab",
+            "db_available": True,
+            "query": query,
+            "warm_inproc": warm_s,
+            "cold_cli": cold_s,
+            "speedup": speedup_s,
+            "sanity": {
+                "warm_hits": warm_hits_val,
+                "cold_hits": cold_hits_val,
+                "hits_match": warm_hits_list == cold_hits_list,
+                "all_rc_ok": warm_ok and cold_ok,
+            },
+        }
+    else:
+        # Strictly read-only fallback when no code-index SQLite DB exists yet
+        mem_conn = sqlite3.connect(":memory:")
+        mem_conn.row_factory = sqlite3.Row
+        warm_samples = []
+        warm_hits_list = []
+        warm_ok = True
+        try:
+            G.ensure_schema(mem_conn)
+            fts_on = G.has_fts5(mem_conn)
+            G._insert_chunk(
+                mem_conn, fts_on, file="bench_probe.py", kind="code",
+                title="smort_bench_probe", symbol="smort_bench_probe",
+                start_line=1, end_line=1, raw_text="def smort_bench_probe(): return 1",
+            )
+            mem_conn.commit()
+            for _ in range(iterations):
+                t0 = time.perf_counter()
+                pl = G.search_db(
+                    Path(":memory:"), "smort_bench_probe", top_n=5, context_lines=1,
+                    root_dir=root, enable_literal_floor=False, conn=mem_conn,
+                )
+                warm_samples.append((time.perf_counter() - t0) * 1000.0)
+                warm_hits_list.append(len(pl.get("results") or []))
+        except Exception:
+            warm_ok = False
+        finally:
+            mem_conn.close()
+        search_bench = {
+            "mode": "in_memory_check",
+            "db_available": False,
+            "query": "smort_bench_probe",
+            "warm_inproc": _summarize_ms(warm_samples),
+            "cold_cli": None,
+            "speedup": None,
+            "note": "code-index SQLite DB absent; ran read-only in-memory SQLite check (run 'scripts/verify/smort index' for full A/B).",
+            "sanity": {
+                "warm_hits": warm_hits_list[-1] if warm_hits_list else 0,
+                "cold_hits": None,
+                "hits_match": True,
+                "all_rc_ok": warm_ok and all(h >= 1 for h in warm_hits_list),
+            },
+        }
+
+    # 3. Alternating A/B: in-process vs subprocess smort-resume --offline --compact (fallback smort-doctor --json)
+    if (SCRIPT_DIR / "smort-resume").is_file():
+        cli_target, cli_args = "smort-resume", ["--offline", "--compact"]
+    else:
+        cli_target, cli_args = "smort-doctor", ["--json"]
+    inproc_samples: list[float] = []
+    subproc_samples: list[float] = []
+    inproc_rcs: list[int] = []
+    subproc_rcs: list[int] = []
+    inproc_lines: list[int] = []
+    subproc_lines: list[int] = []
+
+    def _step_cli_inproc() -> None:
+        getattr(S, "invalidate_git_cache", lambda: None)()
+        t0 = time.perf_counter()
+        rc, out = _run_inproc_script(cli_target, cli_args, force_inproc=True)
+        inproc_samples.append((time.perf_counter() - t0) * 1000.0)
+        inproc_rcs.append(rc)
+        inproc_lines.append(len(out.splitlines()))
+
+    def _step_cli_subproc() -> None:
+        t0 = time.perf_counter()
+        rc, out = _run_readonly_script(cli_target, cli_args)
+        subproc_samples.append((time.perf_counter() - t0) * 1000.0)
+        subproc_rcs.append(rc)
+        subproc_lines.append(len(out.splitlines()))
+
+    for idx in range(iterations):
+        if idx % 2 == 0:
+            _step_cli_inproc()
+            _step_cli_subproc()
+        else:
+            _step_cli_subproc()
+            _step_cli_inproc()
+
+    inproc_s = _summarize_ms(inproc_samples)
+    subproc_s = _summarize_ms(subproc_samples)
+    cli_speedup = (
+        round(subproc_s["median_ms"] / inproc_s["median_ms"], 2)
+        if (inproc_s["median_ms"] and subproc_s["median_ms"] and inproc_s["median_ms"] > 0)
+        else None
+    )
+    cli_bench = {
+        "command": f"{cli_target} {' '.join(cli_args)}",
+        "inproc": inproc_s,
+        "subprocess": subproc_s,
+        "speedup": cli_speedup,
+        "sanity": {
+            "inproc_rc": inproc_rcs[-1] if inproc_rcs else None,
+            "subprocess_rc": subproc_rcs[-1] if subproc_rcs else None,
+            "inproc_lines": inproc_lines[-1] if inproc_lines else 0,
+            "subprocess_lines": subproc_lines[-1] if subproc_lines else 0,
+            "rc_match": inproc_rcs == subproc_rcs,
+            "lines_match": inproc_lines == subproc_lines,
+            "all_rc_ok": all(rc in (0, 2) for rc in inproc_rcs + subproc_rcs),
+        },
+    }
+
+    # 4. Optional native accelerators & compilers
+    accelerators = _detect_bench_accelerators(root)
+
+    all_sanity_ok = bool(
+        py_rc_ok
+        and search_bench["sanity"]["all_rc_ok"]
+        and search_bench["sanity"]["hits_match"]
+        and cli_bench["sanity"]["all_rc_ok"]
+        and cli_bench["sanity"]["rc_match"]
+    )
+
+    report = {
+        "measured_on": measured_on,
+        "host": {"os": os_str, "arch": arch_str, "python": py_str, "cpus": cpus},
+        "iterations": iterations,
+        "order": "alternating_AB",
+        "read_only": True,
+        "timings": {
+            "python_startup_floor": {**py_summary, "sanity": {"all_rc_ok": py_rc_ok}},
+            "search_sqlite_ab": search_bench,
+            "cli_dispatch_ab": cli_bench,
+        },
+        "accelerators": accelerators,
+        "playbook_4_4": {
+            "alternating_ab": True,
+            "recommended_min_iterations": 5,
+            "iterations_run": iterations,
+            "read_only": True,
+            "all_sanity_ok": all_sanity_ok,
+        },
+    }
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print(f"smort bench (PLAYBOOK §4.4 alternating A/B, iterations={iterations}, read-only)")
+    print(f"Measured on: {measured_on}")
+    print(
+        f"  Python startup floor (python3 -B -c pass): "
+        f"median={py_summary['median_ms']} ms (min={py_summary['min_ms']}, max={py_summary['max_ms']}) [ok={py_rc_ok}]"
+    )
+    if search_bench["db_available"]:
+        ws = search_bench["warm_inproc"]
+        cs = search_bench["cold_cli"]
+        sn = search_bench["sanity"]
+        print(
+            f"  SQLite search A/B (query={search_bench['query']!r}): "
+            f"warm={ws['median_ms']} ms vs cold={cs['median_ms']} ms ({search_bench['speedup']}x) "
+            f"[hits: warm={sn['warm_hits']}, cold={sn['cold_hits']}, match={sn['hits_match']}]"
+        )
+    else:
+        ws = search_bench["warm_inproc"]
+        sn = search_bench["sanity"]
+        print(
+            f"  SQLite search check (in-memory, DB absent): "
+            f"median={ws['median_ms']} ms [hits={sn['warm_hits']}, ok={sn['all_rc_ok']}]"
+        )
+    cs_in = cli_bench["inproc"]
+    cs_sp = cli_bench["subprocess"]
+    cs_sn = cli_bench["sanity"]
+    print(
+        f"  CLI dispatch A/B ({cli_bench['command']}): "
+        f"in-proc={cs_in['median_ms']} ms vs subproc={cs_sp['median_ms']} ms ({cli_bench['speedup']}x) "
+        f"[rc={cs_sn['inproc_rc']}/{cs_sn['subprocess_rc']}, lines={cs_sn['inproc_lines']}/{cs_sn['subprocess_lines']}]"
+    )
+    accel_parts: list[str] = []
+    for k in ("ftlc", "blood", "bgrep", "xerj", "smort_accel", "tree_sitter", "clang", "gcc"):
+        info = accelerators[k]
+        state = "present" if info["available"] else "absent"
+        if k == "smort_accel" and info["available"]:
+            vp = info.get("version_probe") or {}
+            if vp.get("ok") and isinstance(vp.get("data"), dict):
+                eng = vp["data"].get("engine", "smort-accel")
+                lang = vp["data"].get("lang", "")
+                ops = len(vp["data"].get("ops") or [])
+                state = f"present ({info['source']}; probe={eng}/{lang}, {ops} ops)"
+            else:
+                state = f"present ({info['source']}; probe_rc={vp.get('rc')})"
+        accel_parts.append(f"{k}={state}")
+    print("  Accelerators: " + ", ".join(accel_parts))
+    note_iter = " (use --iterations 5+ for publishable PLAYBOOK §4.4 claims)" if iterations < 5 else ""
+    print(f"  PLAYBOOK §4.4 sanity: ok={all_sanity_ok}, alternating_AB=True, read_only=True{note_iter}")
     return 0
 
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard"]))
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench"]))
         print("smort — unified zero-dependency CLI & read-only stdio MCP server")
         print(f"Verbs: {verbs}")
         print("Examples:")
@@ -494,6 +1084,7 @@ def main() -> None:
         print("  scripts/verify/smort explain src/auth/guard.py")
         print("  scripts/verify/smort path src/api/routes.py src/db/repo.py")
         print("  scripts/verify/smort dashboard --out verify/logs/dashboard.html")
+        print("  scripts/verify/smort bench --iterations 3")
         print("  scripts/verify/smort mcp")
         sys.exit(0)
     verb = args[0].lower()
@@ -502,6 +1093,8 @@ def main() -> None:
         return
     if verb == "dashboard":
         sys.exit(run_dashboard_cli(args[1:]))
+    if verb == "bench":
+        sys.exit(run_bench_cli(args[1:]))
     if verb not in VERB_MAP:
         print(f"USAGE: unknown smort verb '{verb}'. Run 'scripts/verify/smort --help' for available verbs.", file=sys.stderr)
         sys.exit(2)
@@ -510,12 +1103,15 @@ def main() -> None:
     if not target.is_file():
         print(f"ERROR: missing target script {target}", file=sys.stderr)
         sys.exit(1)
-    if script_name.endswith(".sh"):
-        cmd = [str(target)] + prefix + args[1:]
-    else:
-        cmd = [sys.executable, "-B", str(target)] + prefix + args[1:]
-    res = subprocess.run(cmd)
-    sys.exit(res.returncode)
+    cli_args = prefix + args[1:]
+    if script_name.endswith(".sh") or os.environ.get("SMORT_SUBPROCESS") == "1":
+        if script_name.endswith(".sh"):
+            cmd = [str(target)] + cli_args
+        else:
+            cmd = [sys.executable, "-B", str(target)] + cli_args
+        res = subprocess.run(cmd)
+        sys.exit(res.returncode)
+    sys.exit(_exec_verb_inproc(target, cli_args))
 
 if __name__ == "__main__":
     main()
