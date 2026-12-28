@@ -1890,7 +1890,282 @@ def query_cross_artifact_context(conn: sqlite3.Connection, files: list[str], con
         "lessons": sorted(lessons.values(), key=lambda x: x["id"]),
     }
 
-def explain_target(conn: sqlite3.Connection, target: str, base_ref: str = "", offline: bool = True) -> tuple[int, dict]:
+_INC_TABLE_ROW_RE = re.compile(r"^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$")
+_INC_BOLD_KV_RE = re.compile(r"^\s*(?:[-*]\s+)?\*\*([A-Za-z0-9 _/-]{1,40}):?\*\*:?\s*(.+?)\s*$")
+_INC_ID_TOKEN_RE = re.compile(r"\bINC-[A-Za-z0-9._-]{1,64}\b")
+_INC_CONST_RE = re.compile(r"\bS\d+(?:\.C\d+(?:\.M\d+)?)?\b")
+_INC_TASK_RE = re.compile(r"\bT-0*[1-9]\d*\b")
+_INC_BACKTICK_PATH_RE = re.compile(r"`([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)(?::\d+)?`")
+_INC_CLOSED_STATUSES = frozenset({"closed", "resolved", "done", "archived", "wontfix"})
+
+
+def _strip_leading_dot_slash(p: str) -> str:
+    s = str(p or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def _strip_incident_fm_and_untrusted(raw: str) -> str:
+    """Return trusted Markdown body after optional YAML frontmatter and before <untrusted_source>."""
+    lines = raw.splitlines()
+    start_idx = 0
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, min(len(lines), 120)):
+            s = lines[idx].strip()
+            if s == "---":
+                start_idx = idx + 1
+                break
+            if s and not s.startswith("#") and ":" not in s and not s.startswith("- "):
+                break
+    body = "\n".join(lines[start_idx:])
+    low = body.lower()
+    cut = len(body)
+    for marker in ("<untrusted_source", "\n## untrusted evidence"):
+        pos = low.find(marker)
+        if pos != -1 and pos < cut:
+            cut = pos
+    if low.startswith("## untrusted evidence"):
+        cut = 0
+    return body[:cut]
+
+
+def load_incident_dossiers(
+    root_dir: Path | str | None = None,
+    *,
+    only_open: bool = False,
+    include_trusted_text: bool = False,
+) -> list[dict]:
+    """Safely parse verify/incidents/INC-*.md dossiers (skipping symlinks, redacting all text)."""
+    base = Path(root_dir) if root_dir is not None else Path.cwd()
+    verify_dir = base / "verify"
+    inc_dir = verify_dir / "incidents"
+    if not inc_dir.is_dir() or verify_dir.is_symlink() or inc_dir.is_symlink():
+        return []
+    try:
+        root_res = base.resolve()
+        inc_res = inc_dir.resolve()
+    except OSError:
+        return []
+    if not inc_res.is_relative_to(root_res):
+        return []
+
+    out: list[dict] = []
+    for p in sorted(inc_dir.glob("INC-*.md")):
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            p_res = p.resolve()
+            if not p_res.is_relative_to(root_res):
+                continue
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size > 262_144:
+                with p_res.open("rb") as fh:
+                    raw = fh.read(262_144).decode("utf-8", errors="replace")
+            else:
+                raw = p_res.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        fm = S.parse_fm(raw, require=False)
+        trusted_raw = _strip_incident_fm_and_untrusted(raw)
+        trusted_red = S.redact_secrets(trusted_raw)
+
+        table: dict[str, str] = {}
+        bold_fields: dict[str, str] = {}
+        h1_title = ""
+        for ln in trusted_red.splitlines():
+            ls = ln.strip()
+            if not h1_title and ls.startswith("# "):
+                h1_title = ls[2:].strip()
+            tm = _INC_TABLE_ROW_RE.match(ln)
+            if tm:
+                rk = re.sub(r"[^a-z0-9]+", "_", tm.group(1).strip().lower()).strip("_")
+                rv = tm.group(2).replace("`", "").strip()
+                if rk and rk != "field" and not set(rv).issubset({"-", ":", " "}):
+                    table.setdefault(rk, rv)
+                continue
+            bm = _INC_BOLD_KV_RE.match(ln)
+            if bm:
+                bk = re.sub(r"[^a-z0-9]+", "_", bm.group(1).strip().lower()).strip("_")
+                bv = bm.group(2).strip()
+                if bk and bv:
+                    bold_fields.setdefault(bk, bv)
+
+        def _pick(*vals: object) -> str:
+            for v in vals:
+                if v is None:
+                    continue
+                s = S.redact_secrets(str(v)).strip()
+                if s:
+                    return s
+            return ""
+
+        inc_id = _pick(fm.get("id"), fm.get("incident_id"), table.get("incident_id"), bold_fields.get("incident_id"))
+        if not inc_id:
+            m_id = _INC_ID_TOKEN_RE.search(h1_title)
+            inc_id = m_id.group(0) if m_id else p.stem
+        inc_id = inc_id[:80]
+
+        severity = _pick(fm.get("severity"), table.get("severity"), bold_fields.get("severity"), "unknown").lower()[:32]
+        status = _pick(fm.get("status"), table.get("status"), bold_fields.get("status"), "open").lower()[:32]
+        if only_open and status in _INC_CLOSED_STATUSES:
+            continue
+
+        culprit = _pick(
+            fm.get("culprit_sha"),
+            fm.get("blocked_sha"),
+            fm.get("sha"),
+            table.get("culprit_sha"),
+            table.get("blocked_sha"),
+            bold_fields.get("culprit_sha"),
+            bold_fields.get("blocked_sha"),
+        )
+        if culprit.lower() in ("none", "n/a", "unknown", "-"):
+            culprit = ""
+        culprit = culprit[:64]
+
+        blocked = _pick(fm.get("blocked_sha"), table.get("blocked_sha"), bold_fields.get("blocked_sha"), culprit)
+        if blocked.lower() in ("none", "n/a", "unknown", "-"):
+            blocked = ""
+        blocked = blocked[:64]
+
+        summary = _pick(
+            fm.get("summary"),
+            fm.get("title"),
+            bold_fields.get("summary"),
+            bold_fields.get("title"),
+            table.get("summary"),
+            table.get("title"),
+            bold_fields.get("reason"),
+            h1_title,
+            inc_id,
+        )
+        summary = re.sub(r"\s+", " ", summary).strip()[:200]
+
+        category = _pick(fm.get("category"), table.get("category"), bold_fields.get("category"))[:64]
+        service = _pick(fm.get("service"), table.get("service_env"), table.get("service"), bold_fields.get("service"))[:80]
+        started_at = _pick(fm.get("started_at"), table.get("started_at"), bold_fields.get("started_at"))[:40]
+
+        consts_set: dict[str, None] = {}
+        for c in S.as_list(fm.get("constituents")):
+            cs = S.redact_secrets(str(c)).strip()
+            if cs and cs.lower() != "none":
+                consts_set[cs] = None
+        for c in _INC_CONST_RE.findall(f"{table.get('constituents', '')} {trusted_red}"):
+            consts_set[c] = None
+
+        tasks_set: dict[str, None] = {}
+        for t in S.as_list(fm.get("tasks")) + S.as_list(fm.get("linked_tasks")):
+            ts = S.redact_secrets(str(t)).strip().upper()
+            if ts and ts != "NONE":
+                tasks_set[ts] = None
+        for t in _INC_TASK_RE.findall(f"{table.get('linked_tasks', '')} {trusted_red}"):
+            tasks_set[t.upper()] = None
+
+        files_set: dict[str, None] = {}
+        for f_item in S.as_list(fm.get("files")) + S.as_list(fm.get("matched_files")) + S.as_list(fm.get("culprit_files")):
+            fn = _strip_leading_dot_slash(S.redact_secrets(str(f_item)))
+            if fn and fn.lower() != "none":
+                files_set[fn] = None
+        for m_fp in _INC_BACKTICK_PATH_RE.findall(trusted_red):
+            fn = _strip_leading_dot_slash(m_fp)
+            if fn:
+                files_set[fn] = None
+
+        rec: dict = {
+            "id": inc_id,
+            "severity": severity,
+            "status": status,
+            "culprit_sha": culprit,
+            "blocked_sha": blocked,
+            "summary": summary,
+            "category": category,
+            "service": service,
+            "started_at": started_at,
+            "path": f"verify/incidents/{p.name}",
+            "constituents": list(consts_set.keys())[:20],
+            "tasks": list(tasks_set.keys())[:20],
+            "files": list(files_set.keys())[:30],
+        }
+        if include_trusted_text:
+            rec["_trusted_text"] = trusted_red
+        out.append(rec)
+    return out
+
+
+def find_matching_incidents(
+    root_dir: Path | str | None,
+    *,
+    files: list[str] | None = None,
+    constituents: list[str] | None = None,
+    tasks: list[str] | None = None,
+    limit: int = 6,
+) -> list[dict]:
+    """Return up to `limit` redacted open incidents referencing any of the given files, constituents, or tasks."""
+    dossiers = load_incident_dossiers(root_dir, only_open=True, include_trusted_text=True)
+    if not dossiers:
+        return []
+    norm_files = [_strip_leading_dot_slash(f) for f in (files or []) if str(f or "").strip()]
+    norm_consts = [str(c).strip().upper() for c in (constituents or []) if str(c or "").strip()]
+    norm_tasks = [str(t).strip().upper() for t in (tasks or []) if str(t or "").strip()]
+    if not norm_files and not norm_consts and not norm_tasks:
+        return []
+
+    file_pats = [(fp, re.compile(rf"(?<![A-Za-z0-9._/-]){re.escape(fp)}(?![A-Za-z0-9._/-])")) for fp in norm_files]
+    const_pats = [(c, re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(c)}(?![A-Za-z0-9._-])", re.I)) for c in norm_consts]
+    task_pats = [(t, re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(t)}(?![A-Za-z0-9_-])", re.I)) for t in norm_tasks]
+
+    hits: list[dict] = []
+    for inc in dossiers:
+        txt = inc.get("_trusted_text") or ""
+        inc_files = set(inc.get("files") or [])
+        inc_consts = {c.upper() for c in (inc.get("constituents") or [])}
+        inc_tasks = {t.upper() for t in (inc.get("tasks") or [])}
+        matched_by: list[str] = []
+
+        for fp, pat in file_pats:
+            if fp in inc_files or pat.search(txt):
+                matched_by.append(f"file:{fp}")
+        for c, pat in const_pats:
+            if c in inc_consts or pat.search(txt):
+                matched_by.append(f"constituent:{c}")
+        for t, pat in task_pats:
+            if t in inc_tasks or pat.search(txt):
+                matched_by.append(f"task:{t}")
+
+        if not matched_by:
+            continue
+        inc_id = S.redact_secrets(inc["id"])
+        sev = S.redact_secrets(inc["severity"])
+        st = S.redact_secrets(inc["status"])
+        summ = S.redact_secrets(inc["summary"])
+        label = S.redact_secrets(f"{inc_id} [{sev}/{st}] {summ}")[:120]
+        hits.append({
+            "id": inc_id,
+            "label": label,
+            "severity": sev,
+            "status": st,
+            "culprit_sha": S.redact_secrets(inc["culprit_sha"]),
+            "blocked_sha": S.redact_secrets(inc["blocked_sha"]),
+            "summary": summ,
+            "path": S.redact_secrets(inc["path"]),
+            "matched_by": [S.redact_secrets(m) for m in matched_by[:6]],
+        })
+        if len(hits) >= max(1, int(limit)):
+            break
+    return hits
+
+
+def explain_target(
+    conn: sqlite3.Connection,
+    target: str,
+    base_ref: str = "",
+    offline: bool = True,
+    root_dir: Path | None = None,
+) -> tuple[int, dict]:
     """1-call unified dossier for a file, symbol, constituent, or community (structure + cross-artifacts + live truth)."""
     matches, mkind = _resolve_node(conn, target)
     if not matches:
@@ -1930,8 +2205,31 @@ def explain_target(conn: sqlite3.Connection, target: str, base_ref: str = "", of
     ]
     ctx = query_cross_artifact_context(conn, files_for_ctx, [cid] if cid else [])
 
+    # Fast-path open incident lookup: 0 extra work when verify/incidents/ does not exist.
+    base_root = Path(root_dir) if root_dir is not None else Path.cwd()
+    inc_dir = base_root / "verify" / "incidents"
+    incidents_out: list[dict] = []
+    if inc_dir.is_dir() and not inc_dir.is_symlink() and not (base_root / "verify").is_symlink():
+        task_ids = [str(t.get("id") or "") for t in (ctx.get("tasks") or []) if t.get("id")]
+        if nid.startswith("task:"):
+            self_tid = nid.removeprefix("task:")
+            if self_tid and self_tid not in task_ids:
+                task_ids.insert(0, self_tid)
+        const_ids = [cid] if cid else []
+        for mc in S.as_list(meta.get("constituents")):
+            mcs = str(mc).strip()
+            if mcs and mcs not in const_ids:
+                const_ids.append(mcs)
+        incidents_out = find_matching_incidents(
+            base_root,
+            files=files_for_ctx,
+            constituents=const_ids,
+            tasks=task_ids,
+            limit=6,
+        )
+
     truth = None
-    if cid and Path("PROJECT-MAP.md").is_file():
+    if cid and (base_root / "PROJECT-MAP.md").is_file():
         fresh = S.compute_constituent_freshness(base_ref=base_ref)
         truth = fresh.get(cid)
 
@@ -1944,6 +2242,7 @@ def explain_target(conn: sqlite3.Connection, target: str, base_ref: str = "", of
         "upstream": upstream[:25],
         "downstream": downstream[:25],
         **ctx,
+        "incidents": incidents_out,
     }
 
 # ---------------------------------------------------------------------------

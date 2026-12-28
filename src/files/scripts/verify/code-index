@@ -3540,7 +3540,12 @@ def detect_native_accelerators(root_dir: Path | None = None) -> dict[str, str | 
     smort_accel: str | None = None
     local_accel = root / "verify/logs/smort-accel"
     try:
-        if not local_accel.is_symlink() and local_accel.is_file() and os.access(local_accel, os.X_OK):
+        if (
+            not local_accel.is_symlink()
+            and local_accel.is_file()
+            and local_accel.resolve().is_relative_to(root)
+            and os.access(local_accel, os.X_OK)
+        ):
             smort_accel = str(local_accel)
     except OSError:
         smort_accel = None
@@ -3573,6 +3578,232 @@ def _probe_smort_accel(accel_bin: str | None, op: str, payload: dict, *, timeout
         return parsed
     except Exception:
         return None
+
+def _run_smort_accel_literal_floor(
+    accel_bin: str | None,
+    root_dir: Path,
+    terms: list[str],
+    *,
+    db_path: Path | None = None,
+    verified_fresh: bool = False,
+    file_glob: str = "",
+    exclude_files: set[str] | None = None,
+    top_n: int = 5,
+    context_lines: int = 2,
+    timeout: float = 2.0,
+) -> list[dict] | None:
+    """Optional C23 `smort-accel literal-search` accelerator with strict repo-confinement,
+    non-symlink & non-secret filtering, argv chunking (<=500 files/call), and mandatory S.redact_secrets().
+    Returns None on any failure, timeout, invalid JSON, or older binary so pure-Python fallback runs."""
+    if not accel_bin or not terms:
+        return None
+    search_terms: list[str] = []
+    for raw_t in terms:
+        tl = str(raw_t or "").strip()
+        if tl and tl not in search_terms:
+            search_terms.append(tl)
+        if tl == "cpp" and "c++" not in search_terms:
+            search_terms.append("c++")
+        elif tl == "csharp" and "c#" not in search_terms:
+            search_terms.append("c#")
+        elif tl == "fsharp" and "f#" not in search_terms:
+            search_terms.append("f#")
+    if not search_terms:
+        return None
+
+    root_res = root_dir.resolve()
+    excl = exclude_files or set()
+
+    cands: list[str] | None = None
+    if verified_fresh and db_path is not None and db_path.is_file():
+        try:
+            conn = G.open_db(db_path, create=False, read_only=True)
+            try:
+                cands = [r["path"] for r in conn.execute("SELECT path FROM files WHERE skipped_reason = '' ORDER BY path").fetchall()]
+            finally:
+                conn.close()
+        except Exception:
+            cands = None
+    if cands is None:
+        try:
+            res_ls = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                cwd=str(root_res),
+                capture_output=True,
+                timeout=timeout,
+            )
+            if res_ls.returncode != 0:
+                return None
+            cands = [s for s in res_ls.stdout.decode("utf-8", errors="replace").split("\0") if s]
+        except (subprocess.SubprocessError, OSError):
+            return None
+
+    safe_files: list[str] = []
+    seen_cands: set[str] = set()
+    for raw_rel in cands:
+        rel = S.norm_rel_path(raw_rel)
+        if not rel or rel == "." or rel in excl or rel in seen_cands:
+            continue
+        if rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")):
+            continue
+        if S.is_secret_review_path(rel) or S.is_env_file(rel):
+            continue
+        p_obj = Path(rel)
+        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts):
+            continue
+        if file_glob and not (fnmatch.fnmatch(rel, file_glob) or fnmatch.fnmatch(p_obj.name, file_glob)):
+            continue
+        safe_p = S.safe_repo_path(rel, root_res, allow_secret=False)
+        if safe_p is None:
+            continue
+        direct_p = root_res / rel
+        if safe_p != direct_p:
+            continue
+        try:
+            st = os.lstat(direct_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 262_144:
+                continue
+        except OSError:
+            continue
+        seen_cands.add(rel)
+        safe_files.append(rel)
+
+    if not safe_files:
+        return []
+
+    max_total_files = 10_000
+    if len(safe_files) > max_total_files:
+        safe_files = safe_files[:max_total_files]
+    chunk_size = 500
+    max_hits = min(500, max(top_n * 6, 30))
+    deadline = time.monotonic() + timeout
+    file_hits_by_path: dict[str, list[tuple[int, float, str]]] = {}
+
+    for i in range(0, len(safe_files), chunk_size):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            return None
+        chunk = safe_files[i : i + chunk_size]
+        chunk_set = set(chunk)
+        cmd = [
+            accel_bin,
+            "literal-search",
+            "--max-hits", str(max_hits),
+            "--max-per-file", "3",
+        ]
+        for t in search_terms:
+            cmd.extend(["--term", t])
+        cmd.append("--")
+        cmd.extend(chunk)
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(root_res),
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        try:
+            parsed = json.loads(res.stdout)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("hits"), list):
+            return None
+
+        for item in parsed["hits"]:
+            if not isinstance(item, dict):
+                continue
+            fp_rel = S.norm_rel_path(str(item.get("file") or ""))
+            if not fp_rel or fp_rel not in chunk_set or fp_rel in excl:
+                continue
+            if S.is_secret_review_path(fp_rel) or S.is_env_file(fp_rel):
+                continue
+            try:
+                lno = max(1, int(item.get("line") or 1))
+                raw_sc = float(item.get("score") or 1.0)
+            except (TypeError, ValueError):
+                continue
+            raw_snip = S.redact_secrets(str(item.get("snippet") or ""))
+            file_hits_by_path.setdefault(fp_rel, []).append((lno, raw_sc, raw_snip))
+
+    if not file_hits_by_path:
+        return []
+
+    ranked: list[tuple[float, dict]] = []
+    for rel, entries in file_hits_by_path.items():
+        safe_p = S.safe_repo_path(rel, root_res, allow_secret=False)
+        if safe_p is None or safe_p != (root_res / rel):
+            continue
+        lines: list[str] | None = None
+        try:
+            st = os.lstat(safe_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                continue
+            raw_b = safe_p.read_bytes()
+            if b"\x00" in raw_b[:8192]:
+                continue
+            lines = raw_b.decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = None
+
+        best_sc = 0.0
+        best_ln = 1
+        best_snip = ""
+        if lines:
+            entries.sort(key=lambda x: (-x[1], x[0]))
+            if len(terms) == 1 or entries[0][1] >= len(terms):
+                for lno, raw_sc, _ in entries:
+                    clamped = max(1, min(len(lines), lno))
+                    win = G.normalize_tech_text("\n".join(lines[max(0, clamped - 3) : min(len(lines), clamped + 2)])).lower()
+                    sc = sum(1.0 + len(t) * 0.15 for t in terms if t in win) or raw_sc
+                    if sc > best_sc:
+                        best_sc, best_ln = sc, clamped
+            else:
+                low_all = G.normalize_tech_text("\n".join(lines)).lower()
+                matched_t = [t for t in terms if t in low_all]
+                for idx, _ in enumerate(lines, 1):
+                    win = G.normalize_tech_text("\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 2)])).lower()
+                    sc = sum(1.0 + len(t) * 0.15 for t in matched_t if t in win)
+                    if sc > best_sc:
+                        best_sc, best_ln = sc, idx
+            if best_sc > 0:
+                ws = max(1, best_ln - context_lines)
+                we = min(len(lines), best_ln + context_lines)
+                best_snip = "\n".join(S.redact_secrets(lines[idx - 1]) for idx in range(ws, we + 1))
+                ranked.append((best_sc, {
+                    "score": round(best_sc, 3),
+                    "file": rel,
+                    "kind": "code",
+                    "title": f"{Path(rel).name} [on disk]",
+                    "start_line": ws,
+                    "end_line": we,
+                    "snippet_range": f"{rel}:L{ws}-L{we}",
+                    "snippet": S.redact_secrets(best_snip),
+                    "symbols": [],
+                    "source": "on_disk",
+                }))
+        else:
+            entries.sort(key=lambda x: (-x[1], x[0]))
+            lno, raw_sc, raw_snip = entries[0]
+            ranked.append((raw_sc, {
+                "score": round(raw_sc, 3),
+                "file": rel,
+                "kind": "code",
+                "title": f"{Path(rel).name} [on disk]",
+                "start_line": lno,
+                "end_line": lno,
+                "snippet_range": f"{rel}:L{lno}-L{lno}",
+                "snippet": S.redact_secrets(raw_snip),
+                "symbols": [],
+                "source": "on_disk",
+            }))
+
+    ranked.sort(key=lambda x: (-x[0], x[1]["file"]))
+    return [h for _, h in ranked[:top_n]]
 
 def _bgrep_literal_floor(
     bgrep_bin: str | None,
@@ -3845,55 +4076,13 @@ def cmd_search(
                     accels["bgrep"], root_dir, terms, file_glob=file_glob,
                     exclude_files=excl_files, top_n=need_n, context_lines=context_lines,
                 )
-            elif accel in ("auto", "ftlc") and accels.get("smort_accel"):
-                probe = _probe_smort_accel(
-                    accels["smort_accel"], "literal_floor",
-                    {"terms": terms, "file_glob": file_glob, "top_n": need_n, "context_lines": context_lines},
+            if floor_hits is None and accel in ("auto", "ftlc") and accels.get("smort_accel"):
+                floor_hits = _run_smort_accel_literal_floor(
+                    accels["smort_accel"], root_dir, terms,
+                    db_path=db_path, verified_fresh=verified_fresh,
+                    file_glob=file_glob, exclude_files=excl_files,
+                    top_n=need_n, context_lines=context_lines,
                 )
-                if probe and isinstance(probe.get("results"), list):
-                    root_res = root_dir.resolve()
-                    clean_hits: list[dict] = []
-                    seen_fp: set[str] = set()
-                    for item in probe["results"][: max(need_n * 2, need_n)]:
-                        if len(clean_hits) >= need_n:
-                            break
-                        if not isinstance(item, dict):
-                            continue
-                        fp_rel = S.norm_rel_path(str(item.get("file") or ""))
-                        if not fp_rel or fp_rel in excl_files or fp_rel in seen_fp:
-                            continue
-                        if fp_rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")):
-                            continue
-                        p_obj = Path(fp_rel)
-                        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts):
-                            continue
-                        if file_glob and not (fnmatch.fnmatch(fp_rel, file_glob) or fnmatch.fnmatch(p_obj.name, file_glob)):
-                            continue
-                        safe_p = S.safe_repo_path(fp_rel, root_res, allow_secret=False)
-                        if safe_p is None:
-                            continue
-                        try:
-                            if (root_res / fp_rel).is_symlink():
-                                continue
-                            sl = max(1, int(item.get("start_line") or 1))
-                            el = max(sl, int(item.get("end_line") or sl))
-                            sc = round(float(item.get("score") or 1.0), 3)
-                        except (TypeError, ValueError, OSError):
-                            continue
-                        seen_fp.add(fp_rel)
-                        clean_hits.append({
-                            "score": sc,
-                            "file": fp_rel,
-                            "kind": "code",
-                            "title": f"{p_obj.name} [on disk]",
-                            "start_line": sl,
-                            "end_line": el,
-                            "snippet_range": f"{fp_rel}:L{sl}-L{el}",
-                            "snippet": S.redact_secrets(str(item.get("snippet") or "")),
-                            "symbols": [],
-                            "source": "on_disk",
-                        })
-                    floor_hits = clean_hits
         if floor_hits is None:
             if verified_fresh:
                 floor_hits = _fresh_db_literal_floor(

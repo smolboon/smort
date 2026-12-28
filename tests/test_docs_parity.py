@@ -7,12 +7,16 @@ and live suite count + `TPL_VER` from `tests/verify_smort.py`, then enforces:
   2. Live manifest & suite count parity across all three files (+ extractor parity).
   3. Execution Runtime & Optional Native Accelerators documentation in `README.md`.
   4. Suite-1 static preamble & template invariants on `src/preamble.md` and `src/files/TASKS.md`.
+  5. `.github/workflows/ci.yml` live suite count, `focused-tests` job, and `ci-guard` compliance.
+  6. `README.md` drift checks (7 triggers, 5-tab dashboard, C23 accel/healing CLI) & `claim-check` compliance.
+  7. `accel/README.md` parity (no stale `44-Artifact` or `30/30 CI` drift).
 """
 from __future__ import annotations
 
 import ast
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -23,6 +27,11 @@ MANIFEST_PATH = REPO_ROOT / "src" / "manifest.json"
 PREAMBLE_PATH = REPO_ROOT / "src" / "preamble.md"
 TASKS_PATH = REPO_ROOT / "src" / "files" / "TASKS.md"
 README_PATH = REPO_ROOT / "README.md"
+ACCEL_README_PATH = REPO_ROOT / "accel" / "README.md"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CI_GUARD_PATH = REPO_ROOT / "src" / "files" / "scripts" / "verify" / "ci-guard"
+CLAIM_CHECK_PATH = REPO_ROOT / "src" / "files" / "scripts" / "verify" / "claim-check"
+CLAIMS_RULES_PATH = REPO_ROOT / "src" / "files" / "verify" / "claims.json"
 VERIFY_SMORT_PATH = REPO_ROOT / "tests" / "verify_smort.py"
 
 STALE_COUNT_STRINGS = (
@@ -281,11 +290,112 @@ def test_suite1_static_preamble_and_tasks_invariants() -> None:
         assert not xref_hits, f"Stale cross-reference(s) {xref_hits} found in {label}"
 
 
+def test_ci_workflow_parity_and_ci_guard() -> None:
+    c = load_live_counts()
+    n_suites = c["suite_count"]
+    ci_yml = CI_WORKFLOW_PATH.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    assert f"{n_suites}-suite" in ci_yml, (
+        f".github/workflows/ci.yml missing live '{n_suites}-suite' reference"
+    )
+    assert "30-suite" not in ci_yml, (
+        "Stale '30-suite' reference found in .github/workflows/ci.yml"
+    )
+    for required in (
+        "focused-tests:",
+        "tests/test_*.py",
+        "ci-guard --self-test",
+        "claim-check --self-test",
+        "__pycache__",
+    ):
+        assert required in ci_yml, (
+            f".github/workflows/ci.yml missing required token {required!r}"
+        )
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(CI_GUARD_PATH),
+            "--dir",
+            str(REPO_ROOT / ".github" / "workflows"),
+            "--require-workflows",
+            "--max-timeout",
+            "20",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, (
+        f"ci-guard failed on .github/workflows (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+    )
+
+
+def test_readme_drift_and_claim_check() -> None:
+    readme = README_PATH.read_text(encoding="utf-8").replace("\r\n", "\n")
+    for stale in (
+        "5 triggers",
+        "all 5 `TASKS.md §8` triggers",
+        "4-tab",
+        "18.4×–20.0×",
+    ):
+        assert stale not in readme, f"Stale README.md token {stale!r} still present"
+
+    for required in (
+        "7 triggers",
+        "5-tab",
+        "32.6×",
+        "smort accel",
+        "init-workflow",
+        "drill",
+        "focused-tests",
+    ):
+        assert required in readme, f"README.md missing expected token {required!r}"
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(CLAIM_CHECK_PATH),
+            "--rules",
+            str(CLAIMS_RULES_PATH),
+            "README.md",
+            "--allow-dirty",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, (
+        f"claim-check failed on README.md (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+    )
+    assert "0 warning(s)" in res.stdout, (
+        f"claim-check reported warnings on README.md:\n{res.stdout}\n{res.stderr}"
+    )
+
+
+def test_accel_readme_parity() -> None:
+    accel_readme = ACCEL_README_PATH.read_text(encoding="utf-8").replace("\r\n", "\n")
+    for stale in (
+        "44-Artifact",
+        "44-artifact",
+        "44 artifacts",
+        "30/30 CI",
+    ):
+        assert stale not in accel_readme, (
+            f"Stale count string {stale!r} found in accel/README.md"
+        )
+
+
 CHECKS = (
     ("No stale count strings across preamble, TASKS.md, and README.md", test_no_stale_count_strings),
     ("Live manifest & suite count parity (+ §4.1/README extractor parity)", test_live_manifest_and_suite_parity),
     ("README Execution Runtime & Optional Native Accelerators section", test_readme_execution_runtime_and_accelerators_docs),
     ("Suite-1 static preamble & TASKS.md invariants", test_suite1_static_preamble_and_tasks_invariants),
+    ("CI workflow suite count, focused-tests job & ci-guard compliance", test_ci_workflow_parity_and_ci_guard),
+    ("README drift guards (7 triggers, 5-tab dashboard, accel/heal CLI) & claim-check", test_readme_drift_and_claim_check),
+    ("accel/README.md parity (no stale 44-Artifact / 30/30 CI references)", test_accel_readme_parity),
 )
 
 

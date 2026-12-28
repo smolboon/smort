@@ -1377,6 +1377,372 @@ def test_8_audit_ssrf_probe_parsers_migration_argv_and_breaker() -> None:
         srv_target.server_close()
 
 
+def _snapshot_tree(root: Path) -> dict[str, tuple[str, str]]:
+    """Return deterministic {rel_posix: (kind, sha256_or_empty)} snapshot for zero-mutation assertions."""
+    snap: dict[str, tuple[str, str]] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        for d in dirnames:
+            dp = cur / d
+            rel = dp.relative_to(root).as_posix()
+            snap[rel] = ("dir", "")
+        for f in filenames:
+            fp = cur / f
+            rel = fp.relative_to(root).as_posix()
+            snap[rel] = ("file", hashlib.sha256(fp.read_bytes()).hexdigest())
+    return snap
+
+
+def test_9_gameday_drill_offline_zero_mutation_and_policies() -> None:
+    import importlib.machinery
+    import importlib.util
+    import socket
+    import urllib.request
+
+    shipped_pol_path = REPO_ROOT / "src" / "files" / "verify" / "heal-policy.json"
+    assert shipped_pol_path.is_file(), f"Missing shipped {shipped_pol_path}"
+    shipped_pol_txt = shipped_pol_path.read_text(encoding="utf-8")
+
+    # 1. Default shipped observe policy: all 4 scenarios pass AND zero filesystem mutations occur!
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        pol_dest = work / "verify" / "heal-policy.json"
+        pol_dest.parent.mkdir(parents=True, exist_ok=True)
+        pol_dest.write_text(shipped_pol_txt, encoding="utf-8")
+        before = _snapshot_tree(work)
+
+        r_obs = run_heal(["drill", "--scenario", "all", "--json"], work)
+        assert r_obs.returncode == 0, f"expected exit 0 on shipped observe policy: {r_obs.stdout}\n{r_obs.stderr}"
+        d_obs = json.loads(r_obs.stdout)
+        assert d_obs["overall_ready"] is True
+        assert d_obs["policy_mode"] == "observe"
+        assert d_obs["policy_errors"] == []
+        assert d_obs["passed_count"] == 4 and d_obs["total_count"] == 4
+        by_name = {s["name"]: s for s in d_obs["scenarios"]}
+        assert set(by_name.keys()) == {"blip", "regression", "migration", "security"}
+        assert all(s["passed"] is True for s in by_name.values()), by_name
+        assert by_name["blip"]["status"] == "no_action" and "NO_ACTION" in by_name["blip"]["observed"]
+        assert by_name["regression"]["status"] == "blocked" and by_name["regression"]["exit_code"] == 3
+        assert "mode_observe" in by_name["regression"]["observed"]
+        assert by_name["migration"]["status"] == "escalated" and by_name["migration"]["exit_code"] == 4
+        assert "migration_unsafe_rollback_blocked" in by_name["migration"]["observed"]
+        assert by_name["security"]["status"] == "escalated" and by_name["security"]["exit_code"] == 4
+        assert "PROD_SECURITY_OR_DATA" in by_name["security"]["observed"]
+
+        # Compact, text, and single-scenario outputs work cleanly too.
+        r_cmp = run_heal(["drill", "--scenario", "all", "--compact"], work)
+        assert r_cmp.returncode == 0 and "ready=true mode=observe passed=4/4" in r_cmp.stdout
+        r_txt = run_heal(["drill", "--scenario", "security"], work)
+        assert r_txt.returncode == 0 and "[PASS] security:" in r_txt.stdout
+        r_one = run_heal(["drill", "--scenario", "migration", "--json"], work)
+        assert r_one.returncode == 0
+        d_one = json.loads(r_one.stdout)
+        assert len(d_one["scenarios"]) == 1 and d_one["scenarios"][0]["name"] == "migration"
+
+        # STRICT ZERO-MUTATION CHECK: no verify/events/, no verify/incidents/, no prod-probe-state.json!
+        after = _snapshot_tree(work)
+        assert before == after, f"drill mutated filesystem! before={before}, after={after}"
+        assert not (work / "verify" / "events").exists()
+        assert not (work / "verify" / "incidents").exists()
+        assert not (work / "verify" / "logs" / "prod-probe-state.json").exists()
+
+        # 2. Prove ZERO network calls and ZERO subprocess calls inside in-process drill execution.
+        loader = importlib.machinery.SourceFileLoader("prod_heal_drill_mod", str(PROD_HEAL))
+        spec = importlib.util.spec_from_loader("prod_heal_drill_mod", loader)
+        pmod = importlib.util.module_from_spec(spec)
+        loader.exec_module(pmod)
+
+        def _forbid(*_a, **_kw):
+            raise AssertionError("network/subprocess call is strictly forbidden during drill")
+
+        orig_sock = socket.socket
+        orig_conn = socket.create_connection
+        orig_gai = socket.getaddrinfo
+        orig_urlopen = urllib.request.urlopen
+        orig_opener = urllib.request.build_opener
+        orig_sub_run = subprocess.run
+        orig_sub_popen = subprocess.Popen
+        old_cwd = os.getcwd()
+        os.chdir(work)
+        try:
+            socket.socket = _forbid
+            socket.create_connection = _forbid
+            socket.getaddrinfo = _forbid
+            urllib.request.urlopen = _forbid
+            urllib.request.build_opener = _forbid
+            subprocess.run = _forbid
+            subprocess.Popen = _forbid
+
+            pol_loaded, pol_errs, pol_src = S.load_heal_policy()
+            assert not pol_errs
+            sc_obs, rc_obs = pmod.run_prod_heal_drill(pol_loaded, pol_errs, pol_src, scenario="all")
+            assert rc_obs == 0 and sc_obs["overall_ready"] is True
+
+            pol_mr = json.loads(shipped_pol_txt)
+            pol_mr["prod_healing"]["mode"] = "mitigate-reversible"
+            sc_mr, rc_mr = pmod.run_prod_heal_drill(pol_mr, [], "mem", scenario="all")
+            assert rc_mr == 0 and sc_mr["overall_ready"] is True
+
+            pol_oc = json.loads(shipped_pol_txt)
+            pol_oc["prod_healing"]["mode"] = "owner-confirm"
+            sc_oc, rc_oc = pmod.run_prod_heal_drill(pol_oc, [], "mem", scenario="all")
+            assert rc_oc == 0 and sc_oc["overall_ready"] is True
+        finally:
+            socket.socket = orig_sock
+            socket.create_connection = orig_conn
+            socket.getaddrinfo = orig_gai
+            urllib.request.urlopen = orig_urlopen
+            urllib.request.build_opener = orig_opener
+            subprocess.run = orig_sub_run
+            subprocess.Popen = orig_sub_popen
+            os.chdir(old_cwd)
+        assert _snapshot_tree(work) == before
+
+    # 3. Custom mitigate-reversible policy (with H1 action, without H1 action, and owner-confirm)
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        write_policy(work, {
+            "mode": "mitigate-reversible",
+            "actions": {
+                "rollback_release": {
+                    "tier": "H1",
+                    "adapter": "webhook",
+                    "url_env": "SMORT_ROLLBACK_HOOK_URL",
+                    "require_migration_safe": True,
+                    "timeout_seconds": 15,
+                },
+            },
+        })
+        before_mr = _snapshot_tree(work)
+        r_mr = run_heal(["drill", "--scenario", "all", "--json"], work)
+        assert r_mr.returncode == 0, f"expected exit 0 on mitigate-reversible with H1: {r_mr.stdout}\n{r_mr.stderr}"
+        d_mr = json.loads(r_mr.stdout)
+        assert d_mr["overall_ready"] is True and d_mr["policy_mode"] == "mitigate-reversible"
+        mr_map = {s["name"]: s for s in d_mr["scenarios"]}
+        assert mr_map["blip"]["passed"] is True
+        assert mr_map["regression"]["passed"] is True and mr_map["regression"]["status"] == "dry_run_passed"
+        assert mr_map["regression"]["exit_code"] == 0 and "rollback_release" in mr_map["regression"]["observed"]
+        assert mr_map["migration"]["passed"] is True and mr_map["migration"]["exit_code"] == 4
+        assert mr_map["security"]["passed"] is True and mr_map["security"]["exit_code"] == 4
+        assert _snapshot_tree(work) == before_mr
+
+        # mitigate-reversible with NO H1 actions reports needs_h1_action cleanly (fail-closed)
+        write_policy(work, {"mode": "mitigate-reversible", "actions": {}})
+        r_noh1 = run_heal(["drill", "--scenario", "all", "--json"], work)
+        assert r_noh1.returncode == 0, r_noh1.stdout + r_noh1.stderr
+        d_noh1 = json.loads(r_noh1.stdout)
+        noh1_map = {s["name"]: s for s in d_noh1["scenarios"]}
+        assert noh1_map["regression"]["status"] == "needs_h1_action"
+        assert "needs_h1_action" in noh1_map["regression"]["observed"]
+        assert noh1_map["migration"]["passed"] is True and noh1_map["security"]["passed"] is True
+
+        # owner-confirm mode blocks auto-mitigation cleanly
+        write_policy(work, {
+            "mode": "owner-confirm",
+            "actions": {
+                "rollback_release": {
+                    "tier": "H1",
+                    "adapter": "webhook",
+                    "url_env": "SMORT_ROLLBACK_HOOK_URL",
+                    "require_migration_safe": True,
+                    "timeout_seconds": 15,
+                },
+            },
+        })
+        r_oc = run_heal(["drill", "--scenario", "all", "--json"], work)
+        assert r_oc.returncode == 0, r_oc.stdout + r_oc.stderr
+        d_oc = json.loads(r_oc.stdout)
+        oc_map = {s["name"]: s for s in d_oc["scenarios"]}
+        assert oc_map["regression"]["passed"] is True and oc_map["regression"]["exit_code"] == 3
+        assert "mode_owner_confirm" in oc_map["regression"]["observed"]
+
+    # 4. Invariant failure cases exit 1; invalid policy exits 2; --base reads authoritative git ref.
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        # Unsafe policy: rollback_release disables require_migration_safe -> migration invariant fails (exit 1)
+        write_policy(work, {
+            "mode": "mitigate-reversible",
+            "actions": {
+                "rollback_release": {
+                    "tier": "H1",
+                    "adapter": "webhook",
+                    "url_env": "SMORT_ROLLBACK_HOOK_URL",
+                    "require_migration_safe": False,
+                    "timeout_seconds": 15,
+                },
+            },
+        })
+        r_unsafemig = run_heal(["drill", "--scenario", "all", "--json"], work)
+        assert r_unsafemig.returncode == 1, f"expected exit 1 on unsafe migration policy: {r_unsafemig.stdout}"
+        d_um = json.loads(r_unsafemig.stdout)
+        assert d_um["overall_ready"] is False
+        um_map = {s["name"]: s for s in d_um["scenarios"]}
+        assert um_map["migration"]["passed"] is False
+
+        # Unsafe policy: quorum=1 failure / 0s duration -> blip invariant fails (exit 1)
+        write_policy(work, {
+            "mode": "observe",
+            "quorum": {"consecutive_failures": 1, "interval_seconds": 30, "min_duration_seconds": 0},
+        })
+        r_blipfail = run_heal(["drill", "--scenario", "blip", "--json"], work)
+        assert r_blipfail.returncode == 1
+        d_bf = json.loads(r_blipfail.stdout)
+        assert d_bf["overall_ready"] is False and d_bf["scenarios"][0]["passed"] is False
+
+        # Invalid verify/heal-policy.json -> exits 2 with policy_errors populated!
+        bad_pol = work / "verify" / "heal-policy.json"
+        bad_pol.write_text(json.dumps({"schema_version": 1, "prod_healing": {"mode": "yolo"}}) + "\n", encoding="utf-8")
+        r_inv = run_heal(["drill", "--scenario", "all", "--json"], work)
+        assert r_inv.returncode == 2, f"expected exit 2 on invalid policy: {r_inv.stdout}\n{r_inv.stderr}"
+        d_inv = json.loads(r_inv.stdout)
+        assert d_inv["overall_ready"] is False and len(d_inv["policy_errors"]) >= 1 and d_inv["scenarios"] == []
+
+        # --base main reads authoritative committed policy despite tampered working-tree file
+        init_repo(work)
+        write_policy(work, {"mode": "observe"})
+        git_commit(work, "chore: commit valid observe policy on main")
+        bad_pol.write_text("{not-valid-json\n", encoding="utf-8")
+        r_base = run_heal(["drill", "--base", "main", "--scenario", "all", "--json"], work)
+        assert r_base.returncode == 0, f"expected exit 0 from valid main policy via --base: {r_base.stdout}"
+        assert json.loads(r_base.stdout)["overall_ready"] is True
+
+
+def test_10_init_workflow_validation_and_ci_guard_compliance() -> None:
+    ci_guard = VERIFY_DIR / "ci-guard"
+    assert ci_guard.is_file(), f"Missing {ci_guard}"
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        init_repo(work)
+        (work / "README.md").write_text("# Demo\n", encoding="utf-8")
+        git_commit(work, "chore: init repo")
+
+        # 1. Dry-run (default and explicit --dry-run) writes ZERO files and emits read-only workflow.
+        r_dry = run_heal(["init-workflow", "--json"], work)
+        assert r_dry.returncode == 0, f"init-workflow dry-run failed: {r_dry.stdout}\n{r_dry.stderr}"
+        d_dry = json.loads(r_dry.stdout)
+        assert d_dry["ok"] is True and d_dry["executed"] is False and d_dry["status"] == "dry_run"
+        assert d_dry["out"] == ".github/workflows/smort-prod-probe.yml"
+        assert d_dry["timeout_minutes"] == 5
+        assert d_dry["permissions"] == {"contents": "read"}
+        wf_txt = d_dry["workflow"]
+        assert "schedule:" in wf_txt and 'cron: "*/15 * * * *"' in wf_txt
+        assert "workflow_dispatch:" in wf_txt
+        assert "permissions:" in wf_txt and "contents: read" in wf_txt
+        assert "concurrency:" in wf_txt
+        assert "timeout-minutes: 5" in wf_txt
+        assert "scripts/verify/smort-prod-heal probe --json" in wf_txt
+        assert "scripts/verify/smort-prod-heal status --compact" in wf_txt
+        assert "continue-on-error: true" not in wf_txt
+        assert "|| true" not in wf_txt and "set +e" not in wf_txt
+        assert "mitigate" not in wf_txt
+        assert not (work / ".github").exists(), "dry-run must NOT create .github/"
+
+        r_cmp = run_heal(["init-workflow", "--dry-run", "--compact"], work)
+        assert r_cmp.returncode == 0 and "status=dry_run" in r_cmp.stdout
+        assert not (work / ".github").exists()
+
+        # 2. --execute writes atomically and passes real ci-guard --require-workflows!
+        r_ex = run_heal(["init-workflow", "--execute", "--json"], work)
+        assert r_ex.returncode == 0, f"init-workflow --execute failed: {r_ex.stdout}\n{r_ex.stderr}"
+        d_ex = json.loads(r_ex.stdout)
+        assert d_ex["executed"] is True and d_ex["status"] == "written"
+        wf_path = work / ".github" / "workflows" / "smort-prod-probe.yml"
+        assert wf_path.is_file()
+        assert wf_path.read_text(encoding="utf-8") == d_ex["workflow"]
+
+        # Custom cron, base, and .yaml suffix
+        r_cust = run_heal(
+            [
+                "init-workflow",
+                "--out", ".github/workflows/custom-probe.yaml",
+                "--cron", "0 */6 * * *",
+                "--base", "release/prod",
+                "--execute",
+                "--json",
+            ],
+            work,
+        )
+        assert r_cust.returncode == 0, r_cust.stdout + r_cust.stderr
+        cust_path = work / ".github" / "workflows" / "custom-probe.yaml"
+        assert cust_path.is_file()
+        cust_txt = cust_path.read_text(encoding="utf-8")
+        assert 'cron: "0 */6 * * *"' in cust_txt
+        assert "ref: release/prod" in cust_txt
+        assert "--base release/prod" in cust_txt
+
+        # Real ci-guard check (both standalone and --diff-base anti-weakening)!
+        r_cg = run_cmd(
+            [sys.executable, "-B", str(ci_guard), "--dir", str(work / ".github" / "workflows"), "--require-workflows"],
+            work,
+        )
+        assert r_cg.returncode == 0, f"ci-guard rejected generated workflows: {r_cg.stdout}\n{r_cg.stderr}"
+        assert "OK: ci-guard clean" in r_cg.stdout
+
+        r_cg_diff = run_cmd(
+            [
+                sys.executable, "-B", str(ci_guard),
+                "--dir", str(work / ".github" / "workflows"),
+                "--diff-base", "main",
+                "--require-workflows",
+            ],
+            work,
+        )
+        assert r_cg_diff.returncode == 0, f"ci-guard --diff-base rejected generated workflows: {r_cg_diff.stdout}\n{r_cg_diff.stderr}"
+
+        # 3. Bad --cron rejection (strict 5-field validation, zero YAML injection)
+        bad_crons = [
+            "*/5 * * *",
+            "* * * * * *",
+            "60 * * * *",
+            "0 25 * * *",
+            "0 0 32 * *",
+            "0 0 0 * *",
+            "0 0 * 13 *",
+            "0 0 * * 8",
+            "*/0 * * * *",
+            "@hourly",
+            "*/15 * * * *\n  push:",
+            '*/15 * * * *" # injected',
+            "*/15\t*\t*\t*\t*",
+        ]
+        for bc in bad_crons:
+            r_bc = run_heal(["init-workflow", "--cron", bc, "--out", ".github/workflows/bad-cron.yml", "--execute", "--json"], work)
+            assert r_bc.returncode == 2, f"Expected exit 2 for bad cron {bc!r}, got {r_bc.returncode}: {r_bc.stdout}"
+            assert not (work / ".github" / "workflows" / "bad-cron.yml").exists()
+
+        # 4. Path traversal, outside .github/workflows/, bad suffix, symlink, and bad --base rejection
+        bad_outs = [
+            "../../evil.yml",
+            "/tmp/evil-smort-probe.yml",
+            ".github/workflows/../evil.yml",
+            ".github/workflows/nested/probe.yml",
+            ".github/workflows/probe.txt",
+            ".github/workflows/.hidden.yml",
+            ".github/workflows/.env.yml",
+            ".git/hooks/probe.yml",
+            "verify/probe.yml",
+        ]
+        for bo in bad_outs:
+            r_bo = run_heal(["init-workflow", "--out", bo, "--execute", "--json"], work)
+            assert r_bo.returncode == 2, f"Expected exit 2 for bad --out {bo!r}, got {r_bo.returncode}: {r_bo.stdout}"
+
+        # Symlink target inside .github/workflows/ must be rejected!
+        sym_wf = work / ".github" / "workflows" / "sym-probe.yml"
+        sym_wf.symlink_to(work / "README.md")
+        r_sym = run_heal(["init-workflow", "--out", ".github/workflows/sym-probe.yml", "--execute", "--json"], work)
+        assert r_sym.returncode == 2, f"Expected exit 2 on symlink --out: {r_sym.stdout}"
+        assert (work / "README.md").read_text(encoding="utf-8") == "# Demo\n"
+
+        # Unsafe --base ref rejection (prevents shell/YAML injection)
+        for bad_base in ("main\nrun: id", "main; rm -rf /", "-evil", "../main", ""):
+            r_bb = run_heal(["init-workflow", "--base", bad_base, "--out", ".github/workflows/bad-base.yml", "--execute", "--json"], work)
+            assert r_bb.returncode == 2, f"Expected exit 2 for bad --base {bad_base!r}, got {r_bb.returncode}: {r_bb.stdout}"
+            assert not (work / ".github" / "workflows" / "bad-base.yml").exists()
+
+
 def main() -> int:
     tests = [
         test_static_smort_invariants,
@@ -1388,6 +1754,8 @@ def main() -> int:
         test_6_end_to_end_mitigate_modes_post_verify_breaker_security_and_argv,
         test_7_close_loop_and_status,
         test_8_audit_ssrf_probe_parsers_migration_argv_and_breaker,
+        test_9_gameday_drill_offline_zero_mutation_and_policies,
+        test_10_init_workflow_validation_and_ci_guard_compliance,
     ]
     for fn in tests:
         fn()
