@@ -8,10 +8,19 @@ import argparse, json, os, re, shlex, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-sys.path.append(str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
 
 BRANCH_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+def _valid_branch_token(branch: str) -> bool:
+    return (
+        bool(BRANCH_TOKEN_RE.fullmatch(branch))
+        and not branch.startswith(("-", ".", "/"))
+        and not branch.endswith("/")
+        and ".." not in branch
+        and "//" not in branch
+    )
 
 PRE_COMMIT_BODY = """#!/usr/bin/env bash
 set -euo pipefail
@@ -43,7 +52,8 @@ if [[ "$LANE" != "integration" ]]; then
   fi
   if [[ -n "$SV_STATUS" ]]; then
     PC_BOOTSTRAP=0
-    if [[ "$SV_STATUS" == *"scripts/verify/project-checks.sh" ]] && [[ "$(printf '%s\\n' "$SV_STATUS" | wc -l | tr -d ' ')" == "1" ]]; then
+    PC_RE='^[MADU ?][MADU ?] scripts/verify/project-checks\\.sh$'
+    if [[ "$SV_STATUS" =~ $PC_RE ]] && [[ "$(printf '%s\\n' "$SV_STATUS" | wc -l | tr -d ' ')" == "1" ]]; then
       if git show HEAD:scripts/verify/project-checks.sh 2>/dev/null | grep -q "project-checks.sh is not wired yet"; then
         PC_BOOTSTRAP=1
       fi
@@ -124,7 +134,10 @@ exit 0
 
 POST_REFRESH_BODY = """#!/usr/bin/env bash
 # Non-blocking local SQLite FTS5 code-index refresh (never modifies tracked files, never blocks git ops)
-if [[ -x scripts/verify/code-index ]]; then
+if [[ "${3:-1}" == "0" ]]; then
+  exit 0
+fi
+if [[ ! -L scripts/verify/code-index && -f scripts/verify/code-index && -x scripts/verify/code-index ]]; then
   PY_SAFE=(python3 -B)
   if python3 -P -B -c "" >/dev/null 2>&1; then
     PY_SAFE=(python3 -P -B)
@@ -184,15 +197,23 @@ def main():
     if args.check:
         hp = current_hooks_path()
         errs = []
-        expected_prot = [b.strip() for b in args.protected.split(",") if b.strip()] or ["main", "master"]
+        expected_prot = list(dict.fromkeys(b.strip() for b in args.protected.split(",") if b.strip())) or ["main", "master"]
+        for b in expected_prot:
+            if not _valid_branch_token(b):
+                print(f"ERROR: invalid branch name in --protected: '{b}'", file=sys.stderr)
+                sys.exit(2)
         main_ref = S.resolve_main_ref()
         if main_ref:
             main_short = S.strip_origin(main_ref)
-            if main_short and main_short not in expected_prot and BRANCH_TOKEN_RE.fullmatch(main_short):
+            if main_short and main_short not in expected_prot and _valid_branch_token(main_short):
                 expected_prot.append(main_short)
         if hp != ".githooks":
             errs.append(f"core.hooksPath is '{hp or '(unset)'}', expected '.githooks'")
-        if not pc.is_file():
+        if hooks_dir.is_symlink():
+            errs.append(f"tampered hook directory {hooks_dir} (symlink forbidden)")
+        if pc.is_symlink():
+            errs.append(f"tampered hook file {pc} (symlink forbidden)")
+        elif not pc.is_file():
             errs.append(f"missing {pc}")
         elif not os.access(pc, os.X_OK):
             errs.append(f"not executable: {pc}")
@@ -200,7 +221,9 @@ def main():
             pc_txt = pc.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
             if S.sha256_text(pc_txt) != S.sha256_text(PRE_COMMIT_BODY):
                 errs.append(f"tampered hook content in {pc} (SHA-256 mismatch; re-run install-hooks)")
-        if not pp.is_file():
+        if pp.is_symlink():
+            errs.append(f"tampered hook file {pp} (symlink forbidden)")
+        elif not pp.is_file():
             errs.append(f"missing {pp}")
         elif not os.access(pp, os.X_OK):
             errs.append(f"not executable: {pp}")
@@ -214,7 +237,7 @@ def main():
                     parsed_prot = shlex.split(m_prot.group(1))
                 except ValueError:
                     parsed_prot = []
-                if not parsed_prot or not all(BRANCH_TOKEN_RE.fullmatch(b) for b in parsed_prot):
+                if not parsed_prot or not all(_valid_branch_token(b) for b in parsed_prot):
                     errs.append(f"tampered hook content in {pp} (invalid PROTECTED branch list)")
                 else:
                     missing_prot = [b for b in expected_prot if b not in parsed_prot]
@@ -225,11 +248,15 @@ def main():
                     elif S.sha256_text(pp_txt) != S.sha256_text(build_pre_push_body(parsed_prot)):
                         errs.append(f"tampered hook content in {pp} (SHA-256 mismatch; re-run install-hooks)")
         for opt_h in (pcom, pchk):
-            if opt_h.is_file():
+            if opt_h.is_symlink():
+                errs.append(f"tampered hook file {opt_h} (symlink forbidden)")
+            elif opt_h.is_file():
                 if not os.access(opt_h, os.X_OK):
                     errs.append(f"not executable: {opt_h}")
                 elif S.sha256_text(opt_h.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")) != S.sha256_text(POST_REFRESH_BODY):
                     errs.append(f"tampered hook content in {opt_h} (SHA-256 mismatch; re-run install-hooks --refresh-index)")
+            elif args.refresh_index:
+                errs.append(f"missing {opt_h} (required by --refresh-index; re-run install-hooks --refresh-index)")
         if errs:
             print("HOOKS CHECK FAILED:\n  " + "\n  ".join(errs), file=sys.stderr)
             sys.exit(1)
@@ -238,23 +265,29 @@ def main():
         return
 
     if args.uninstall:
+        if args.remove_files and hooks_dir.is_symlink():
+            print(f"ERROR: refusing to --remove-files through symlinked hook directory '{hooks_dir}'.", file=sys.stderr)
+            sys.exit(2)
         if current_hooks_path(local_only=True) == ".githooks":
             subprocess.run(["git", "config", "--local", "--unset", "core.hooksPath"], check=True)
         if args.remove_files:
             for h in (pc, pp, pcom, pchk):
-                if h.exists():
+                if h.exists() or h.is_symlink():
                     h.unlink()
         print("OK: smort .githooks uninstalled.")
         return
 
-    protected = [b.strip() for b in args.protected.split(",") if b.strip()] or ["main", "master"]
+    if hooks_dir.is_symlink():
+        print(f"ERROR: refusing to install hooks into symlinked directory '{hooks_dir}'.", file=sys.stderr)
+        sys.exit(2)
+    protected = list(dict.fromkeys(b.strip() for b in args.protected.split(",") if b.strip())) or ["main", "master"]
     main_ref = S.resolve_main_ref()
     if main_ref:
         main_short = S.strip_origin(main_ref)
-        if main_short and main_short not in protected and BRANCH_TOKEN_RE.fullmatch(main_short):
+        if main_short and main_short not in protected and _valid_branch_token(main_short):
             protected.append(main_short)
     for b in protected:
-        if not BRANCH_TOKEN_RE.fullmatch(b):
+        if not _valid_branch_token(b):
             print(f"ERROR: invalid branch name in --protected: '{b}'", file=sys.stderr)
             sys.exit(2)
     S.atomic_write_text(pc, PRE_COMMIT_BODY)

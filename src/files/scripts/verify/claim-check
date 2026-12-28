@@ -37,20 +37,43 @@ def _find_closing_backticks(s: str, start: int, tick_len: int) -> int:
         i += 1
     return -1
 
-def _strip_html_comments_outside_backticks(text: str, in_comment: bool = False) -> tuple[str, bool]:
-    """Strip <!-- ... --> HTML comments while ignoring inline backtick code spans."""
+def _is_escaped_at(s: str, idx: int) -> bool:
+    """Return True iff s[idx] is preceded by an odd number of ASCII backslashes (CommonMark §2.4)."""
+    bs = 0
+    j = idx - 1
+    while j >= 0 and s[j] == "\\":
+        bs += 1
+        j -= 1
+    return (bs % 2) == 1
+
+def _strip_html_comments_outside_backticks(
+    text: str,
+    in_comment: bool = False,
+    in_code_ticks: int = 0,
+    para_tail: str = "",
+) -> tuple[str, bool, int]:
+    """Strip <!-- ... --> HTML comments (incl. <!-->/<!--->) while respecting CommonMark §2.4/§6.1 backtick code spans."""
     parts: list[str] = []
     i, n = 0, len(text)
     while i < n:
         if in_comment:
             end_i = text.find("-->", i)
             if end_i < 0:
-                return "".join(parts), True
+                return "".join(parts), True, 0
             in_comment = False
             i = end_i + 3
             continue
+        if in_code_ticks > 0:
+            close_i = _find_closing_backticks(text, i, in_code_ticks)
+            if close_i < 0:
+                parts.append(text[i:])
+                return "".join(parts), False, in_code_ticks
+            parts.append(text[i : close_i + in_code_ticks])
+            i = close_i + in_code_ticks
+            in_code_ticks = 0
+            continue
         ch = text[i]
-        if ch == "`":
+        if ch == "`" and not _is_escaped_at(text, i):
             j = i
             while j < n and text[j] == "`":
                 j += 1
@@ -60,35 +83,61 @@ def _strip_html_comments_outside_backticks(text: str, in_comment: bool = False) 
                 parts.append(text[i : close_i + tick_len])
                 i = close_i + tick_len
                 continue
+            if para_tail and _find_closing_backticks(para_tail, 0, tick_len) >= 0:
+                parts.append(text[i:])
+                return "".join(parts), False, tick_len
             parts.append(text[i:j])
             i = j
             continue
-        if text.startswith("<!--", i):
+        if text.startswith("<!--", i) and not _is_escaped_at(text, i):
+            if text.startswith("<!-->", i):
+                i += 5
+                continue
+            if text.startswith("<!--->", i):
+                i += 6
+                continue
             in_comment = True
             i += 4
             continue
         parts.append(ch)
         i += 1
-    return "".join(parts), in_comment
+    return "".join(parts), in_comment, in_code_ticks
 
-def normalize(text: str) -> str:
-    no_html, _ = _strip_html_comments_outside_backticks(text, in_comment=False)
-    return (no_html.lower()
+def _normalize_chars(text: str) -> str:
+    return (text.lower()
             .replace("\u2018", "'").replace("\u2019", "'")
             .replace("\u201c", '"').replace("\u201d", '"')
             .replace("\u2013", "-").replace("\u2014", "-"))
 
+def normalize(text: str) -> str:
+    no_html, _, _ = _strip_html_comments_outside_backticks(text, in_comment=False)
+    return _normalize_chars(no_html)
+
 def iter_paragraphs(text: str, include_code: bool) -> tuple[list[tuple[int, str]], int]:
     lines = text.splitlines()
+    n_lines = len(lines)
     paras, buf, start_ln = [], [], 0
     fence_ch, fence_len, code_skipped = "", 0, 0
     in_comment = False
+    in_code_ticks = 0
     def flush():
         nonlocal buf, start_ln
         if buf:
             paras.append((start_ln, "\n".join(buf)))
             buf, start_ln = [], 0
-    for idx, line in enumerate(lines, 1):
+    def _para_tail(cur_idx_0: int) -> str:
+        tail_lines: list[str] = []
+        for k in range(cur_idx_0 + 1, n_lines):
+            nxt = lines[k]
+            if not nxt.strip():
+                break
+            _, _, is_f = S.step_fence(nxt, "", 0)
+            if is_f:
+                break
+            tail_lines.append(nxt)
+        return "\n".join(tail_lines)
+    for idx0, line in enumerate(lines):
+        idx = idx0 + 1
         if fence_ch:
             new_ch, new_len, toggled = S.step_fence(line, fence_ch, fence_len)
             if toggled:
@@ -101,23 +150,31 @@ def iter_paragraphs(text: str, include_code: bool) -> tuple[list[tuple[int, str]
                 if not buf: start_ln = idx
                 buf.append(line)
             continue
-        # Strip multi-line HTML comments outside code fences & inline backtick code spans so commented fences or `<!--` examples cannot swallow subsequent prose.
-        vis, in_comment = _strip_html_comments_outside_backticks(line, in_comment=in_comment)
-        new_ch, new_len, toggled = S.step_fence(vis, fence_ch, fence_len)
-        if toggled:
-            if not fence_ch and new_ch:
-                if not include_code:
-                    flush()
-                code_skipped += 1
-            fence_ch, fence_len = new_ch, new_len
-            if include_code:
-                if not buf: start_ln = idx
-                buf.append(vis)
-            continue
+        # CommonMark §4.5: detect fence openings on raw line BEFORE HTML comment stripping (when not inside a comment or multiline code span),
+        # so fence info strings containing `<!--` never swallow subsequent prose and `<!-- ... --> ``` ` never opens a false fence.
+        if not in_comment and in_code_ticks == 0:
+            new_ch, new_len, toggled = S.step_fence(line, fence_ch, fence_len)
+            if toggled:
+                if not fence_ch and new_ch:
+                    if not include_code:
+                        flush()
+                    code_skipped += 1
+                fence_ch, fence_len = new_ch, new_len
+                if include_code:
+                    if not buf: start_ln = idx
+                    buf.append(line)
+                continue
         if not line.strip():
+            in_code_ticks = 0
             if not in_comment:
                 flush()
-        elif vis.strip():
+            continue
+        # Strip multi-line HTML comments outside code fences & inline backtick code spans.
+        tail = _para_tail(idx0) if (not in_comment and in_code_ticks == 0 and "`" in line) else ""
+        vis, in_comment, in_code_ticks = _strip_html_comments_outside_backticks(
+            line, in_comment=in_comment, in_code_ticks=in_code_ticks, para_tail=tail
+        )
+        if vis.strip():
             if not buf:
                 start_ln = idx
             buf.append(vis)
@@ -212,8 +269,8 @@ def scan_text(rel: str, text: str, rules: list[dict]) -> tuple[list[dict], int, 
     paras_no_code, skipped_c = iter_paragraphs(text, include_code=False)
     code_blocks_skipped += skipped_c
     paras_with_code = iter_paragraphs(text, include_code=True)[0] if any(r["_code"] for r in matching) else None
-    norm_no_code = [(ln, normalize(p)) for ln, p in paras_no_code]
-    norm_with_code = [(ln, normalize(p)) for ln, p in paras_with_code] if paras_with_code is not None else None
+    norm_no_code = [(ln, _normalize_chars(p)) for ln, p in paras_no_code]
+    norm_with_code = [(ln, _normalize_chars(p)) for ln, p in paras_with_code] if paras_with_code is not None else None
     for r in matching:
         paras = norm_with_code if r["_code"] else norm_no_code
         pat_re, ctx_re, ex_res = r["_pat"], r["_ctx"], r["_ex"]
@@ -297,11 +354,26 @@ def self_test(rules_path: Path) -> int:
     f_inline, _, cs_in = scan_text("README.md", "```ok``` Automatic S3 backup works.\n", sample_rules)
     f_html, _, _ = scan_text("README.md", "Automatic S3 backup <!-- local disk -->.\n", sample_rules)
     f_bt_html, _, _ = scan_text("README.md", "Use `<!--` to open a comment.\n\nWe support automatic S3 backup.\n", sample_rules)
+    f_self1, _, _ = scan_text("README.md", "<!-->\n\nWe support automatic S3 backup.\n", sample_rules)
+    f_self2, _, _ = scan_text("README.md", "<!--->\n\nWe support automatic S3 backup.\n", sample_rules)
+    f_esc_bt, _, _ = scan_text("README.md", "Write \\` then `<!--` to comment.\n\nWe support automatic S3 backup.\n", sample_rules)
+    f_fake_f, _, cs_ff = scan_text("README.md", "<!-- comment --> ```\nWe support automatic S3 backup.\n", sample_rules)
+    f_info_c, _, cs_ic = scan_text("README.md", "```html <!-- example\nfoo\n```\n\nWe support automatic S3 backup.\n", sample_rules)
+    f_ml_bt, _, _ = scan_text("README.md", "Use `foo\n<!--` to comment.\n\nWe support automatic S3 backup.\n", sample_rules)
+    f_cmt_f, _, cs_cf = scan_text("README.md", "<!--\n```text\n-->\nWe support automatic S3 backup.\n", sample_rules)
     if (
         len(f_bad) != 1 or len(f_good) != 0 or ex_n != 1 or len(f_code) != 0
         or cs != 1 or len(f_inline) != 1 or cs_in != 0 or len(f_html) != 1 or len(f_bt_html) != 1
+        or len(f_self1) != 1 or len(f_self2) != 1 or len(f_esc_bt) != 1
+        or len(f_fake_f) != 1 or cs_ff != 0 or len(f_info_c) != 1 or cs_ic != 1
+        or len(f_ml_bt) != 1 or len(f_cmt_f) != 1 or cs_cf != 0
     ):
-        print(f"FAIL fixture scan: bad={len(f_bad)} good={len(f_good)} ex={ex_n} code={len(f_code)} cs={cs} inline={len(f_inline)} html={len(f_html)} bt_html={len(f_bt_html)}")
+        print(
+            f"FAIL fixture scan: bad={len(f_bad)} good={len(f_good)} ex={ex_n} code={len(f_code)} cs={cs} "
+            f"inline={len(f_inline)} html={len(f_html)} bt_html={len(f_bt_html)} "
+            f"self1={len(f_self1)} self2={len(f_self2)} esc_bt={len(f_esc_bt)} "
+            f"fake_f={len(f_fake_f)}/{cs_ff} info_c={len(f_info_c)}/{cs_ic} ml_bt={len(f_ml_bt)} cmt_f={len(f_cmt_f)}/{cs_cf}"
+        )
         fails += 1
     print("self-test:", "PASS" if fails == 0 else f"FAIL ({fails})")
     return 1 if fails else 0

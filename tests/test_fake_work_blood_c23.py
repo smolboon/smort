@@ -574,6 +574,147 @@ def test_existing_regressions_py_ts_rs_dfy_lean_coq() -> None:
             assert needle in out, f"Regression missing expected finding {needle!r} in:\n{out}"
 
 
+def test_formal_proof_and_comment_bypass_regressions() -> None:
+    with tempfile.TemporaryDirectory(prefix="smort-fws-bypass-") as td:
+        repo = Path(td)
+        _init_repo(repo)
+        (repo / "docs/decisions/D-007-formal.md").write_text("# D-007\n\n- Status: accepted\n", encoding="utf-8")
+        _commit_all(repo, "chore: base with D-007")
+
+        # 1. Clean multiline comments & ADR-waived closing lines must produce ZERO false positives
+        _run(["git", "checkout", "-b", "smort/bypass-clean", "main"], repo, check=True)
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "proofs").mkdir(exist_ok=True)
+        (repo / "proofs/clean.rs").write_text(
+            "/*\n"
+            " * Do not call admit() or kani::assume(false) or #[verifier::external_body]\n"
+            " */\n"
+            "#[\n"
+            "    inline\n"
+            "] pub fn f() { kani::assume(true); } // D-007\n",
+            encoding="utf-8",
+        )
+        (repo / "proofs/clean.dfy").write_text(
+            "/*\n"
+            " * Never write assume false or {:verify false} or decreases *\n"
+            " */\n"
+            "method M() { var x' := 1; /* comment\n"
+            " * assume false;\n"
+            " */ }\n",
+            encoding="utf-8",
+        )
+        (repo / "proofs/clean.lean").write_text(
+            "/- outer\n"
+            "  /- nested -/\n"
+            "  Never use sorry or axiom or native_decide here\n"
+            "-/\n"
+            "def ok : Nat := 1\n",
+            encoding="utf-8",
+        )
+        (repo / "proofs/clean.v").write_text(
+            "(* outer\n"
+            "  (* nested *)\n"
+            "  Never use Admitted. or Axiom here.\n"
+            "*)\n"
+            "Definition ok := 1.\n",
+            encoding="utf-8",
+        )
+        (repo / "src/clean.ts").write_text(
+            "/*\n"
+            " * Never use : any or expect(true) or console.log(1)\n"
+            " */\n"
+            "export const ok: number = 1;\n",
+            encoding="utf-8",
+        )
+        _commit_all(repo, "feat: clean multiline proof comments")
+        r_cl = _scan(repo)
+        assert r_cl.returncode == 0, f"Clean multiline comments falsely flagged:\n{r_cl.stdout}\n{r_cl.stderr}"
+
+        # 2. All comment-close quote bypasses, char-literal bypasses, split-paren/dot/attr bypasses, and JSDoc/star blanket disables MUST be caught
+        _run(["git", "checkout", "-b", "smort/bypass-bad", "main"], repo, check=True)
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "proofs").mkdir(exist_ok=True)
+        (repo / "proofs/bad_rs.rs").write_text(
+            "/*\n"
+            ' " */ admit(); // "\n'
+            'fn c() { let q = \'"\'; admit(); // "\n'
+            "}\n"
+            "#[verifier :: external_body]\n"
+            "fn spaced_attr() {}\n"
+            "fn split_admit() {\n"
+            "    admit(\n"
+            "    );\n"
+            "}\n"
+            "fn pref_attr() {\n"
+            "    admit(); #[\n"
+            "        inline\n"
+            "    ]\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo / "proofs/bad_dfy.dfy").write_text(
+            "/*\n"
+            ' " */ assume false; // "\n'
+            "method C() {\n"
+            '    var q := \'"\'; assume false; // "\n'
+            "    assume false; {:\n"
+            "        trigger 1\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo / "proofs/bad_lean.lean").write_text(
+            "/-\n"
+            ' " -/ sorry -- "\n'
+            'def q := \'"\'; sorry -- "\n'
+            "sorry @[\n"
+            "  simp\n"
+            "]\n"
+            "attribute [implemented_by fake] real\n",
+            encoding="utf-8",
+        )
+        (repo / "proofs/bad_coq.v").write_text(
+            "(*\n"
+            ' " *) Admitted. (* " *)\n'
+            "Lemma t : True.\n"
+            "Admitted\n"
+            ".\n",
+            encoding="utf-8",
+        )
+        (repo / "src/bad_c.c").write_text(
+            "void f(void) {\n"
+            "    [[assume(((false)))]];\n"
+            "    [[assume(0b0)]];\n"
+            "    __builtin_assume(\n"
+            "        false\n"
+            "    );\n"
+            "}\n"
+            "#define NDEBUG [[\n"
+            "]]\n",
+            encoding="utf-8",
+        )
+        (repo / "src/bad_ts.ts").write_text(
+            "/*\n"
+            " * eslint-disable -- T-001\n"
+            " */\n"
+            "/** eslint-disable */ // T-001\n"
+            "/*\n"
+            ' " */ export const evil: any = 1; // "\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "feat: formal proof and comment bypass probes")
+        r_bad = _scan(repo)
+        assert r_bad.returncode == 1, f"Bypasses were not caught:\n{r_bad.stdout}"
+        out = r_bad.stdout
+        assert out.count("proofs/bad_rs.rs:") == 5, f"Expected 5 findings in bad_rs.rs:\n{out}"
+        assert out.count("proofs/bad_dfy.dfy:") == 3, f"Expected 3 findings in bad_dfy.dfy:\n{out}"
+        assert out.count("proofs/bad_lean.lean:") == 4, f"Expected 4 findings in bad_lean.lean:\n{out}"
+        assert out.count("proofs/bad_coq.v:") == 2, f"Expected 2 findings in bad_coq.v:\n{out}"
+        assert out.count("src/bad_c.c:") == 4, f"Expected 4 findings in bad_c.c:\n{out}"
+        assert out.count("blanket lint/compiler disable requires owner ADR D-nnn") == 2, f"Expected 2 blanket disables in bad_ts.ts:\n{out}"
+        assert "src/bad_ts.ts:6: untyped 'any'" in out, f"Comment-close TS any bypass missed:\n{out}"
+
+
 def test_hot_path_large_clean_diff_speed() -> None:
     with tempfile.TemporaryDirectory(prefix="smort-fws-perf-") as td:
         repo = Path(td)
@@ -619,6 +760,7 @@ def main() -> None:
         test_blood_anti_cheat_and_test_deletion,
         test_clean_blood_and_c23_zero_false_positives,
         test_existing_regressions_py_ts_rs_dfy_lean_coq,
+        test_formal_proof_and_comment_bypass_regressions,
         test_hot_path_large_clean_diff_speed,
     ]
     for fn in tests:

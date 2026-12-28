@@ -741,6 +741,116 @@ def test_git_integration_detect_new_runtime_deps() -> None:
         r_e = _run([sys.executable, "-B", "-c", probe_empty], repo)
         assert json.loads(r_e.stdout) == []
 
+        # Leading './' and duplicate paths in changed_files are normalized and deduplicated
+        probe_dot = (
+            f"import json, sys; sys.path.insert(0, {str(VERIFY_DIR)!r}); "
+            "import _smort_deps as D; "
+            "print(json.dumps(D.detect_new_runtime_deps('main', 'HEAD', changed_files=['./package.json', 'package.json'])))"
+        )
+        r_dot = _run([sys.executable, "-B", "-c", probe_dot], repo)
+        assert json.loads(r_dot.stdout) == ["package.json:hono"], r_dot.stdout
+
+
+def test_parser_edge_cases_and_redos_regression() -> None:
+    import time
+
+    # 1. _strip_jsonc must NOT corrupt ',}' or ',]' inside JSON string values
+    raw_jsonc = '// hdr\n{"imports": {"a": "https://x.com/foo,}", "b": "[1,]"}, /* block */}\n'
+    parsed = json.loads(D._strip_jsonc(raw_jsonc))
+    assert parsed == {"imports": {"a": "https://x.com/foo,}", "b": "[1,]"}}, parsed
+
+    # 2. UTF-8 BOM handled across ZON, JSON, and TOML manifests
+    assert D._extract_manifest_deps("build.zig.zon", "\ufeff.{ .name = .a, .dependencies = .{ .zap = .{} } }") == {"zap"}
+    assert D._extract_manifest_deps("package.json", '\ufeff{"dependencies": {"zod": "^3"}}') == {"zod"}
+    assert D._extract_manifest_deps("vcpkg.json", '\ufeff{"dependencies": ["fmt"]}') == {"fmt"}
+    assert D._extract_manifest_deps("Cargo.toml", '\ufeff[dependencies]\nserde = "1"\n') == {"serde"}
+    assert D._extract_manifest_deps("ftlc.toml", '\ufeff[dependencies]\nzlib = "1"\n') == {"zlib"}
+
+    # 3. .csproj & Directory.Packages.props ignore commented-out XML blocks
+    assert D._extract_manifest_deps(
+        "App.csproj",
+        '<!-- <PackageReference Include="Commented.Out" Version="1.0" /> --><PackageReference Include="Real.Pkg" Version="2.0" />',
+    ) == {"real.pkg"}
+    assert D._extract_manifest_deps(
+        "Directory.Packages.props",
+        '<!-- <PackageVersion Include="Commented.Ver" Version="1.0" /> -->',
+    ) == set()
+
+    # 4. pom.xml ignores <exclusions> coordinates placed before <groupId>/<artifactId>
+    pom = (
+        "<project><dependencies><dependency>"
+        "<exclusions><exclusion><groupId>bad.grp</groupId><artifactId>bad-art</artifactId></exclusion></exclusions>"
+        "<groupId>good.grp</groupId><artifactId>good-art</artifactId>"
+        "</dependency></dependencies></project>"
+    )
+    assert D._extract_manifest_deps("pom.xml", pom) == {"good.grp:good-art"}
+
+    # 5. go.mod handles single-line parenthesized require/replace/tool and quoted module paths
+    gomod = (
+        'module example.com/app\n'
+        'require ( "example.com/one" v1.0.0 )\n'
+        'replace ( example.com/a => example.com/b v1.2.0 )\n'
+        'tool ( example.com/cli )\n'
+    )
+    assert D._extract_manifest_deps("go.mod", gomod) == {
+        "example.com/one",
+        "replace:example.com/a->example.com/b",
+        "tool:example.com/cli",
+    }
+
+    # 6. Gemfile ignores inline dev/test groups and tracks nested Ruby blocks inside dev group
+    gemfile = (
+        'gem "rspec", group: :test\n'
+        'gem "pry", groups: [:development, :test]\n'
+        'gem "rubocop", :group => :development\n'
+        'gem "sentry-ruby", groups: [:development, :production]\n'
+        'group :development do\n'
+        '  if ENV["CI"]\n'
+        '    gem "ci_only"\n'
+        '  end\n'
+        '  gem "still_dev"\n'
+        'end\n'
+        'gem "rails"\n'
+    )
+    assert D._extract_manifest_deps("Gemfile", gemfile) == {"sentry-ruby", "rails"}
+
+    # 7. Cargo & pyproject fallback parsers: dotted keys, multiline inline tables, and target cfg with dots
+    cargo_txt = (
+        '[dependencies]\n'
+        'serde.version = "1"\n'
+        'foo = {\n'
+        '  version = "2",\n'
+        '  features = ["a"]\n'
+        '}\n'
+        '[target.\'cfg(version("1.70"))\'.dependencies]\n'
+        'bar = "1"\n'
+    )
+    assert D._parse_cargo_fallback(cargo_txt) == {"serde", "foo", "bar"}
+    pyproj_txt = (
+        '[tool.poetry.dependencies]\n'
+        'python = "^3.11"\n'
+        'requests.version = "^2.32"\n'
+        'httpx = {\n'
+        '  version = "^0.27"\n'
+        '}\n'
+    )
+    assert D._parse_pyproject_fallback(pyproj_txt) == {"requests", "httpx"}
+
+    # 8. Blood Allman-style brace on next line & triple-quoted string ending with 4 quotes
+    blood_allman = 'workspace "acme"\n{\n    desc = """ends with quote""""\n    deps {\n        foo = "1.0"\n    }\n}\n'
+    assert D._extract_manifest_deps("workspace.blood", blood_allman) == {"foo"}
+
+    # 9. build.gradle reversed map notation + linear-time ReDoS regression guard
+    assert D._extract_manifest_deps(
+        "build.gradle.kts",
+        'dependencies {\n  implementation(name = "my-lib", group = "com.example", version = "1.0")\n}\n',
+    ) == {"com.example:my-lib"}
+    adversarial_gradle = "implementation " * 400 + 'group: "a" ' * 200
+    t0 = time.perf_counter()
+    D._extract_manifest_deps("build.gradle", adversarial_gradle)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert dt_ms < 50.0, f"build.gradle map parser regressed to slow backtracking: {dt_ms:.1f} ms"
+
 
 def main() -> None:
     tests = [
@@ -752,6 +862,7 @@ def main() -> None:
         test_ftlc_and_vcpkg_manifests,
         test_existing_13_manifests_parity,
         test_git_integration_detect_new_runtime_deps,
+        test_parser_edge_cases_and_redos_regression,
     ]
     for fn in tests:
         fn()

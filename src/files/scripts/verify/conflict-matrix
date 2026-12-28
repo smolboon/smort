@@ -19,18 +19,29 @@ def parse_conflict_files(stdout: str) -> list[str]:
 def merge_check(a: str, b: str) -> tuple[bool, list[str]]:
     res = subprocess.run(
         ["git", "-c", "core.quotepath=false", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a, b],
-        capture_output=True, text=True, errors="replace",
+        capture_output=True,
     )
     if res.returncode == 0:
         return True, []
     if res.returncode != 1:
-        raise RuntimeError(f"git merge-tree --write-tree failed (requires git >= 2.38): {res.stderr.strip()}")
-    files = parse_conflict_files(res.stdout)
+        err_s = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git merge-tree --write-tree failed (requires git >= 2.38): {err_s}")
+    files = parse_conflict_files(res.stdout.decode("utf-8", errors="replace"))
     return False, files or ["(see git merge-tree output)"]
 
 def load_map_and_hubs(cache_path: Path, base_ref: str = ""):
     leaves, pm_edges, _, _ = S.load_constituent_leaves(ref=base_ref)
-    edge_pairs = {(e["From"], e["To"]) for e in pm_edges if e.get("From") and e.get("To")}
+    edge_pairs = {
+        (e["From"], e["To"])
+        for e in pm_edges
+        if e.get("From")
+        and e.get("To")
+        and e["From"] != e["To"]
+        and e.get("Type", "").strip().lower() not in S.NON_RUNTIME_EDGE_TYPES
+        and "{{" not in str(e.get("Interface", ""))
+        and "{{" not in str(e.get("From", ""))
+        and "{{" not in str(e.get("To", ""))
+    }
     hubs, file_imports = set(), defaultdict(set)
     cache_warn = ""
     if not cache_path.is_file():
@@ -46,7 +57,8 @@ def load_map_and_hubs(cache_path: Path, base_ref: str = ""):
             for e in data.get("edges", []):
                 if str(e.get("kind") or "").lower() in S.NON_RUNTIME_EDGE_TYPES:
                     continue
-                src, tgt = e.get("source"), e.get("target")
+                src = S.norm_rel_path(str(e.get("source") or ""))
+                tgt = S.norm_rel_path(str(e.get("target") or ""))
                 if not src or not tgt:
                     continue
                 if S.is_test_path(src) or S.is_test_path(tgt):
@@ -58,30 +70,58 @@ def load_map_and_hubs(cache_path: Path, base_ref: str = ""):
             cache_warn = f"code-index unreadable/corrupt ({cache_path.as_posix()}; hub overlap disabled)"
     return leaves, edge_pairs, hubs, file_imports, cache_warn
 
-def paths_may_conflict(files_a: list[str], files_b: list[str]) -> bool:
+def _ancestors_of(paths: set[str]) -> set[str]:
+    out: set[str] = set()
+    for f in paths:
+        cur = f
+        while "/" in cur:
+            cur = cur.rsplit("/", 1)[0]
+            if cur:
+                out.add(cur)
+    return out
+
+def paths_may_conflict(
+    files_a: list[str],
+    files_b: list[str],
+    statuses_a: dict[str, str] | None = None,
+    statuses_b: dict[str, str] | None = None,
+) -> bool:
     if not files_a or not files_b:
         return False
     sa, sb = set(files_a), set(files_b)
     if sa & sb:
         return True
-    dirs_a = {Path(f).parent.as_posix() for f in sa if Path(f).parent.as_posix() not in ("", ".")}
-    dirs_b = {Path(f).parent.as_posix() for f in sb if Path(f).parent.as_posix() not in ("", ".")}
-    if dirs_a & dirs_b:
+    anc_a = _ancestors_of(sa)
+    anc_b = _ancestors_of(sb)
+    if (sa & anc_b) or (sb & anc_a):
         return True
-    anc_a = {p.as_posix() for f in sa for p in Path(f).parents if p.as_posix() not in ("", ".")}
-    anc_b = {p.as_posix() for f in sb for p in Path(f).parents if p.as_posix() not in ("", ".")}
-    return bool((sa & anc_b) or (sb & anc_a))
+    if statuses_a is not None and statuses_b is not None:
+        # Directory rename conflicts only arise when one branch deletes under an ancestor dir where the other adds
+        del_a = _ancestors_of({f for f in sa if statuses_a.get(f, "").startswith("D")})
+        add_a = _ancestors_of({f for f in sa if statuses_a.get(f, "").startswith("A")})
+        del_b = _ancestors_of({f for f in sb if statuses_b.get(f, "").startswith("D")})
+        add_b = _ancestors_of({f for f in sb if statuses_b.get(f, "").startswith("A")})
+        return bool((del_a & add_b) or (del_b & add_a))
+    dirs_a = {f.rsplit("/", 1)[0] for f in sa if "/" in f}
+    dirs_b = {f.rsplit("/", 1)[0] for f in sb if "/" in f}
+    return bool(dirs_a & dirs_b)
 
 def _md_cell(text: str) -> str:
     return re.sub(r"[\r\n]+", " ", str(text or "")).replace("|", "\\|")
 
-def _branch_meta(base: str, branch: str) -> tuple[str, list[str], str, str]:
-    files, err = S.git_diff_names(base, branch)
+def _branch_meta(base: str, branch: str) -> tuple[str, list[str], dict[str, str], str, str]:
+    pairs, err = S.git_diff_name_status(base, branch)
     if err:
-        return branch, [], "", err
+        return branch, [], {}, "", err
+    files: list[str] = []
+    statuses: dict[str, str] = {}
+    for st, path in pairs:
+        if path not in statuses:
+            files.append(path)
+        statuses[path] = st
     mb_res = subprocess.run(["git", "merge-base", base, branch], capture_output=True, text=True)
     mb = mb_res.stdout.strip() if mb_res.returncode == 0 else ""
-    return branch, files, mb, ""
+    return branch, files, statuses, mb, ""
 
 def main():
     ap = argparse.ArgumentParser()
@@ -116,7 +156,9 @@ def main():
         base_tasks, base_archived, _ = S.load_tasks_from_ref(base, include_archive=True)
         branches = []
         for b in dict.fromkeys(x.strip() for x in raw if x.strip()):
-            tid = b.split("/")[-1]
+            leaf_b = b.split("/")[-1]
+            m_tid = re.match(r"^(T-\d+)\b", leaf_b)
+            tid = m_tid.group(1) if m_tid else leaf_b
             bt = base_tasks.get(tid)
             bt_st = str(bt.get("status") or "").strip().lower() if isinstance(bt, dict) else ""
             if tid in base_archived or bt_st in ("staged", "merged", "archived"):
@@ -124,24 +166,27 @@ def main():
                 continue
             branches.append(b)
 
+    base_sha = S.rev_sha(base)
     b_all_files: dict[str, list[str]] = {}
+    b_statuses: dict[str, dict[str, str]] = {}
     b_mbs: dict[str, str] = {}
     if branches:
         meta_workers = max(1, min(8, os.cpu_count() or 4, len(branches)))
         with ThreadPoolExecutor(max_workers=meta_workers) as ex:
-            for br, files, mb, err in ex.map(lambda br: _branch_meta(base, br), branches):
+            for br, files, statuses, mb, err in ex.map(lambda br: _branch_meta(base, br), branches):
                 if err:
                     print(f"UNVERIFIABLE: unable to diff {base}...{br}: {err}", file=sys.stderr)
                     sys.exit(2)
                 b_all_files[br] = files
+                b_statuses[br] = statuses
                 b_mbs[br] = mb
-    b_files = {b: [f for f in fs if not f.startswith(S.META_PREFIXES)] for b, fs in b_all_files.items()}
+    b_files = {b: [S.norm_rel_path(f) for f in fs if not f.startswith(S.META_PREFIXES)] for b, fs in b_all_files.items()}
 
     pairs_to_run = [(b, base) for b in branches]
     disjoint_skipped = 0
     for a, b in itertools.combinations(branches, 2):
         same_mb = bool(b_mbs.get(a) and b_mbs.get(a) == b_mbs.get(b))
-        if args.all_pairs or not same_mb or paths_may_conflict(b_all_files[a], b_all_files[b]):
+        if args.all_pairs or not same_mb or paths_may_conflict(b_all_files[a], b_all_files[b], b_statuses[a], b_statuses[b]):
             pairs_to_run.append((a, b))
         else:
             disjoint_skipped += 1
@@ -152,10 +197,22 @@ def main():
     conflicts = 0
     textual_list: list[dict] = []
 
-    workers = max(1, min(8, os.cpu_count() or 4, len(pairs_to_run) or 1))
+    def _run_pair(ab: tuple[str, str]) -> tuple[str, str, bool, list[str]]:
+        a, b = ab
+        # Fast-forward shortcut: when base is an ancestor of branch `a`, merging `a` with `base` can never conflict
+        if not args.all_pairs and b == base and base_sha and b_mbs.get(a) == base_sha:
+            return a, b, True, []
+        ok, files = merge_check(a, b)
+        return a, b, ok, files
+
+    subproc_pairs = [ab for ab in pairs_to_run if not (not args.all_pairs and ab[1] == base and base_sha and b_mbs.get(ab[0]) == base_sha)]
     try:
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            results = list(ex.map(lambda ab: (ab[0], ab[1], *merge_check(ab[0], ab[1])), pairs_to_run))
+        if subproc_pairs:
+            workers = max(1, min(8, os.cpu_count() or 4, len(subproc_pairs)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(_run_pair, pairs_to_run))
+        else:
+            results = [_run_pair(ab) for ab in pairs_to_run]
     except RuntimeError as exc:
         print(f"UNVERIFIABLE: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -180,8 +237,8 @@ def main():
         if shared_c:
             reasons.append(f"same constituent: {', '.join(shared_c)}")
         adj = sorted(
-            {f"{ca}->{cb}" for ca in b_consts[a] for cb in b_consts[b] if (ca, cb) in edge_pairs}
-            | {f"{cb}->{ca}" for ca in b_consts[a] for cb in b_consts[b] if (cb, ca) in edge_pairs}
+            {f"{ca}->{cb}" for ca in b_consts[a] for cb in b_consts[b] if ca != cb and (ca, cb) in edge_pairs}
+            | {f"{cb}->{ca}" for ca in b_consts[a] for cb in b_consts[b] if ca != cb and (cb, ca) in edge_pairs}
         )
         if adj:
             reasons.append(f"adjacent edge: {', '.join(adj)}")

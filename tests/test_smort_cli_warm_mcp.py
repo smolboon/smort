@@ -536,6 +536,125 @@ def test_bench_cli() -> None:
         assert _run(["git", "status", "--porcelain"], work, check=True).stdout == status_before
 
 
+def test_mcp_protocol_errors_dos_and_inproc_state() -> None:
+    """Regression tests for in-process CWD/state restoration, JSON-RPC -32700/-32600/-32601/-32602,
+    multi-byte UTF-8 Content-Length framing, Content-Type header order, oversized DoS guard, and C++ :: headings."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+        (work / "docs" / "CPP.md").write_text(
+            "---\ntitle: Cpp\n# Frontmatter Comment\n---\n\n"
+            "## std::vector (café §4)\n"
+            "Notes on std::vector with token ghp_1234567890abcdef1234567890abcdef1234.\n",
+            encoding="utf-8",
+        )
+
+        # 1. NDJSON JSON-RPC error codes: -32700 parse error (continues!), -32600 invalid request,
+        #    -32602 invalid params (incl. bad int 'top': 'abc' & bool 'top': true), silent non-notifications/* notification!
+        ndjson_lines = [
+            "{malformed json",
+            "[1, 2, 3]",
+            json.dumps({"jsonrpc": "1.0", "id": 10, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 11}),
+            json.dumps({"jsonrpc": "2.0", "id": True, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "method": "ping"}),  # notification (no id) -> silent!
+            json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": "not-a-dict"}),
+            json.dumps({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "smort_search", "arguments": "bad"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "smort_search", "arguments": {"query": "x", "top": "abc"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "smort_search", "arguments": {"query": "x", "top": True}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "smort_def", "arguments": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "smort_section", "arguments": {"heading": "std::vector", "file": "docs/CPP.md"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 18, "method": "ping", "params": {}}),
+        ]
+        r_err = _run(["scripts/verify/smort", "mcp"], work, input_text="\n".join(ndjson_lines) + "\n")
+        assert r_err.returncode == 0, f"smort mcp crashed on malformed requests:\n{r_err.stderr}"
+        resps = [json.loads(ln) for ln in r_err.stdout.splitlines() if ln.strip()]
+        assert len(resps) == 12, f"Expected 12 responses (notification silent), got {len(resps)}: {resps}"
+        assert resps[0]["error"]["code"] == -32700 and resps[0]["id"] is None
+        assert resps[1]["error"]["code"] == -32600 and resps[1]["id"] is None
+        by_id = {r["id"]: r for r in resps if r["id"] is not None}
+        assert by_id[10]["error"]["code"] == -32600
+        assert by_id[11]["error"]["code"] == -32600
+        assert resps[4]["error"]["code"] == -32600 and resps[4]["id"] is None
+        for rid in (12, 13, 14, 15, 16):
+            assert by_id[rid]["error"]["code"] == -32602, (rid, by_id[rid])
+        sec_res = by_id[17]["result"]
+        assert sec_res["isError"] is False and "Notes on std::vector" in sec_res["content"][0]["text"]
+        assert "ghp_1234567890abcdef1234567890abcdef1234" not in sec_res["content"][0]["text"]
+        assert by_id[18]["result"] == {}
+
+        # 2. Multi-byte UTF-8 Content-Length framing + Content-Type header BEFORE Content-Length!
+        req_mb = json.dumps(
+            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "smort_section", "arguments": {"heading": "café §4", "file": "docs/CPP.md"}}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req_p2 = json.dumps({"jsonrpc": "2.0", "id": 22, "method": "ping"}).encode("utf-8")
+        framed_bytes = (
+            b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            + f"Content-Length: {len(req_mb)}\r\n\r\n".encode("ascii")
+            + req_mb
+            + f"Content-Length: {len(req_p2)}\r\n\r\n".encode("ascii")
+            + req_p2
+        )
+        r_mb = subprocess.run(
+            ["scripts/verify/smort", "mcp"],
+            cwd=str(work),
+            input=framed_bytes,
+            capture_output=True,
+        )
+        assert r_mb.returncode == 0, r_mb.stderr.decode("utf-8", errors="replace")
+        out_mb = r_mb.stdout.decode("utf-8")
+        assert '"id":21' in out_mb and '"id":22' in out_mb and "Notes on std::vector" in out_mb, out_mb
+
+        # 3. Oversized / negative Content-Length DoS guards return -32600 cleanly without hanging/OOM
+        for bad_hdr in ("Content-Length: -5\r\n\r\n", "Content-Length: 999999999\r\n\r\n"):
+            r_dos = _run(["scripts/verify/smort", "mcp"], work, input_text=bad_hdr)
+            assert r_dos.returncode == 0 and '"code":-32600' in r_dos.stdout, (bad_hdr, r_dos.stdout, r_dos.stderr)
+
+        # 4. In-process runpy dispatch restores sys.argv, sys.path, sys.dont_write_bytecode, AND CWD!
+        probe_state = """
+import importlib.machinery, importlib.util, json, os, sys
+from pathlib import Path
+
+smort_path = Path("scripts/verify/smort").resolve()
+loader = importlib.machinery.SourceFileLoader("_smort_state_mod", str(smort_path))
+spec = importlib.util.spec_from_loader("_smort_state_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+mut_script = Path("scripts/verify/_tmp_mutator")
+mut_script.write_text(
+    "import os, sys\\n"
+    "os.chdir('docs')\\n"
+    "sys.dont_write_bytecode = False\\n"
+    "sys.path.insert(0, '/nonexistent_mut_path')\\n"
+    "print('mutated')\\n"
+    "sys.exit(7)\\n",
+    encoding="utf-8",
+)
+cwd_before = os.getcwd()
+argv_before = list(sys.argv)
+dwb_before = sys.dont_write_bytecode
+rc1, out1 = mod._run_inproc_script("_tmp_mutator", ["--foo"], force_inproc=True)
+assert rc1 == 7 and out1 == "mutated", (rc1, out1)
+assert os.getcwd() == cwd_before, f"CWD leaked: {os.getcwd()} != {cwd_before}"
+assert sys.argv == argv_before
+assert sys.dont_write_bytecode == dwb_before
+assert "/nonexistent_mut_path" not in sys.path
+
+rc2 = mod._exec_verb_inproc(mut_script, [])
+assert rc2 == 7
+assert os.getcwd() == cwd_before, f"CWD leaked in _exec_verb_inproc: {os.getcwd()}"
+assert sys.dont_write_bytecode == dwb_before
+assert "/nonexistent_mut_path" not in sys.path
+mut_script.unlink()
+print("STATE_OK")
+"""
+        r_st = _run([sys.executable, "-B", "-c", probe_state], work)
+        assert r_st.returncode == 0 and "STATE_OK" in r_st.stdout, r_st.stdout + r_st.stderr
+
+
 def main() -> int:
     tests = [
         ("1. Static invariants (dont_write_bytecode, AST stdlib-only, lazy graph/viz, no bad patterns)", test_static_invariants),
@@ -543,6 +662,7 @@ def main() -> int:
         ("3. Warm stdio JSON-RPC MCP server (<=8 tools, <5 KB schema, redaction, framing)", test_warm_mcp_stdio_and_framing),
         ("4. Persistent WarmDbHandle connection reuse, DB-change reload & in-proc smort_resume git refresh", test_warm_db_handle_reuse_reload_and_inproc_resume),
         ("5. Read-only PLAYBOOK §4.4 smort bench (no-DB check, alternating A/B, accelerators & smort-accel probe)", test_bench_cli),
+        ("6. MCP JSON-RPC error codes, UTF-8 framing, DoS guards, C++ :: headings & in-proc state restoration", test_mcp_protocol_errors_dos_and_inproc_state),
     ]
     passed, failed = 0, 0
     for name, fn in tests:

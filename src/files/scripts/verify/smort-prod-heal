@@ -32,6 +32,7 @@ import datetime
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import posixpath
 import re
@@ -67,12 +68,16 @@ MAX_REDIRECTS = 5
 
 VALID_PROVIDERS = ("auto", "smort", "alertmanager", "sentry", "datadog", "cloudwatch", "github-deploy")
 _SAFE_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@{}][A-Za-z0-9._/~^@{}-]{0,199}$")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 _TASK_ID_RE = re.compile(r"\b(T-\d{1,6})\b")
 _INC_ID_SAFE_RE = re.compile(r"^INC-[A-Za-z0-9._-]{1,64}$")
 _NONE_TOKENS = frozenset({"", "none", "null", "nil", "n/a", "na", "false", "-"})
+_ARGV_WRAPPER_BINS = frozenset({"env", "nohup", "nice", "stdbuf", "timeout", "sudo", "su", "doas", "command", "xargs"})
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
 
-# Unconditional metadata/link-local/special blocks (NEVER allowed even with allow_loopback=True).
+# Unconditional metadata/link-local/special/translation blocks (NEVER allowed even with allow_loopback=True).
 _ALWAYS_BLOCKED_V4 = (
     ipaddress.ip_network("169.254.0.0/16"),   # Cloud IMDS + link-local
     ipaddress.ip_network("0.0.0.0/8"),        # Unspecified / current network
@@ -82,7 +87,11 @@ _ALWAYS_BLOCKED_V6 = (
     ipaddress.ip_network("fe80::/10"),        # IPv6 link-local
     ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
     ipaddress.ip_network("::/128"),           # Unspecified
+    ipaddress.ip_network("64:ff9b::/96"),     # RFC 6052 NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),   # RFC 8215 NAT64 local-use prefix
+    ipaddress.ip_network("::ffff:0:0/96"),    # RFC 2765 SIIT IPv4-translated prefix
 )
+_COMPAT_V6 = ipaddress.ip_network("::/96")    # Deprecated IPv4-compatible IPv6 prefix (::1 checked first)
 _LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
 _LOOPBACK_V6 = ipaddress.ip_network("::1/128")
 _PRIVATE_V4 = (
@@ -150,6 +159,10 @@ class _SSRFBlockedError(Exception):
     """Raised when an HTTP target or redirect violates SSRF policy."""
 
 
+class _DNSFailureError(Exception):
+    """Raised when DNS resolution fails for an HTTP target or redirect."""
+
+
 # ---------------------------------------------------------------------------
 # General helpers
 # ---------------------------------------------------------------------------
@@ -167,10 +180,14 @@ def _iso_utc(dt: datetime.datetime) -> str:
 def _parse_ts(val: object, fallback: datetime.datetime | None = None) -> datetime.datetime:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         ts = float(val)
+        if not math.isfinite(ts):
+            return fallback if fallback is not None else _now_utc()
         if ts > 1e12:
             ts /= 1000.0
         try:
-            return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+            dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+            if dt.year >= 1970:
+                return dt
         except (OSError, OverflowError, ValueError):
             pass
     s = str(val or "").strip()
@@ -178,16 +195,28 @@ def _parse_ts(val: object, fallback: datetime.datetime | None = None) -> datetim
         if re.fullmatch(r"\d+(?:\.\d+)?", s):
             return _parse_ts(float(s), fallback=fallback)
         dt = S._parse_iso_utc(s)
-        if dt is not None:
+        if dt is not None and dt.year >= 1970:
             return dt
         # Handle CloudWatch timestamps like 2026-12-28T11:45:00.123+0000
         m_cw = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-])(\d{2})(\d{2})$", s)
         if m_cw:
             fixed = f"{m_cw.group(1)}{m_cw.group(2)}{m_cw.group(3)}:{m_cw.group(4)}"
             dt = S._parse_iso_utc(fixed)
-            if dt is not None:
+            if dt is not None and dt.year >= 1970:
                 return dt
     return fallback if fallback is not None else _now_utc()
+
+
+def _is_safe_git_ref(ref: str) -> bool:
+    s = (ref or "").strip()
+    if not s or s.startswith("-") or ".." in s or "\x00" in s:
+        return False
+    return bool(_SAFE_GIT_REF_RE.fullmatch(s))
+
+
+def _md_cell(val: object, *, max_len: int = 240, code: bool = False) -> str:
+    s = _clean_text(val, max_len=max_len).replace("|", r"\|").replace("`", "'")
+    return f"`{s}`" if code else s
 
 
 def _clean_text(val: object, *, max_len: int = 0) -> str:
@@ -353,7 +382,7 @@ def _check_ip_allowed(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, 
                 if not okt:
                     return False, whyt
 
-    # 1. Unconditional blocks: cloud metadata, link-local, unspecified, multicast, reserved.
+    # 1. Unconditional blocks: cloud metadata, link-local, NAT64/SIIT, unspecified, multicast, reserved.
     if isinstance(ip_obj, ipaddress.IPv4Address):
         for net in _ALWAYS_BLOCKED_V4:
             if ip_obj in net:
@@ -361,8 +390,8 @@ def _check_ip_allowed(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, 
     else:
         for net in _ALWAYS_BLOCKED_V6:
             if ip_obj in net:
-                return False, f"blocked link-local/metadata IPv6 {ip_obj}"
-    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+                return False, f"blocked link-local/metadata/NAT64 IPv6 {ip_obj}"
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
         return False, f"blocked special/link-local IP {ip_obj}"
 
     # 2. Loopback check (ONLY allowed when probe/action explicitly sets allow_loopback=True).
@@ -376,7 +405,14 @@ def _check_ip_allowed(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, 
             return True, ""
         return False, f"blocked loopback IP {ip_obj} (allow_loopback is false)"
 
-    # 3. Private/RFC1918/ULA/CGNAT ranges (always blocked).
+    # Block deprecated IPv4-compatible IPv6 (::/96) after ::1 loopback check.
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _COMPAT_V6:
+        return False, f"blocked IPv4-compatible IPv6 {ip_obj}"
+
+    if ip_obj.is_reserved:
+        return False, f"blocked reserved IP {ip_obj}"
+
+    # 3. Private/RFC1918/ULA/CGNAT and any non-global IANA special ranges (always blocked).
     if isinstance(ip_obj, ipaddress.IPv4Address):
         for net in _PRIVATE_V4:
             if ip_obj in net:
@@ -385,38 +421,44 @@ def _check_ip_allowed(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, 
         for net in _PRIVATE_V6:
             if ip_obj in net:
                 return False, f"blocked private IPv6 {ip_obj}"
-    if ip_obj.is_private:
-        return False, f"blocked private IP {ip_obj}"
+    if ip_obj.is_private or not ip_obj.is_global:
+        return False, f"blocked non-global/private IP {ip_obj}"
 
     return True, ""
 
 
-def validate_url_ssrf(url: str, *, allow_loopback: bool = False) -> tuple[bool, str]:
-    """Validate URL scheme, hostname, and every resolved IP against SSRF rules."""
+def _validate_url_ssrf_detail(url: str, *, allow_loopback: bool = False) -> tuple[bool, str, bool]:
+    """Validate URL scheme, hostname, and every resolved IP against SSRF rules.
+
+    Returns (ok, reason, is_ssrf_block). DNS outages return (False, reason, False) so callers
+    still fail closed without misclassifying a network/DNS outage as an SSRF security attack.
+    """
     raw = str(url or "").strip()
     if not raw:
-        return False, "empty URL"
+        return False, "empty URL", True
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return False, "control characters forbidden in URL", True
     try:
         parsed = urllib.parse.urlsplit(raw)
     except ValueError as exc:
-        return False, f"malformed URL: {exc}"
+        return False, f"malformed URL: {exc}", True
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        return False, f"disallowed URL scheme '{scheme}' (only http/https allowed)"
+        return False, f"disallowed URL scheme '{scheme}' (only http/https allowed)", True
     if parsed.username is not None or parsed.password is not None:
-        return False, "embedded URL credentials are forbidden"
+        return False, "embedded URL credentials are forbidden", True
     host = (parsed.hostname or "").strip()
     if not host:
-        return False, "URL missing hostname"
+        return False, "URL missing hostname", True
     host_low = host.lower().rstrip(".")
     if host_low in _METADATA_HOSTNAMES:
-        return False, f"blocked cloud metadata hostname '{host_low}'"
+        return False, f"blocked cloud metadata hostname '{host_low}'", True
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError:
-        return False, "invalid URL port"
+        return False, "invalid URL port", True
     if not (1 <= port <= 65535):
-        return False, f"invalid URL port {port}"
+        return False, f"invalid URL port {port}", True
 
     # Fast-path IP literal check (works even offline without DNS).
     ip_cand = host.split("%", 1)[0]
@@ -425,15 +467,18 @@ def validate_url_ssrf(url: str, *, allow_loopback: bool = False) -> tuple[bool, 
     except ValueError:
         lit_ip = None
     if lit_ip is not None:
-        return _check_ip_allowed(lit_ip, allow_loopback=allow_loopback)
+        ok, why = _check_ip_allowed(lit_ip, allow_loopback=allow_loopback)
+        return ok, why, (not ok)
 
     # Resolve hostname via socket.getaddrinfo and verify EVERY returned address.
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        return False, f"DNS resolution failed for '{host}': {exc}"
+    except UnicodeError as exc:
+        return False, f"invalid hostname '{host}': {exc}", True
+    except (socket.gaierror, OSError) as exc:
+        return False, f"DNS resolution failed for '{host}': {exc}", False
     if not infos:
-        return False, f"DNS returned no addresses for '{host}'"
+        return False, f"DNS returned no addresses for '{host}'", False
 
     checked = 0
     for info in infos:
@@ -444,45 +489,69 @@ def validate_url_ssrf(url: str, *, allow_loopback: bool = False) -> tuple[bool, 
         try:
             resolved_ip = ipaddress.ip_address(addr_str)
         except ValueError:
-            return False, f"unparseable resolved address '{addr_str}'"
+            return False, f"unparseable resolved address '{addr_str}'", True
         ok, why = _check_ip_allowed(resolved_ip, allow_loopback=allow_loopback)
         if not ok:
-            return False, f"resolved '{host}' -> {why}"
+            return False, f"resolved '{host}' -> {why}", True
         checked += 1
     if checked == 0:
-        return False, f"no valid IP addresses resolved for '{host}'"
-    return True, ""
+        return False, f"no valid IP addresses resolved for '{host}'", False
+    return True, "", False
+
+
+def validate_url_ssrf(url: str, *, allow_loopback: bool = False) -> tuple[bool, str]:
+    """Validate URL scheme, hostname, and every resolved IP against SSRF rules."""
+    ok, why, _ = _validate_url_ssrf_detail(url, allow_loopback=allow_loopback)
+    return ok, why
+
+
+def _origin_key(url: str) -> tuple[str, str, int]:
+    u = urllib.parse.urlsplit(url)
+    scheme = (u.scheme or "").lower()
+    host = (u.hostname or "").lower().rstrip(".")
+    try:
+        port = u.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        port = 0
+    return (scheme, host, port)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """HTTPRedirectHandler that re-validates every redirect target against SSRF policy."""
+    """HTTPRedirectHandler that re-validates every redirect target, breaks loops, and strips cross-origin creds."""
 
-    def __init__(self, *, allow_loopback: bool, max_redirects: int = MAX_REDIRECTS) -> None:
+    def __init__(self, *, allow_loopback: bool, max_redirects: int = MAX_REDIRECTS, initial_url: str = "") -> None:
         super().__init__()
         self.allow_loopback = allow_loopback
         self.max_redirects = max_redirects
         self._hops = 0
+        self._visited: set[str] = set()
+        if initial_url:
+            self._visited.add(urllib.parse.urldefrag(initial_url)[0])
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self._hops += 1
         if self._hops > self.max_redirects:
             raise _SSRFBlockedError(f"too many redirects (>{self.max_redirects})")
-        target = urllib.parse.urljoin(req.full_url, str(newurl or ""))
-        ok, why = validate_url_ssrf(target, allow_loopback=self.allow_loopback)
+        target = urllib.parse.urljoin(req.full_url, str(newurl or "").strip())
+        norm_target = urllib.parse.urldefrag(target)[0]
+        if norm_target in self._visited:
+            raise _SSRFBlockedError("redirect loop detected")
+        self._visited.add(norm_target)
+        ok, why, is_ssrf = _validate_url_ssrf_detail(target, allow_loopback=self.allow_loopback)
         if not ok:
-            raise _SSRFBlockedError(f"redirect SSRF blocked: {why}")
+            if is_ssrf:
+                raise _SSRFBlockedError(f"redirect SSRF blocked: {why}")
+            raise _DNSFailureError(f"redirect DNS failed: {why}")
         next_req = super().redirect_request(req, fp, code, msg, headers, target)
         if next_req is None:
             return None
-        # Drop Authorization header when redirecting across origins.
-        orig_u = urllib.parse.urlsplit(req.full_url)
-        next_u = urllib.parse.urlsplit(target)
-        if (orig_u.scheme, orig_u.netloc) != (next_u.scheme, next_u.netloc):
+        # Drop sensitive auth/cookie headers when redirecting across origins (or scheme downgrade).
+        if _origin_key(req.full_url) != _origin_key(target):
             for hdr in list(next_req.headers):
-                if hdr.lower() == "authorization":
+                if hdr.lower() in _SENSITIVE_REDIRECT_HEADERS:
                     next_req.remove_header(hdr)
             for hdr in list(next_req.unredirected_hdrs):
-                if hdr.lower() == "authorization":
+                if hdr.lower() in _SENSITIVE_REDIRECT_HEADERS:
                     next_req.unredirected_hdrs.pop(hdr, None)
         return next_req
 
@@ -497,15 +566,15 @@ def _http_request(
     allow_loopback: bool = False,
 ) -> dict:
     """Perform SSRF-guarded HTTP request without ambient proxy bypasses."""
-    ok, why = validate_url_ssrf(url, allow_loopback=allow_loopback)
+    ok, why, is_ssrf = _validate_url_ssrf_detail(url, allow_loopback=allow_loopback)
     if not ok:
         return {
             "ok": False,
-            "ssrf_blocked": True,
+            "ssrf_blocked": is_ssrf,
             "status_code": 0,
             "latency_ms": 0.0,
             "body": "",
-            "error": f"SSRF blocked: {why}",
+            "error": f"SSRF blocked: {why}" if is_ssrf else why,
         }
 
     req_headers = {"User-Agent": "smort-prod-heal/1"}
@@ -516,7 +585,7 @@ def _http_request(
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ssl_ctx),
-        _SafeRedirectHandler(allow_loopback=allow_loopback, max_redirects=MAX_REDIRECTS),
+        _SafeRedirectHandler(allow_loopback=allow_loopback, max_redirects=MAX_REDIRECTS, initial_url=url),
     )
 
     t0 = time.monotonic()
@@ -541,6 +610,16 @@ def _http_request(
             "latency_ms": latency_ms,
             "body": "",
             "error": str(exc),
+        }
+    except _DNSFailureError as exc:
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return {
+            "ok": False,
+            "ssrf_blocked": False,
+            "status_code": 0,
+            "latency_ms": latency_ms,
+            "body": "",
+            "error": _clean_text(str(exc), max_len=240),
         }
     except urllib.error.HTTPError as exc:
         latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
@@ -624,9 +703,21 @@ def run_single_probe(pb: dict) -> dict:
             "body_snippet": "",
         }
 
-    parsed_u = urllib.parse.urlsplit(url)
-    safe_endpoint = _clean_text(parsed_u.path or "/", max_len=160)
-    safe_url_label = _clean_text(f"{parsed_u.scheme}://{parsed_u.netloc}{parsed_u.path}", max_len=200)
+    try:
+        parsed_u = urllib.parse.urlsplit(url)
+        host_lbl = parsed_u.hostname or ""
+        if ":" in host_lbl and not host_lbl.startswith("["):
+            host_lbl = f"[{host_lbl}]"
+        try:
+            p_port = parsed_u.port
+        except ValueError:
+            p_port = None
+        host_port = f"{host_lbl}:{p_port}" if p_port else host_lbl
+        safe_endpoint = _clean_text(parsed_u.path or "/", max_len=160)
+        safe_url_label = _clean_text(f"{parsed_u.scheme}://{host_port}{parsed_u.path}", max_len=200)
+    except ValueError:
+        safe_endpoint = "/"
+        safe_url_label = _clean_text(url, max_len=200)
 
     headers: dict[str, str] = {"Accept": "application/json, text/plain;q=0.8, */*;q=0.5"}
     tok_env = str(pb.get("token_env") or "").strip()
@@ -685,13 +776,49 @@ def run_single_probe(pb: dict) -> dict:
     }
 
 
+def _safe_nonneg_int(val: object, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        n = int(val)
+        return n if n >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_opt_finite_float(val: object) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _load_probe_state(state_path: Path) -> dict:
     if state_path.is_symlink() or not state_path.is_file():
         return {"schema_version": 1, "probes": {}}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
         if isinstance(data, dict) and isinstance(data.get("probes"), dict):
-            return data
+            clean_probes: dict[str, dict] = {}
+            for pname, rec in data["probes"].items():
+                if not isinstance(pname, str) or not isinstance(rec, dict):
+                    continue
+                consec = _safe_nonneg_int(rec.get("consecutive_failures"), 0)
+                first_ts = _safe_opt_finite_float(rec.get("first_failure_ts"))
+                if consec > 0 and first_ts is None:
+                    consec = 0
+                clean_probes[pname] = {
+                    "consecutive_failures": consec,
+                    "first_failure_ts": first_ts if consec > 0 else None,
+                    "last_failure_ts": _safe_opt_finite_float(rec.get("last_failure_ts")),
+                    "last_ok_ts": _safe_opt_finite_float(rec.get("last_ok_ts")),
+                    "last_status": str(rec.get("last_status") or ""),
+                    "last_error": _clean_text(rec.get("last_error") or "", max_len=240),
+                }
+            return {"schema_version": 1, "probes": clean_probes}
     except (OSError, json.JSONDecodeError):
         pass
     return {"schema_version": 1, "probes": {}}
@@ -795,6 +922,13 @@ def cmd_probe(args) -> int:
                     err = f"--probes-json[{idx}].{bad_k}: literal credentials forbidden; use token_env"
                     print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
                     return EXIT_USAGE
+            for num_k, lo, hi in (("expect_status", 100, 599), ("max_latency_ms", 1, 600000), ("timeout_seconds", 1, 300)):
+                if num_k in pb and pb[num_k] is not None:
+                    v = pb[num_k]
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or not (lo <= float(v) <= hi):
+                        err = f"--probes-json[{idx}].{num_k}: expected number in [{lo}, {hi}]"
+                        print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+                        return EXIT_USAGE
     elif args.url:
         exp_val = args.expect_json_value
         if exp_val is not None:
@@ -1089,8 +1223,13 @@ def normalize_alert_payload(raw_obj: object, raw_text: str, *, provider: str = "
             data_obj.get("event") if isinstance(data_obj.get("event"), dict) else raw_obj
         )
         tags = _parse_kv_tags(ev.get("tags") or raw_obj.get("tags") or issue.get("tags"))
-        exc_obj = ev.get("exception") if isinstance(ev.get("exception"), dict) else {}
-        exc_vals = exc_obj.get("values") if isinstance(exc_obj.get("values"), list) else []
+        exc_raw = ev.get("exception")
+        if isinstance(exc_raw, dict):
+            exc_vals = exc_raw.get("values") if isinstance(exc_raw.get("values"), list) else []
+        elif isinstance(exc_raw, list):
+            exc_vals = exc_raw
+        else:
+            exc_vals = []
         primary_exc = next((e for e in reversed(exc_vals) if isinstance(e, dict)), {})
         st = primary_exc.get("stacktrace") if isinstance(primary_exc.get("stacktrace"), dict) else (
             ev.get("stacktrace") if isinstance(ev.get("stacktrace"), dict) else {}
@@ -1118,7 +1257,10 @@ def normalize_alert_payload(raw_obj: object, raw_text: str, *, provider: str = "
         req_obj = ev.get("request") if isinstance(ev.get("request"), dict) else {}
         endpoint = str(req_obj.get("url") or ev.get("transaction") or issue.get("culprit") or ev.get("culprit") or "")
         if endpoint.startswith(("http://", "https://")):
-            endpoint = urllib.parse.urlsplit(endpoint).path or endpoint
+            try:
+                endpoint = urllib.parse.urlsplit(endpoint).path or endpoint
+            except ValueError:
+                pass
         started_at = _iso_utc(_parse_ts(ev.get("datetime") or ev.get("timestamp") or issue.get("firstSeen"), fallback=now))
         severity = _norm_severity(ev.get("level") or issue.get("level") or "high")
         deploy_sha = str(ev.get("release") or tags.get("release") or tags.get("commit") or tags.get("sha") or "")
@@ -1153,9 +1295,29 @@ def normalize_alert_payload(raw_obj: object, raw_text: str, *, provider: str = "
                 pass
         trig = cw.get("Trigger") if isinstance(cw.get("Trigger"), dict) else {}
         dims: dict[str, str] = {}
-        for d in (trig.get("Dimensions") if isinstance(trig.get("Dimensions"), list) else []):
-            if isinstance(d, dict) and d.get("name"):
-                dims[str(d["name"]).lower()] = str(d.get("value") or "")
+        raw_dims = trig.get("Dimensions") if isinstance(trig.get("Dimensions"), list) else []
+        metric_name = str(trig.get("MetricName") or "")
+        namespace = str(trig.get("Namespace") or "")
+        if not raw_dims and isinstance(trig.get("Metrics"), list):
+            for m_item in trig["Metrics"]:
+                if not isinstance(m_item, dict):
+                    continue
+                m_stat = m_item.get("MetricStat") if isinstance(m_item.get("MetricStat"), dict) else {}
+                m_def = m_stat.get("Metric") if isinstance(m_stat.get("Metric"), dict) else {}
+                if m_def:
+                    if not metric_name and m_def.get("MetricName"):
+                        metric_name = str(m_def["MetricName"])
+                    if not namespace and m_def.get("Namespace"):
+                        namespace = str(m_def["Namespace"])
+                    if isinstance(m_def.get("Dimensions"), list):
+                        raw_dims.extend(m_def["Dimensions"])
+        for d in raw_dims:
+            if not isinstance(d, dict):
+                continue
+            d_name = d.get("name") if d.get("name") is not None else d.get("Name")
+            d_val = d.get("value") if d.get("value") is not None else d.get("Value")
+            if d_name:
+                dims[str(d_name).lower()] = str(d_val or "")
         title = str(cw.get("AlarmName") or "CloudWatch Alarm")
         state_val = str(cw.get("NewStateValue") or "ALARM").upper()
         severity = "critical" if state_val == "ALARM" else ("info" if state_val == "OK" else "warning")
@@ -1165,12 +1327,12 @@ def normalize_alert_payload(raw_obj: object, raw_text: str, *, provider: str = "
             or dims.get("functionname")
             or dims.get("clustername")
             or dims.get("loadbalancer")
-            or trig.get("Namespace")
+            or namespace
             or "unknown"
         )
         environment = str(dims.get("environment") or dims.get("stage") or dims.get("env") or "production")
         started_at = _iso_utc(_parse_ts(cw.get("StateChangeTime"), fallback=now))
-        error_class = str(trig.get("MetricName") or cw.get("AlarmName") or "CloudWatchAlarm")
+        error_class = str(metric_name or cw.get("AlarmName") or "CloudWatchAlarm")
         endpoint = str(dims.get("endpoint") or dims.get("resource") or dims.get("apiname") or "")
         metric_summary = str(cw.get("NewStateReason") or cw.get("AlarmDescription") or title)
         deploy_sha = str(dims.get("sha") or dims.get("version") or "")
@@ -1190,11 +1352,23 @@ def normalize_alert_payload(raw_obj: object, raw_text: str, *, provider: str = "
         error_class = f"Deployment{state_s.capitalize()}" if state_s else "DeploymentFailure"
         endpoint = str(ds.get("environment_url") or ds.get("target_url") or "")
         deploy_sha = str(dep.get("sha") or "")
-        dep_payload = dep.get("payload") if isinstance(dep.get("payload"), dict) else {}
+        raw_dep_payload = dep.get("payload")
+        if isinstance(raw_dep_payload, dict):
+            dep_payload = raw_dep_payload
+        elif isinstance(raw_dep_payload, str) and raw_dep_payload.strip():
+            try:
+                parsed_dp = json.loads(raw_dep_payload)
+                dep_payload = parsed_dp if isinstance(parsed_dp, dict) else {}
+            except json.JSONDecodeError:
+                dep_payload = {}
+        else:
+            dep_payload = {}
         feature_flag = str(dep_payload.get("feature_flag") or dep_payload.get("flag") or "")
         metric_summary = str(ds.get("description") or title)
+        stack_frames = _extract_stack_frames_from_text(metric_summary)
 
     # Clean, redact, and defang every extracted scalar field.
+    prov = _clean_text(prov or "smort", max_len=40) or "smort"
     service = _clean_text(service or "unknown", max_len=80) or "unknown"
     environment = _clean_text(environment or "production", max_len=40) or "production"
     error_class = _clean_text(error_class or "Incident", max_len=120) or "Incident"
@@ -1298,11 +1472,20 @@ def _resolve_stack_files_to_repo(stack_frames: list[dict], repo_files: list[str]
             found = raw_f
         else:
             # Match suffix against repo paths (handles container prefixes like /app/src/foo.py).
+            # Prefer more matched path segments, then non-test files, then shorter paths.
             best = ""
+            best_rank = (-1, -1, -1)
+            raw_segs = raw_f.count("/") + 1
             for rf in repo_files:
-                if raw_f.endswith("/" + rf) or rf.endswith("/" + raw_f) or raw_f == rf:
-                    if len(rf) > len(best):
-                        best = rf
+                if raw_f.endswith("/" + rf):
+                    rank = (rf.count("/") + 1, 0 if S.is_test_path(rf) else 1, len(rf))
+                elif rf.endswith("/" + raw_f):
+                    rank = (raw_segs, 0 if S.is_test_path(rf) else 1, -len(rf))
+                else:
+                    continue
+                if rank > best_rank:
+                    best_rank = rank
+                    best = rf
             found = best
         if found and found not in seen:
             seen.add(found)
@@ -1315,10 +1498,16 @@ def _query_code_index_optional(matched_files: list[str], stack_frames: list[dict
     extra_files: set[str] = set()
     extra_consts: set[str] = set()
     try:
-        db_path = S.resolve_code_index_db_path()
-        if not db_path.is_file():
+        db_path: Path | None = None
+        for mode in ("", "isolated", "shared"):
+            cand = S.resolve_code_index_db_path(worktree_mode=mode)
+            if cand.is_file() and not cand.is_symlink():
+                db_path = cand
+                break
+        if db_path is None:
             return extra_files, extra_consts
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        uri_path = urllib.parse.quote(db_path.resolve().as_posix(), safe="/:")
+        conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=2.0)
         try:
             cur = conn.cursor()
             for mf in matched_files:
@@ -1419,25 +1608,71 @@ def _git_recent_commits(base_ref: str, limit: int = 50) -> list[dict]:
             fp = S.norm_rel_path(raw_ln.strip())
             if fp and fp not in cur["files"]:
                 cur["files"].append(fp)
+    # Populate first-parent diff files for merge commits (git log --name-only omits merge files by default).
+    for c in commits:
+        if len(c["parents"]) > 1 and not c["files"] and _is_safe_git_ref(c["parents"][0]) and _is_safe_git_ref(c["sha"]):
+            mres = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", "-z", f"{c['parents'][0]}..{c['sha']}", "--"],
+                capture_output=True,
+            )
+            if mres.returncode == 0:
+                c["files"] = sorted({
+                    S.norm_rel_path(tok.decode("utf-8", errors="replace"))
+                    for tok in mres.stdout.split(b"\0")
+                    if tok
+                })
     return commits
 
 
+def _git_diff_files_checked(prev_sha: str, culprit_sha: str, fallback_files: list[str]) -> tuple[list[str], str]:
+    """Return (changed_files, unverifiable_reason) for prev_sha..culprit_sha using --no-renames -z and --root -m."""
+    p_sha = (prev_sha or "").strip()
+    c_sha = (culprit_sha or "").strip()
+    if p_sha and not _is_safe_git_ref(p_sha):
+        return sorted(set(fallback_files)), "<unverifiable-diff:unsafe-prev-sha>"
+    if c_sha and not _is_safe_git_ref(c_sha):
+        return sorted(set(fallback_files)), "<unverifiable-diff:unsafe-culprit-sha>"
+
+    if c_sha and p_sha:
+        if not S.ref_exists(p_sha):
+            return sorted(set(fallback_files)), "<unverifiable-diff:missing-prev-sha>"
+        if not S.ref_exists(c_sha):
+            return sorted(set(fallback_files)), "<unverifiable-diff:missing-culprit-sha>"
+        res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", "-z", f"{p_sha}..{c_sha}", "--"],
+            capture_output=True,
+        )
+        if res.returncode == 0:
+            files = sorted({
+                S.norm_rel_path(tok.decode("utf-8", errors="replace"))
+                for tok in res.stdout.split(b"\0")
+                if tok
+            })
+            return files, ""
+        return sorted(set(fallback_files)), "<unverifiable-diff:git-diff-failed>"
+
+    if c_sha:
+        if not S.ref_exists(c_sha):
+            return sorted(set(fallback_files)), "<unverifiable-diff:missing-culprit-sha>"
+        res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff-tree", "--root", "-m", "--no-renames", "--no-commit-id", "--name-only", "-r", "-z", c_sha, "--"],
+            capture_output=True,
+        )
+        if res.returncode == 0:
+            files = sorted({
+                S.norm_rel_path(tok.decode("utf-8", errors="replace"))
+                for tok in res.stdout.split(b"\0")
+                if tok
+            })
+            return files, ""
+        return sorted(set(fallback_files)), "<unverifiable-diff:git-diff-tree-failed>"
+
+    return sorted(set(fallback_files)), ""
+
+
 def _git_diff_files_between(prev_sha: str, culprit_sha: str, fallback_files: list[str]) -> list[str]:
-    if culprit_sha and prev_sha and S.ref_exists(prev_sha) and S.ref_exists(culprit_sha):
-        res = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "diff", "--name-only", f"{prev_sha}..{culprit_sha}"],
-            capture_output=True, text=True,
-        )
-        if res.returncode == 0:
-            return sorted({S.norm_rel_path(ln) for ln in res.stdout.splitlines() if ln.strip()})
-    if culprit_sha and S.ref_exists(culprit_sha):
-        res = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", culprit_sha],
-            capture_output=True, text=True,
-        )
-        if res.returncode == 0:
-            return sorted({S.norm_rel_path(ln) for ln in res.stdout.splitlines() if ln.strip()})
-    return sorted(set(fallback_files))
+    files, _ = _git_diff_files_checked(prev_sha, culprit_sha, fallback_files)
+    return files
 
 
 def _load_task_metadata_index(base_ref: str = "") -> dict[str, dict]:
@@ -1504,11 +1739,16 @@ def check_migration_safety(
     fallback_files: list[str] | None = None,
     rollback_safe_override: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Return (migration_safe, migration_files) by inspecting git diff against policy migration_paths."""
-    diff_files = _git_diff_files_between(prev_sha, culprit_sha, fallback_files or [])
+    """Return (migration_safe, migration_files) fail-closed against policy migration_paths."""
+    diff_files, unverifiable = _git_diff_files_checked(prev_sha, culprit_sha, fallback_files or [])
     mig_files = sorted(
         f for f in diff_files if any(S.matches_glob(f, pat) for pat in migration_paths)
     )
+    if unverifiable:
+        if unverifiable not in mig_files:
+            mig_files.append(unverifiable)
+        if not rollback_safe_override:
+            return False, mig_files
     if mig_files and not rollback_safe_override:
         return False, mig_files
     return True, mig_files
@@ -1541,13 +1781,16 @@ def correlate_incident(
     window_end = inc_dt + datetime.timedelta(minutes=15)
 
     repo_files = _git_ls_files(git_ref)
+    repo_set = set(repo_files)
     stack_frames = incident.get("stack_frames") if isinstance(incident.get("stack_frames"), list) else []
     matched_files = _resolve_stack_files_to_repo(stack_frames, repo_files)
 
     # Optional SQLite code-index enrichment (graceful no-op when absent).
     idx_files, idx_consts = _query_code_index_optional(matched_files, stack_frames)
+    matched_set = set(matched_files)
     for f in sorted(idx_files):
-        if f in repo_files and f not in matched_files:
+        if f in repo_set and f not in matched_set:
+            matched_set.add(f)
             matched_files.append(f)
 
     # PROJECT-MAP.md constituent mapping.
@@ -1602,13 +1845,17 @@ def correlate_incident(
         # Also include commit if deploy event occurred inside window or matches explicit incident deploy_sha.
         matched_dep = None
         for d_sha, dev in deploy_by_sha.items():
-            if sha.startswith(d_sha) or d_sha.startswith(sha):
+            if _HEX_SHA_RE.fullmatch(d_sha) and (sha.startswith(d_sha) or d_sha.startswith(sha)):
                 matched_dep = (d_sha, dev)
                 dep_dt = _parse_ts(dev.get("ts"), fallback=c_dt)
                 if window_start <= dep_dt <= window_end:
                     in_window = True
                 break
-        is_explicit_deploy = bool(inc_deploy_sha and (sha.startswith(inc_deploy_sha) or inc_deploy_sha.startswith(sha)))
+        is_explicit_deploy = bool(
+            inc_deploy_sha
+            and _HEX_SHA_RE.fullmatch(inc_deploy_sha)
+            and (sha.startswith(inc_deploy_sha) or inc_deploy_sha.startswith(sha))
+        )
         if not in_window and not is_explicit_deploy:
             continue
 
@@ -1858,19 +2105,19 @@ def render_incident_dossier(correlated: dict) -> str:
         "",
         "| Field | Value |",
         "|---|---|",
-        f"| Incident ID | `{inc_id}` |",
-        f"| Category | `{category}` |",
-        f"| Severity | `{severity}` |",
-        f"| Service / Env | `{service}` / `{env}` |",
-        f"| Started At | `{started_at}` |",
-        f"| Fingerprint | `{fp}` |",
-        f"| Culprit SHA | `{culprit_sha}` |",
-        f"| Previous SHA | `{prev_sha}` |",
-        f"| Feature Flag | `{flag}` |",
+        f"| Incident ID | {_md_cell(inc_id, max_len=64, code=True)} |",
+        f"| Category | {_md_cell(category, max_len=64, code=True)} |",
+        f"| Severity | {_md_cell(severity, max_len=32, code=True)} |",
+        f"| Service / Env | {_md_cell(service, max_len=80, code=True)} / {_md_cell(env, max_len=40, code=True)} |",
+        f"| Started At | {_md_cell(started_at, max_len=40, code=True)} |",
+        f"| Fingerprint | {_md_cell(fp, max_len=32, code=True)} |",
+        f"| Culprit SHA | {_md_cell(culprit_sha, max_len=64, code=True)} |",
+        f"| Previous SHA | {_md_cell(prev_sha, max_len=64, code=True)} |",
+        f"| Feature Flag | {_md_cell(flag, max_len=120, code=True)} |",
         f"| Migration Safe | `{str(bool(mig_safe)).lower()}` |",
-        f"| Recommended Action | `{rec_act}` (`{rec_tier}`) |",
-        f"| Constituents | `{consts}` |",
-        f"| Linked Tasks | `{tasks}` |",
+        f"| Recommended Action | {_md_cell(rec_act, max_len=64, code=True)} ({_md_cell(rec_tier, max_len=16, code=True)}) |",
+        f"| Constituents | {_md_cell(consts, max_len=240, code=True)} |",
+        f"| Linked Tasks | {_md_cell(tasks, max_len=240, code=True)} |",
         "",
         "## Classification & Correlation",
         f"- **Reason:** {cls_reason}",
@@ -1963,6 +2210,69 @@ def cmd_correlate(args) -> int:
 # Subcommand 4: mitigate
 # ---------------------------------------------------------------------------
 
+def _parse_prod_jsonl_events(raw_txt: str, *, event_type: str = "") -> list[dict]:
+    out: list[dict] = []
+    for ln in (raw_txt or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or not obj.get("type"):
+            continue
+        if event_type and str(obj.get("type") or "") != event_type:
+            continue
+        out.append(obj)
+    return out
+
+
+def _load_prod_heal_events_union(*, base_ref: str = "", events_dir: Path | None = None) -> list[dict]:
+    """Load deduplicated prod_mitigation events across events_dir or BOTH local verify/events and authoritative base_ref."""
+    if events_dir is not None:
+        return S.load_events(
+            event_type="prod_mitigation",
+            ref="",
+            include_local_log=False,
+            events_dir=events_dir,
+        )
+    evs: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_sigs: set[tuple[str, str, str]] = set()
+
+    def _add(ev: dict) -> None:
+        eid = str(ev.get("id") or "")
+        if eid:
+            if eid in seen_ids:
+                return
+            seen_ids.add(eid)
+        else:
+            ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+            sig = (str(ev.get("ts") or ""), str(ev.get("sha") or ""), str(ex.get("fingerprint") or ""))
+            if sig in seen_sigs:
+                return
+            seen_sigs.add(sig)
+        evs.append(ev)
+
+    local_edir = Path("verify/events")
+    if local_edir.is_dir():
+        for ev in S.load_events(event_type="prod_mitigation", include_local_log=False, events_dir=local_edir):
+            _add(ev)
+    if base_ref and S.ref_exists(base_ref):
+        # Always read the authoritative git blob at base_ref (even when HEAD == base_ref and working tree was overwritten).
+        for ev in _parse_prod_jsonl_events(
+            S.git_show_text(base_ref, "verify/events/prod-heal.jsonl"),
+            event_type="prod_mitigation",
+        ):
+            _add(ev)
+        if S.rev_sha(base_ref) != S.rev_sha("HEAD"):
+            for ev in S.load_events(event_type="prod_mitigation", ref=base_ref, include_local_log=False):
+                _add(ev)
+    evs.sort(key=lambda e: (str(e.get("ts") or ""), str(e.get("id") or "")))
+    return evs
+
+
 def _count_action_in_window(
     action_name: str,
     window_minutes: int,
@@ -1970,14 +2280,10 @@ def _count_action_in_window(
     now_dt: datetime.datetime,
     base_ref: str = "",
     events_dir: Path | None = None,
+    preloaded_evs: list[dict] | None = None,
 ) -> int:
     cutoff = now_dt - datetime.timedelta(minutes=max(1, int(window_minutes)))
-    evs = S.load_events(
-        event_type="prod_mitigation",
-        ref=("" if events_dir is not None else base_ref),
-        include_local_log=False,
-        events_dir=events_dir,
-    )
+    evs = preloaded_evs if preloaded_evs is not None else _load_prod_heal_events_union(base_ref=base_ref, events_dir=events_dir)
     count = 0
     for ev in evs:
         dt = S._parse_iso_utc(str(ev.get("ts") or ""))
@@ -1999,84 +2305,75 @@ def _eval_prod_breaker_fail_closed(
     base_ref: str,
     events_dir: Path | None,
 ) -> dict:
-    """Evaluate prod-heal circuit breaker across local disk AND base_ref (fail-closed)."""
+    """Evaluate prod-heal circuit breaker over deduplicated union of local disk AND base_ref (fail-closed)."""
     brk_cfg = pr_cfg["breaker"]
     win_m = int(brk_cfg["window_minutes"])
     max_mit = int(brk_cfg["max_mitigations"])
     cd_m = int(pr_cfg["cooldown_minutes"])
 
-    checks: list[dict] = []
-    if events_dir is not None:
-        checks.append(S.eval_circuit_breaker(
-            "prod-heal",
-            window_minutes=win_m,
-            max_actions=max_mit,
-            action_types=("prod_mitigation",),
-            fingerprint=fingerprint,
-            max_per_fingerprint=1,
-            cooldown_minutes=cd_m,
-            now_utc=now_dt,
-            events_dir=events_dir,
-        ))
-    else:
-        local_edir = Path("verify/events")
-        if (local_edir / "prod-heal.jsonl").is_file():
-            checks.append(S.eval_circuit_breaker(
-                "prod-heal",
-                window_minutes=win_m,
-                max_actions=max_mit,
-                action_types=("prod_mitigation",),
-                fingerprint=fingerprint,
-                max_per_fingerprint=1,
-                cooldown_minutes=cd_m,
-                now_utc=now_dt,
-                events_dir=local_edir,
-            ))
-        if base_ref and S.ref_exists(base_ref):
-            checks.append(S.eval_circuit_breaker(
-                "prod-heal",
-                window_minutes=win_m,
-                max_actions=max_mit,
-                action_types=("prod_mitigation",),
-                fingerprint=fingerprint,
-                max_per_fingerprint=1,
-                cooldown_minutes=cd_m,
-                now_utc=now_dt,
-                ref=base_ref,
-            ))
-        if not checks:
-            checks.append(S.eval_circuit_breaker(
-                "prod-heal",
-                window_minutes=win_m,
-                max_actions=max_mit,
-                action_types=("prod_mitigation",),
-                fingerprint=fingerprint,
-                max_per_fingerprint=1,
-                cooldown_minutes=cd_m,
-                now_utc=now_dt,
-                events_dir=local_edir,
-            ))
+    now = now_dt.astimezone(datetime.timezone.utc)
+    cutoff = now - datetime.timedelta(minutes=max(1, win_m))
+    skew_horizon = now + datetime.timedelta(seconds=60)
+    evs = _load_prod_heal_events_union(base_ref=base_ref, events_dir=events_dir)
+    matched: list[tuple[datetime.datetime, dict]] = []
+    for ev in evs:
+        dt = S._parse_iso_utc(str(ev.get("ts") or ""))
+        if dt is not None:
+            matched.append((dt, ev))
+    matched.sort(key=lambda pair: pair[0])
 
-    # Merge fail-closed: blocked if ANY source blocks.
-    merged = dict(checks[0])
-    for c in checks[1:]:
-        if not c["allowed"]:
-            merged["allowed"] = False
-        merged["breaker_open"] = merged["breaker_open"] or c["breaker_open"]
-        merged["window_count"] = max(merged["window_count"], c["window_count"])
-        merged["fingerprint_count"] = max(merged["fingerprint_count"], c["fingerprint_count"])
-        merged["fingerprint_exhausted"] = merged["fingerprint_exhausted"] or c["fingerprint_exhausted"]
-        merged["cooldown_active"] = merged["cooldown_active"] or c["cooldown_active"]
-        merged["cooldown_remaining_s"] = max(merged["cooldown_remaining_s"], c["cooldown_remaining_s"])
-        for br in c["blocked_reasons"]:
-            if br not in merged["blocked_reasons"]:
-                merged["blocked_reasons"].append(br)
+    window_count = sum(1 for dt, _ in matched if cutoff <= dt <= skew_horizon)
+    window_limit = max(0, max_mit)
+    breaker_open = window_count >= window_limit
 
-    # Also enforce optional per-action max_per_window.
+    fp_norm = str(fingerprint or "").strip().lower()
+    fp_count = 0
+    if fp_norm:
+        for _, ev in matched:
+            ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+            if str(ex.get("fingerprint") or "").strip().lower() == fp_norm:
+                fp_count += 1
+    fp_exhausted = bool(fp_norm and fp_count >= 1)
+
+    cooldown_active = False
+    cooldown_remaining_s = 0
+    if cd_m > 0 and matched:
+        elig_dts = [dt for dt, _ in matched if dt <= skew_horizon]
+        if elig_dts:
+            last_dt = elig_dts[-1]
+            elapsed_s = (now - last_dt).total_seconds()
+            need_s = float(cd_m) * 60.0
+            if elapsed_s < need_s:
+                cooldown_active = True
+                cooldown_remaining_s = int(need_s - max(0.0, elapsed_s) + 0.999)
+
+    blocked_reasons: list[str] = []
+    if breaker_open:
+        blocked_reasons.append(f"circuit_breaker_open ({window_count}/{max_mit} actions in {win_m}m)")
+    if fp_exhausted:
+        blocked_reasons.append(f"attempt_cap_reached ({fp_count}/1 for fingerprint {fp_norm})")
+    if cooldown_active:
+        blocked_reasons.append(f"cooldown_active ({cooldown_remaining_s}s remaining of {cd_m}m)")
+
+    merged = {
+        "allowed": not blocked_reasons,
+        "breaker_open": breaker_open,
+        "window_count": window_count,
+        "window_limit": max_mit,
+        "window_minutes": win_m,
+        "fingerprint": fp_norm,
+        "fingerprint_count": fp_count,
+        "fingerprint_limit": 1,
+        "fingerprint_exhausted": fp_exhausted,
+        "cooldown_active": cooldown_active,
+        "cooldown_remaining_s": cooldown_remaining_s,
+        "blocked_reasons": blocked_reasons,
+    }
+
+    # Also enforce optional per-action max_per_window across the same deduplicated union.
     act_cap = action_cfg.get("max_per_window")
     if isinstance(act_cap, int) and act_cap > 0:
-        eff_dir = events_dir if events_dir is not None else (Path("verify/events") if Path("verify/events").is_dir() else None)
-        act_cnt = _count_action_in_window(action_name, win_m, now_dt=now_dt, base_ref=base_ref, events_dir=eff_dir)
+        act_cnt = _count_action_in_window(action_name, win_m, now_dt=now, preloaded_evs=evs)
         if act_cnt >= act_cap:
             merged["allowed"] = False
             merged["breaker_open"] = True
@@ -2088,16 +2385,23 @@ def _build_safe_argv(action_cfg: dict, subs: dict[str, str]) -> tuple[list[str],
     raw_argv = action_cfg.get("argv")
     if not isinstance(raw_argv, list) or not raw_argv:
         return [], "argv adapter missing argv list"
-    bin_name = Path(str(raw_argv[0]).strip()).name.lower()
+    first_tok = str(raw_argv[0]).strip()
+    if not first_tok:
+        return [], "argv adapter executable must be non-empty"
+    if _PLACEHOLDER_RE.search(first_tok) or "{" in first_tok or "}" in first_tok:
+        return [], "placeholders forbidden in argv executable"
+    bin_name = Path(first_tok).name.lower()
     if bin_name in S._DISALLOWED_ARGV_BINS:
         return [], f"shell interpreter '{bin_name}' forbidden"
+    if bin_name in _ARGV_WRAPPER_BINS:
+        return [], f"command wrapper '{bin_name}' forbidden"
 
     allowed_keys = {"culprit_sha", "prev_sha", "feature_flag", "incident_id"}
     out: list[str] = []
     for raw_tok in raw_argv:
         tok = str(raw_tok)
-        if S._SHELL_META_RE.search(tok):
-            return [], f"shell metacharacters forbidden in argv token"
+        if "\x00" in tok or S._SHELL_META_RE.search(tok):
+            return [], "shell metacharacters forbidden in argv token"
         def _rep(m: re.Match) -> str:
             k = m.group(1)
             if k not in allowed_keys:
@@ -2105,7 +2409,11 @@ def _build_safe_argv(action_cfg: dict, subs: dict[str, str]) -> tuple[list[str],
             val = str(subs.get(k) or "").strip()
             if not val:
                 raise ValueError(f"missing value for required placeholder '{{{k}}}'")
-            if val.startswith("-") or not _SAFE_ARG_TOKEN_RE.fullmatch(val):
+            if val.startswith("-") or ".." in val or not _SAFE_ARG_TOKEN_RE.fullmatch(val):
+                raise ValueError(f"unsafe placeholder value for '{{{k}}}'")
+            if k in ("culprit_sha", "prev_sha") and not _HEX_SHA_RE.fullmatch(val):
+                raise ValueError(f"unsafe placeholder value for '{{{k}}}' (expected hex SHA)")
+            if k == "incident_id" and not _INC_ID_SAFE_RE.fullmatch(val):
                 raise ValueError(f"unsafe placeholder value for '{{{k}}}'")
             return val
         try:
@@ -2383,13 +2691,20 @@ def cmd_mitigate(args) -> int:
     migration_safe = corr.get("migration_safe")
     migration_files = list(corr.get("migration_files") or [])
     if action_cfg.get("require_migration_safe"):
-        if migration_safe is None and culprit_sha:
-            migration_safe, migration_files = check_migration_safety(
+        rollback_override = bool(corr.get("rollback_safe") is True)
+        if culprit_sha:
+            # Always re-verify git diff against authoritative policy migration_paths (never trust stale/tampered JSON).
+            recheck_safe, recheck_files = check_migration_safety(
                 prev_sha, culprit_sha, list(pr_cfg.get("migration_paths") or []),
                 fallback_files=list(corr.get("culprit_files") or []),
-                rollback_safe_override=bool(corr.get("rollback_safe") is True),
+                rollback_safe_override=rollback_override,
             )
-        if migration_safe is False:
+            migration_safe = bool(recheck_safe) and (migration_safe is not False)
+            if recheck_files:
+                migration_files = sorted(set(migration_files) | set(recheck_files))
+        elif migration_safe is not True and not rollback_override:
+            migration_safe = False
+        if migration_safe is not True:
             esc = S.format_a2_escalation(
                 project,
                 f"{inc_id} migration-unsafe rollback blocked on {service}",

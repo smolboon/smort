@@ -552,22 +552,386 @@ def test_configure_ephemeral_pycache() -> None:
             assert rc.returncode == 0 and rc.stdout.strip() == "REFUSED", f"Case {label} failed:\n{rc.stdout}\n{rc.stderr}"
 
 
-def test_static_invariants_and_ast_stdlib_only() -> None:
-    src = SMORT_LIB_PATH.read_text(encoding="utf-8")
-    assert "sys.dont_write_bytecode = True" in src, "Missing sys.dont_write_bytecode = True"
-    assert '.lstrip("./")' not in src and ".lstrip('./')" not in src, "Forbidden dotfile lstrip found"
-    assert (chr(126) * 4) not in src, "Forbidden raw four consecutive tildes found"
+def test_git_memo_nested_refs_tags_worktree_and_concurrency() -> None:
+    import threading
+    if str(VERIFY_DIR) not in sys.path:
+        sys.path.insert(0, str(VERIFY_DIR))
+    import _smort_lib as S
 
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        repo = root / "repo"
+        repo.mkdir()
+        _init_repo(repo)
+        _git(["checkout", "-b", "feat/sub"], repo)
+        (repo / "sub.txt").write_text("sub1\n", encoding="utf-8")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "feat: sub"], repo)
+        _git(["checkout", "main"], repo)
+        (repo / "main.txt").write_text("m2\n", encoding="utf-8")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "feat: main2"], repo)
+
+        orig_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            S.invalidate_git_cache()
+            # 1. Nested branch ref update (refs/heads/feat/sub) auto-invalidates cache
+            old_sub = S.rev_sha("feat/sub")
+            head_sha = S.rev_sha("HEAD")
+            assert old_sub != head_sha
+            _git(["update-ref", "refs/heads/feat/sub", head_sha], repo)
+            assert S.rev_sha("feat/sub") == head_sha, "Nested branch ref update served stale _GIT_MEMO!"
+
+            # 2. Tag creation auto-invalidates cache
+            assert S.ref_exists("v1.0.0") is False
+            _git(["tag", "v1.0.0", "HEAD"], repo)
+            assert S.ref_exists("v1.0.0") is True, "Tag creation served stale _GIT_MEMO!"
+
+            # 3. Sibling git worktree commit auto-invalidates cache in main repo
+            wt = root / "wt_feat"
+            _git(["worktree", "add", str(wt), "feat/sub"], repo)
+            try:
+                before_wt = S.rev_sha("feat/sub")
+                (wt / "sub.txt").write_text("sub2\n", encoding="utf-8")
+                _git(["add", "-A"], wt)
+                _git(["commit", "-m", "feat: wt commit"], wt)
+                after_wt = S.rev_sha("feat/sub")
+                assert after_wt != before_wt, "Worktree ref update served stale _GIT_MEMO!"
+            finally:
+                _git(["worktree", "remove", "--force", str(wt)], repo)
+
+            # 4. In-flight TOCTOU race: git mutation during subprocess must NOT poison cache with stale SHA
+            S.invalidate_git_cache()
+            real_run = subprocess.run
+            mutated = [False]
+            def racing_run(*a, **kw):
+                res = real_run(*a, **kw)
+                cmd = a[0] if a else kw.get("args", [])
+                if not mutated[0] and isinstance(cmd, (list, tuple)) and "rev-parse" in cmd:
+                    mutated[0] = True
+                    (repo / "race.txt").write_text("race\n", encoding="utf-8")
+                    real_run(["git", "add", "race.txt"], cwd=str(repo), check=True)
+                    real_run(["git", "commit", "-m", "race commit"], cwd=str(repo), check=True, capture_output=True)
+                return res
+            subprocess.run = racing_run
+            try:
+                stale_returned = S.rev_sha("HEAD")
+            finally:
+                subprocess.run = real_run
+            fresh_sha = S.rev_sha("HEAD")
+            assert fresh_sha != stale_returned and len(fresh_sha) == 40, "In-flight mutation poisoned _GIT_MEMO!"
+
+            # 5. Concurrent multi-threaded reads stay safe and coherent
+            errors: list[Exception] = []
+            def worker():
+                try:
+                    for _ in range(25):
+                        assert S.rev_sha("HEAD") == fresh_sha
+                        assert S.current_branch() == "main"
+                        assert "Demo Repo" in S.git_show_text("HEAD", "README.md")
+                except Exception as exc:
+                    errors.append(exc)
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            assert not errors, f"Concurrent _GIT_MEMO errors: {errors}"
+
+            # 6. resolve_code_index_path(..., 'shared') uses 0 git subprocesses
+            spawns: list[list[str]] = []
+            def counting_run(*a, **kw):
+                cmd = a[0] if a else kw.get("args", [])
+                spawns.append(list(cmd))
+                return real_run(*a, **kw)
+            subprocess.run = counting_run
+            try:
+                p_shared = S.resolve_code_index_path("verify/code-index.json", "shared")
+            finally:
+                subprocess.run = real_run
+            assert spawns == [], f"Expected 0 git spawns for shared code-index path, got {spawns}"
+            assert p_shared.resolve() == (repo / "verify" / "code-index.json").resolve()
+        finally:
+            os.chdir(orig_cwd)
+            S.invalidate_git_cache()
+
+
+def test_security_redos_path_diff_and_attestation_hardening() -> None:
+    if str(VERIFY_DIR) not in sys.path:
+        sys.path.insert(0, str(VERIFY_DIR))
+    import _smort_lib as S
+
+    # 1. SECRET_ASSIGN_RE linear-time ReDoS regression guard
+    t0 = time.perf_counter()
+    assert S.SECRET_ASSIGN_RE.search("a-" * 4000 + "x") is None
+    dt_sec = (time.perf_counter() - t0) * 1000.0
+    assert dt_sec < 50.0, f"SECRET_ASSIGN_RE regressed to slow backtracking: {dt_sec:.1f} ms"
+    assert S.high_entropy_secret_hit("x-api-key = 'AbCdEf987654!@%GhIjKl7890MnOp'") is True
+
+    # 2. matches_glob polynomial-time NFA regression guard (previously hung exponentially at n=25)
+    t0 = time.perf_counter()
+    assert S.matches_glob("a" * 50 + "c", "*a" * 25 + "b") is False
+    dt_glob = (time.perf_counter() - t0) * 1000.0
+    assert dt_glob < 50.0, f"matches_glob regressed to exponential backtracking: {dt_glob:.1f} ms"
+    assert S.matches_glob("src/a/b/foo.py", "src/**/foo.py") is True
+    assert S.matches_glob("src/foo.py", "src/**/foo.py") is True
+    assert S.matches_glob("src/a/b.py", "src/*.py") is False
+    assert S.matches_glob("src/a.py", "src/?.py") is True
+
+    # 3. Path normalization prevents //, /./, and internal .. bypasses while preserving dotfiles
+    assert S.norm_rel_path("./.env") == ".env"
+    assert S.is_immutable_verify("scripts//verify/gate") is True
+    assert S.is_immutable_verify("scripts/./verify/gate") is True
+    assert S.is_policy_or_immutable("verify/../AGENTS.md") is True
+    assert S.is_code_attest_excluded("tasks/../src/app.py") is False
+    assert "build.zig.zon" in S.DEP_MANIFEST_NAMES and "workspace.blood" in S.DEP_MANIFEST_NAMES
+
+    # 4. scan_commit_history_secrets: deleting 0-byte .env must NOT false-positive; adding 0-byte .env MUST flag
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        _init_repo(repo)
+        (repo / ".env").write_text("", encoding="utf-8")
+        _git(["add", ".env"], repo)
+        _git(["commit", "-m", "add empty env"], repo)
+        base_with_env = _git(["rev-parse", "HEAD"], repo).stdout.strip()
+        _git(["rm", ".env"], repo)
+        _git(["commit", "-m", "remove empty env"], repo)
+        orig_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            hits_del, err_del = S.scan_commit_history_secrets(base_with_env, "HEAD")
+            assert not err_del and hits_del == [], f"False positive deleting empty .env: {hits_del}"
+            hits_add, err_add = S.scan_commit_history_secrets("HEAD~2", base_with_env)
+            assert not err_add and any(".env" in h for h in hits_add), f"Missed empty .env commit: {hits_add}"
+
+            # 5. verify_attestation strict boolean checks & verify_attest_signature control-char guard
+            ok_sig, err_sig = S.verify_attest_signature(b"{}", "sig", "bad\x00user", "alice ssh-ed25519 AAAA")
+            assert ok_sig is False and "control" in err_sig
+
+            _git(["checkout", "-b", "smort/T-001"], repo)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(["add", "-A"], repo)
+            _git(["commit", "-m", "add app"], repo)
+            head_sha = S.rev_sha("HEAD")
+            chash = S.compute_code_tree_hash(head_sha)
+            base_note = {
+                "task": "T-001", "source_sha": head_sha, "verified_code_hash": chash,
+                "approval": "A0", "verifier": "ver-1", "mode": "different-model",
+                "status": "verified", "policy_tier": "T2", "coverage_rate": 1.0,
+                "ac_results": [{"id": "AC-1", "passed": True}],
+                "red_green": {"verified_cmd": True},
+            }
+            for label, bad_patch in (
+                ("bool_coverage", {"coverage_rate": True}),
+                ("str_ac_false", {"ac_results": [{"id": "AC-1", "passed": "false"}]}),
+                ("str_rg_false", {"red_green": {"verified_cmd": "false"}}),
+            ):
+                S.write_verify_note(head_sha, {**base_note, **bad_patch})
+                ok_a, err_a, _ = S.verify_attestation(head_sha, "T-001", base_ref="main", enforce_policy=True)
+                assert ok_a is False, f"{label} unexpectedly passed verify_attestation: {err_a}"
+        finally:
+            os.chdir(orig_cwd)
+            S.invalidate_git_cache()
+
+
+def test_truth_freshness_spdx_flaky_and_contract_invalidation() -> None:
+    if str(VERIFY_DIR) not in sys.path:
+        sys.path.insert(0, str(VERIFY_DIR))
+    import _smort_lib as S
+    import _smort_truth as T
+
+    # 1. SPDX license detection on real multiline headers & shorthand tokens
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "LICENSE").write_text(
+            "                                 Apache License\n"
+            "                           Version 2.0, January 2004\n",
+            encoding="utf-8",
+        )
+        assert T.detect_spdx_license(d) == ("Apache-2.0", "permissive")
+        (d / "LICENSE").write_text(
+            "                    GNU GENERAL PUBLIC LICENSE\n"
+            "                       Version 3, 29 June 2007\n\n"
+            "Section 13: ... version 3 of the GNU Affero General Public License ...\n",
+            encoding="utf-8",
+        )
+        assert T.detect_spdx_license(d) == ("GPL-3.0", "copyleft")
+        (d / "LICENSE").write_text(
+            "                   GNU LESSER GENERAL PUBLIC LICENSE\n"
+            "                       Version 3, 29 June 2007\n\n"
+            "Copyright (C) 2007 FSF\n"
+            "This version incorporates terms of version 3 of the GNU General Public License\n",
+            encoding="utf-8",
+        )
+        assert T.detect_spdx_license(d) == ("LGPL-3.0", "weak-copyleft")
+        (d / "LICENSE").write_text(
+            "Copyright 2026 Acme Corp.\nRedistribution and use in source and binary forms...\n"
+            "3. Neither the name of Acme Corp nor the names of its contributors may be used to endorse or promote.\n",
+            encoding="utf-8",
+        )
+        assert T.detect_spdx_license(d) == ("BSD-3-Clause", "permissive")
+        (d / "LICENSE").unlink()
+        (d / "pyproject.toml").write_text("[project]\nlicense = { text = 'MIT' }\n", encoding="utf-8")
+        assert T.detect_spdx_license(d) == ("MIT", "permissive")
+        assert T._classify_spdx_token("GPLv3") == ("GPL-3.0", "copyleft")
+        assert T._classify_spdx_token("LGPLv2.1") == ("LGPL-2.1", "weak-copyleft")
+
+    # 2. Flaky quarantine parent-dir symlink, invalid base_ref, and empty base file fail closed
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        outside = root / "outside"
+        outside.mkdir()
+        (outside / "flaky.json").write_text('{"entries": []}', encoding="utf-8")
+        ws = root / "ws"
+        ws.mkdir()
+        os.symlink(outside, ws / "verify")
+        orig_cwd = os.getcwd()
+        os.chdir(ws)
+        try:
+            _, ferrs = T.check_flaky_quarantine("verify/flaky.json")
+            assert any("symlink" in e for e in ferrs), ferrs
+        finally:
+            os.chdir(orig_cwd)
+
+        repo = root / "repo"
+        repo.mkdir()
+        _init_repo(repo)
+        (repo / "verify" / "flaky.json").write_text("", encoding="utf-8")
+        _git(["add", "verify/flaky.json"], repo)
+        _git(["commit", "-m", "empty flaky"], repo)
+        os.chdir(repo)
+        try:
+            S.invalidate_git_cache()
+            _, bad_ref_errs = T.check_flaky_quarantine("verify/flaky.json", base_ref="nonexistent-ref-xyz")
+            assert any("invalid base ref" in e for e in bad_ref_errs), bad_ref_errs
+            _, empty_errs = T.check_flaky_quarantine("verify/flaky.json", base_ref="main")
+            assert any("empty" in e for e in empty_errs), empty_errs
+        finally:
+            os.chdir(orig_cwd)
+            S.invalidate_git_cache()
+
+    # 3. Freshness tie-breaking, positional dict call, ref-mode isolation, backticked feature constituents, cyclic code-index
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        _init_repo(repo)
+        (repo / "src" / "m1").mkdir(parents=True)
+        (repo / "src" / "m1" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "src" / "m2").mkdir(parents=True)
+        (repo / "src" / "m2" / "b.py").write_text("y = 1\n", encoding="utf-8")
+        (repo / "PROJECT-MAP.md").write_text(
+            "# PROJECT-MAP.md\n"
+            "<!-- PROJECT-MAP:FEATURES:START -->\n"
+            "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| F-1 | Core | Must | FR-1 | `S1.C1`, `S1.C2` | `src/m1/a.py` | verified |\n"
+            "<!-- PROJECT-MAP:FEATURES:END -->\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:START -->\n"
+            "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| S1.C1 | M1 | Component | L0 | backend | verified | `src/m1` | `tests` | FR-1 |\n"
+            "| S1.C2 | M2 | Component | L0 | backend |   | `src/m2` | `tests` | FR-1 |\n"
+            "<!-- PROJECT-MAP:CONSTITUENTS:END -->\n"
+            "<!-- PROJECT-MAP:EDGES:START -->\n<!-- PROJECT-MAP:EDGES:END -->\n"
+            "<!-- PROJECT-MAP:ORDER:START -->\n<!-- PROJECT-MAP:ORDER:END -->\n",
+            encoding="utf-8",
+        )
+        (repo / "verify" / "events").mkdir(parents=True, exist_ok=True)
+        (repo / "verify" / "events" / "repo.jsonl").write_text(
+            json.dumps({"id": "ev-bad-extra", "ts": "2026-12-28T00:00:00Z", "type": "task_merged", "ok": True, "extra": "not-a-dict"}) + "\n",
+            encoding="utf-8",
+        )
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "seed map"], repo)
+        sha1 = _git(["rev-parse", "HEAD"], repo).stdout.strip()
+        (repo / "src" / "m1" / "a.py").write_text("x = 2\n", encoding="utf-8")
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "update m1"], repo)
+        sha2 = _git(["rev-parse", "HEAD"], repo).stdout.strip()
+
+        # Same verified_at timestamp on older sha1 and newer sha2 -> newer sha2 MUST win!
+        same_ts = "2026-12-28T12:00:00Z"
+        for s_target in (sha1, sha2):
+            note_s = json.dumps({"schema": 2, "task": "T-001", "source_sha": s_target, "verified_at": same_ts, "touch_set": ["src/m1/**"]})
+            _git(["notes", "--ref=refs/notes/smort-verify", "add", "-f", "-m", note_s, s_target], repo)
+        note_m2 = json.dumps({"schema": 2, "task": "T-002", "source_sha": sha2, "verified_at": same_ts, "touch_set": ["src/m2/**"]})
+        # Also test cyclic code-index invalidation (a.py <-> b.py)
+        (repo / "verify" / "code-index.json").write_text(
+            json.dumps({"edges": [{"source": "src/m1/a.py", "target": "src/m2/b.py"}, {"source": "src/m2/b.py", "target": "src/m1/a.py"}]}),
+            encoding="utf-8",
+        )
+
+        # Branch-only open finding must NOT leak into build_codebase_appendix(base_ref="main")
+        _git(["checkout", "-b", "feat/branch-only"], repo)
+        (repo / "tasks" / "T-001-demo.md").write_text(
+            "---\nid: T-001\nstatus: in-progress\nconstituents: [S1.C1]\n---\n\n"
+            "## Findings\n"
+            '{"path": "src/m1/a.py", "severity": "P1", "status": "open", "evidence": "branch-only"}\n',
+            encoding="utf-8",
+        )
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "branch finding"], repo)
+
+        orig_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            S.invalidate_git_cache()
+            # Cyclic code-index: direct hit on a.py must not ALSO report a.py as indirect dependency
+            ci_res = T.check_contract_invalidation(sha1, sha2, ["src/m1/a.py"])
+            assert ci_res["invalidated"] is True
+            assert len(ci_res["reasons"]) == 1 and "also touched by PR" in ci_res["reasons"][0], ci_res
+
+            # Positional dict call compute_constituent_freshness(leaves) works without errors
+            leaves, _, _, _ = S.load_constituent_leaves(ref="main")
+            fr_pos = T.compute_constituent_freshness(leaves)
+            assert fr_pos["S1.C1"]["truth_badge"] in ("WORKING", "DEGRADED")
+            assert fr_pos["S1.C2"]["declared_status"] == "planned"
+
+            # Ref-mode appendix: F-1 backticked constituents roll up properly, sha2 wins tie, branch finding isolated, <=14 git spawns
+            S.invalidate_git_cache()
+            spawns: list[list[str]] = []
+            real_popen = subprocess.Popen
+            def counting_popen(*a, **kw):
+                cmd = a[0] if a else kw.get("args", [])
+                if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+                    spawns.append(list(cmd[:4]))
+                return real_popen(*a, **kw)
+            subprocess.Popen = counting_popen
+            try:
+                app = T.build_codebase_appendix(base_ref="main", offline=True, include_symbols=False)
+            finally:
+                subprocess.Popen = real_popen
+            assert app["constituents"]["S1.C1"]["truth_badge"] == "WORKING", app["constituents"]["S1.C1"]
+            assert app["constituents"]["S1.C1"]["attested_sha"] == sha2[:12], app["constituents"]["S1.C1"]
+            assert app["summary"]["open_findings"] == 0, app["open_findings"]
+            assert app["features"][0]["constituents"] == ["S1.C1", "S1.C2"], app["features"][0]
+            assert len(spawns) <= 14, f"Expected <=14 git spawns in build_codebase_appendix, got {len(spawns)}: {spawns}"
+        finally:
+            os.chdir(orig_cwd)
+            S.invalidate_git_cache()
+
+
+def test_static_invariants_and_ast_stdlib_only() -> None:
     allowed = set(sys.stdlib_module_names) | {"_smort_lib", "_smort_deps", "_smort_truth", "_smort_graph", "_smort_viz"}
-    tree = ast.parse(src, filename=SMORT_LIB_PATH.name)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top = alias.name.split(".")[0]
-                assert top in allowed, f"Non-stdlib import {alias.name} at line {node.lineno}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            top = node.module.split(".")[0]
-            assert top in allowed, f"Non-stdlib from-import {node.module} at line {node.lineno}"
+    bad_markers = ("TO" + "DO", "FIX" + "ME", "HA" + "CK")
+    for fname in ("_smort_lib.py", "_smort_deps.py", "_smort_truth.py"):
+        fpath = VERIFY_DIR / fname
+        src = fpath.read_text(encoding="utf-8")
+        assert "sys.dont_write_bytecode = True" in src, f"{fname}: Missing sys.dont_write_bytecode = True"
+        assert '.lstrip("./")' not in src and ".lstrip('./')" not in src, f"{fname}: Forbidden dotfile lstrip found"
+        assert (chr(126) * 4) not in src, f"{fname}: Forbidden raw four consecutive tildes found"
+        for mk in bad_markers:
+            assert mk not in src, f"{fname}: Forbidden bare marker {mk!r} found"
+
+        tree = ast.parse(src, filename=fname)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top in allowed, f"{fname}: Non-stdlib import {alias.name} at line {node.lineno}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                assert top in allowed, f"{fname}: Non-stdlib from-import {node.module} at line {node.lineno}"
 
 
 def main() -> None:
@@ -576,8 +940,11 @@ def main() -> None:
         ("all_reexported_symbols_getattr_and_from_import", test_all_reexported_symbols_getattr_and_from_import),
         ("internal_callers_and_cli_flags", test_internal_callers_and_cli_flags),
         ("git_memoization_invalidation_and_mutation_safety", test_git_memoization_invalidation_and_mutation_safety),
+        ("git_memo_nested_refs_tags_worktree_and_concurrency", test_git_memo_nested_refs_tags_worktree_and_concurrency),
         ("git_repo_snapshot", test_git_repo_snapshot),
         ("configure_ephemeral_pycache", test_configure_ephemeral_pycache),
+        ("security_redos_path_diff_and_attestation_hardening", test_security_redos_path_diff_and_attestation_hardening),
+        ("truth_freshness_spdx_flaky_and_contract_invalidation", test_truth_freshness_spdx_flaky_and_contract_invalidation),
         ("static_invariants_and_ast_stdlib_only", test_static_invariants_and_ast_stdlib_only),
     ]
     t_all = time.perf_counter()

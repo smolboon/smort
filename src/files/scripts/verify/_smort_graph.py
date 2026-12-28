@@ -45,67 +45,125 @@ def has_fts5(conn: sqlite3.Connection | None = None) -> bool:
         _FTS5_AVAILABLE = False
     return bool(_FTS5_AVAILABLE)
 
+_CPP_NORM_RE = re.compile(r"(?<![A-Za-z0-9_])[Cc]\+\+(?![A-Za-z0-9_+])")
+_CS_NORM_RE = re.compile(r"(?<![A-Za-z0-9_])[Cc]#(?![A-Za-z0-9_#])")
+_FS_NORM_RE = re.compile(r"(?<![A-Za-z0-9_])[Ff]#(?![A-Za-z0-9_#])")
+_CAMEL1_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL2_RE = re.compile(r"([a-z0-9])([A-Z])")
+_ALNUM_RE = re.compile(r"[A-Za-z0-9]+")
+_EID_SEP_RE = re.compile(r"[-.]")
+_FTS_RAW_PARTS_RE = re.compile(r'NEAR\([^)]+\)|"[^"]+"|\S+')
+_FTS_NEAR_FN_RE = re.compile(r"^NEAR\(\s*(.+?)(?:\s*,\s*(\d+))?\s*\)$")
+_FTS_NEAR_OP_RE = re.compile(r"^NEAR(?:/(\d+))?$")
+_FTS_EXPLICIT_BOOL_RE = re.compile(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|\bNEAR\([^)]+\)|"[^"]+"')
+
+def _escape_like(s: str) -> str:
+    """Escape SQLite LIKE metacharacters (\\, %, _) for use with ESCAPE '\\'."""
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+def _redact_obj(obj: object) -> object:
+    """Recursively redact secrets inside metadata dicts/lists before persisting JSON."""
+    if isinstance(obj, str):
+        return S.redact_secrets(obj)
+    if isinstance(obj, dict):
+        return {(_redact_obj(k) if isinstance(k, str) else k): _redact_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_obj(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_redact_obj(v) for v in obj]
+    return obj
+
 def normalize_tech_text(text: str) -> str:
     """Preserve C++/C#/F# tokens symmetrically across indexing and querying."""
     s = text or ""
-    s = re.sub(r"(?<![A-Za-z0-9_])[Cc]\+\+(?![A-Za-z0-9_+])", " cpp ", s)
-    s = re.sub(r"(?<![A-Za-z0-9_])[Cc]#(?![A-Za-z0-9_#])", " csharp ", s)
-    s = re.sub(r"(?<![A-Za-z0-9_])[Ff]#(?![A-Za-z0-9_#])", " fsharp ", s)
+    if "+" not in s and "#" not in s:
+        return s
+    if "+" in s:
+        s = _CPP_NORM_RE.sub(" cpp ", s)
+    if "#" in s:
+        s = _CS_NORM_RE.sub(" csharp ", s)
+        s = _FS_NORM_RE.sub(" fsharp ", s)
     return s
 
 def split_camel_snake(text: str) -> str:
     """Split camelCase/PascalCase/snake_case while preserving entity IDs (T-014, D-001, S1.C1)."""
     norm = normalize_tech_text(text)
-    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", norm)
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", spaced)
-    spaced = re.sub(r"[_/\\.:]+", " ", spaced)
-    toks = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", spaced) if t]
+    spaced = _CAMEL2_RE.sub(r"\1 \2", _CAMEL1_RE.sub(r"\1 \2", norm))
+    toks = [t.lower() for t in _ALNUM_RE.findall(spaced)]
     # Also retain intact lowercase compound forms for entity IDs like t_014 / s1_c1
     for m in ENTITY_ID_RE.finditer(text or ""):
-        eid = re.sub(r"[-.]", "_", m.group(0).lower())
-        toks.append(eid)
+        toks.append(_EID_SEP_RE.sub("_", m.group(0).lower()))
     return " ".join(toks)
 
 def tokenize_terms(text: str) -> list[str]:
     """Entity-ID-preserving, C++/C#-safe tokenizer for ranking, snippet matching, and literal floor."""
     raw = normalize_tech_text(text)
     out: list[str] = []
-    seen_spans: list[tuple[int, int]] = []
     for m in ENTITY_ID_RE.finditer(raw):
         out.append(m.group(0).lower())
-        seen_spans.append(m.span())
-    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", raw)
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", spaced)
-    for tok in re.findall(r"[A-Za-z0-9]+", spaced):
+    spaced = _CAMEL2_RE.sub(r"\1 \2", _CAMEL1_RE.sub(r"\1 \2", raw))
+    for tok in _ALNUM_RE.findall(spaced):
         tl = tok.lower()
         if len(tl) >= 2:
             out.append(tl)
     return list(dict.fromkeys(out))
 
+def _fts_near_operand(expr: str) -> str:
+    """Convert an FTS5 term expression into a valid NEAR(...) string/phrase operand."""
+    s = expr.strip()
+    if s.startswith("(") and s.endswith(")"):
+        m_q = re.search(r'"[^"]+"', s)
+        if m_q:
+            return m_q.group(0)
+        inner = re.sub(r"[^A-Za-z0-9_]+", " ", s).strip().split()
+        return inner[0] if inner else ""
+    return s
+
 def build_fts5_queries(raw_query: str) -> tuple[str, str, list[str]]:
     """Build safe FTS5 MATCH queries (strict AND first + relaxed OR fallback) + display terms.
     Auto-quotes hyphenated/dotted entity IDs (T-014 -> "t 014", S1.C1 -> "s1 c1") while preserving
-    intentional "phrases", AND/OR/NOT, NEAR, and prefix*."""
+    intentional "phrases", AND/OR/NOT, NEAR / NEAR/N / NEAR(...), and prefix*."""
     q = normalize_tech_text(raw_query).strip()
     if not q:
         return "", "", []
-    # Tokenize keeping quoted phrases, explicit boolean operators, prefix*, and hyphen/dot compounds
-    raw_parts = re.findall(r'"[^"]+"|\S+', q)
-    has_explicit_bool = any(p in ("AND", "OR", "NOT") or p.startswith("NEAR") for p in raw_parts)
-    fts_parts: list[str] = []
+    # Tokenize keeping native NEAR(...), quoted phrases, explicit boolean operators, prefix*, and hyphen/dot compounds
+    raw_parts = _FTS_RAW_PARTS_RE.findall(q)
+    has_explicit_bool = any(
+        p in ("AND", "OR", "NOT") or _FTS_NEAR_OP_RE.fullmatch(p) or _FTS_NEAR_FN_RE.fullmatch(p)
+        for p in raw_parts
+    )
+    tagged: list[tuple[str, str]] = []
     plain_terms: list[str] = []
     after_not = False
 
     for part in raw_parts:
-        if part in ("AND", "OR", "NOT") or re.fullmatch(r"NEAR(?:/\d+)?", part):
-            fts_parts.append(part)
+        m_nfn = _FTS_NEAR_FN_RE.fullmatch(part)
+        if m_nfn:
+            ntoks = [t.lower() for t in _ALNUM_RE.findall(m_nfn.group(1))]
+            dist = m_nfn.group(2)
+            if len(ntoks) >= 2:
+                expr = f"NEAR({' '.join(ntoks)}, {dist})" if dist is not None else f"NEAR({' '.join(ntoks)})"
+                tagged.append(("TERM", expr))
+            elif len(ntoks) == 1:
+                tagged.append(("TERM", ntoks[0]))
+            if not after_not:
+                plain_terms.extend(t for t in ntoks if len(t) >= 2)
+            after_not = False
+            continue
+        m_nop = _FTS_NEAR_OP_RE.fullmatch(part)
+        if m_nop:
+            tagged.append(("NEAR", m_nop.group(1) or ""))
+            after_not = False
+            continue
+        if part in ("AND", "OR", "NOT"):
+            tagged.append(("OP", part))
             after_not = (part == "NOT")
             continue
         if part.startswith('"') and part.endswith('"') and len(part) >= 2:
             inner = re.sub(r'[^A-Za-z0-9_\s-]+', ' ', part[1:-1]).strip()
             inner_clean = re.sub(r'[-]+', ' ', inner).strip()
             if inner_clean:
-                fts_parts.append(f'"{inner_clean}"')
+                tagged.append(("TERM", f'"{inner_clean}"'))
                 if not after_not:
                     plain_terms.extend(tokenize_terms(part[1:-1]))
             after_not = False
@@ -114,16 +172,16 @@ def build_fts5_queries(raw_query: str) -> tuple[str, str, list[str]]:
         core = part[:-1] if is_prefix else part
         # Hyphenated/dotted entity ID or compound (e.g., T-014, D-001, S1.C1, guard.py)
         if ENTITY_ID_RE.fullmatch(core):
-            eid_phrase = re.sub(r"[-.]", " ", core.lower())
-            fts_parts.append(f'"{eid_phrase}"')
+            eid_phrase = _EID_SEP_RE.sub(" ", core.lower())
+            tagged.append(("TERM", f'"{eid_phrase}"'))
             if not after_not:
                 plain_terms.append(core.lower())
             after_not = False
             continue
         if ("-" in core or "." in core) and re.search(r"[A-Za-z0-9]", core):
-            sub_toks = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", core) if t]
+            sub_toks = [t.lower() for t in _ALNUM_RE.findall(core)]
             if len(sub_toks) >= 2:
-                fts_parts.append('"' + " ".join(sub_toks) + '"')
+                tagged.append(("TERM", '"' + " ".join(sub_toks) + '"'))
                 if not after_not:
                     plain_terms.extend(sub_toks)
                 after_not = False
@@ -134,34 +192,66 @@ def build_fts5_queries(raw_query: str) -> tuple[str, str, list[str]]:
             continue
         for word in clean.split():
             wl = word.lower()
+            if not re.search(r"[a-z0-9]", wl):
+                continue
             if is_prefix and len(wl) >= 2:
-                fts_parts.append(f"{wl}*")
+                tagged.append(("TERM", f"{wl}*"))
                 if not after_not:
                     plain_terms.append(wl)
             else:
-                split_w = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", word)
-                split_w = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", split_w)
-                subs = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", split_w) if t]
+                split_w = _CAMEL2_RE.sub(r"\1 \2", _CAMEL1_RE.sub(r"\1 \2", word))
+                subs = [t.lower() for t in _ALNUM_RE.findall(split_w)]
                 if len(subs) > 1:
-                    fts_parts.append(f'({wl} OR "{" ".join(subs)}")')
+                    tagged.append(("TERM", f'({wl} OR "{" ".join(subs)}")'))
                     if not after_not:
                         plain_terms.extend(subs)
                 else:
-                    fts_parts.append(wl)
+                    tagged.append(("TERM", wl))
                     if not after_not:
                         plain_terms.append(wl)
         after_not = False
 
-    if not fts_parts:
-        return "", "", []
-    # Guard against leading/trailing binary operators
-    while fts_parts and fts_parts[0] in ("AND", "OR", "NOT"):
-        fts_parts.pop(0)
-    while fts_parts and fts_parts[-1] in ("AND", "OR", "NOT"):
-        fts_parts.pop()
-    if not fts_parts:
+    if not tagged:
         return "", "", []
 
+    # Resolve infix `lhs NEAR[/N] rhs` into valid FTS5 `NEAR(lhs rhs[, N])` and sanitize binary operators
+    resolved: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tagged):
+        kind_t, val = tagged[i]
+        if kind_t == "NEAR":
+            if resolved and resolved[-1][0] == "TERM" and i + 1 < len(tagged) and tagged[i + 1][0] == "TERM":
+                lhs = _fts_near_operand(resolved[-1][1])
+                rhs = _fts_near_operand(tagged[i + 1][1])
+                if lhs and rhs:
+                    resolved[-1] = ("TERM", f"NEAR({lhs} {rhs}, {val})" if val else f"NEAR({lhs} {rhs})")
+                i += 2
+                continue
+            i += 1
+            continue
+        if kind_t == "OP":
+            if not resolved:
+                i += 1
+                continue
+            if resolved[-1][0] == "OP":
+                # In FTS5, `AND NOT` is a syntax error because NOT is binary; rewrite `AND NOT` -> `NOT`.
+                if resolved[-1][1] == "AND" and val == "NOT":
+                    resolved[-1] = ("OP", "NOT")
+                i += 1
+                continue
+            resolved.append((kind_t, val))
+        else:
+            resolved.append((kind_t, val))
+        i += 1
+
+    while resolved and resolved[0][0] != "TERM":
+        resolved.pop(0)
+    while resolved and resolved[-1][0] != "TERM":
+        resolved.pop()
+    if not resolved:
+        return "", "", []
+
+    fts_parts = [val for _, val in resolved]
     strict_q = " ".join(fts_parts)
     if has_explicit_bool or len(fts_parts) <= 1:
         relaxed_q = ""
@@ -176,26 +266,32 @@ def open_db(db_path: Path, create: bool = True, *, read_only: bool = False) -> s
             raise FileNotFoundError(f"SQLite DB not found: {db_path}")
         uri = f"{db_path.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        with contextlib.suppress(sqlite3.Error):
-            conn.execute("PRAGMA query_only=ON")
     else:
         if create:
             db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), timeout=15.0)
+    try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-    for pragma in (
-        "PRAGMA synchronous=NORMAL",
-        "PRAGMA temp_store=MEMORY",
-        "PRAGMA cache_size=-32000",
-        "PRAGMA mmap_size=67108864",
-    ):
+        if read_only:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("PRAGMA query_only=ON")
+        else:
+            conn.execute("PRAGMA journal_mode=WAL")
+        for pragma in (
+            "PRAGMA synchronous=NORMAL",
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA cache_size=-32000",
+            "PRAGMA mmap_size=67108864",
+        ):
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute(pragma)
+        if create and not read_only:
+            ensure_schema(conn)
+        return conn
+    except BaseException:
         with contextlib.suppress(sqlite3.Error):
-            conn.execute(pragma)
-    if create and not read_only:
-        ensure_schema(conn)
-    return conn
+            conn.close()
+        raise
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -298,9 +394,69 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
     conn.commit()
 
+def _stat_git_index_at(root_dir: Path) -> list | None:
+    """Return [index_path, mtime_ns, size] for root_dir/.git/index (or linked worktree gitdir/index)."""
+    git_p = root_dir / ".git"
+    idx_p: Path | None = None
+    try:
+        if git_p.is_dir():
+            idx_p = git_p / "index"
+        elif git_p.is_file():
+            lines = git_p.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines and lines[0].strip().startswith("gitdir:"):
+                gd = Path(lines[0].strip()[len("gitdir:"):].strip())
+                if not gd.is_absolute():
+                    gd = (root_dir / gd).resolve()
+                idx_p = gd / "index"
+        if idx_p is not None:
+            st = os.lstat(idx_p)
+            if stat.S_ISREG(st.st_mode):
+                return [str(idx_p), st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+    return None
+
+def _collect_sync_dir_mtimes(root_dir: Path, db_path: Path, rel_paths: list[str], max_dirs: int = 2048) -> dict[str, list[int]] | None:
+    """Snapshot (mtime_ns, size) for parent directories of indexed files (excluding verify/ & DB dir)."""
+    root_res = root_dir.resolve()
+    skip_dirs: set[str] = {"verify", "verify/logs"}
+    with contextlib.suppress(OSError):
+        db_parent_res = db_path.parent.resolve()
+        if db_parent_res.is_relative_to(root_res):
+            rel_db_dir = db_parent_res.relative_to(root_res).as_posix()
+            skip_dirs.add(rel_db_dir)
+    parents: set[str] = set()
+    for rel in rel_paths:
+        par = Path(rel).parent.as_posix()
+        while par:
+            if par in skip_dirs or par.startswith("verify/"):
+                break
+            if par in parents:
+                break
+            parents.add(par)
+            if len(parents) > max_dirs:
+                return None
+            if par == ".":
+                break
+            nxt = Path(par).parent.as_posix()
+            if nxt == par:
+                break
+            par = nxt
+    out: dict[str, list[int]] = {}
+    for drel in sorted(parents):
+        dp = root_res if drel == "." else (root_res / drel)
+        try:
+            st = os.lstat(dp)
+            if stat.S_ISDIR(st.st_mode):
+                out[drel] = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            continue
+    return out
+
 def is_db_fresh_fast(db_path: Path, root_dir: Path, max_sample: int = 2000) -> bool:
     """Fast DB freshness check: verifies DB exists, schema_version matches DB_SCHEMA_VERSION,
-    and indexed tracked files match on-disk (mtime_ns, size) via os.lstat without spawning git or parsing JSON."""
+    parent directory & git-index fingerprints match, and indexed files match on-disk (mtime_ns, size)
+    via os.lstat without spawning git or parsing JSON."""
     db_p = Path(db_path)
     if not db_p.is_file():
         return False
@@ -311,33 +467,28 @@ def is_db_fresh_fast(db_path: Path, root_dir: Path, max_sample: int = 2000) -> b
         ver_row = conn.execute("PRAGMA user_version").fetchone()
         if not ver_row or int(ver_row[0]) != DB_SCHEMA_VERSION:
             return False
+        meta = dict(
+            conn.execute(
+                "SELECT k, v FROM meta WHERE k IN ('built_at_utc', 'fast_git_index', 'fast_dir_mtimes', 'sync_dir_mtimes')"
+            ).fetchall()
+        )
         limit = int(max_sample)
         if limit > 0:
             rows = conn.execute(
                 "SELECT path, mtime_ns, size FROM files "
-                "WHERE tracked = 1 AND skipped_reason = '' ORDER BY mtime_ns DESC LIMIT ?",
+                "WHERE skipped_reason = '' ORDER BY tracked DESC, mtime_ns DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT path, mtime_ns, size FROM files "
-                "WHERE tracked = 1 AND skipped_reason = '' ORDER BY mtime_ns DESC"
+                "WHERE skipped_reason = '' ORDER BY tracked DESC, mtime_ns DESC"
             ).fetchall()
-        if not rows:
-            built_row = conn.execute("SELECT v FROM meta WHERE k = 'built_at_utc'").fetchone()
-            if not built_row:
-                return False
-            if limit > 0:
-                rows = conn.execute(
-                    "SELECT path, mtime_ns, size FROM files "
-                    "WHERE skipped_reason = '' ORDER BY mtime_ns DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT path, mtime_ns, size FROM files "
-                    "WHERE skipped_reason = '' ORDER BY mtime_ns DESC"
-                ).fetchall()
+        if not rows and "built_at_utc" not in meta:
+            return False
+        skip_rows = conn.execute(
+            "SELECT path, skipped_reason FROM files WHERE skipped_reason IN ('too_large', 'symlink')"
+        ).fetchall()
     except (sqlite3.Error, OSError, ValueError):
         return False
     finally:
@@ -345,7 +496,33 @@ def is_db_fresh_fast(db_path: Path, root_dir: Path, max_sample: int = 2000) -> b
             with contextlib.suppress(sqlite3.Error):
                 conn.close()
 
-    root_str = os.fspath(Path(root_dir))
+    root_p = Path(root_dir)
+    raw_git = meta.get("fast_git_index")
+    if raw_git is not None and raw_git != "null":
+        try:
+            if json.loads(raw_git) != _stat_git_index_at(root_p):
+                return False
+        except (ValueError, OSError):
+            return False
+
+    raw_dirs = meta.get("fast_dir_mtimes") or meta.get("sync_dir_mtimes")
+    if raw_dirs and raw_dirs != "null":
+        try:
+            dir_mtimes = json.loads(raw_dirs)
+        except ValueError:
+            return False
+        if isinstance(dir_mtimes, dict):
+            root_str_d = os.fspath(root_p)
+            for dpath, expected in dir_mtimes.items():
+                target_d = root_str_d if dpath == "." else os.path.join(root_str_d, dpath)
+                try:
+                    st_d = os.lstat(target_d)
+                except OSError:
+                    return False
+                if not stat.S_ISDIR(st_d.st_mode) or [st_d.st_mtime_ns, st_d.st_size] != expected:
+                    return False
+
+    root_str = os.fspath(root_p)
     join = os.path.join
     lstat = os.lstat
     is_reg = stat.S_ISREG
@@ -356,18 +533,28 @@ def is_db_fresh_fast(db_path: Path, root_dir: Path, max_sample: int = 2000) -> b
             return False
         if not is_reg(st.st_mode) or st.st_mtime_ns != mtime_ns or st.st_size != size:
             return False
+    for rel_path, reason in skip_rows:
+        try:
+            st = lstat(join(root_str, rel_path))
+        except OSError:
+            return False
+        if reason == "too_large" and st.st_size <= MAX_DB_FILE_BYTES:
+            return False
+        if reason == "symlink" and not stat.S_ISLNK(st.st_mode):
+            return False
     return True
 
 
 class WarmDbHandle:
     """Persistent read-only SQLite handle that caches (st_ino, st_mtime_ns, st_size) of the DB and its -wal sidecar
-    and transparently closes/reopens only when the fingerprint changes."""
+    plus PRAGMA data_version, and transparently closes/reopens when the DB changes or the connection was closed."""
 
     def __init__(self, db_path: Path | str) -> None:
         self._db_path = Path(db_path)
         self._wal_path = Path(f"{self._db_path}-wal")
         self._conn: sqlite3.Connection | None = None
         self._fp: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
+        self._data_version: int | None = None
 
     @property
     def db_path(self) -> Path:
@@ -390,20 +577,37 @@ class WarmDbHandle:
             self.close()
             raise FileNotFoundError(f"SQLite DB not found: {self._db_path}")
         if self._conn is not None and fp == self._fp:
-            return self._conn
+            try:
+                dv = self._conn.execute("PRAGMA data_version").fetchone()[0]
+                if dv == self._data_version:
+                    return self._conn
+            except sqlite3.Error:
+                self._data_version = None
         self.close()
         conn = open_db(self._db_path, create=False, read_only=True)
+        try:
+            dv = conn.execute("PRAGMA data_version").fetchone()[0]
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+            raise
         self._conn = conn
         self._fp = self._fingerprint()
+        self._data_version = dv
         return conn
 
     def close(self) -> None:
         conn = self._conn
         self._conn = None
         self._fp = None
+        self._data_version = None
         if conn is not None:
             with contextlib.suppress(sqlite3.Error):
                 conn.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
 
     def __enter__(self) -> WarmDbHandle:
         return self
@@ -672,9 +876,10 @@ def _extract_cross_artifact_graph(
         if nid in seen_nodes:
             return
         seen_nodes.add(nid)
+        red_meta = _redact_obj(meta) if meta else {}
         nodes_rows.append((
-            nid, ntype, S.redact_secrets(label)[:140], path, int(line), status, -1,
-            json.dumps(meta or {}, separators=(",", ":")),
+            nid, ntype, S.redact_secrets(label)[:140], path, int(line), S.redact_secrets(status)[:80], -1,
+            json.dumps(red_meta, separators=(",", ":")),
         ))
 
     def add_edge(src: str, dst: str, rel: str, conf: str = "EXACT", weight: float = 1.0, sfile: str = "", line: int = 1, quote: str = ""):
@@ -927,7 +1132,7 @@ def _extract_cross_artifact_graph(
         tgt_str = " ".join(tgts)
         for req_m in re.finditer(r"\b(?:FR|NFR)-\d+\b", str(cinfo.get("Requirements") or ""), re.I):
             req_to_cids[req_m.group(0).upper()].append(cid)
-        for term in tokenize_terms(str(cinfo.get("Name") or "")):
+        for term in tokenize_terms(S.redact_secrets(str(cinfo.get("Name") or ""))):
             if len(term) >= 3 and term not in FTS_STOPWORDS and (term, tgt_str) not in seen_gl:
                 seen_gl.add((term, tgt_str))
                 glossary_rows.append((term, tgt_str, f"const:{cid}"))
@@ -944,7 +1149,7 @@ def _extract_cross_artifact_graph(
             for cid in f_cids:
                 if cid not in req_to_cids[req_m.group(0).upper()]:
                     req_to_cids[req_m.group(0).upper()].append(cid)
-        for term in tokenize_terms(str(f.get("Name") or "")):
+        for term in tokenize_terms(S.redact_secrets(str(f.get("Name") or ""))):
             if len(term) >= 3 and term not in FTS_STOPWORDS and (term, tgt_str) not in seen_gl:
                 seen_gl.add((term, tgt_str))
                 glossary_rows.append((term, tgt_str, f"feat:{f.get('Feature', '')}"))
@@ -955,8 +1160,9 @@ def _extract_cross_artifact_graph(
         except OSError:
             prd_lines = []
         for ln in prd_lines[:300]:
-            req_ids = [m.group(0).upper() for m in re.finditer(r"\b(?:FR|NFR)-\d+\b", ln, re.I)]
-            cids_in = [m.group(1) for m in re.finditer(r"\b(S\d+\.C\d+(?:\.M\d+)?)\b", ln)]
+            ln_safe = S.redact_secrets(ln)
+            req_ids = [m.group(0).upper() for m in re.finditer(r"\b(?:FR|NFR)-\d+\b", ln_safe, re.I)]
+            cids_in = [m.group(1) for m in re.finditer(r"\b(S\d+\.C\d+(?:\.M\d+)?)\b", ln_safe)]
             for rq in req_ids:
                 cids_in.extend(req_to_cids.get(rq, []))
             if not cids_in:
@@ -965,7 +1171,7 @@ def _extract_cross_artifact_graph(
             if not tgts:
                 continue
             tgt_str = " ".join(tgts)
-            for term in tokenize_terms(ln):
+            for term in tokenize_terms(ln_safe):
                 if len(term) >= 4 and term not in FTS_STOPWORDS and not re.fullmatch(r"(?:fr|nfr)-\d+", term):
                     if (term, tgt_str) not in seen_gl:
                         seen_gl.add((term, tgt_str))
@@ -1095,9 +1301,17 @@ def sync_repo_db(
                 old_topo = conn.execute("SELECT v FROM meta WHERE k = 'topology_hash'").fetchone()
                 if force or not old_topo or old_topo["v"] != topo_h or conn.execute("SELECT COUNT(*) FROM communities").fetchone()[0] == 0:
                     compute_louvain_communities(conn, topo_h)
+                active_paths = [
+                    p for p in corpus_candidates if p not in skipped_files and not S.is_secret_review_path(p)
+                ]
+                sync_dirs = _collect_sync_dir_mtimes(root_dir, db_path, active_paths)
                 conn.executemany(
                     "INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)",
-                    [("built_at_utc", now_utc), ("fts5", "1" if fts_on else "0")],
+                    [
+                        ("built_at_utc", now_utc),
+                        ("fts5", "1" if fts_on else "0"),
+                        ("sync_dir_mtimes", json.dumps(sync_dirs, separators=(",", ":"))),
+                    ],
                 )
 
         stats = {
@@ -1502,8 +1716,8 @@ def _resolve_node(conn: sqlite3.Connection, target: str) -> tuple[list[dict], st
         tf, ts = t.split("::", 1)
         tf_n = S.norm_rel_path(tf)
         rows = conn.execute(
-            "SELECT DISTINCT file FROM symbols WHERE (file = ? OR file LIKE ?) AND (qualname = ? OR name = ?)",
-            (tf_n, f"%/{tf_n}", ts, ts),
+            "SELECT DISTINCT file FROM symbols WHERE (file = ? OR file LIKE ? ESCAPE '\\') AND (qualname = ? OR name = ?)",
+            (tf_n, f"%/{_escape_like(tf_n)}", ts, ts),
         ).fetchall()
         out = [dict(r) for row in rows for r in conn.execute("SELECT * FROM nodes WHERE id = ?", (f"file:{row['file']}",)).fetchall()]
         return out, "symbol"
@@ -1513,8 +1727,8 @@ def _resolve_node(conn: sqlite3.Connection, target: str) -> tuple[list[dict], st
         return [dict(r)], "file"
     # Suffix file match
     suffix_rows = conn.execute(
-        "SELECT * FROM nodes WHERE path = ? OR path LIKE ? ORDER BY id",
-        (tn, f"%/{tn}"),
+        "SELECT * FROM nodes WHERE path = ? OR path LIKE ? ESCAPE '\\' ORDER BY id",
+        (tn, f"%/{_escape_like(tn)}"),
     ).fetchall()
     if suffix_rows:
         return [dict(x) for x in suffix_rows], "file"
@@ -1543,47 +1757,66 @@ def find_shortest_path(conn: sqlite3.Connection, src_q: str, dst_q: str) -> tupl
 
     src_id, dst_id = src_m[0]["id"], dst_m[0]["id"]
     if src_id == dst_id:
-        return 0, {"source": src_id, "target": dst_id, "hops": [], "weakest_confidence": "EXACT", "cost": 0.0}
+        return 0, {"source": src_id, "target": dst_id, "hops": [], "hop_count": 0, "weakest_confidence": "EXACT", "cost": 0.0}
 
-    adj: dict[str, list[tuple[str, str, str, str, int]]] = defaultdict(list)
-    deg: Counter[str] = Counter()
-    for e in conn.execute("SELECT src, dst, rel, confidence, source_file, line FROM edges").fetchall():
-        u, v = e["src"], e["dst"]
-        deg[u] += 1
-        deg[v] += 1
-        adj[u].append((v, e["rel"], e["confidence"], e["source_file"], int(e["line"])))
-        # Allow reverse traversal across governance/test/doc links or undirected fallback with slight penalty
-        adj[v].append((u, f"rev:{e['rel']}", e["confidence"], e["source_file"], int(e["line"])))
+    # Fetch edges as lightweight raw tuples, deduplicating parallel (u, v) edges to lowest deterministic step cost
+    # and computing hub degree from distinct neighbors (prevents parallel call lines from inflating hub penalties).
+    best_edge: dict[tuple[str, str], tuple[float, str, str, str, int]] = {}
+    nbr_sets: dict[str, set[str]] = defaultdict(set)
+    prev_rf = conn.row_factory
+    try:
+        conn.row_factory = None
+        edge_rows = conn.execute("SELECT src, dst, rel, confidence, source_file, line FROM edges").fetchall()
+    finally:
+        conn.row_factory = prev_rf
 
-    deg_vals = sorted(deg.values())
+    for u, v, rel, conf, sf, ln in edge_rows:
+        if u == v:
+            continue
+        nbr_sets[u].add(v)
+        nbr_sets[v].add(u)
+        conf_pen = 0.6 if conf in ("HEURISTIC", "INFERRED") else (1.5 if conf == "AMBIGUOUS" else 0.0)
+        ln_i = int(ln)
+        fwd_cand = (1.0 + conf_pen, rel, conf, sf, ln_i)
+        cur_f = best_edge.get((u, v))
+        if cur_f is None or fwd_cand < cur_f:
+            best_edge[(u, v)] = fwd_cand
+        rev_cand = (1.35 + conf_pen, f"rev:{rel}", conf, sf, ln_i)
+        cur_r = best_edge.get((v, u))
+        if cur_r is None or rev_cand < cur_r:
+            best_edge[(v, u)] = rev_cand
+
+    deg_vals = sorted(len(s) for s in nbr_sets.values())
     p99 = deg_vals[int(0.99 * (len(deg_vals) - 1))] if deg_vals else 50
     hub_thresh = max(p99, 20)
+    hub_pen = {
+        nid: (3.0 + math.log2(1 + len(ns) - hub_thresh))
+        for nid, ns in nbr_sets.items()
+        if len(ns) >= hub_thresh
+    }
 
+    adj: dict[str, list[tuple[str, float, str, str, str, int]]] = defaultdict(list)
+    for (u, v), (base_cost, rel, conf, sf, ln_i) in best_edge.items():
+        adj[u].append((v, base_cost, rel, conf, sf, ln_i))
+
+    inf = float("inf")
     dist: dict[str, float] = {src_id: 0.0}
     prev: dict[str, tuple[str, str, str, str, int]] = {}
     pq: list[tuple[float, str]] = [(0.0, src_id)]
+    heappop = heapq.heappop
+    heappush = heapq.heappush
     while pq:
-        d, u = heapq.heappop(pq)
-        if d > dist.get(u, 1e18):
+        d, u = heappop(pq)
+        if d > dist.get(u, inf):
             continue
         if u == dst_id:
             break
-        for v, rel, conf, sf, ln in adj.get(u, ()):
-            step_cost = 1.0
-            if rel.startswith("rev:"):
-                step_cost += 0.35
-            if conf in ("HEURISTIC", "INFERRED"):
-                step_cost += 0.6
-            elif conf == "AMBIGUOUS":
-                step_cost += 1.5
-            # Penalize transiting through high-degree utility hubs unless v IS the target
-            if v != dst_id and deg[v] >= hub_thresh:
-                step_cost += 3.0 + math.log2(1 + deg[v] - hub_thresh)
-            nd = d + step_cost
-            if nd < dist.get(v, 1e18):
+        for v, base_cost, rel, conf, sf, ln_i in adj.get(u, ()):
+            nd = d + base_cost + (0.0 if v == dst_id else hub_pen.get(v, 0.0))
+            if nd < dist.get(v, inf):
                 dist[v] = nd
-                prev[v] = (u, rel, conf, sf, ln)
-                heapq.heappush(pq, (nd, v))
+                prev[v] = (u, rel, conf, sf, ln_i)
+                heappush(pq, (nd, v))
 
     if dst_id not in prev:
         return 4, {"error": f"NOT FOUND: no path between '{src_id}' and '{dst_id}'."}
@@ -1600,20 +1833,24 @@ def find_shortest_path(conn: sqlite3.Connection, src_q: str, dst_q: str) -> tupl
 
 def query_cross_artifact_context(conn: sqlite3.Connection, files: list[str], constituents: list[str] | None = None) -> dict:
     """Return tests, governing ADRs, active tasks, open findings, and lessons linked to files/constituents."""
-    node_keys = [f"file:{f}" for f in files] + [f"const:{c}" for c in (constituents or [])]
+    node_keys = list(dict.fromkeys([f"file:{f}" for f in files] + [f"const:{c}" for c in (constituents or [])]))
     if not node_keys:
         return {"tests": [], "adrs": [], "tasks": [], "findings": [], "lessons": []}
-    placeholders = ",".join("?" for _ in node_keys)
-    q = f"""
-        SELECT e.src, e.dst, e.rel, e.source_file, e.line, e.evidence_quote,
-               ns.node_type AS s_type, ns.label AS s_label, ns.status AS s_status, ns.path AS s_path,
-               nd.node_type AS d_type, nd.label AS d_label, nd.status AS d_status, nd.path AS d_path
-        FROM edges e
-        LEFT JOIN nodes ns ON ns.id = e.src
-        LEFT JOIN nodes nd ON nd.id = e.dst
-        WHERE e.src IN ({placeholders}) OR e.dst IN ({placeholders})
-    """
-    rows = conn.execute(q, node_keys + node_keys).fetchall()
+    rows = []
+    # Batch IN clauses at <= 400 keys (<= 800 SQL bind params) to stay safely under SQLite SQLITE_MAX_VARIABLE_NUMBER=999
+    for i in range(0, len(node_keys), 400):
+        batch = node_keys[i : i + 400]
+        placeholders = ",".join("?" for _ in batch)
+        q = f"""
+            SELECT e.src, e.dst, e.rel, e.source_file, e.line, e.evidence_quote,
+                   ns.node_type AS s_type, ns.label AS s_label, ns.status AS s_status, ns.path AS s_path,
+                   nd.node_type AS d_type, nd.label AS d_label, nd.status AS d_status, nd.path AS d_path
+            FROM edges e
+            LEFT JOIN nodes ns ON ns.id = e.src
+            LEFT JOIN nodes nd ON nd.id = e.dst
+            WHERE e.src IN ({placeholders}) OR e.dst IN ({placeholders})
+        """
+        rows.extend(conn.execute(q, batch + batch).fetchall())
     tests, adrs, tasks, findings, lessons = {}, {}, {}, {}, {}
     key_set = set(node_keys)
     for r in rows:
@@ -1748,6 +1985,9 @@ def extract_redacted_snippet(
         if not cand.is_symlink():
             cand_res = cand.resolve()
             if cand_res.is_relative_to(root_res) and cand_res.is_file():
+                rel_res = cand_res.relative_to(root_res).as_posix()
+                if S.is_secret_review_path(rel_res):
+                    return start_line, end_line, "[redacted: secret path]"
                 lines = cand_res.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         lines = []
@@ -1870,19 +2110,19 @@ def search_db(
     span dedup, optional 1-hop graph neighborhood, and bounded on-disk literal floor."""
     owns_conn = conn is None
     if conn is None:
-        conn = open_db(db_path, create=False)
+        conn = open_db(db_path, create=False, read_only=True)
     try:
         fts_on = has_fts5(conn)
         strict_q, relaxed_q, terms = build_fts5_queries(query)
-        has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
+        has_explicit_bool = bool(_FTS_EXPLICIT_BOOL_RE.search(query))
         total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         raw_hits: list[dict] = []
         seen_ids: set[int] = set()
         glossary_expanded: list[str] = []
 
-        def _run_fts(match_expr: str, boost: float = 1.0):
+        def _run_fts(match_expr: str, boost: float = 1.0) -> bool:
             if not match_expr:
-                return
+                return True
             sql = """
                 SELECT c.id, c.file, c.kind, c.title, c.symbol, c.start_line, c.end_line, c.text_redacted,
                        -bm25(chunks_fts, 10.0, 5.0, 5.0, 3.0, 1.0) AS score
@@ -1899,7 +2139,7 @@ def search_db(
             try:
                 rows = conn.execute(sql, params).fetchall()
             except sqlite3.OperationalError:
-                return
+                return False
             for r in rows:
                 if r["id"] in seen_ids:
                     continue
@@ -1921,9 +2161,14 @@ def search_db(
                     "fallback_text": r["text_redacted"],
                     "source": "fts5",
                 })
+            return True
 
         if fts_on and strict_q:
-            _run_fts(strict_q, boost=1.35)
+            strict_ok = _run_fts(strict_q, boost=1.35)
+            if not strict_ok and terms:
+                safe_expr = " ".join(f'"{t}"' for t in terms if _ALNUM_RE.search(t))
+                if safe_expr:
+                    _run_fts(safe_expr, boost=1.2)
             if len(raw_hits) < top_n and relaxed_q:
                 _run_fts(relaxed_q, boost=1.0)
             # Zero-dep glossary synonym expansion for conceptual queries when direct FTS hits are sparse
@@ -2052,27 +2297,30 @@ def format_leane(payload: dict, *, max_bytes: int = 4000) -> str:
     stale = payload.get("stale_files") or []
     ns = payload.get("not_shown") or {}
     if not results:
-        return f'no "{payload.get("query", "")}" : zero-matches\n'
+        q_safe = S.compact_escape(S.redact_secrets(str(payload.get("query", ""))))
+        return f'no "{q_safe}" : zero-matches\n'
 
     header_lines: list[str] = []
     if stale:
         header_lines.append(f"weak index-stale ({len(stale)} file(s)) | fix: scripts/verify/code-index build")
 
     budget_bytes = max(256, int(max_bytes))
+    header_bytes = sum(len(l.encode("utf-8")) + 1 for l in header_lines)
     footer_reserve = 120
-    avail = max(128, budget_bytes - sum(len(l.encode("utf-8")) + 1 for l in header_lines) - footer_reserve)
+    avail = max(0, budget_bytes - header_bytes - footer_reserve)
 
     # Group contiguous/same-dir files cleanly while preserving score order
     out_blocks: list[str] = []
     used = 0
     degraded = 0
+    extra_clipped = 0
     cur_dir: str | None = None
 
     for r in results:
         fp = r["file"]
         pdir = Path(fp).parent.as_posix()
         fname = Path(fp).name
-        rng = r["snippet_range"].split(":", 1)[-1]
+        rng = r["snippet_range"].rsplit(":", 1)[-1]
         src_tag = " [on disk]" if r.get("source") == "on_disk" else ""
         dir_prefix = f"in {pdir}/\n" if pdir != cur_dir else ""
         full_lines = [f"{dir_prefix}{fname}:{rng} [{r['kind']}] ({r['score']:.2f}) {r['title']}{src_tag}"]
@@ -2093,10 +2341,11 @@ def format_leane(payload: dict, *, max_bytes: int = 4000) -> str:
             degraded += 1
             cur_dir = pdir
         else:
-            degraded += 1
+            extra_clipped += 1
 
-    est_tokens = max(1, (used + sum(len(l.encode("utf-8")) for l in header_lines)) // 4)
-    footer = f"@not_shown hits_clipped={ns.get('hits_clipped', 0)} locator_only={degraded} est_tokens={est_tokens} backend={payload.get('backend', 'builtin-fts5')}"
+    total_clipped = int(ns.get("hits_clipped", 0)) + extra_clipped
+    est_tokens = max(1, (used + header_bytes) // 4)
+    footer = f"@not_shown hits_clipped={total_clipped} locator_only={degraded} est_tokens={est_tokens} backend={payload.get('backend', 'builtin-fts5')}"
     return "\n".join(header_lines) + ("\n" if header_lines else "") + "".join(out_blocks) + footer + "\n"
 
 def query_def(conn: sqlite3.Connection, symbol: str) -> tuple[int, list[dict]]:
@@ -2109,8 +2358,8 @@ def query_def(conn: sqlite3.Connection, symbol: str) -> tuple[int, list[dict]]:
         tf_n = S.norm_rel_path(tf)
         rows = conn.execute(
             "SELECT file, name, qualname, kind, line, end_line, signature, doc FROM symbols "
-            "WHERE (file = ? OR file LIKE ?) AND (qualname = ? OR name = ?) ORDER BY file, line",
-            (tf_n, f"%/{tf_n}", ts, ts),
+            "WHERE (file = ? OR file LIKE ? ESCAPE '\\') AND (qualname = ? OR name = ?) ORDER BY file, line",
+            (tf_n, f"%/{_escape_like(tf_n)}", ts, ts),
         ).fetchall()
     else:
         rows = conn.execute(
@@ -2129,17 +2378,18 @@ def query_callers(conn: sqlite3.Connection, symbol: str, root_dir: Path, *, max_
         return rc, {"error": f"NOT FOUND: symbol '{symbol}' not defined in index."}
     short = defs[0]["name"]
     def_files = {d["file"] for d in defs}
+    def_pairs = {(d["file"], d["qualname"]) for d in defs}
     graph_sites: list[dict] = []
     seen_graph: set[tuple[str, int]] = set()
 
     # 1. SQL-prefiltered indexed symbol-callees and file-call edges
     for r in conn.execute(
-        "SELECT file, qualname, line, callees_json FROM symbols WHERE callees_json LIKE ?",
-        (f"%{short}%",),
+        "SELECT file, qualname, line, callees_json FROM symbols WHERE callees_json LIKE ? ESCAPE '\\'",
+        (f"%{_escape_like(short)}%",),
     ).fetchall():
         callees = json.loads(r["callees_json"] or "[]")
         if short in callees or any(c.endswith("." + short) for c in callees):
-            if r["file"] not in def_files or r["qualname"] != defs[0]["qualname"]:
+            if (r["file"], r["qualname"]) not in def_pairs:
                 graph_sites.append({"file": r["file"], "line": r["line"], "caller": r["qualname"], "source": "graph"})
                 seen_graph.add((r["file"], int(r["line"])))
     for dfile in def_files:
@@ -2174,24 +2424,28 @@ def query_callers(conn: sqlite3.Connection, symbol: str, root_dir: Path, *, max_
         cand_files = [
             r["file"]
             for r in conn.execute(
-                "SELECT DISTINCT file FROM chunks WHERE kind = 'code' AND text_redacted LIKE ? ORDER BY file LIMIT 80",
-                (f"%{short}%",),
+                "SELECT DISTINCT file FROM chunks WHERE kind = 'code' AND text_redacted LIKE ? ESCAPE '\\' ORDER BY file LIMIT 80",
+                (f"%{_escape_like(short)}%",),
             ).fetchall()
         ]
 
     t0 = time.monotonic()
     checked = 0
+    root_res = root_dir.resolve()
     for fp in cand_files:
         if (time.monotonic() - t0) * 1000.0 > max_ms:
             break
         if fp in graph_files or S.is_secret_review_path(fp):
             continue
-        p_abs = root_dir / fp
-        if not p_abs.is_file() or p_abs.is_symlink():
+        p_abs = root_res / fp
+        if p_abs.is_symlink():
+            continue
+        safe_p = S.safe_repo_path(fp, root_res, allow_secret=False)
+        if safe_p is None or not safe_p.is_file():
             continue
         checked += 1
         try:
-            lines = p_abs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = safe_p.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
         for lno, ln in enumerate(lines, 1):
@@ -2402,12 +2656,12 @@ def corpus_list_db() -> list[dict]:
     for p in sorted(vdir.glob("code-index-corpus-*.db")):
         if not p.is_file():
             continue
+        conn = None
         try:
-            conn = open_db(p, create=False)
+            conn = open_db(p, create=False, read_only=True)
             meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
             fcnt = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
             ccnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            conn.close()
             items.append({
                 "name": meta.get("corpus_name") or p.stem.removeprefix("code-index-corpus-"),
                 "source_dir": meta.get("source_dir", ""),
@@ -2422,6 +2676,10 @@ def corpus_list_db() -> list[dict]:
             })
         except Exception:
             continue
+        finally:
+            if conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
     return items
 
 def corpus_search_db(slug: str, query: str, *, kind: str = "all", file_glob: str = "", top_n: int = 10, context_lines: int = 2) -> tuple[int, dict]:
@@ -2430,11 +2688,14 @@ def corpus_search_db(slug: str, query: str, *, kind: str = "all", file_glob: str
     dbp = corpus_db_path(slug)
     if not dbp.is_file():
         return 4, {"error": f"NOT FOUND: reference corpus '{slug}' not indexed."}
-    conn = open_db(dbp, create=False)
-    meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
-    conn.close()
-    src_root = Path(meta.get("source_dir") or ".")
-    res = search_db(dbp, query, kind=kind, file_glob=file_glob, top_n=top_n, context_lines=context_lines, root_dir=src_root, enable_literal_floor=False)
+    conn = open_db(dbp, create=False, read_only=True)
+    try:
+        meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
+        src_root = Path(meta.get("source_dir") or ".")
+        res = search_db(dbp, query, kind=kind, file_glob=file_glob, top_n=top_n, context_lines=context_lines, root_dir=src_root, enable_literal_floor=False, conn=conn)
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            conn.close()
     # 30-day Reference-Coding staleness check (PLAYBOOK.md §2.9)
     stale_warn = ""
     raw_ts = meta.get("built_at_utc", "")

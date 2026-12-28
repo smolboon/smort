@@ -115,6 +115,8 @@ def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, st
     old_argv = sys.argv[:]
     old_path = sys.path[:]
     old_dwb = sys.dont_write_bytecode
+    old_pycache = getattr(sys, "pycache_prefix", None)
+    old_cwd = os.getcwd()
     rc = 0
     try:
         sys.argv = [str(script_path), *argv]
@@ -131,12 +133,16 @@ def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, st
                     err_buf.write(f"{code}\n")
                     rc = 1
     except Exception:
-        res = subprocess.run([sys.executable, str(script_path), *argv], capture_output=True, text=True)
+        res = subprocess.run([sys.executable, "-B", str(script_path), *argv], capture_output=True, text=True)
         return res.returncode, res.stdout or "", res.stderr or ""
     finally:
         sys.argv = old_argv
         sys.path[:] = old_path
         sys.dont_write_bytecode = old_dwb
+        sys.pycache_prefix = old_pycache
+        with contextlib.suppress(OSError):
+            if os.getcwd() != old_cwd:
+                os.chdir(old_cwd)
     return rc, out_buf.getvalue(), err_buf.getvalue()
 
 def _probe_accel_backends() -> tuple[str, str]:
@@ -180,16 +186,8 @@ def sync_audit_metrics() -> dict:
         else "0/0 Must (n/a)"
     )
 
-    # Scan refs/notes/smort-verify notes for attestation %, findings precision & review coverage rate
-    notes: list[dict] = []
-    nl = subprocess.run(["git", "notes", f"--ref={S.ATTEST_NOTES_REF}", "list"], capture_output=True, text=True)
-    if nl.returncode == 0:
-        for line in nl.stdout.splitlines()[:250]:
-            parts = line.strip().split()
-            if len(parts) >= 2:
-                note = S.read_verify_note(parts[1])
-                if isinstance(note, dict):
-                    notes.append(note)
+    # Batch-read refs/notes/smort-verify notes in 1 git cat-file --batch call
+    notes: list[dict] = S._list_all_verify_notes()[:250]
     all_findings: list[dict] = []
     cov_rates: list[float] = []
     attested_tasks: set[str] = set()
@@ -220,31 +218,49 @@ def sync_audit_metrics() -> dict:
     rev_res = subprocess.run(["git", "log", "--since=7 days ago", "--grep=^revert", "-i", "--oneline"], capture_output=True, text=True)
     reverts = len([l for l in rev_res.stdout.splitlines() if l.strip()]) if rev_res.returncode == 0 else 0
 
+    def _escape_md_cell(cell: str) -> str:
+        out_c: list[str] = []
+        in_code = False
+        for ch in str(cell):
+            if ch == "`":
+                in_code = not in_code
+                out_c.append(ch)
+            elif ch == "|" and not in_code:
+                out_c.append(r"\|")
+            else:
+                out_c.append(ch)
+        return "".join(out_c)
+
     raw = audit_path.read_text(encoding="utf-8")
     lines = raw.splitlines()
     out_lines: list[str] = []
     in_s1 = False
+    fence_ch, fence_len = "", 0
     updated_rows = 0
     for ln in lines:
-        if re.match(r"^##\s+1\.", ln):
+        fence_ch, fence_len, toggled = S.step_fence(ln, fence_ch, fence_len)
+        if toggled or fence_ch:
+            out_lines.append(ln)
+            continue
+        if re.match(r"^ {0,3}##\s+1\.", ln):
             in_s1 = True
-        elif in_s1 and re.match(r"^##\s+", ln):
+        elif in_s1 and re.match(r"^ {0,3}##\s+", ln):
             in_s1 = False
-        if in_s1 and ln.startswith("|"):
-            cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if in_s1 and ln.strip().startswith("|"):
+            cells = S.split_md_row(ln)
             if len(cells) >= 4:
                 dim = cells[0].lower()
                 if "feature completion" in dim:
                     cells[2] = feat_str
-                    ln = "| " + " | ".join(cells) + " |"
+                    ln = "| " + " | ".join(_escape_md_cell(c) for c in cells) + " |"
                     updated_rows += 1
                 elif "verification confidence" in dim:
                     cells[2] = f"{att_str} · {fp_str} · {cov_str} · held · 0"
-                    ln = "| " + " | ".join(cells) + " |"
+                    ln = "| " + " | ".join(_escape_md_cell(c) for c in cells) + " |"
                     updated_rows += 1
                 elif "autonomy health" in dim:
                     cells[2] = f"{a0_shipped} · {gate_catches}/{gate_runs} · {hot_bytes} B · {reverts}"
-                    ln = "| " + " | ".join(cells) + " |"
+                    ln = "| " + " | ".join(_escape_md_cell(c) for c in cells) + " |"
                     updated_rows += 1
         out_lines.append(ln)
     S.atomic_write_text(audit_path, "\n".join(out_lines) + "\n")
@@ -314,6 +330,9 @@ def main():
                 (base_ref, "PROJECT-MAP.md"),
                 (base_ref, "AUDIT.md"),
                 (base_ref, "verify/flaky.json"),
+                (base_ref, "verify/heal-policy.json"),
+                (base_ref, "verify/events/ci-heal.jsonl"),
+                (base_ref, "verify/events/prod-heal.jsonl"),
                 (base_ref, "verify/review-rules.json"),
                 (base_ref, "PROGRAM.md"),
                 (base_ref, "AGENTS.md"),
@@ -521,7 +540,7 @@ def main():
             add("events_health", "ok", f"{len(ev_files)} shard(s), {ev_total_lines} event(s), merge=union active")
 
     # 2c. refs/smort/parked/* count & tasks/draft-*.md backlog
-    if gmaj > 0:
+    if in_git_repo:
         if len(pk_refs) >= 10:
             add("parked_refs", "warn", f"{len(pk_refs)} accumulated refs/smort/parked/* WIP refs (prune after recovery)")
         elif pk_refs:
@@ -582,8 +601,16 @@ def main():
             add("flaky_quarantine", "ok", "0 quarantined tests")
 
     heal_state = S.summarize_heal_state(base_ref=base_ref if in_git_repo else "")
-    if heal_state["policy_errors"]:
-        add("heal_policy", "error", "; ".join(heal_state["policy_errors"][:3]))
+    heal_pol_errs = list(heal_state["policy_errors"])
+    hp_local = Path("verify/heal-policy.json")
+    if in_git_repo and base_ref and (hp_local.is_symlink() or hp_local.is_file()):
+        _, local_hp_errs, _ = S.load_heal_policy(base_ref="")
+        for le in local_hp_errs:
+            msg = f"working-tree {le}"
+            if msg not in heal_pol_errs:
+                heal_pol_errs.append(msg)
+    if heal_pol_errs:
+        add("heal_policy", "error", "; ".join(heal_pol_errs[:3]))
     else:
         add(
             "heal_policy",
@@ -593,12 +620,21 @@ def main():
     if heal_state["ci_breaker_open"] or heal_state["prod_breaker_open"]:
         open_list = [k for k, v in (("ci", heal_state["ci_breaker_open"]), ("prod", heal_state["prod_breaker_open"])) if v]
         add("heal_breakers", "warn", f"circuit breaker OPEN ({','.join(open_list)}); escalate A2 or clear cooldown")
-    elif heal_state["incidents"] or heal_state["open_repair_packets"]:
-        add(
-            "heal_breakers",
-            "info",
-            f"closed (repair_packets={len(heal_state['open_repair_packets'])}, incidents={len(heal_state['incidents'])})",
-        )
+    elif (
+        heal_state["incidents"]
+        or heal_state["open_repair_packets"]
+        or heal_state.get("prod_cooldown_active")
+        or heal_state.get("blocked_shas")
+    ):
+        parts_hb = [
+            f"repair_packets={len(heal_state['open_repair_packets'])}",
+            f"incidents={len(heal_state['incidents'])}",
+        ]
+        if heal_state.get("prod_cooldown_active"):
+            parts_hb.append("prod_cooldown=active")
+        if heal_state.get("blocked_shas"):
+            parts_hb.append(f"blocked_shas={len(heal_state['blocked_shas'])}")
+        add("heal_breakers", "info", f"closed ({', '.join(parts_hb)})")
     else:
         add("heal_breakers", "ok", "closed (0 open repair packets/incidents)")
 
@@ -703,7 +739,7 @@ def main():
             add("code_index", "error", f"corrupt {ci.as_posix()} ({exc})")
 
     # 10. Living Codebase Freshness (STALE / DEGRADED constituent check)
-    if Path("PROJECT-MAP.md").is_file() and gmaj > 0:
+    if Path("PROJECT-MAP.md").is_file() and in_git_repo:
         try:
             app = S.build_codebase_appendix(base_ref, offline=True, include_symbols=False)
             asum = app["summary"]

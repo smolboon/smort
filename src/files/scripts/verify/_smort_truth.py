@@ -3,7 +3,7 @@
 overlay, flaky quarantine, contract invalidation & SPDX License Wall for smort.
 Re-exported via _smort_lib.py so all scripts keep stable `import _smort_lib as S` compatibility."""
 from __future__ import annotations
-import datetime, json, posixpath, re, subprocess, sys
+import datetime, json, os, posixpath, re, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -12,6 +12,13 @@ from _smort_lib import (
     ATTEST_NOTES_REF,
     META_PREFIXES,
     TASK_STAGE_WEIGHTS,
+    _GIT_MEMO_MISS,
+    _GIT_SHOW_MAX_CACHE_CHARS,
+    _git_cache_enabled,
+    _git_memo_get,
+    _git_memo_set,
+    _git_state_sig,
+    _has_local_symlink_escape,
     as_list,
     batch_git_cat_files,
     decision_status,
@@ -33,7 +40,40 @@ from _smort_lib import (
     resolve_base_ref,
     rev_sha,
     split_md_row,
+    unquote_git_path,
 )
+
+def _load_ref_task_snapshot(ref: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]], int]:
+    """Memoized single-pass read of tasks/T-*.md, tasks/archive/T-*.md, and draft count on a Git ref."""
+    if not ref or not isinstance(ref, str):
+        return [], [], 0
+    cwd = os.getcwd()
+    cached = _git_memo_get("_truth_ref_tasks", (ref,), cwd=cwd)
+    if cached is not _GIT_MEMO_MISS and isinstance(cached, tuple) and len(cached) == 3:
+        return list(cached[0]), list(cached[1]), int(cached[2])
+    sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
+    ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", ref, "tasks/"], capture_output=True)
+    active_paths: list[str] = []
+    arch_paths: list[str] = []
+    draft_inbox = 0
+    if ls.returncode == 0:
+        for raw in ls.stdout.split(b"\0"):
+            if not raw:
+                continue
+            p = raw.decode("utf-8", errors="replace")
+            if re.match(r"^tasks/T-[^/]+\.md$", p):
+                active_paths.append(p)
+            elif re.match(r"^tasks/archive/T-[^/]+\.md$", p):
+                arch_paths.append(p)
+            elif re.match(r"^tasks/draft-[^/]+\.md$", p):
+                draft_inbox += 1
+    active_sorted = sorted(active_paths)
+    arch_sorted = sorted(arch_paths)
+    blobs = batch_git_cat_files([f"{ref}:{p}" for p in active_sorted + arch_sorted]) if (active_sorted or arch_sorted) else {}
+    active_items = [(p, blobs.get(f"{ref}:{p}", "")) for p in active_sorted]
+    arch_items = [(p, blobs.get(f"{ref}:{p}", "")) for p in arch_sorted]
+    _git_memo_set("_truth_ref_tasks", (ref,), (tuple(active_items), tuple(arch_items), draft_inbox), cwd=cwd, expected_sig=sig_before)
+    return active_items, arch_items, draft_inbox
 
 def _derived_rollup_status(merged_done: int, built_done: int, total: int, in_prog: int) -> str:
     if total <= 0:
@@ -68,30 +108,15 @@ def compute_dynamic_progress(
     use_base = (not use_working_tree) and bool(resolved_base and resolved_base != "HEAD" and rev_sha(resolved_base) and rev_sha(resolved_base) != rev_sha("HEAD"))
     draft_inbox = 0
     if use_base:
-        ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", resolved_base, "tasks/"], capture_output=True)
-        active_paths, arch_paths = [], []
-        if ls.returncode == 0:
-            for raw in ls.stdout.split(b"\0"):
-                if not raw:
-                    continue
-                p = raw.decode("utf-8", errors="replace")
-                if re.match(r"^tasks/T-[^/]+\.md$", p):
-                    active_paths.append(p)
-                elif re.match(r"^tasks/archive/T-[^/]+\.md$", p):
-                    arch_paths.append(p)
-                elif re.match(r"^tasks/draft-[^/]+\.md$", p):
-                    draft_inbox += 1
-        blobs = batch_git_cat_files([f"{resolved_base}:{p}" for p in sorted(active_paths) + sorted(arch_paths)])
-        for p in sorted(active_paths):
-            txt = blobs.get(f"{resolved_base}:{p}", "")
+        active_items, arch_items, draft_inbox = _load_ref_task_snapshot(resolved_base)
+        for p, txt in active_items:
             if not txt:
                 continue
             d = parse_fm(txt, f"{resolved_base}:{p}", require=False)
             tid = str(d.get("id") or "").strip()
             if tid:
                 tasks[tid] = d
-        for p in sorted(arch_paths):
-            txt = blobs.get(f"{resolved_base}:{p}", "")
+        for p, txt in arch_items:
             if not txt:
                 continue
             afm = parse_fm(txt, f"{resolved_base}:{p}", require=False)
@@ -267,7 +292,8 @@ def compute_dynamic_progress(
     shipped_by_key: dict[tuple[str, str], bool] = {}
     for e in merged_evs:
         tk = str(e.get("task") or "").strip().upper() or str(e.get("id") or "")
-        appr = str((e.get("extra") or {}).get("approval", "")).strip().upper()
+        ex = e.get("extra") if isinstance(e.get("extra"), dict) else {}
+        appr = str(ex.get("approval", "")).strip().upper()
         if appr not in ("A0", "A1"):
             appr = "A0" if e.get("type") == "task_staged" else "A1"
         shipped_by_key[(tk, appr)] = True
@@ -334,7 +360,11 @@ def check_contract_invalidation(
         reasons.append(f"base modified file(s) also touched by PR: {', '.join(direct[:5])}")
     # 3. Forward & reverse dependency intersection via verify/code-index.json
     idx_p = Path(code_index_path)
-    if pr_non_meta and base_non_meta and idx_p.is_file():
+    if not idx_p.is_file() and str(code_index_path) == "verify/code-index.json":
+        found_idx = find_existing_code_index_path()
+        if found_idx is not None:
+            idx_p = found_idx
+    if pr_non_meta and base_non_meta and idx_p.is_file() and not idx_p.is_symlink():
         try:
             idx_data = json.loads(idx_p.read_text(encoding="utf-8"))
             edges = idx_data.get("edges") if isinstance(idx_data, dict) else []
@@ -360,7 +390,7 @@ def check_contract_invalidation(
                 return seen_n
             pr_fwd = _bfs(pr_non_meta, fwd)
             pr_rev = _bfs(pr_non_meta, rev)
-            hit_deps = sorted(base_non_meta & (pr_fwd | pr_rev))
+            hit_deps = sorted(base_non_meta & ((pr_fwd | pr_rev) - pr_non_meta))
             if hit_deps:
                 reasons.append(f"base modified code-index dependency/dependent of PR: {', '.join(hit_deps[:5])}")
         except Exception:
@@ -375,14 +405,22 @@ def check_flaky_quarantine(
     """Validate time-boxed flaky test quarantine ledger (verify/flaky.json); fail closed on symlinks, bad schema, or expired entries."""
     rel = norm_rel_path(str(path))
     p = Path(path)
-    if p.is_symlink():
+    if _has_local_symlink_escape(p):
         return [], [f"{rel}: symlink forbidden"]
     raw_text = ""
-    if base_ref and ref_exists(base_ref):
+    if isinstance(base_ref, str) and base_ref:
+        if not ref_exists(base_ref):
+            return [], [f"{rel}: invalid base ref '{base_ref}'"]
         raw_text = git_show_text(base_ref, rel)
         if not raw_text:
+            cached_has = _git_memo_get("git_ls_tree_has", (base_ref, rel))
+            if cached_has is True:
+                return [], [f"{rel}: empty flaky quarantine file"]
+            ref_differs = rev_sha(base_ref) != rev_sha("HEAD")
+            if cached_has is _GIT_MEMO_MISS and ref_differs and git_ls_tree_has(base_ref, rel):
+                return [], [f"{rel}: empty flaky quarantine file"]
             if p.is_file():
-                if rev_sha(base_ref) != rev_sha("HEAD"):
+                if ref_differs:
                     return [], [f"{rel}: untrusted branch-only flaky quarantine (must exist on {base_ref})"]
                 raw_text = p.read_text(encoding="utf-8", errors="replace")
             else:
@@ -446,17 +484,17 @@ def check_flaky_quarantine(
     return active, errors
 
 _LICENSE_PATTERNS: list[tuple[str, str, re.Pattern]] = [
-    ("AGPL-3.0", "copyleft", re.compile(r"\bGNU\s+AFFERO\s+GENERAL\s+PUBLIC\s+LICENSE\b|\bAGPL[-\s]?3", re.I)),
-    ("GPL-3.0", "copyleft", re.compile(r"\bGNU\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b3\b|\bGPL[-\s]?3\.0", re.I)),
-    ("GPL-2.0", "copyleft", re.compile(r"\bGNU\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b2\b|\bGPL[-\s]?2\.0", re.I)),
-    ("SSPL-1.0", "copyleft", re.compile(r"\bSERVER\s+SIDE\s+PUBLIC\s+LICENSE\b|\bSSPL[-\s]?1", re.I)),
-    ("BSL-1.1", "copyleft", re.compile(r"\bBUSINESS\s+SOURCE\s+LICENSE\b|\bBSL[-\s]?1\.1", re.I)),
-    ("LGPL-3.0", "weak-copyleft", re.compile(r"\bGNU\s+LESSER\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b3\b|\bLGPL[-\s]?3", re.I)),
-    ("LGPL-2.1", "weak-copyleft", re.compile(r"\bGNU\s+LESSER\s+GENERAL\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b2\.1\b|\bLGPL[-\s]?2\.1", re.I)),
-    ("MPL-2.0", "weak-copyleft", re.compile(r"\bMOZILLA\s+PUBLIC\s+LICENSE\b[^\n]{0,40}\b2\.0\b|\bMPL[-\s]?2\.0", re.I)),
-    ("Apache-2.0", "permissive", re.compile(r"\bApache\s+License\b[^\n]{0,40}\b2\.0\b|\bApache[-\s]2\.0\b", re.I)),
+    ("AGPL-3.0", "copyleft", re.compile(r"\bGNU\s+AFFERO\s+GENERAL\s+PUBLIC\s+LICENSE\b|\bAGPL[-\s]?v?3(?:\.0)?\b", re.I)),
+    ("GPL-3.0", "copyleft", re.compile(r"\bGNU\s+GENERAL\s+PUBLIC\s+LICENSE\b[\s\S]{0,80}\b3(?:\.0)?\b|\bGPL[-\s]?v?3(?:\.0)?\b", re.I)),
+    ("GPL-2.0", "copyleft", re.compile(r"\bGNU\s+GENERAL\s+PUBLIC\s+LICENSE\b[\s\S]{0,80}\b2(?:\.0)?\b|\bGPL[-\s]?v?2(?:\.0)?\b", re.I)),
+    ("SSPL-1.0", "copyleft", re.compile(r"\bSERVER\s+SIDE\s+PUBLIC\s+LICENSE\b|\bSSPL[-\s]?v?1(?:\.0)?\b", re.I)),
+    ("BSL-1.1", "copyleft", re.compile(r"\bBUSINESS\s+SOURCE\s+LICENSE\b|\bBSL[-\s]?v?1\.1\b", re.I)),
+    ("LGPL-3.0", "weak-copyleft", re.compile(r"\bGNU\s+LESSER\s+GENERAL\s+PUBLIC\s+LICENSE\b[\s\S]{0,80}\b3(?:\.0)?\b|\bLGPL[-\s]?v?3(?:\.0)?\b", re.I)),
+    ("LGPL-2.1", "weak-copyleft", re.compile(r"\bGNU\s+LESSER\s+GENERAL\s+PUBLIC\s+LICENSE\b[\s\S]{0,80}\b2\.1\b|\bLGPL[-\s]?v?2\.1\b", re.I)),
+    ("MPL-2.0", "weak-copyleft", re.compile(r"\bMOZILLA\s+PUBLIC\s+LICENSE\b[\s\S]{0,80}\b2\.0\b|\bMPL[-\s]?v?2\.0\b", re.I)),
+    ("Apache-2.0", "permissive", re.compile(r"\bApache\s+License\b[\s\S]{0,80}\b2\.0\b|\bApache[-\s]?v?2(?:\.0)?\b", re.I)),
     ("MIT", "permissive", re.compile(r"\bMIT\s+License\b|Permission\s+is\s+hereby\s+granted,\s+free\s+of\s+charge", re.I)),
-    ("BSD-3-Clause", "permissive", re.compile(r"\bBSD[-\s]3[-\s]Clause\b|Neither\s+the\s+name\s+of\s+the\s+copyright\s+holder", re.I)),
+    ("BSD-3-Clause", "permissive", re.compile(r"\bBSD[-\s]3[-\s]Clause\b|Neither\s+the\s+name\s+of\s+the\s+copyright\s+holder|nor\s+the\s+names?\s+of\s+its\s+contributors\s+may\s+be\s+used\s+to\s+endorse", re.I)),
     ("BSD-2-Clause", "permissive", re.compile(r"\bBSD[-\s]2[-\s]Clause\b|Redistribution\s+and\s+use\s+in\s+source\s+and\s+binary\s+forms", re.I)),
     ("ISC", "permissive", re.compile(r"\bISC\s+License\b|Permission\s+to\s+use,\s+copy,\s+modify,\s+and(?:/or)?\s+distribute\s+this\s+software", re.I)),
     ("0BSD", "permissive", re.compile(r"\b0BSD\b|Zero[-\s]Clause\s+BSD", re.I)),
@@ -471,11 +509,11 @@ def _classify_spdx_token(tok: str) -> tuple[str, str]:
     for spdx, cls, pat in _LICENSE_PATTERNS:
         if s.lower() == spdx.lower() or pat.search(s):
             return spdx, cls
-    if re.search(r"\b(?:AGPL|GPL|SSPL|BSL)\b", s, re.I):
+    if re.search(r"\b(?:AGPL|GPL|SSPL|BSL)(?:v?\d|\b)", s, re.I):
         return s, "copyleft"
-    if re.search(r"\b(?:LGPL|MPL|EPL|CDDL)\b", s, re.I):
+    if re.search(r"\b(?:LGPL|MPL|EPL|CDDL)(?:v?\d|\b)", s, re.I):
         return s, "weak-copyleft"
-    if re.search(r"\b(?:MIT|Apache|BSD|ISC|Unlicense|CC0|Zlib|WTFPL)\b", s, re.I):
+    if re.search(r"\b(?:MIT|Apache|BSD|ISC|Unlicense|CC0|Zlib|WTFPL)(?:v?\d|\b)", s, re.I):
         return s, "permissive"
     return s, "unknown"
 
@@ -498,6 +536,22 @@ def detect_spdx_license(dir_path: Path) -> tuple[str, str]:
                 head = p.read_bytes()[:65536].decode("utf-8", errors="replace")
             except OSError:
                 continue
+            # Prefer earliest match in top title header (first 3 non-empty lines) so body cross-references (e.g. GPL-3.0 §13 citing AGPL, LGPL-3.0 citing GPL) do not misclassify.
+            non_empty = [ln for ln in head.splitlines() if ln.strip()]
+            title_band = "\n".join(non_empty[:3])[:300]
+            title_hits: list[tuple[int, int, str, str]] = []
+            for pat_idx, (spdx, cls, pat) in enumerate(_LICENSE_PATTERNS):
+                m_t = pat.search(title_band)
+                if m_t:
+                    title_hits.append((m_t.start(), pat_idx, spdx, cls))
+            if title_hits:
+                title_hits.sort()
+                _, _, spdx_h, cls_h = title_hits[0]
+                if spdx_h == "BSD-2-Clause":
+                    for spdx2, cls2, pat2 in _LICENSE_PATTERNS:
+                        if spdx2 == "BSD-3-Clause" and pat2.search(head):
+                            return spdx2, cls2
+                return spdx_h, cls_h
             for spdx, cls, pat in _LICENSE_PATTERNS:
                 if pat.search(head):
                     return spdx, cls
@@ -518,7 +572,7 @@ def detect_spdx_license(dir_path: Path) -> tuple[str, str]:
         if mf.is_file() and not mf.is_symlink():
             try:
                 txt = mf.read_bytes()[:65536].decode("utf-8", errors="replace")
-                m = re.search(r'^\s*license\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|\{\s*text\s*=\s*"([^"]+)")', txt, re.M)
+                m = re.search(r"""^\s*license\s*=\s*(?:"([^"]+)"|'([^']+)'|\{\s*text\s*=\s*(?:"([^"]+)"|'([^']+)'))""", txt, re.M)
                 if m:
                     tok = next((g for g in m.groups() if g), "")
                     if tok:
@@ -567,36 +621,44 @@ def _split_map_paths(raw: str) -> list[str]:
 def _collect_open_findings_summary(leaves: dict, active_tasks: dict[str, dict], ref: str = "") -> list[dict]:
     """Collect open P0–P2 findings across tasks/T-*.md and AUDIT.md §3."""
     findings: list[dict] = []
+    use_ref = bool(isinstance(ref, str) and ref and ref_exists(ref) and rev_sha(ref) != rev_sha("HEAD"))
     # 1. Task ## Findings blocks
-    tdir = Path("tasks")
-    if tdir.is_dir():
-        for p in sorted(tdir.glob("T-*.md")):
-            if not p.is_file():
+    task_sources: list[tuple[str, str]] = []
+    if use_ref:
+        active_items, _, _ = _load_ref_task_snapshot(ref)
+        for p, raw in active_items:
+            if raw:
+                task_sources.append((Path(p).stem, raw))
+    else:
+        tdir = Path("tasks")
+        if tdir.is_dir():
+            for p in sorted(tdir.glob("T-*.md")):
+                if p.is_file():
+                    task_sources.append((p.stem, p.read_text(encoding="utf-8", errors="replace")))
+    for stem, raw in task_sources:
+        fm = parse_fm(raw)
+        tid = str(fm.get("id") or stem).strip()
+        for f in parse_findings_block(raw):
+            if str(f.get("status", "open")).strip().lower() != "open":
                 continue
-            raw = p.read_text(encoding="utf-8", errors="replace")
-            fm = parse_fm(raw)
-            tid = str(fm.get("id") or p.stem).strip()
-            for f in parse_findings_block(raw):
-                if str(f.get("status", "open")).strip().lower() != "open":
-                    continue
-                sev = str(f.get("severity", "P2")).strip().upper()
-                if sev not in ("P0", "P1", "P2"):
-                    continue
-                fp = norm_rel_path(str(f.get("path") or ""))
-                cid = file_to_leaf(fp, leaves) if fp else ""
-                if not cid:
-                    cs = as_list(fm.get("constituents"))
-                    cid = cs[0] if cs else ""
-                findings.append({
-                    "source": tid,
-                    "severity": sev,
-                    "path": fp,
-                    "constituent": cid,
-                    "summary": str(f.get("evidence") or f.get("existing_code") or f.get("message") or "open finding").strip()[:160],
-                })
+            sev = str(f.get("severity", "P2")).strip().upper()
+            if sev not in ("P0", "P1", "P2"):
+                continue
+            fp = norm_rel_path(str(f.get("path") or ""))
+            cid = file_to_leaf(fp, leaves) if fp else ""
+            if not cid:
+                cs = as_list(fm.get("constituents"))
+                cid = cs[0] if cs else ""
+            findings.append({
+                "source": tid,
+                "severity": sev,
+                "path": fp,
+                "constituent": cid,
+                "summary": str(f.get("evidence") or f.get("existing_code") or f.get("message") or "open finding").strip()[:160],
+            })
     # 2. AUDIT.md §3 Findings table
-    audit_txt = git_show_text(ref, "AUDIT.md") if (ref and ref_exists(ref)) else ""
-    if not audit_txt and Path("AUDIT.md").is_file():
+    audit_txt = git_show_text(ref, "AUDIT.md") if (isinstance(ref, str) and ref and ref_exists(ref)) else ""
+    if not audit_txt and not use_ref and Path("AUDIT.md").is_file():
         audit_txt = Path("AUDIT.md").read_text(encoding="utf-8", errors="replace")
     if audit_txt:
         in_f = False
@@ -640,8 +702,9 @@ def _collect_open_findings_summary(leaves: dict, active_tasks: dict[str, dict], 
 
 def _collect_audit_domain_gaps(ref: str = "") -> list[dict]:
     """Parse AUDIT.md §2 Domain scorecard for domains where Verified tier < Target."""
-    audit_txt = git_show_text(ref, "AUDIT.md") if (ref and ref_exists(ref)) else ""
-    if not audit_txt and Path("AUDIT.md").is_file():
+    use_ref = bool(isinstance(ref, str) and ref and ref_exists(ref) and rev_sha(ref) != rev_sha("HEAD"))
+    audit_txt = git_show_text(ref, "AUDIT.md") if (isinstance(ref, str) and ref and ref_exists(ref)) else ""
+    if not audit_txt and not use_ref and Path("AUDIT.md").is_file():
         audit_txt = Path("AUDIT.md").read_text(encoding="utf-8", errors="replace")
     if not audit_txt:
         return []
@@ -683,7 +746,10 @@ def compute_constituent_freshness(
     flaky_entries: list[dict] | None = None,
 ) -> dict[str, dict]:
     """Bind every constituent to observed commit freshness, refs/notes/smort-verify attestation, findings & flaky state."""
-    ref_head = base_ref if (base_ref and ref_exists(base_ref)) else "HEAD"
+    if isinstance(base_ref, dict) and leaves is None:
+        leaves, base_ref = base_ref, ""
+    use_ref = bool(isinstance(base_ref, str) and base_ref and ref_exists(base_ref))
+    ref_head = base_ref if use_ref else "HEAD"
     if leaves is None:
         leaves, _, _, _ = load_constituent_leaves(ref=base_ref)
     if dyn_prog is None:
@@ -694,19 +760,27 @@ def compute_constituent_freshness(
         flaky_entries, _ = check_flaky_quarantine("verify/flaky.json", base_ref=base_ref)
 
     notes = _list_all_verify_notes()
-    # Map task_id -> constituents from active + archived tasks (on ref AND local fallback)
+    # Map task_id -> constituents from active + archived tasks (memoized ref snapshot in ref mode; local otherwise)
     task_consts: dict[str, list[str]] = {}
-    t_map, _, _ = load_tasks_from_ref(base_ref, include_archive=False) if (base_ref and ref_exists(base_ref)) else ({}, set(), set())
-    for tid, fm in t_map.items():
-        task_consts[tid] = as_list(fm.get("constituents"))
-    for d in (Path("tasks"), Path("tasks/archive")):
-        if d.is_dir():
-            for p in sorted(d.glob("T-*.md")):
-                if p.is_file():
-                    fm = parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False)
-                    tid = str(fm.get("id") or "").strip()
-                    if tid and tid not in task_consts:
-                        task_consts[tid] = as_list(fm.get("constituents"))
+    ref_differs_from_head = bool(use_ref and rev_sha(base_ref) != rev_sha("HEAD"))
+    if ref_differs_from_head:
+        active_items, arch_items, _ = _load_ref_task_snapshot(base_ref)
+        for p, txt in active_items + arch_items:
+            if not txt:
+                continue
+            fm = parse_fm(txt, f"{base_ref}:{p}", require=False)
+            tid = str(fm.get("id") or "").strip()
+            if tid and tid not in task_consts:
+                task_consts[tid] = as_list(fm.get("constituents"))
+    else:
+        for d in (Path("tasks"), Path("tasks/archive")):
+            if d.is_dir():
+                for p in sorted(d.glob("T-*.md")):
+                    if p.is_file():
+                        fm = parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False)
+                        tid = str(fm.get("id") or "").strip()
+                        if tid and tid not in task_consts:
+                            task_consts[tid] = as_list(fm.get("constituents"))
 
     flaky_by_const: dict[str, list[dict]] = {}
     for fq in flaky_entries:
@@ -720,10 +794,13 @@ def compute_constituent_freshness(
             findings_by_const.setdefault(cid, []).append(f)
 
     # Batched git lookups (O(1) subprocesses instead of O(N_notes + 3*N_constituents)!)
-    anc_set: set[str] = set()
+    anc_rank: dict[str, int] = {}
     rv = subprocess.run(["git", "rev-list", "--max-count=2000", ref_head], capture_output=True, text=True)
     if rv.returncode == 0:
-        anc_set = {ln.strip() for ln in rv.stdout.splitlines() if ln.strip()}
+        for idx_a, ln in enumerate(rv.stdout.splitlines()):
+            s = ln.strip()
+            if s and s not in anc_rank:
+                anc_rank[s] = idx_a
 
     tree_files: set[str] = set()
     tree_dirs: set[str] = set()
@@ -759,7 +836,7 @@ def compute_constituent_freshness(
                 cur_dt = parts[1].strip() if len(parts) > 1 else ""
                 cur_files = []
             elif ln.strip() and cur_sha:
-                fp = norm_rel_path(ln.strip())
+                fp = norm_rel_path(unquote_git_path(ln))
                 if fp:
                     cur_files.append(fp)
                     if fp not in latest_by_file:
@@ -768,38 +845,53 @@ def compute_constituent_freshness(
             fp_pos[cur_sha] = len(fp_commits)
             fp_commits.append((cur_sha, cur_files))
 
-    # Index latest attestation per constituent (preferring ancestors of ref_head)
-    latest_note_by_const: dict[str, dict] = {}
+    # Index latest attestation per constituent (preferring ancestors of ref_head; tie-breaking same verified_at by newer commit anc_rank)
+    leaf_src_paths: dict[str, list[str]] = {
+        cid: _split_map_paths(cinfo.get("Source path", "")) for cid, cinfo in leaves.items()
+    }
+    anc_notes: list[tuple[int, dict]] = []
     for n in notes:
         n_sha = str(n.get("source_sha") or n.get("_note_target_sha") or "").strip()
         if not n_sha:
             continue
-        if n_sha in anc_set:
-            is_anc = True
-        elif len(anc_set) >= 2000 and ref_exists(n_sha):
-            is_anc = subprocess.run(["git", "merge-base", "--is-ancestor", n_sha, ref_head], capture_output=True).returncode == 0
-        else:
-            is_anc = False
-        if not is_anc:
-            continue
+        if n_sha in anc_rank:
+            anc_notes.append((anc_rank[n_sha], n))
+        elif len(anc_rank) >= 2000 and ref_exists(n_sha):
+            if subprocess.run(["git", "merge-base", "--is-ancestor", n_sha, ref_head], capture_output=True).returncode == 0:
+                anc_notes.append((len(anc_rank) + 1, n))
+    # Sort descending by verified_at, then ascending by anc_rank (closer to ref_head wins ties!)
+    anc_notes.sort(key=lambda pair: pair[0])
+    anc_notes.sort(key=lambda pair: str(pair[1].get("verified_at") or ""), reverse=True)
+
+    latest_note_by_const: dict[str, dict] = {}
+    total_leaves = len(leaves)
+    for _, n in anc_notes:
+        if len(latest_note_by_const) >= total_leaves:
+            break
         n_tid = str(n.get("task") or "").strip()
         n_touch = as_list(n.get("touch_set"))
-        matched_cids = set(task_consts.get(n_tid, []))
-        for cid, cinfo in leaves.items():
-            src_ps = _split_map_paths(cinfo.get("Source path", ""))
-            for sp in src_ps:
-                if any(patterns_overlap(sp, tp) or patterns_overlap(sp + "/**", tp) for tp in n_touch):
-                    matched_cids.add(cid)
+        matched_cids = {cid for cid in task_consts.get(n_tid, []) if cid in leaves and cid not in latest_note_by_const}
+        if n_touch:
+            for cid, src_ps in leaf_src_paths.items():
+                if cid in latest_note_by_const or cid in matched_cids:
+                    continue
+                for sp in src_ps:
+                    if any(patterns_overlap(sp, tp) or patterns_overlap(sp + "/**", tp) for tp in n_touch):
+                        matched_cids.add(cid)
+                        break
         for cid in matched_cids:
-            if cid not in latest_note_by_const:
-                latest_note_by_const[cid] = n
+            latest_note_by_const[cid] = n
 
     # O(1) changed-files resolution using single batched first-parent git log + 1 working-tree diff (falls back to git diff only outside window)
     wt_dirty_files: set[str] = set()
     if not base_ref:
-        wt_df = subprocess.run(["git", "-c", "core.quotepath=false", "diff", "--name-only", "HEAD"], capture_output=True, text=True)
+        wt_df = subprocess.run(["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", "HEAD"], capture_output=True)
         if wt_df.returncode == 0:
-            wt_dirty_files = {norm_rel_path(ln.strip()) for ln in wt_df.stdout.splitlines() if ln.strip()}
+            wt_dirty_files = {
+                norm_rel_path(raw.decode("utf-8", errors="replace"))
+                for raw in wt_df.stdout.split(b"\0")
+                if raw
+            }
 
     diff_cache: dict[str, list[str]] = {}
     for note in latest_note_by_const.values():
@@ -813,12 +905,16 @@ def compute_constituent_freshness(
                 diff_cache[asha] = sorted(chg)
             else:
                 diff_cmd = (
-                    ["git", "-c", "core.quotepath=false", "diff", "--name-only", asha, ref_head]
+                    ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", asha, ref_head]
                     if base_ref
-                    else ["git", "-c", "core.quotepath=false", "diff", "--name-only", asha]
+                    else ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z", asha]
                 )
-                df = subprocess.run(diff_cmd, capture_output=True, text=True)
-                diff_cache[asha] = [norm_rel_path(ln.strip()) for ln in df.stdout.splitlines() if ln.strip()] if df.returncode == 0 else []
+                df = subprocess.run(diff_cmd, capture_output=True)
+                diff_cache[asha] = [
+                    norm_rel_path(raw.decode("utf-8", errors="replace"))
+                    for raw in df.stdout.split(b"\0")
+                    if raw
+                ] if df.returncode == 0 else []
 
     def _path_matches_prefixes(fp: str, prefixes: list[str]) -> bool:
         return any(fp == sp or fp.startswith(sp + "/") for sp in prefixes)
@@ -826,8 +922,11 @@ def compute_constituent_freshness(
     c_prog = dyn_prog.get("constituents", {})
     out: dict[str, dict] = {}
     for cid, cinfo in sorted(leaves.items()):
-        src_paths = _split_map_paths(cinfo.get("Source path", ""))
-        existing_paths = [p for p in src_paths if (Path(p).exists() or p in tree_files or p in tree_dirs)]
+        src_paths = leaf_src_paths[cid]
+        if ref_differs_from_head:
+            existing_paths = [p for p in src_paths if (p in tree_files or p in tree_dirs)]
+        else:
+            existing_paths = [p for p in src_paths if (Path(p).exists() or p in tree_files or p in tree_dirs)]
         latest_sha, latest_date = "", ""
         if existing_paths:
             for fp, (fsha, fdt) in latest_by_file.items():
@@ -836,7 +935,8 @@ def compute_constituent_freshness(
                     break
 
         cp = c_prog.get(cid, {})
-        decl_st = str(cp.get("declared_status") or cinfo.get("Status") or "planned").strip().lower().split()[0]
+        decl_raw = str(cp.get("declared_status") or cinfo.get("Status") or "planned").strip().lower()
+        decl_st = decl_raw.split()[0] if decl_raw else "planned"
         der_st = str(cp.get("derived_status") or decl_st).strip().lower()
         wpct = int(cp.get("weighted_pct", 0))
         c_findings = findings_by_const.get(cid, [])
@@ -905,8 +1005,36 @@ def compute_constituent_freshness(
     return out
 
 def git_ls_tree_has(ref: str, path: str) -> bool:
+    if not ref or not path or not isinstance(ref, str) or not isinstance(path, str):
+        return False
+    cwd = os.getcwd()
+    cached = _git_memo_get("git_ls_tree_has", (ref, path), cwd=cwd)
+    if cached is not _GIT_MEMO_MISS:
+        return bool(cached)
+    sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
     r = subprocess.run(["git", "ls-tree", "--name-only", ref, "--", path], capture_output=True, text=True)
-    return r.returncode == 0 and bool(r.stdout.strip())
+    val = r.returncode == 0 and bool(r.stdout.strip())
+    _git_memo_set("git_ls_tree_has", (ref, path), val, cwd=cwd, expected_sig=sig_before)
+    return val
+
+def _prefetch_appendix_ref_docs(base_ref: str) -> None:
+    """Batch-read core ref docs into _GIT_MEMO in one cat-file --batch call when uncached."""
+    if not isinstance(base_ref, str) or not base_ref or not _git_cache_enabled() or not ref_exists(base_ref):
+        return
+    cwd = os.getcwd()
+    doc_paths = ("PROJECT-MAP.md", "PROGRAM.md", "AGENTS.md", "AUDIT.md", "verify/flaky.json")
+    missing = [p for p in doc_paths if _git_memo_get("git_show_text", (base_ref, p), cwd=cwd) is _GIT_MEMO_MISS]
+    if len(missing) < 2:
+        return
+    sig_before = _git_state_sig(cwd)
+    specs = [f"{base_ref}:{p}" for p in missing]
+    blobs = batch_git_cat_files(specs)
+    for p, sp in zip(missing, specs):
+        exists = sp in blobs
+        txt = blobs.get(sp, "")
+        if len(txt) <= _GIT_SHOW_MAX_CACHE_CHARS:
+            _git_memo_set("git_show_text", (base_ref, p), txt, cwd=cwd, expected_sig=sig_before)
+        _git_memo_set("git_ls_tree_has", (base_ref, p), exists, cwd=cwd, expected_sig=sig_before)
 
 def build_codebase_appendix(
     base_ref: str = "",
@@ -915,6 +1043,8 @@ def build_codebase_appendix(
     max_symbols: int = 80,
 ) -> dict:
     """Build the unified Living Codebase Appendix combining structural symbol TOC with live verification truth."""
+    if base_ref:
+        _prefetch_appendix_ref_docs(base_ref)
     leaves, edges, feats, _ = load_constituent_leaves(ref=base_ref)
     dyn = compute_dynamic_progress(base_ref, live=True, offline=offline, use_working_tree=(not base_ref))
     open_findings = _collect_open_findings_summary(leaves, {}, ref=base_ref)
@@ -931,7 +1061,11 @@ def build_codebase_appendix(
         fid = str(f.get("Feature") or "").strip()
         if not fid or "{{" in fid:
             continue
-        f_consts = [c.strip() for c in str(f.get("Constituents") or "").split(",") if c.strip() and "{{" not in c]
+        f_consts = [
+            tok.strip().strip("`")
+            for tok in re.split(r"[,;\s]+", str(f.get("Constituents") or ""))
+            if tok.strip().strip("`") and "{{" not in tok
+        ]
         badges = [freshness[c]["truth_badge"] for c in f_consts if c in freshness]
         if not badges:
             f_badge = "LACKING"
@@ -962,7 +1096,11 @@ def build_codebase_appendix(
             if not m:
                 continue
             did = m.group(1).upper()
-            first = p.read_text(encoding="utf-8", errors="replace").splitlines()[0] if p.stat().st_size else p.stem
+            try:
+                p_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                p_lines = []
+            first = p_lines[0] if p_lines else p.stem
             adrs.append({"id": did, "status": decision_status(did, ref=base_ref), "title": first.lstrip("# ").strip()[:80], "path": p.as_posix()})
 
     # Top lessons traps

@@ -853,6 +853,225 @@ def test_static_invariants():
     print("  AST stdlib-only & critical invariant checks passed!")
 
 
+def test_audit_graph_fts_security_and_viz_regressions():
+    print("[7/7] Testing FTS5 syntax/NEAR, LIKE escaping, 600-file batching, Tarjan deep chain, WarmDbHandle data_version, LEANE, and _smort_viz security/Canvas...")
+    import json
+    import re
+    import _smort_viz as V
+
+    # 1. FTS5 NEAR, AND NOT, malformed consecutive boolean operators, underscore-only queries
+    c_mem = sqlite3.connect(":memory:")
+    c_mem.execute("CREATE VIRTUAL TABLE t USING fts5(a, tokenize='unicode61')")
+    c_mem.execute("INSERT INTO t VALUES ('hello alpha beta world foo_bar baz qux')")
+    for q, exp_hits in (
+        ("hello NEAR/3 world", 1),
+        ("hello NEAR/1 world", 0),
+        ("hello NEAR world", 1),
+        ("NEAR(hello world, 3)", 1),
+        ("hello AND NOT qux", 0),
+        ("hello AND NOT missing", 1),
+        ("hello AND OR world", 1),
+        ("hello OR NOT world", 1),
+        ("foo_bar NEAR/2 qux", 1),
+        ("NEAR", 0),
+        ("___", 0),
+    ):
+        sq, _, _ = G.build_fts5_queries(q)
+        hits = len(c_mem.execute("SELECT * FROM t WHERE t MATCH ?", (sq,)).fetchall()) if sq else 0
+        assert hits == exp_hits, f"FTS5 query {q!r} -> {sq!r} got {hits}, expected {exp_hits}"
+    c_mem.close()
+
+    # 2. LIKE wildcard escaping (a_b.py vs axb.py), find_shortest_path src==dst hop_count & parallel-edge hub fix,
+    #    600-file query_cross_artifact_context batching (> SQLite 999 var limit), & 2000-node deep Tarjan chain
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db_path = root / "verify" / "logs" / "audit.db"
+        (root / "src").mkdir(parents=True)
+        for fn in ("a_b.py", "axb.py"):
+            p = root / "src" / fn
+            p.write_text(f"def shared_fn():\n    return '{fn}'\n", encoding="utf-8")
+        # Lesson with secret in topic + PRD.md with secret -> must NEVER leak into nodes.meta_json or glossary!
+        fake_tok = "ghp_" + "9876543210abcdef" * 2 + "ABCD"
+        (root / "verify/lessons").mkdir(parents=True)
+        (root / "verify/lessons/l.jsonl").write_text(
+            json.dumps({"topic": f"auth {fake_tok}", "note": "check src/a_b.py", "outcome": f"warn {fake_tok}"}) + "\n",
+            encoding="utf-8",
+        )
+        (root / "PRD.md").write_text(f"FR-1: S1.C1 uses {fake_tok} bearer rotation\n", encoding="utf-8")
+        # Internal symlink dir pointing to .env must be rejected by extract_redacted_snippet
+        (root / ".env").write_text(f"TOP_SECRET={fake_tok}\n", encoding="utf-8")
+        (root / "sub").mkdir()
+        (root / "sub/link_env").symlink_to(root / ".env")
+
+        st_ab = os.lstat(root / "src/a_b.py")
+        st_ax = os.lstat(root / "src/axb.py")
+        cfiles = {
+            "src/a_b.py": {"lang": "python", "loc": 2, "symbols": [{"name": "shared_fn", "kind": "function", "line": 1, "end_line": 2}]},
+            "src/axb.py": {"lang": "python", "loc": 2, "symbols": [{"name": "shared_fn", "kind": "function", "line": 1, "end_line": 2}]},
+        }
+        cands = {
+            "src/a_b.py": (st_ab.st_mtime_ns, st_ab.st_size, "code", 1),
+            "src/axb.py": (st_ax.st_mtime_ns, st_ax.st_size, "code", 0),  # untracked indexed file!
+        }
+        G.sync_repo_db(
+            db_path,
+            code_files=cfiles,
+            code_edges=[],
+            corpus_candidates=cands,
+            skipped_files={},
+            decoded_cache={"src/a_b.py": "def shared_fn():\n    return 'a_b.py'\n", "src/axb.py": "def shared_fn():\n    return 'axb.py'\n"},
+            leaves={"S1.C1": {"Name": f"Auth {fake_tok}", "Source path": "src/**", "Status": "working", "Requirements": "FR-1"}},
+            pm_edges=[],
+            feats=[],
+            root_dir=root,
+        )
+
+        # Verify zero secret leakage anywhere in SQLite DB bytes (nodes.meta_json, status, glossary, chunks)
+        raw_db = db_path.read_bytes()
+        assert fake_tok.encode("utf-8") not in raw_db, "Secret leaked into SQLite DB!"
+        # Verify extract_redacted_snippet refuses secret via symlinked path
+        _, _, sn_sym = G.extract_redacted_snippet(root, "sub/link_env", 1, 2, ["secret"])
+        assert fake_tok not in sn_sym
+
+        conn = G.open_db(db_path, create=False, read_only=True)
+        try:
+            rc_d, defs = G.query_def(conn, "a_b.py::shared_fn")
+            assert rc_d == 0 and len(defs) == 1 and defs[0]["file"] == "src/a_b.py", defs
+            rc_e, expl = G.explain_target(conn, "a_b.py")
+            assert rc_e == 0 and expl["node"]["path"] == "src/a_b.py", expl
+            rc_same, psame = G.find_shortest_path(conn, "src/a_b.py", "src/a_b.py")
+            assert rc_same == 0 and psame["hop_count"] == 0 and psame["cost"] == 0.0, psame
+            # 600-file batch query_cross_artifact_context must not fail with too many SQL variables
+            ctx_big = G.query_cross_artifact_context(conn, [f"src/f{i}.py" for i in range(600)], ["S1.C1"])
+            assert isinstance(ctx_big["lessons"], list)
+        finally:
+            conn.close()
+
+        # is_db_fresh_fast catches (a) newly created file in src/ and (b) modified untracked tracked=0 file!
+        assert G.is_db_fresh_fast(db_path, root) is True
+        new_p = root / "src/brand_new.py"
+        new_p.write_text("x = 1\n", encoding="utf-8")
+        assert G.is_db_fresh_fast(db_path, root) is False, "Expected False after adding new file in indexed dir!"
+        new_p.unlink()
+        # Re-sync so sync_dir_mtimes reflects clean src/, then touch untracked (tracked=0) axb.py!
+        G.sync_repo_db(
+            db_path, code_files=cfiles, code_edges=[], corpus_candidates=cands, skipped_files={},
+            decoded_cache={"src/a_b.py": "def shared_fn():\n    return 'a_b.py'\n", "src/axb.py": "def shared_fn():\n    return 'axb.py'\n"},
+            leaves={}, pm_edges=[], feats=[], root_dir=root, force=True,
+        )
+        assert G.is_db_fresh_fast(db_path, root) is True
+        ax_p = root / "src/axb.py"
+        os.utime(ax_p, ns=(st_ax.st_atime_ns, st_ax.st_mtime_ns + 5_000_000))
+        assert G.is_db_fresh_fast(db_path, root) is False, "Expected False after modifying untracked indexed file!"
+
+        # WarmDbHandle recovers from externally closed connection & detects same-size WAL write via data_version
+        with G.WarmDbHandle(db_path) as wh:
+            hc1 = wh.get()
+            hc1.close()
+            hc2 = wh.get()
+            assert hc2 is not hc1 and hc2.execute("SELECT 1").fetchone()[0] == 1
+            # Same-size meta update with restored mtime_ns (simulates coarse filesystem!)
+            db_st0 = os.stat(db_path)
+            wconn = G.open_db(db_path, create=False)
+            wconn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('dv_probe', 'aaaa')")
+            wconn.commit()
+            wconn.close()
+            hc3 = wh.get()
+            assert hc3 is not hc2
+            db_st1 = os.stat(db_path)
+            wconn2 = G.open_db(db_path, create=False)
+            wconn2.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('dv_probe', 'bbbb')")
+            wconn2.commit()
+            wconn2.close()
+            os.utime(db_path, ns=(db_st1.st_atime_ns, db_st1.st_mtime_ns))
+            hc4 = wh.get()
+            assert hc4 is not hc3
+            assert hc4.execute("SELECT v FROM meta WHERE k = 'dv_probe'").fetchone()[0] == "bbbb"
+
+    # 3. Tarjan iterative analysis on 2000-node deep chain (zero RecursionError) + Dijkstra parallel-edge hub fix
+    c_deep = sqlite3.connect(":memory:")
+    c_deep.row_factory = sqlite3.Row
+    G.ensure_schema(c_deep)
+    c_deep.executemany(
+        "INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)",
+        [(f"file:src/n{i:04d}.py", "code", f"n{i:04d}.py", f"src/n{i:04d}.py", 1, "", 0, "{}") for i in range(2000)],
+    )
+    c_deep.executemany(
+        "INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)",
+        [(f"file:src/n{i:04d}.py", f"file:src/n{i+1:04d}.py", "imports", "EXACT", 1.0, f"src/n{i:04d}.py", 1, "imp") for i in range(1999)],
+    )
+    # Add 25 parallel call edges between n0001 and n0002 to prove distinct-neighbor degree prevents false hub penalty
+    c_deep.executemany(
+        "INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)",
+        [("file:src/n0001.py", "file:src/n0002.py", "calls", "EXACT", 0.8, "src/n0001.py", k + 2, "call") for k in range(25)],
+    )
+    c_deep.commit()
+    st_deep = G.analyze_graph_structure(c_deep)
+    assert len(st_deep["articulation_points"]) == 1998 and len(st_deep["bridges"]) == 1999
+    rc_dp, p_dp = G.find_shortest_path(c_deep, "src/n0000.py", "src/n0003.py")
+    assert rc_dp == 0 and p_dp["hop_count"] == 3 and p_dp["cost"] == 3.0, p_dp
+    c_deep.close()
+
+    # 4. format_leane budget strictness, hits_clipped vs locator_only, colon paths, and zero-match escaping
+    leane_payload = {
+        "query": "test",
+        "backend": "builtin-fts5",
+        "stale_files": ["a.py"],
+        "not_shown": {"hits_clipped": 2},
+        "results": [
+            {"file": f"src/dir:1/f{i}.py", "kind": "code", "score": 10.0 - i, "title": f"f{i}", "snippet_range": f"src/dir:1/f{i}.py:L1-L5", "snippet": "x" * 200}
+            for i in range(10)
+        ],
+    }
+    l_out = G.format_leane(leane_payload, max_bytes=300)
+    assert len(l_out.encode("utf-8")) <= 320, len(l_out.encode("utf-8"))
+    assert "hits_clipped=" in l_out and not ("hits_clipped=2 " in l_out and "locator_only=10" in l_out), l_out
+    assert "f0.py:L1-L5" in l_out, l_out
+    z_out = G.format_leane({"query": f'bad\n"q" ghp_' + 'a'*36, "results": []})
+    assert "\n" not in z_out.rstrip("\n") and ("ghp_" + "a" * 36) not in z_out, z_out
+
+    # 5. _smort_viz.py: JSON secret-redaction integrity, XSS/</script> escaping, CSP, Mermaid sanitization, empty/singleton/None-community Canvas
+    priv_key = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA..."
+    evil_payload = {"title": f'x </script><img onerror=1> {priv_key}', "nodes": [{"path": "a.py"}]}
+    safe_js = V._safe_json_for_script(evil_payload)
+    assert "</script>" not in safe_js and "MIIEowIBAAKCAQEA" not in safe_js
+    parsed_js = json.loads(safe_js)
+    assert parsed_js["nodes"] == [{"path": "a.py"}] and "[redacted]" in parsed_js["title"]
+
+    # _compute_packed_layout handles empty, singleton, None community, and large non-overlapping communities
+    V._compute_packed_layout([], [])
+    sing = [{"path": "only.py", "community": None, "deg": 0}]
+    V._compute_packed_layout(sing, [])
+    assert sing[0]["x"] == 0.0 and sing[0]["y"] == 0.0
+    big_nodes = [{"path": f"c0/f{i}.py", "community": 0, "deg": 1} for i in range(60)] + [{"path": "c1/g0.py", "community": 1, "deg": 1}]
+    V._compute_packed_layout(big_nodes, [])
+    c1_n = next(n for n in big_nodes if n["path"] == "c1/g0.py")
+    assert (c1_n["x"] ** 2 + c1_n["y"] ** 2) ** 0.5 > 38.0 * (59 ** 0.5), c1_n
+
+    # Explorer & Dashboard HTML on empty DB + malicious title/badge
+    c_viz = sqlite3.connect(":memory:")
+    c_viz.row_factory = sqlite3.Row
+    G.ensure_schema(c_viz)
+    evil_title = "</title></script><script>alert(1)</script>"
+    evil_app = {"constituents": {"S1.C1": {"name": "Bad\n```\n<script>", "truth_badge": "toString", "reason": priv_key}}, "summary": {}}
+    html_exp = V.render_offline_html_explorer(c_viz, title=evil_title, appendix_data=evil_app)
+    html_dash = V.render_unified_dashboard(c_viz, title=evil_title, appendix_data=evil_app)
+    for h_out in (html_exp, html_dash):
+        assert "default-src 'none'" in h_out
+        assert "http://" not in h_out and "https://" not in h_out
+        assert "eval(" not in h_out and "new Function" not in h_out
+        assert "<script>alert(1)</script>" not in h_out
+        assert "hasOwn.call(D.colors" in h_out
+        assert "Math.max(0.05" in h_out
+        m_json = re.search(r'<script type="application/json"[^>]*>(.*?)</script>', h_out, re.S)
+        assert m_json is not None
+        json.loads(m_json.group(1))
+    mmd = V.render_mermaid_architecture(c_viz, evil_app["constituents"])
+    assert mmd.count("```") == 2 and "<script>" not in mmd, mmd
+    c_viz.close()
+    print("  Audit FTS5/LIKE/batching/Tarjan/WarmDbHandle/LEANE/_smort_viz regressions passed!")
+
+
 def main() -> int:
     test_500_file_sync_queries_and_incremental()
     test_warm_db_handle()
@@ -860,6 +1079,7 @@ def main() -> int:
     test_batched_corpus_index_db()
     test_louvain_deterministic_parity()
     test_static_invariants()
+    test_audit_graph_fts_security_and_viz_regressions()
     print("ALL TESTS PASSED!")
     return 0
 

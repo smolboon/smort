@@ -1047,6 +1047,336 @@ def test_7_close_loop_and_status() -> None:
         assert (work / "verify" / "LESSONS.md").is_file()
 
 
+def test_8_audit_ssrf_probe_parsers_migration_argv_and_breaker() -> None:
+    import sqlite3
+
+    # Start TWO local loopback HTTP servers (distinct origins) to test redirect loops & cross-origin header stripping!
+    seen_target_headers: list[dict[str, str]] = []
+
+    class TargetHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            seen_target_headers.append({k.lower(): v for k, v in self.headers.items()})
+            body = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv_target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    t_target = threading.Thread(target=srv_target.serve_forever, daemon=True)
+    t_target.start()
+    target_url = f"http://127.0.0.1:{srv_target.server_address[1]}/landed"
+
+    class RedirHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/loop":
+                self.send_response(302)
+                self.send_header("Location", "/loop")
+                self.end_headers()
+                return
+            if self.path == "/cross-origin":
+                self.send_response(302)
+                self.send_header("Location", target_url)
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv_redir = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirHandler)
+    t_redir = threading.Thread(target=srv_redir.serve_forever, daemon=True)
+    t_redir.start()
+    redir_base = f"http://127.0.0.1:{srv_redir.server_address[1]}"
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            init_repo(work)
+            write_policy(work, {"mode": "mitigate-reversible"})
+            st_file = work / "verify" / "logs" / "state.json"
+
+            # 1. SSRF completeness: NAT64, SIIT, IPv4-compat, CGNAT, unspecified, multicast, overlong IDNA label
+            for bad_url in (
+                "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+                "http://[64:ff9b::127.0.0.1]/",
+                "http://[64:ff9b:1::10.0.0.1]/",
+                "http://[::ffff:0:169.254.169.254]/",
+                "http://[::169.254.169.254]/",
+                "http://100.64.0.1/internal",
+                "http://0.0.0.0/health",
+                "http://[::]/health",
+                "http://224.0.0.1/health",
+                "http://[ff02::1]/health",
+                f"http://{'a' * 70}.example/health",
+            ):
+                rb = run_heal(
+                    ["probe", "--url", bad_url, "--allow-loopback", "--state-file", str(st_file), "--json"],
+                    work,
+                )
+                assert rb.returncode == 1, f"Expected SSRF block for {bad_url}: {rb.stdout}\n{rb.stderr}"
+                db = json.loads(rb.stdout)
+                assert db["ssrf_blocked"] is True, f"Expected ssrf_blocked=True for {bad_url}: {db}"
+
+            # 2. Redirect loop caught immediately as ssrf_blocked=True
+            r_loop = run_heal(
+                ["probe", "--url", f"{redir_base}/loop", "--allow-loopback", "--state-file", str(st_file), "--json"],
+                work,
+            )
+            assert r_loop.returncode == 1
+            d_loop = json.loads(r_loop.stdout)
+            assert d_loop["ssrf_blocked"] is True and "redirect loop" in d_loop["probes"][0]["error"].lower(), d_loop
+
+            # 3. Cross-origin redirect strips Authorization (and Cookie via direct _http_request check)
+            r_xo = run_heal(
+                [
+                    "probe", "--url", f"{redir_base}/cross-origin", "--allow-loopback",
+                    "--token-env", "SMORT_TEST_TOK", "--state-file", str(st_file), "--json",
+                ],
+                work,
+                env={"SMORT_TEST_TOK": "super-secret-bearer-token-value-123456"},
+            )
+            assert r_xo.returncode == 0, r_xo.stdout + r_xo.stderr
+            assert seen_target_headers and "authorization" not in seen_target_headers[-1], seen_target_headers
+
+            # Also verify Cookie & Proxy-Authorization stripping via module call
+            import importlib.machinery
+            import importlib.util
+            loader = importlib.machinery.SourceFileLoader("prod_heal_mod", str(PROD_HEAL))
+            spec = importlib.util.spec_from_loader("prod_heal_mod", loader)
+            pmod = importlib.util.module_from_spec(spec)
+            loader.exec_module(pmod)
+            r_ck = pmod._http_request(
+                f"{redir_base}/cross-origin",
+                headers={"Authorization": "Bearer secret", "Cookie": "sid=abc", "Proxy-Authorization": "Basic xyz"},
+                allow_loopback=True,
+            )
+            assert r_ck["ok"] is True
+            last_hdrs = seen_target_headers[-1]
+            assert "authorization" not in last_hdrs and "cookie" not in last_hdrs and "proxy-authorization" not in last_hdrs, last_hdrs
+
+            # 4. DNS failure returns ok=False, ssrf_blocked=False (tracks quorum as blip, NOT SSRF block!)
+            dns_st = work / "verify" / "logs" / "dns-state.json"
+            r_dns = run_heal(
+                ["probe", "--url", "https://nonexistent.smort-audit.invalid/health", "--state-file", str(dns_st), "--now-epoch", "1000", "--json"],
+                work,
+            )
+            assert r_dns.returncode == 0, f"Single DNS outage blip must return 0, not SSRF block: {r_dns.stdout}"
+            d_dns = json.loads(r_dns.stdout)
+            assert d_dns["ssrf_blocked"] is False and d_dns["status"] == "blip", d_dns
+
+            # 5. Corrupt probe state file (corrupt field types) recovers cleanly without crash
+            st_file.parent.mkdir(parents=True, exist_ok=True)
+            st_file.write_text(
+                json.dumps({"schema_version": 1, "probes": {"adhoc": {"consecutive_failures": "not-an-int", "first_failure_ts": "bad"}}}),
+                encoding="utf-8",
+            )
+            r_rec = run_heal(
+                ["probe", "--url", target_url, "--allow-loopback", "--state-file", str(st_file), "--json"],
+                work,
+            )
+            assert r_rec.returncode == 0 and json.loads(r_rec.stdout)["status"] == "healthy", r_rec.stdout + r_rec.stderr
+
+            # 6. Alert parser edge cases: native provider redaction, Alertmanager Go zero-time, CloudWatch PascalCase + Metrics, Sentry list exception, GitHub stringified payload
+            secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+            r_np = run_heal(
+                ["ingest", "--alert-json", "-", "--json"],
+                work,
+                input_text=json.dumps({"schema_version": 1, "provider": f"custom [INST] {secret}", "error_class": "Boom", "title": "t"}),
+            )
+            assert r_np.returncode == 0
+            d_np = json.loads(r_np.stdout)
+            assert secret not in d_np["provider"] and "[INST]" not in d_np["provider"]
+
+            r_am0 = run_heal(
+                ["ingest", "--alert-json", "-", "--now-epoch", "1766922600", "--json"],
+                work,
+                input_text=json.dumps({"alerts": [{"status": "firing", "labels": {"alertname": "A"}, "startsAt": "0001-01-01T00:00:00Z"}]}),
+            )
+            assert r_am0.returncode == 0 and json.loads(r_am0.stdout)["started_at"].startswith("2025-12-28")
+
+            cw_pascal = {
+                "AlarmName": "HighErr",
+                "NewStateValue": "ALARM",
+                "Trigger": {
+                    "Metrics": [{
+                        "MetricStat": {
+                            "Metric": {
+                                "MetricName": "5XXError",
+                                "Namespace": "AWS/ApiGateway",
+                                "Dimensions": [{"Name": "ServiceName", "Value": "payments-gw"}],
+                            }
+                        }
+                    }]
+                },
+            }
+            r_cwp = run_heal(["ingest", "--alert-json", "-", "--json"], work, input_text=json.dumps(cw_pascal))
+            assert r_cwp.returncode == 0
+            d_cwp = json.loads(r_cwp.stdout)
+            assert d_cwp["service"] == "payments-gw" and d_cwp["error_class"] == "5XXError", d_cwp
+
+            gh_str_payload = {
+                "repository": {"name": "shop"},
+                "deployment": {"sha": "abc123456789", "environment": "prod", "payload": json.dumps({"feature_flag": "ff_str_json"})},
+                "deployment_status": {"state": "failure", "description": 'File "src/shop.py", line 9, in buy'},
+            }
+            r_ghs = run_heal(["ingest", "--alert-json", "-", "--json"], work, input_text=json.dumps(gh_str_payload))
+            assert r_ghs.returncode == 0
+            d_ghs = json.loads(r_ghs.stdout)
+            assert d_ghs["feature_flag"] == "ff_str_json" and d_ghs["stack_frames"][0]["file"] == "src/shop.py", d_ghs
+
+            # 7. Migration guard edge cases: root commit migration, rename out of migrations/, missing/force-pushed prev_sha, tampered migration_safe=true
+            mig_repo = work / "mig_repo"
+            mig_repo.mkdir()
+            init_repo(mig_repo)
+            write_policy(mig_repo, {
+                "mode": "mitigate-reversible",
+                "actions": {
+                    "rollback_release": {
+                        "tier": "H1",
+                        "adapter": "webhook",
+                        "url_env": "SMORT_ROLLBACK_HOOK_URL",
+                        "require_migration_safe": True,
+                        "allow_loopback": True,
+                        "timeout_seconds": 5,
+                    },
+                    "disable_feature_flag": {
+                        "tier": "H1",
+                        "adapter": "argv",
+                        "argv": [sys.executable, "-c", "print(1)", "{feature_flag}"],
+                        "timeout_seconds": 5,
+                    },
+                },
+            })
+            (mig_repo / "migrations").mkdir()
+            (mig_repo / "migrations" / "0001_init.sql").write_text("CREATE TABLE t (id INT);\n", encoding="utf-8")
+            sha_root = git_commit(mig_repo, "chore: root commit with migration")
+            # Root commit (prev_sha="") touching migrations/ MUST be migration_safe=False!
+            old_cwd = os.getcwd()
+            os.chdir(mig_repo)
+            try:
+                safe_root, mfiles_root = pmod.check_migration_safety("", sha_root, ["migrations/**"])
+                assert safe_root is False and "migrations/0001_init.sql" in mfiles_root, (safe_root, mfiles_root)
+
+                # Rename out of migrations/ -> docs/0001_init.sql MUST STILL be caught via --no-renames!
+                (mig_repo / "docs").mkdir()
+                (mig_repo / "migrations" / "0001_init.sql").rename(mig_repo / "docs" / "0001_init.sql")
+                sha_ren = git_commit(mig_repo, "chore: rename migration")
+                safe_ren, mfiles_ren = pmod.check_migration_safety(sha_root, sha_ren, ["migrations/**"])
+                assert safe_ren is False and "migrations/0001_init.sql" in mfiles_ren, (safe_ren, mfiles_ren)
+
+                # Force-pushed / missing prev_sha MUST fail closed!
+                safe_miss, mfiles_miss = pmod.check_migration_safety("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", sha_ren, ["migrations/**"])
+                assert safe_miss is False and any("missing-prev-sha" in x for x in mfiles_miss), (safe_miss, mfiles_miss)
+            finally:
+                os.chdir(old_cwd)
+
+            # Tampered incident JSON claiming migration_safe=True on sha_root MUST still be blocked by mitigate Gate 5!
+            tampered_inc = mig_repo / "tampered.json"
+            tampered_inc.write_text(json.dumps({
+                "schema_version": 1,
+                "incident_id": "INC-20261228-12345678",
+                "category": "PROD_DEPLOY_REGRESSION",
+                "culprit_sha": sha_root,
+                "prev_sha": "",
+                "migration_safe": True,
+                "migration_files": [],
+                "recommended_action": "rollback_release",
+                "fingerprint": "abcd1234ef567890",
+                "framed_evidence": "",
+            }), encoding="utf-8")
+            r_tamp = run_heal(
+                ["mitigate", "--incident", str(tampered_inc), "--execute", "--json"],
+                mig_repo,
+                env={"SMORT_ROLLBACK_HOOK_URL": target_url},
+            )
+            assert r_tamp.returncode == 4 and json.loads(r_tamp.stdout)["reason"] == "migration_unsafe_rollback_blocked", r_tamp.stdout
+
+            # 8. argv placeholder injection hardening: placeholder in argv[0], path traversal '..', non-hex culprit_sha
+            _, e1 = pmod._build_safe_argv({"argv": ["{feature_flag}", "arg"]}, {"feature_flag": "foo"})
+            assert "placeholders forbidden" in e1
+            _, e2 = pmod._build_safe_argv({"argv": ["env", "python3", "{feature_flag}"]}, {"feature_flag": "foo"})
+            assert "wrapper" in e2
+            _, e3 = pmod._build_safe_argv({"argv": ["python3", "{feature_flag}"]}, {"feature_flag": "../../etc/passwd"})
+            assert "unsafe placeholder" in e3
+            _, e4 = pmod._build_safe_argv({"argv": ["python3", "{culprit_sha}"]}, {"culprit_sha": "not-a-hex-sha"})
+            assert "expected hex SHA" in e4
+
+            # 9. Fail-closed breaker union across base_ref and local verify/events/prod-heal.jsonl (max_mitigations=2)
+            now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (mig_repo / "src").mkdir()
+            (mig_repo / "src" / "clean.py").write_text("V = 1\n", encoding="utf-8")
+            sha_c1 = git_commit(mig_repo, "feat: clean 1")
+            ev_p = mig_repo / "verify" / "events" / "prod-heal.jsonl"
+            ev_p.parent.mkdir(parents=True, exist_ok=True)
+            ev_p.write_text(
+                json.dumps({"id": "ev-base-p1", "ts": now_iso, "type": "prod_mitigation", "extra": {"action": "disable_feature_flag", "fingerprint": "fp-base-1"}}) + "\n",
+                encoding="utf-8",
+            )
+            git_commit(mig_repo, "chore: base prod event 1")
+            run_cmd(["git", "checkout", "-b", "feature/stale"], mig_repo)
+            # Local disk only has a DIFFERENT mitigation event; union with main has 2/2 -> breaker OPEN!
+            ev_p.write_text(
+                json.dumps({"id": "ev-local-p2", "ts": now_iso, "type": "prod_mitigation", "extra": {"action": "disable_feature_flag", "fingerprint": "fp-local-2"}}) + "\n",
+                encoding="utf-8",
+            )
+            inc_clean = mig_repo / "inc_clean.json"
+            inc_clean.write_text(json.dumps({
+                "schema_version": 1,
+                "incident_id": "INC-20261228-99999999",
+                "category": "PROD_FLAG_REGRESSION",
+                "culprit_sha": sha_c1,
+                "feature_flag": "ff_union_test",
+                "recommended_action": "disable_feature_flag",
+                "fingerprint": "fp-new-3",
+                "framed_evidence": "",
+            }), encoding="utf-8")
+            future_after_cd = time.time() + 35 * 60
+            r_bu = run_heal(
+                ["mitigate", "--base", "main", "--incident", str(inc_clean), "--now-epoch", str(future_after_cd), "--execute", "--json"],
+                mig_repo,
+            )
+            assert r_bu.returncode == 3, f"Expected breaker OPEN across base+local union: {r_bu.stdout}"
+            assert json.loads(r_bu.stdout)["breaker"]["breaker_open"] is True
+
+            # 10. Optional SQLite code-index enrichment via symbols table
+            db_p = mig_repo / "verify" / "logs" / "code-index.db"
+            db_p.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_p))
+            conn.executescript(
+                "CREATE TABLE files (path TEXT PRIMARY KEY, constituent TEXT);"
+                "CREATE TABLE symbols (file TEXT, name TEXT, qualname TEXT);"
+                "INSERT INTO files VALUES ('src/clean.py', 'S9.C1');"
+                "INSERT INTO symbols VALUES ('src/clean.py', 'boom_handler', 'clean.boom_handler');"
+            )
+            conn.commit()
+            conn.close()
+            r_ci_idx = run_heal(
+                ["correlate", "--alert-json", "-", "--json"],
+                mig_repo,
+                input_text=json.dumps({
+                    "schema_version": 1,
+                    "title": "Crash in boom_handler",
+                    "service": "svc",
+                    "error_class": "RuntimeError",
+                    "stack_frames": [{"file": "unknown_virtual.py", "line": 1, "symbol": "boom_handler"}],
+                }),
+            )
+            assert r_ci_idx.returncode == 0
+            d_ci_idx = json.loads(r_ci_idx.stdout)
+            assert "src/clean.py" in d_ci_idx["matched_files"], d_ci_idx
+    finally:
+        srv_redir.shutdown()
+        srv_redir.server_close()
+        srv_target.shutdown()
+        srv_target.server_close()
+
+
 def main() -> int:
     tests = [
         test_static_smort_invariants,
@@ -1057,6 +1387,7 @@ def main() -> int:
         test_5_migration_safety_guard_blocks_auto_rollback,
         test_6_end_to_end_mitigate_modes_post_verify_breaker_security_and_argv,
         test_7_close_loop_and_status,
+        test_8_audit_ssrf_probe_parsers_migration_argv_and_breaker,
     ]
     for fn in tests:
         fn()

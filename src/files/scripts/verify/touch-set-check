@@ -79,8 +79,9 @@ def _validate_builder_event_shard(base_ref: str, path: str, task_id: str) -> lis
         if not ev_type:
             errs.append(f"{path}:L{offset}: missing event 'type'")
             continue
-        if ev_type in forbidden:
-            if ev_type == "verify_attested":
+        ev_type_low = ev_type.lower()
+        if ev_type_low in forbidden:
+            if ev_type_low == "verify_attested":
                 if attested_shas is None:
                     attested_shas = _attested_event_shas(cmp_ref, task_id)
                 ev_sha = str(obj.get("sha") or "").strip()
@@ -152,6 +153,9 @@ def main():
         sys.exit(2)
 
     task_path = resolve_task(args.task)
+    if task_path.is_symlink():
+        print(f"ERROR: task file must not be a symlink: '{task_path.as_posix()}'", file=sys.stderr)
+        sys.exit(2)
     try:
         task_rel = task_path.resolve().relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
@@ -185,8 +189,8 @@ def main():
                 policy_violations.append(f"{task_rel}: builder widened touch_set on branch ({extra})")
         base_id = str(base_fm.get("id") or "").strip()
         head_id = str(head_fm.get("id") or "").strip()
-        if base_id and head_id and head_id != base_id:
-            policy_violations.append(f"{task_rel}: builder tampered task id from '{base_id}' to '{head_id}'")
+        if base_id and head_id != base_id:
+            policy_violations.append(f"{task_rel}: builder tampered task id from '{base_id}' to '{head_id or '<missing>'}'")
         base_appr = str(base_fm.get("approval") or "A1").strip().upper()
         head_appr = str(head_fm.get("approval") or "A1").strip().upper()
         if head_appr not in {"A0", "A1"}:
@@ -242,36 +246,45 @@ def main():
         sys.exit(2)
     dnt = S.load_do_not_touch(args.do_not_touch, base_ref=base)
     sens = S.load_a1_sensitive_paths(args.sensitive, base_ref=base)
-    allowed_meta = {task_rel, f"changes/{task_id}.md"}
+    allowed_meta = {task_rel} | ({f"changes/{task_id}.md"} if task_id else set())
     canon_tid = task_id if re.fullmatch(r"T-\d+", task_id) else ""
     allowed_event_shard = f"verify/events/{canon_tid}.jsonl" if canon_tid else ""
     allowed_lesson_shard = f"verify/lessons/{canon_tid}.jsonl" if canon_tid else ""
     bad, dnt_hits, sens_hits, event_violations = [], [], [], []
 
     for f in diff:
-        if any(S.matches_glob(f.lower(), pat.lower()) for pat in dnt):
+        f_norm = S.norm_rel_path(f)
+        f_low = f_norm.lower()
+        if any(S.matches_glob(f_low, pat.lower()) for pat in dnt):
             dnt_hits.append(f)
             continue
-        if f.startswith("verify/events/"):
-            if f != allowed_event_shard:
+        if f_low.startswith("verify/events/"):
+            if f_norm != allowed_event_shard:
                 event_violations.append(
                     f"{f}: builders may only append to {allowed_event_shard or 'verify/events/<T-nnn>.jsonl'}"
                 )
             else:
-                event_violations.extend(_validate_builder_event_shard(base, f, task_id))
+                event_violations.extend(_validate_builder_event_shard(base, f_norm, task_id))
             continue
-        if f.startswith("verify/lessons/"):
-            if f != allowed_lesson_shard:
+        if f_low.startswith("verify/lessons/"):
+            if f_norm != allowed_lesson_shard:
                 event_violations.append(
                     f"{f}: builders may only write to {allowed_lesson_shard or 'verify/lessons/<T-nnn>.jsonl'}"
                 )
+            else:
+                ls_chk = subprocess.run(
+                    ["git", "-c", "core.quotepath=false", "ls-tree", "HEAD", "--", f_norm],
+                    capture_output=True, text=True,
+                )
+                if ls_chk.returncode == 0 and ls_chk.stdout.startswith("120000 "):
+                    event_violations.append(f"{f}: symlink forbidden for builder lesson shard")
             continue
-        if f in allowed_meta or f.startswith(META_ALLOW) or (f.startswith("changes/") and S.task_file_matches(f, task_id)):
+        if f_norm in allowed_meta or f_norm.startswith(META_ALLOW) or (f_norm.startswith("changes/") and S.task_file_matches(f_norm, task_id)):
             continue
-        if not any(S.matches_glob(f, pat) for pat in patterns):
+        if not any(S.matches_glob(f_norm, pat) for pat in patterns):
             bad.append(f)
         if approval == "A0":
-            matched = S.hits_sensitive_path(f, sens)
+            matched = S.hits_sensitive_path(f_norm, sens)
             if matched:
                 sens_hits.append(f"{f} (matched A1 rule '{matched}')")
 
@@ -289,10 +302,11 @@ def main():
             accepted_texts = _load_adr_texts_on_ref(base, accepted_adrs) if accepted_adrs else {}
             for nd in new_deps:
                 dep_name = nd.split(":", 1)[1].strip().lower() if ":" in nd else nd.strip().lower()
+                dep_pat = re.compile(rf"(?<![a-z0-9_-]){re.escape(dep_name)}(?![a-z0-9_-]|\.[a-z0-9_-])") if dep_name else None
                 waived = bool(
-                    dep_name
+                    dep_pat is not None
                     and not dep_name.startswith(("<", "parse_error", "error"))
-                    and any(dep_name in txt for txt in accepted_texts.values())
+                    and any(dep_pat.search(txt) for txt in accepted_texts.values())
                 )
                 if not waived:
                     dep_hits.append(

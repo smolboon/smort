@@ -35,23 +35,20 @@ def _dep_covered_by_accepted_adr(dep: str, base_fm: dict | None, target_ref: str
     dep_low = dep.strip().lower()
     if not dep_low:
         return False
-    for d in S.as_list(base_fm.get("depends_on")):
-        if not _ADR_DEP_RE.match(d):
-            continue
+    pkg_low = dep_low.rsplit(":", 1)[-1].strip()
+    pkg_re = re.compile(rf"(?<![a-z0-9_@.-]){re.escape(pkg_low)}(?![a-z0-9_.-])") if pkg_low else None
+    for d in S.parse_decision_deps(base_fm):
         if S.decision_status(d, ref=target_ref) != "accepted":
             continue
-        res = subprocess.run(["git", "ls-tree", "-r", "--name-only", target_ref, "--", "docs/decisions/"], capture_output=True, text=True)
-        if res.returncode != 0:
+        _, txt = S.read_decision_text(d, ref=target_ref)
+        if not txt:
             continue
-        for p in res.stdout.splitlines():
-            bn = Path(p.strip()).name
-            if bn.endswith(".md") and (bn == f"{d}.md" or bn.startswith(f"{d}-")):
-                txt = S.git_show_text(target_ref, p.strip())
-                if dep_low in txt.lower():
-                    return True
+        txt_low = txt.lower()
+        if dep_low in txt_low or (pkg_re is not None and pkg_re.search(txt_low)):
+            return True
     return False
 
-def _sync_notes_only_sections(task_txt: str, note: dict) -> str:
+def _sync_notes_only_sections(task_txt: str, note: dict, *, force: bool = False) -> str:
     """Copy ## Verifier report and ## Findings from an out-of-band Git Note into tasks/T-nnn.md on --notes-only merges."""
     m = re.match(r"^(---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$))(.*)$", task_txt, re.S)
     if not m:
@@ -59,7 +56,7 @@ def _sync_notes_only_sections(task_txt: str, note: dict) -> str:
     head, body = m.group(1), m.group(2)
     has_report = bool(re.search(r"(?m)^## Verifier report\s*$", body))
     has_findings = bool(re.search(r"(?m)^## Findings\s*$", body))
-    if has_report and has_findings:
+    if has_report and has_findings and not force:
         return task_txt
     report_md = str(note.get("report_md") or "").strip()
     if not report_md:
@@ -80,14 +77,14 @@ def _sync_notes_only_sections(task_txt: str, note: dict) -> str:
     sec_re = re.compile(r"(?ms)^## Verifier report\s*\n.*?(?:^## Findings\s*\n.*?)?(?=^## (?!Findings\b)|\Z)")
     findings_only_re = re.compile(r"(?ms)^## Findings\s*\n.*?(?=^## |\Z)")
     new_sec = "## Verifier report\n" + S.redact_secrets(report_md) + "\n\n## Findings\n" + findings_body + "\n\n"
-    if has_report:
+    if has_report and not force:
         if re.search(r"(?m)^## Log\b", body):
             body = re.sub(r"(?m)^## Log\b", lambda _: "## Findings\n" + findings_body + "\n\n## Log", body, count=1)
         else:
             body = body.rstrip() + "\n\n## Findings\n" + findings_body + "\n"
     else:
-        body = findings_only_re.sub("", body)
         body = sec_re.sub("", body)
+        body = findings_only_re.sub("", body)
         if re.search(r"(?m)^## Log\b", body):
             body = re.sub(r"(?m)^## Log\b", lambda _: new_sec + "## Log", body, count=1)
         else:
@@ -374,18 +371,28 @@ def main():
     # Cross-task contract invalidation check when target advanced since verification base_sha
     note_base_sha = str((attested_note or {}).get("base_sha") or "").strip()
     if note_base_sha and note_base_sha != target_sha and not args.allow_stale_base:
+        if not S.rev_sha(note_base_sha):
+            print(
+                f"BLOCKED: CROSS-TASK CONTRACT INVALIDATION on {tid}: attestation base_sha '{note_base_sha[:12]}' "
+                "is unavailable locally (cannot prove base delta; fetch full history or re-verify, or pass --allow-stale-base).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         diff_files, df_err = S.git_diff_names(target_sha, source_sha)
-        if not df_err:
-            ci_res = S.check_contract_invalidation(note_base_sha, target_sha, diff_files)
-            if ci_res.get("invalidated"):
-                reasons = ci_res.get("reasons") or ["overlapping contract/affected files changed on target"]
-                print(
-                    f"BLOCKED: CROSS-TASK CONTRACT INVALIDATION on {tid} (verified at {note_base_sha[:10]}, target now {target_sha[:10]}):\n  "
-                    + "\n  ".join(reasons)
-                    + f"\nRebase smort/{tid} onto {target_branch} and re-run smort-verify (or pass --allow-stale-base to override).",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
+        if df_err:
+            print(f"BLOCKED: CROSS-TASK CONTRACT INVALIDATION check failed on {tid}: unable to diff {target_sha[:10]}...{source_sha[:10]} ({df_err})", file=sys.stderr)
+            sys.exit(1)
+        idx_p = S.find_existing_code_index_path() or Path("verify/code-index.json")
+        ci_res = S.check_contract_invalidation(note_base_sha, target_sha, diff_files, code_index_path=idx_p)
+        if ci_res.get("invalidated"):
+            reasons = ci_res.get("reasons") or ["overlapping contract/affected files changed on target"]
+            print(
+                f"BLOCKED: CROSS-TASK CONTRACT INVALIDATION on {tid} (verified at {note_base_sha[:10]}, target now {target_sha[:10]}):\n  "
+                + "\n  ".join(reasons)
+                + f"\nRebase smort/{tid} onto {target_branch} and re-run smort-verify (or pass --allow-stale-base to override).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     # Pre-flight security invariants (ALWAYS enforced) & touch_set check (skipped only under --skip-checks)
     pf_errs = preflight_source_diff(
@@ -409,6 +416,12 @@ def main():
     attested_ok = bool(attested_note)
     ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     bk_branch = f"smort/integrate-{tid}-{ts_slug}" if args.bookkeeping_pr else ""
+    if bk_branch and S.ref_exists(bk_branch):
+        bk_branch = f"{bk_branch}-{source_sha[:7]}"
+        n_suf = 2
+        while S.ref_exists(bk_branch):
+            bk_branch = f"smort/integrate-{tid}-{ts_slug}-{source_sha[:7]}-{n_suf}"
+            n_suf += 1
     if not do_exec:
         plan = {
             "ok": True, "mode": "dry-run", "idempotent": False, "task_id": tid,
@@ -431,6 +444,18 @@ def main():
 
     # Execute serialized merge (either onto target_branch directly or onto smort/integrate-<tid>-<ts> when --bookkeeping-pr)
     prev_branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+    prev_sha = S.rev_sha("HEAD")
+
+    def _restore_prev_and_drop_bk() -> None:
+        if not args.bookkeeping_pr:
+            return
+        if prev_branch and prev_branch != "HEAD":
+            subprocess.run(["git", "checkout", prev_branch], capture_output=True)
+        elif prev_sha:
+            subprocess.run(["git", "checkout", "--detach", prev_sha], capture_output=True)
+        if bk_branch:
+            subprocess.run(["git", "branch", "-D", bk_branch], capture_output=True)
+
     if args.bookkeeping_pr:
         chk = subprocess.run(["git", "checkout", "-b", bk_branch, target_sha], capture_output=True, text=True)
         if chk.returncode != 0:
@@ -453,44 +478,52 @@ def main():
     mrg = subprocess.run(["git", "merge", "--no-ff", source_sha, "-m", f"merge({tid}): integrate A0 into {target_branch}"], capture_output=True, text=True)
     if mrg.returncode != 0:
         subprocess.run(["git", "merge", "--abort"], capture_output=True)
-        if args.bookkeeping_pr and prev_branch and prev_branch != "HEAD":
-            subprocess.run(["git", "checkout", prev_branch], capture_output=True)
-            subprocess.run(["git", "branch", "-D", bk_branch], capture_output=True)
+        _restore_prev_and_drop_bk()
         print(f"ERROR: merge failed: {mrg.stderr.strip() or mrg.stdout.strip()}", file=sys.stderr)
         sys.exit(1)
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Update task YAML status & regenerate TASKS.md atomically (roll back merge on any bookkeeping failure!)
+    created_untracked: list[Path] = []
     try:
         bookkeeping_files = []
         tp = Path(task_rel)
         if tp.is_file():
             updates = {"status": new_status, "merged_at": now_iso}
-            if attested_note:
-                if not str(fm.get("verified_by", "")).strip() and v_by:
-                    updates["verified_by"] = v_by
-                if not str(fm.get("verified_code_hash", "")).strip() and attested_note.get("verified_code_hash"):
-                    updates["verified_code_hash"] = str(attested_note.get("verified_code_hash") or "")
-                if not str(fm.get("verified_at", "")).strip() and attested_note.get("verified_at"):
-                    updates["verified_at"] = str(attested_note.get("verified_at") or "")
-                if not str(fm.get("verified_mode", "")).strip() and attested_note.get("mode"):
-                    updates["verified_mode"] = str(attested_note.get("mode") or "")
             cur_txt = tp.read_text(encoding="utf-8")
+            cur_fm = S.parse_fm(cur_txt, tp.as_posix(), require=False)
+            stale_note_sync = False
+            if attested_note:
+                note_vhash = str(attested_note.get("verified_code_hash") or "").strip()
+                if note_vhash and str(cur_fm.get("verified_code_hash", "")).strip() != note_vhash:
+                    stale_note_sync = True
+                if v_by:
+                    updates["verified_by"] = v_by
+                if note_vhash:
+                    updates["verified_code_hash"] = note_vhash
+                if attested_note.get("verified_at"):
+                    updates["verified_at"] = str(attested_note.get("verified_at") or "")
+                if attested_note.get("mode"):
+                    updates["verified_mode"] = str(attested_note.get("mode") or "")
             upd_txt = S.update_frontmatter(cur_txt, updates)
             if attested_note:
-                upd_txt = _sync_notes_only_sections(upd_txt, attested_note)
+                upd_txt = _sync_notes_only_sections(upd_txt, attested_note, force=stale_note_sync)
             upd_txt = S.append_task_log_entry(upd_txt, f"integrated ({new_status}) into {target_branch} @ {source_sha[:12]}")
             S.atomic_write_text(tp, upd_txt)
             bookkeeping_files.append(tp.as_posix())
+        ev_path = Path(f"verify/events/{tid}.jsonl")
+        ev_existed = ev_path.exists()
         ev_int = S.append_event(
             "task_merged" if new_status == "merged" else "task_staged",
             task=tid, agent=v_by or "integration", lane="integration", branch=target_branch, sha=source_sha,
             ok=True, rc=0, reason=new_status, extra={"approval": approval}, shard=tid,
         )
-        if ev_int and Path(f"verify/events/{tid}.jsonl").is_file():
-            bookkeeping_files.append(f"verify/events/{tid}.jsonl")
+        if ev_int and ev_path.is_file():
+            if not ev_existed:
+                created_untracked.append(ev_path)
+            bookkeeping_files.append(ev_path.as_posix())
         if Path("TASKS.md").is_file() and Path("scripts/verify/tasks-index").is_file():
-            ti = subprocess.run([sys.executable, "scripts/verify/tasks-index"], capture_output=True, text=True)
+            ti = subprocess.run([sys.executable, "-B", "scripts/verify/tasks-index"], capture_output=True, text=True)
             if ti.returncode != 0:
                 raise RuntimeError(f"tasks-index refresh failed: {ti.stderr.strip() or ti.stdout.strip()}")
             bookkeeping_files.append("TASKS.md")
@@ -501,11 +534,16 @@ def main():
                 cm = subprocess.run(["git", "commit", "-m", f"chore({tid}): mark {new_status} and refresh TASKS.md"], capture_output=True, text=True, env=cm_env)
                 if cm.returncode != 0:
                     raise RuntimeError(f"bookkeeping commit failed: {cm.stderr.strip() or cm.stdout.strip()}")
+                created_untracked.clear()
     except Exception as exc:
         subprocess.run(["git", "reset", "--hard", pre_merge_sha], capture_output=True)
-        if args.bookkeeping_pr and prev_branch and prev_branch != "HEAD":
-            subprocess.run(["git", "checkout", prev_branch], capture_output=True)
-            subprocess.run(["git", "branch", "-D", bk_branch], capture_output=True)
+        for up in created_untracked:
+            try:
+                if up.exists():
+                    up.unlink()
+            except OSError:
+                pass
+        _restore_prev_and_drop_bk()
         print(f"ERROR: {exc} (rolled back merge)", file=sys.stderr)
         sys.exit(1)
 

@@ -62,6 +62,8 @@ DEP_MANIFEST_NAMES = frozenset({
     "requirements.in", "cargo.toml", "go.mod", "pom.xml", "build.gradle",
     "build.gradle.kts", "gemfile", "composer.json", "deno.json", "deno.jsonc",
     "directory.packages.props",
+    "workspace.blood", "blood.toml", "package.blood",
+    "build.zig.zon", "ftlc.toml", "vcpkg.json",
 })
 NON_RUNTIME_EDGE_TYPES = frozenset({"type-only", "type_only", "deferred"})
 IMMUTABLE_VERIFY_PREFIXES = ("scripts/verify/", ".githooks/")
@@ -109,11 +111,11 @@ _SECRET_REVIEW_NAMES = frozenset({
     ".pgpass", ".htpasswd", ".htdigest",
 })
 _SSH_KEY_NAME_RE = re.compile(r"^id_(?:rsa|dsa|ecdsa|ed25519|xmss)(?:_sk)?(?:\.pub)?$", re.I)
-_UNTRUSTED_SENTINEL_RE = re.compile(r"(?i)(</?untrusted_source\b|<\|im_start\|>|<\|im_end\|>|\[INST\])")
+_UNTRUSTED_SENTINEL_RE = re.compile(r"(?i)(<\s*/?\s*untrusted_source\b|<\|im_start\|>|<\|im_end\|>|\[/?INST\])")
 _UNICODE_NL_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]+")
 
 SECRET_ASSIGN_RE = re.compile(
-    r"""(?i)\b[A-Za-z0-9_-]*(?:api[_-]?key|api[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|access[_-]?key|secret[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|private[_-]?key|master[_-]?key|jwt[_-]?secret|session[_-]?secret|stripe[_-]?secret|webhook[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|db[_-]?password|password|passwd)\b["']?\]?\s*[:=]\s*["']?([^\s"'`#,;{}\[\]]{20,})["']?"""
+    r"""(?i)(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:api[_-]?key|api[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|access[_-]?key|secret[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|private[_-]?key|master[_-]?key|jwt[_-]?secret|session[_-]?secret|stripe[_-]?secret|webhook[_-]?secret|aws[_-]?secret[_-]?access[_-]?key|db[_-]?password|password|passwd)\b["']?\]?\s*[:=]\s*["']?([^\s"'`#,;{}\[\]]{20,})["']?"""
 )
 PLACEHOLDER_VAL_RE = re.compile(
     r"(?i)(?:example|dummy|placeholder|redacted|changeme|your[_-]|xxxx|0000|1234|test|fake|sample|mock|\{\{|\$\{)"
@@ -190,9 +192,19 @@ def read_repo_edition(text: str) -> str:
 def norm_rel_path(path: str) -> str:
     """Normalize a repository-relative POSIX path without stripping leading dots from dotfiles."""
     p = (path or "").strip().replace("\\", "/")
+    if not p:
+        return ""
+    trail = p.endswith("/")
     while p.startswith("./"):
         p = p[2:]
-    return p.lstrip("/")
+    p = p.lstrip("/")
+    if not p:
+        return ""
+    np = posixpath.normpath(p)
+    if np == ".":
+        return "" if trail else "."
+    np = np.lstrip("/")
+    return (np + "/") if (trail and not np.endswith("/")) else np
 
 def defang_untrusted(text: str) -> str:
     """Insert a zero-width space after char 1 of prompt/delimiter sentinels inside <untrusted_source>."""
@@ -430,12 +442,13 @@ def _iter_unified_diff_lines(lines_iter, commit_marker: str = "SMORT_COMMIT:", d
     cur_sha, cur_file, prev_file = "", "", ""
     rem_del, rem_add, line_no = 0, 0, 0
     in_msg = False
+    emitted_del_file = False
     for raw in lines_iter:
         if rem_del == 0 and rem_add == 0:
             hdr = raw[:-1] if raw.endswith("\r") else raw
             if commit_marker and hdr.startswith(commit_marker):
                 cur_sha = hdr[len(commit_marker):].strip()
-                cur_file, prev_file, line_no, in_msg = "", "", 0, True
+                cur_file, prev_file, line_no, in_msg, emitted_del_file = "", "", 0, True, False
                 yield ("commit", cur_sha, 0, "")
                 continue
             if diff_marker and in_msg:
@@ -446,13 +459,18 @@ def _iter_unified_diff_lines(lines_iter, commit_marker: str = "SMORT_COMMIT:", d
                 continue
             if hdr.startswith("diff --git "):
                 in_msg = False
-                prev_file, cur_file, line_no = "", "", 0
+                prev_file, cur_file, line_no, emitted_del_file = "", "", 0, False
                 b_path = _parse_diff_git_b_path(hdr)
                 cur_file = b_path
                 yield ("diff", b_path, 0, hdr)
                 continue
             if in_msg:
                 yield ("msg", cur_sha, 0, raw)
+                continue
+            if hdr.startswith("deleted file mode "):
+                if cur_file and not emitted_del_file:
+                    emitted_del_file = True
+                    yield ("file", cur_file, 0, "/dev/null")
                 continue
             if hdr.startswith("--- "):
                 p = _parse_diff_header_path(hdr, "--- ")
@@ -461,6 +479,8 @@ def _iter_unified_diff_lines(lines_iter, commit_marker: str = "SMORT_COMMIT:", d
             if hdr.startswith("+++ "):
                 p = _parse_diff_header_path(hdr, "+++ ")
                 cur_file = prev_file if p == "/dev/null" else p
+                if p == "/dev/null" and emitted_del_file:
+                    continue
                 yield ("file", cur_file, 0, "/dev/null" if p == "/dev/null" else prev_file)
                 continue
             if hdr.startswith("Binary files ") and hdr.endswith(" differ"):
@@ -534,6 +554,8 @@ def scan_commit_history_secrets(base: str, head: str = "HEAD", skip_files: tuple
     d_mark = f"SMORT_DIFF_{nonce}"
     hits: list[str] = []
     seen_env: set[tuple[str, str]] = set()
+    seen_msg_sha: set[str] = set()
+    skip_norm = {norm_rel_path(p) for p in skip_files if p}
     cur_sha = ""
     pending_env: tuple[str, str] | None = None
     def _flush_env():
@@ -561,7 +583,8 @@ def scan_commit_history_secrets(base: str, head: str = "HEAD", skip_files: tuple
                     _flush_env()
                     cur_sha = path
                 elif ev == "msg":
-                    if SECRET_RE.search(body) or high_entropy_secret_hit(body):
+                    if cur_sha not in seen_msg_sha and (SECRET_RE.search(body) or high_entropy_secret_hit(body)):
+                        seen_msg_sha.add(cur_sha)
                         hits.append(f"history:{cur_sha}:<commit-msg>:0: secret detected in commit message (rewrite branch before push & rotate)")
                 elif ev == "diff":
                     _flush_env()
@@ -574,7 +597,7 @@ def scan_commit_history_secrets(base: str, head: str = "HEAD", skip_files: tuple
                         pending_env = (cur_sha, path)
                         _flush_env()
                 elif ev == "add":
-                    if not path or path in skip_files:
+                    if not path or norm_rel_path(path) in skip_norm:
                         continue
                     if SECRET_RE.search(body):
                         hits.append(f"history:{cur_sha}:{path}:{ln}: secret literal in branch commit history (rewrite branch before push & rotate)")
@@ -671,7 +694,9 @@ _GIT_MEMO: dict[tuple, object] = {}
 _GIT_MEMO_STATE: dict[str, object] = {}
 _GIT_MEMO_LOCK = threading.Lock()
 _GIT_MEMO_MISS = object()
+_GIT_SIG_UNCACHEABLE = object()
 _GIT_MEMO_MAX_ENTRIES = 4096
+_GIT_MEMO_MAX_CWDS = 256
 _GIT_SHOW_MAX_CACHE_CHARS = 2_000_000
 
 def _git_cache_enabled() -> bool:
@@ -690,16 +715,59 @@ def _stat_sig(path: str) -> tuple[int, int, int] | None:
     except OSError:
         return None
 
+def _refs_tree_sig(refs_root: str) -> tuple | object | None:
+    """Bounded recursive scandir fingerprint of loose refs under a refs/ directory."""
+    root_st = _stat_sig(refs_root)
+    if root_st is None:
+        return None
+    parts: list[tuple] = [("", root_st)]
+    stack: list[tuple[str, str]] = [("", refs_root)]
+    seen_entries = 0
+    while stack:
+        rel_dir, cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        subdirs: list[tuple[str, str]] = []
+        for ent in entries:
+            seen_entries += 1
+            if seen_entries > 4096:
+                return _GIT_SIG_UNCACHEABLE
+            rel_name = f"{rel_dir}/{ent.name}" if rel_dir else ent.name
+            try:
+                is_dir = ent.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                dst = _stat_sig(ent.path)
+                if dst is not None:
+                    parts.append((rel_name + "/", dst))
+                    subdirs.append((rel_name, ent.path))
+            else:
+                if seen_entries <= 512:
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                        parts.append((rel_name, st.st_ino, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        parts.append((rel_name, ent.inode()))
+                else:
+                    parts.append((rel_name, ent.inode()))
+        for sub in reversed(subdirs):
+            stack.append(sub)
+    return tuple(parts)
+
 def _find_git_dirs(cwd: str) -> tuple[str, str] | None:
     """Locate (git_dir, common_dir) for cwd without spawning a git subprocess."""
     env_gd = os.environ.get("GIT_DIR", "").strip()
     env_cd = os.environ.get("GIT_COMMON_DIR", "").strip()
     if env_gd:
-        gd = env_gd if os.path.isabs(env_gd) else os.path.join(cwd, env_gd)
+        gd = os.path.normpath(env_gd if os.path.isabs(env_gd) else os.path.join(cwd, env_gd))
         if not os.path.isdir(gd):
             return None
         if env_cd:
-            cd = env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd)
+            cd = os.path.normpath(env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd))
         else:
             cd_file = os.path.join(gd, "commondir")
             cd = gd
@@ -715,7 +783,7 @@ def _find_git_dirs(cwd: str) -> tuple[str, str] | None:
     while True:
         dot = os.path.join(cur, ".git")
         if os.path.isdir(dot):
-            cd = env_cd if (env_cd and os.path.isabs(env_cd)) else (os.path.join(cwd, env_cd) if env_cd else dot)
+            cd = os.path.normpath(env_cd if (env_cd and os.path.isabs(env_cd)) else (os.path.join(cwd, env_cd) if env_cd else dot))
             return dot, cd
         if os.path.isfile(dot):
             try:
@@ -725,9 +793,9 @@ def _find_git_dirs(cwd: str) -> tuple[str, str] | None:
             if not first.lower().startswith("gitdir:"):
                 return None
             raw = first.split(":", 1)[1].strip()
-            gd = raw if os.path.isabs(raw) else os.path.normpath(os.path.join(cur, raw))
+            gd = os.path.normpath(raw if os.path.isabs(raw) else os.path.join(cur, raw))
             if env_cd:
-                cd = env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd)
+                cd = os.path.normpath(env_cd if os.path.isabs(env_cd) else os.path.join(cwd, env_cd))
             else:
                 cd_file = os.path.join(gd, "commondir")
                 cd = gd
@@ -746,8 +814,8 @@ def _find_git_dirs(cwd: str) -> tuple[str, str] | None:
             return None
         cur = parent
 
-def _git_state_sig(cwd: str) -> tuple | None:
-    """Zero-subprocess stat fingerprint of git refs/HEAD so external git writes auto-invalidate _GIT_MEMO."""
+def _git_state_sig(cwd: str) -> tuple | object | None:
+    """Zero-subprocess stat/scandir fingerprint of git refs/HEAD so external git writes auto-invalidate _GIT_MEMO."""
     dirs = _find_git_dirs(cwd)
     if dirs is None:
         return None
@@ -764,7 +832,7 @@ def _git_state_sig(cwd: str) -> tuple | None:
     if head_txt.startswith("ref:"):
         ref_rel = head_txt[4:].strip()
         if ref_rel and not ref_rel.startswith(("/", "\\")) and ".." not in ref_rel.split("/"):
-            rp = os.path.join(cd, ref_rel)
+            rp = os.path.join(gd, ref_rel) if (gd != cd and os.path.exists(os.path.join(gd, ref_rel))) else os.path.join(cd, ref_rel)
             sym_sig = _stat_sig(rp)
             if sym_sig is not None:
                 try:
@@ -772,6 +840,12 @@ def _git_state_sig(cwd: str) -> tuple | None:
                         sym_txt = fh.read(128).strip()
                 except OSError:
                     pass
+    cd_refs_sig = _refs_tree_sig(os.path.join(cd, "refs"))
+    if cd_refs_sig is _GIT_SIG_UNCACHEABLE:
+        return _GIT_SIG_UNCACHEABLE
+    gd_refs_sig = _refs_tree_sig(os.path.join(gd, "refs")) if gd != cd else None
+    if gd_refs_sig is _GIT_SIG_UNCACHEABLE:
+        return _GIT_SIG_UNCACHEABLE
     return (
         gd,
         cd,
@@ -781,12 +855,8 @@ def _git_state_sig(cwd: str) -> tuple | None:
         sym_txt,
         _stat_sig(os.path.join(cd, "packed-refs")),
         _stat_sig(os.path.join(gd, "logs", "HEAD")),
-        _stat_sig(os.path.join(cd, "refs", "heads")),
-        _stat_sig(os.path.join(cd, "refs", "heads", "smort")),
-        _stat_sig(os.path.join(cd, "refs", "remotes", "origin")),
-        _stat_sig(os.path.join(cd, "refs", "remotes", "origin", "smort")),
-        _stat_sig(os.path.join(cd, "refs", "notes")),
-        _stat_sig(os.path.join(cd, "refs", "notes", "smort-verify")),
+        cd_refs_sig,
+        gd_refs_sig,
         _stat_sig(os.path.join(gd, "FETCH_HEAD")),
         _stat_sig(os.path.join(cd, "reftable", "tables.list")),
     )
@@ -795,24 +865,42 @@ def _sync_git_memo_state(cwd: str) -> None:
     sig = _git_state_sig(cwd)
     with _GIT_MEMO_LOCK:
         prev = _GIT_MEMO_STATE.get(cwd, _GIT_MEMO_MISS)
-        if prev is _GIT_MEMO_MISS:
-            _GIT_MEMO_STATE[cwd] = sig
-        elif prev != sig:
+        if sig is _GIT_SIG_UNCACHEABLE or (prev is not _GIT_MEMO_MISS and prev != sig):
             for k in [k for k in _GIT_MEMO if k and k[0] == cwd]:
                 _GIT_MEMO.pop(k, None)
+        if sig is not _GIT_SIG_UNCACHEABLE:
             _GIT_MEMO_STATE[cwd] = sig
+        else:
+            _GIT_MEMO_STATE.pop(cwd, None)
 
-def _git_memo_get(op: str, args: tuple):
+def _git_memo_get(op: str, args: tuple, *, cwd: str | None = None):
     if not _git_cache_enabled():
         return _GIT_MEMO_MISS
-    cwd = os.getcwd()
-    _sync_git_memo_state(cwd)
-    try:
-        key = (cwd, op, args)
+    c = cwd if cwd is not None else os.getcwd()
+    sig = _git_state_sig(c)
+    if sig is _GIT_SIG_UNCACHEABLE:
         with _GIT_MEMO_LOCK:
-            val = _GIT_MEMO.get(key, _GIT_MEMO_MISS)
+            for k in [k for k in _GIT_MEMO if k and k[0] == c]:
+                _GIT_MEMO.pop(k, None)
+            _GIT_MEMO_STATE.pop(c, None)
+        return _GIT_MEMO_MISS
+    try:
+        key = (c, op, args)
+        hash(key)
     except TypeError:
         return _GIT_MEMO_MISS
+    with _GIT_MEMO_LOCK:
+        prev = _GIT_MEMO_STATE.get(c, _GIT_MEMO_MISS)
+        if prev is _GIT_MEMO_MISS:
+            _GIT_MEMO_STATE[c] = sig
+            val = _GIT_MEMO_MISS
+        elif prev != sig:
+            for k in [k for k in _GIT_MEMO if k and k[0] == c]:
+                _GIT_MEMO.pop(k, None)
+            _GIT_MEMO_STATE[c] = sig
+            val = _GIT_MEMO_MISS
+        else:
+            val = _GIT_MEMO.get(key, _GIT_MEMO_MISS)
     if val is _GIT_MEMO_MISS:
         return _GIT_MEMO_MISS
     if isinstance(val, set):
@@ -823,7 +911,7 @@ def _git_memo_get(op: str, args: tuple):
         return dict(val)
     return val
 
-def _git_memo_set(op: str, args: tuple, val, *, cwd: str | None = None) -> None:
+def _git_memo_set(op: str, args: tuple, val, *, cwd: str | None = None, expected_sig: object = _GIT_MEMO_MISS) -> None:
     if not _git_cache_enabled():
         return
     c = cwd if cwd is not None else os.getcwd()
@@ -836,6 +924,12 @@ def _git_memo_set(op: str, args: tuple, val, *, cwd: str | None = None) -> None:
     else:
         stored = val
     sig = _git_state_sig(c)
+    if sig is _GIT_SIG_UNCACHEABLE:
+        with _GIT_MEMO_LOCK:
+            for k in [k for k in _GIT_MEMO if k and k[0] == c]:
+                _GIT_MEMO.pop(k, None)
+            _GIT_MEMO_STATE.pop(c, None)
+        return
     try:
         key = (c, op, args)
         hash(key)
@@ -847,29 +941,37 @@ def _git_memo_set(op: str, args: tuple, val, *, cwd: str | None = None) -> None:
             for k in [k for k in _GIT_MEMO if k and k[0] == c]:
                 _GIT_MEMO.pop(k, None)
         _GIT_MEMO_STATE[c] = sig
-        if len(_GIT_MEMO) >= _GIT_MEMO_MAX_ENTRIES:
+        if expected_sig is not _GIT_MEMO_MISS and expected_sig != sig:
+            return
+        if len(_GIT_MEMO) >= _GIT_MEMO_MAX_ENTRIES or len(_GIT_MEMO_STATE) > _GIT_MEMO_MAX_CWDS:
             _GIT_MEMO.clear()
+            _GIT_MEMO_STATE.clear()
+            _GIT_MEMO_STATE[c] = sig
         _GIT_MEMO[key] = stored
 
 def rev_sha(ref: str) -> str:
     if not ref or not isinstance(ref, str):
         return ""
-    cached = _git_memo_get("rev_sha", (ref,))
+    cwd = os.getcwd()
+    cached = _git_memo_get("rev_sha", (ref,), cwd=cwd)
     if cached is not _GIT_MEMO_MISS:
         return str(cached)
+    sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
     res = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True, text=True)
     val = res.stdout.strip() if res.returncode == 0 else ""
-    _git_memo_set("rev_sha", (ref,), val)
+    _git_memo_set("rev_sha", (ref,), val, cwd=cwd, expected_sig=sig_before)
     return val
 
 def ref_exists(ref: str) -> bool:
     if not ref or not isinstance(ref, str):
         return False
-    cached = _git_memo_get("ref_exists", (ref,))
+    cwd = os.getcwd()
+    cached = _git_memo_get("ref_exists", (ref,), cwd=cwd)
     if cached is not _GIT_MEMO_MISS:
         return bool(cached)
+    sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
     val = bool(rev_sha(ref))
-    _git_memo_set("ref_exists", (ref,), val)
+    _git_memo_set("ref_exists", (ref,), val, cwd=cwd, expected_sig=sig_before)
     return val
 
 def short_sha(ref: str = "HEAD", length: int = 12) -> str:
@@ -889,6 +991,8 @@ def git_repo_snapshot(untracked: str = "normal", *, populate_cache: bool = True)
     Returns head_sha, branch, detached, dirty_files, dirty, upstream, ahead, behind, ok,
     and optionally populates _GIT_MEMO for current_branch and rev_sha("HEAD").
     """
+    cwd = os.getcwd()
+    sig_before = _git_state_sig(cwd) if (populate_cache and _git_cache_enabled()) else _GIT_MEMO_MISS
     res = subprocess.run(
         ["git", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", f"--untracked-files={untracked}"],
         capture_output=True, text=True, errors="replace",
@@ -952,10 +1056,9 @@ def git_repo_snapshot(untracked: str = "normal", *, populate_cache: bool = True)
         elif raw.startswith("? "):
             dirty_files.append(unquote_git_path(raw[2:]))
     if populate_cache:
-        cwd = os.getcwd()
-        _git_memo_set("current_branch", (), branch, cwd=cwd)
-        _git_memo_set("rev_sha", ("HEAD",), head_sha, cwd=cwd)
-        _git_memo_set("ref_exists", ("HEAD",), bool(head_sha), cwd=cwd)
+        _git_memo_set("current_branch", (), branch, cwd=cwd, expected_sig=sig_before)
+        _git_memo_set("rev_sha", ("HEAD",), head_sha, cwd=cwd, expected_sig=sig_before)
+        _git_memo_set("ref_exists", ("HEAD",), bool(head_sha), cwd=cwd, expected_sig=sig_before)
     return {
         "ok": True,
         "head_sha": head_sha,
@@ -1807,15 +1910,19 @@ def code_index_age_days(idx_path: Path = Path("verify/code-index.json")) -> floa
         return None
 
 def git_show_text(ref: str, rel_path: str) -> str:
-    if not ref or not rel_path:
+    if not ref or not rel_path or not isinstance(ref, str) or not isinstance(rel_path, str):
         return ""
-    cached = _git_memo_get("git_show_text", (ref, rel_path))
+    cwd = os.getcwd()
+    cached = _git_memo_get("git_show_text", (ref, rel_path), cwd=cwd)
     if cached is not _GIT_MEMO_MISS:
         return str(cached)
+    sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
     res = subprocess.run(["git", "show", f"{ref}:{rel_path}"], capture_output=True, text=True, errors="replace")
-    val = res.stdout if res.returncode == 0 else ""
+    ok = res.returncode == 0
+    val = res.stdout if ok else ""
+    _git_memo_set("git_ls_tree_has", (ref, rel_path), ok, cwd=cwd, expected_sig=sig_before)
     if len(val) <= _GIT_SHOW_MAX_CACHE_CHARS:
-        _git_memo_set("git_show_text", (ref, rel_path), val)
+        _git_memo_set("git_show_text", (ref, rel_path), val, cwd=cwd, expected_sig=sig_before)
     return val
 
 def batch_git_cat_bytes(specs: list[str]) -> dict[str, bytes]:
@@ -2074,6 +2181,8 @@ def verify_attest_signature(payload: bytes, sig: str, verifier: str, allowed_sig
     """Verify OpenSSH signature against immutable base:verify/allowed_signers (wildcards forbidden)."""
     if not sig or not verifier:
         return False, "missing SSH signature in verifier attestation note"
+    if any(ch in verifier for ch in ("\x00", "\n", "\r")):
+        return False, "invalid verifier principal containing control characters"
     for raw in allowed_signers_text.splitlines():
         s = raw.strip()
         if not s or s.startswith("#"):
@@ -2216,6 +2325,8 @@ def verify_attestation(
             if tier_rank(target_policy["tier"]) >= 2:
                 return False, f"ATTESTATION COVERAGE MISSING: {target_policy['tier']} requires coverage_rate >= 1.0", note
         else:
+            if isinstance(cov_raw, bool):
+                return False, f"ATTESTATION COVERAGE INVALID: boolean coverage_rate {cov_raw!r}", note
             try:
                 cov_f = float(cov_raw)
             except (TypeError, ValueError):
@@ -2227,9 +2338,9 @@ def verify_attestation(
             ac_res = note.get("ac_results")
             if not isinstance(ac_res, list):
                 return False, "ATTESTATION AC RESULTS MISSING: target policy requires passing auto acceptance checks", note
-            ac_map = {str(r.get("id") or ""): bool(r.get("passed")) for r in ac_res if isinstance(r, dict)}
+            ac_map = {str(r.get("id") or ""): (r.get("passed") is True) for r in ac_res if isinstance(r, dict)}
             missing_or_failed = [aid for aid in auto_ids if not ac_map.get(aid, False)]
-            failed_any = [str(r.get("id") or "?") for r in ac_res if isinstance(r, dict) and r.get("passed") is False]
+            failed_any = [str(r.get("id") or "?") for r in ac_res if isinstance(r, dict) and r.get("passed") is not True]
             if missing_or_failed or failed_any:
                 bad_ac = sorted(set(missing_or_failed + failed_any))
                 return False, f"ATTESTATION AC CHECK FAILED: missing/failed auto AC(s): {', '.join(bad_ac)}", note
@@ -2237,8 +2348,8 @@ def verify_attestation(
             rg = note.get("red_green")
             if not isinstance(rg, dict):
                 return False, f"ATTESTATION RED->GREEN MISSING: {target_policy['tier']} requires verified red->green proof", note
-            verified_cmd = bool(rg.get("verified_cmd"))
-            allow_no_red = bool(rg.get("allow_no_red"))
+            verified_cmd = rg.get("verified_cmd") is True
+            allow_no_red = rg.get("allow_no_red") is True
             if not verified_cmd and not allow_no_red:
                 return False, f"ATTESTATION RED->GREEN INCOMPLETE: {target_policy['tier']} requires verified_cmd or authorized allow_no_red", note
             if target_policy["tier"] == "T3" and allow_no_red and not verified_cmd:
@@ -2383,16 +2494,18 @@ def check_symlinks_and_gitlinks(
     return hits
 
 def current_branch() -> str:
-    cached = _git_memo_get("current_branch", ())
+    cwd = os.getcwd()
+    cached = _git_memo_get("current_branch", (), cwd=cwd)
     if cached is not _GIT_MEMO_MISS:
         return str(cached)
+    sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
     sr = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True)
     if sr.returncode == 0 and sr.stdout.strip():
         val = sr.stdout.strip()
     else:
         res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
         val = res.stdout.strip() if res.returncode == 0 else ""
-    _git_memo_set("current_branch", (), val)
+    _git_memo_set("current_branch", (), val, cwd=cwd, expected_sig=sig_before)
     return val
 
 def read_program_setting(label_pat: str, ref: str = "", text: str | None = None) -> str:
@@ -2579,15 +2692,17 @@ def inspect_live_task_branches(
 
 def _known_branch_refs() -> set[str]:
     """Single git for-each-ref call replacing 4-8 sequential rev-parse probes."""
-    cached = _git_memo_get("_known_branch_refs", ())
+    cwd = os.getcwd()
+    cached = _git_memo_get("_known_branch_refs", (), cwd=cwd)
     if cached is not _GIT_MEMO_MISS:
         return set(cached)
+    sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
     res = subprocess.run(
         ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"],
         capture_output=True, text=True,
     )
     val = {ln.strip() for ln in res.stdout.splitlines() if ln.strip()} if res.returncode == 0 else set()
-    _git_memo_set("_known_branch_refs", (), val)
+    _git_memo_set("_known_branch_refs", (), val, cwd=cwd, expected_sig=sig_before)
     return set(val)
 
 def detect_a0_flow(ref: str = "", known_refs: set[str] | None = None) -> str:
@@ -2829,6 +2944,12 @@ def resolve_code_index_path(cache_arg: str = "verify/code-index.json", worktree_
     if not worktree_mode:
         return Path(cache_arg)
     if worktree_mode == "shared":
+        dirs = _find_git_dirs(os.getcwd())
+        if dirs is not None:
+            common = Path(dirs[1]).resolve()
+            if common.name == ".git":
+                return common.parent / cache_arg
+            return Path(cache_arg)
         res = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip():
             common = Path(res.stdout.strip()).resolve()
@@ -2866,6 +2987,70 @@ def _norm_glob_str(raw: str) -> str:
         return "."
     return np + "/" if trail and not np.endswith("/") else np
 
+def _glob_nfa_match(norm_path: str, p: str) -> bool:
+    """Guaranteed O(len(path) * len(pattern)) Thompson NFA glob matcher (zero regex backtracking)."""
+    toks: list[tuple[str, str]] = []
+    i, n = 0, len(p)
+    while i < n:
+        if p.startswith("**/", i):
+            toks.append(("**/", ""))
+            i += 3
+        elif p.startswith("**", i):
+            toks.append(("**", ""))
+            i += 2
+        elif p[i] == "*":
+            toks.append(("*", ""))
+            i += 1
+        elif p[i] == "?":
+            toks.append(("?", ""))
+            i += 1
+        else:
+            toks.append(("lit", p[i]))
+            i += 1
+    m = len(toks)
+    def _eps_close(raw_states: set[tuple[int, bool]]) -> set[tuple[int, bool]]:
+        closed = set(raw_states)
+        stack = list(raw_states)
+        while stack:
+            idx, scanning = stack.pop()
+            if scanning or idx >= m:
+                continue
+            if toks[idx][0] in ("*", "**", "**/"):
+                nxt = (idx + 1, False)
+                if nxt not in closed:
+                    closed.add(nxt)
+                    stack.append(nxt)
+        return closed
+    states = _eps_close({(0, False)})
+    for ch in norm_path:
+        if not states:
+            return False
+        nxt_states: set[tuple[int, bool]] = set()
+        for idx, scanning in states:
+            if idx >= m:
+                continue
+            kind, val = toks[idx]
+            if scanning:
+                nxt_states.add((idx, True))
+                if ch == "/":
+                    nxt_states.add((idx + 1, False))
+            elif kind == "**/":
+                nxt_states.add((idx, True))
+                if ch == "/":
+                    nxt_states.add((idx + 1, False))
+            elif kind == "**":
+                nxt_states.add((idx, False))
+            elif kind == "*":
+                if ch != "/":
+                    nxt_states.add((idx, False))
+            elif kind == "?":
+                if ch != "/":
+                    nxt_states.add((idx + 1, False))
+            elif ch == val:
+                nxt_states.add((idx + 1, False))
+        states = _eps_close(nxt_states)
+    return (m, False) in states
+
 def matches_glob(path: str, pattern: str) -> bool:
     """Path-aware ReDoS-safe glob matcher where '*' NEVER crosses '/' and '**' matches across directories."""
     p = _norm_glob_str(pattern)
@@ -2881,11 +3066,9 @@ def matches_glob(path: str, pattern: str) -> bool:
             return norm_path == p.rstrip("/") or norm_path.startswith(p)
         p = p + "**"
     if any(c in p for c in "*?"):
-        # Collapse repeated **/** segments to prevent exponential backtracking (ReDoS).
         p = re.sub(r"\*{2,}", "**", p)
         p = re.sub(r"(?:\*\*/)+", "**/", p)
-        regex = r"\A" + re.escape(p).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*").replace(r"\?", "[^/]") + r"\Z"
-        return bool(re.match(regex, norm_path, re.DOTALL))
+        return _glob_nfa_match(norm_path, p)
     return norm_path == p or norm_path.startswith(p + "/")
 
 def glob_prefix(pat: str) -> str:
@@ -3194,16 +3377,16 @@ def resolve_gate_policy(
         declared_appr = "A1"
     contract_only = str(fm.get("contract_only", "false")).strip().lower() == "true"
 
-    files = list(changed_files) if changed_files is not None else []
+    files = [norm_rel_path(p) for p in changed_files if norm_rel_path(p)] if changed_files is not None else []
     if changed_files is None and base_ref:
         diff_f, err = git_diff_names(base_ref, head_ref)
         if not err:
-            files = diff_f
+            files = [norm_rel_path(p) for p in diff_f if norm_rel_path(p)]
     non_meta = [p for p in files if not p.startswith(META_PREFIXES)]
     code_files = [p for p in non_meta if not _is_code_line_excluded(p)]
 
     sens_tokens = load_a1_sensitive_paths(base_ref=base_ref)
-    sens_hits = [f"{p}({hits_sensitive_path(p, sens_tokens)})" for p in non_meta if hits_sensitive_path(p, sens_tokens)]
+    sens_hits = [f"{p}({hit})" for p in non_meta if (hit := hits_sensitive_path(p, sens_tokens))]
     new_deps = _resolve_lazy("detect_new_runtime_deps")(base_ref, head_ref, changed_files=files) if base_ref else []
     unmet_adrs = unmet_decision_deps(fm, ref=base_ref)
 
@@ -3398,33 +3581,44 @@ def load_events(
                 if jf.is_file() and _event_shard_selected(jf.name, task):
                     raw_texts.append(jf.read_text(encoding="utf-8", errors="replace"))
     else:
-        read_from_ref = bool(ref and ref_exists(ref) and rev_sha(ref) != rev_sha("HEAD"))
-        if read_from_ref:
+        def _read_ref_events() -> None:
+            cwd = os.getcwd()
+            cached_shards = _git_memo_get("_ref_event_shards", (ref,), cwd=cwd)
+            if cached_shards is not _GIT_MEMO_MISS and isinstance(cached_shards, tuple):
+                for p, txt in cached_shards:
+                    if _event_shard_selected(p, task):
+                        raw_texts.append(txt)
+                return
+            sig_before = _git_state_sig(cwd) if _git_cache_enabled() else _GIT_MEMO_MISS
             ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "--name-only", ref, "verify/events/"], capture_output=True, text=True)
             if ls.returncode == 0:
-                specs = [
-                    f"{ref}:{p.strip()}"
-                    for p in sorted(ls.stdout.splitlines())
-                    if p.strip().endswith(".jsonl") and _event_shard_selected(p.strip(), task)
-                ]
-                if specs:
-                    raw_texts.extend(batch_git_cat_files(specs).values())
-        else:
+                all_paths = [p.strip() for p in sorted(ls.stdout.splitlines()) if p.strip().endswith(".jsonl")]
+                rel_paths = [p for p in all_paths if _event_shard_selected(p, task)]
+                fetch_paths = all_paths if not task else rel_paths
+                specs = [f"{ref}:{p}" for p in fetch_paths]
+                blobs = batch_git_cat_files(specs) if specs else {}
+                fetched_pairs: list[tuple[str, str]] = []
+                for p in fetch_paths:
+                    txt = blobs.get(f"{ref}:{p}", "")
+                    fetched_pairs.append((p, txt))
+                    if _event_shard_selected(p, task):
+                        raw_texts.append(txt)
+                    if len(txt) <= _GIT_SHOW_MAX_CACHE_CHARS:
+                        _git_memo_set("git_show_text", (ref, p), txt, cwd=cwd, expected_sig=sig_before)
+                if not task:
+                    _git_memo_set("_ref_event_shards", (ref,), tuple(fetched_pairs), cwd=cwd, expected_sig=sig_before)
+                    rel_set = set(fetch_paths)
+                    for sh in ("verify/events/ci-heal.jsonl", "verify/events/prod-heal.jsonl"):
+                        if sh not in rel_set:
+                            _git_memo_set("git_show_text", (ref, sh), "", cwd=cwd, expected_sig=sig_before)
+        if ref and ref_exists(ref):
+            _read_ref_events()
+        elif not ref:
             edir = Path("verify/events")
             if edir.is_dir():
                 for jf in sorted(edir.glob("*.jsonl")):
                     if jf.is_file() and _event_shard_selected(jf.name, task):
                         raw_texts.append(jf.read_text(encoding="utf-8", errors="replace"))
-            elif ref and ref_exists(ref):
-                ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "--name-only", ref, "verify/events/"], capture_output=True, text=True)
-                if ls.returncode == 0:
-                    specs = [
-                        f"{ref}:{p.strip()}"
-                        for p in sorted(ls.stdout.splitlines())
-                        if p.strip().endswith(".jsonl") and _event_shard_selected(p.strip(), task)
-                    ]
-                    if specs:
-                        raw_texts.extend(batch_git_cat_files(specs).values())
         if include_local_log and not ref:
             local_ev = Path("verify/logs/events.jsonl")
             if local_ev.is_file():
@@ -3455,14 +3649,8 @@ def load_events(
             if event_type and str(obj.get("type", "")) != event_type:
                 continue
             if cutoff is not None:
-                ts_s = str(obj.get("ts") or "")
-                try:
-                    dt = datetime.datetime.fromisoformat(ts_s.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=datetime.timezone.utc)
-                    if dt < cutoff:
-                        continue
-                except Exception:
+                dt = _parse_iso_utc(str(obj.get("ts") or ""))
+                if dt is None or dt < cutoff:
                     continue
             out.append(obj)
     out.sort(key=lambda e: (str(e.get("ts", "")), str(e.get("id", ""))))
@@ -3584,6 +3772,58 @@ def _check_int_range(val: object, field: str, lo: int, hi: int, errs: list[str],
         return default
     return val
 
+_PROBE_FORBIDDEN_KEYS = frozenset({"token", "secret", "password", "api_key", "authorization"})
+_ACTION_FORBIDDEN_KEYS = frozenset({"token", "secret", "password", "api_key", "authorization", "shell", "cmd"})
+
+def _check_bool(val: object, field: str, errs: list[str], default: bool) -> bool:
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        errs.append(f"{field}: expected boolean, got {val!r}")
+        return default
+    return val
+
+def _validate_heal_http_url(url: str, field: str, errs: list[str]) -> bool:
+    from urllib.parse import urlsplit
+    if not url.startswith(("https://", "http://")):
+        errs.append(f"{field} must start with https:// or http://")
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        errs.append(f"{field} must not contain whitespace or control characters")
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        errs.append(f"{field}: malformed URL ({exc})")
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        errs.append(f"{field} must include a valid hostname")
+        return False
+    if parsed.username is not None or parsed.password is not None or SECRET_RE.search(url):
+        errs.append(f"{field}: literal credentials forbidden in URL; use url_env/token_env")
+        return False
+    return True
+
+def _has_local_symlink_escape(path: Path) -> bool:
+    """Return True if path itself is a symlink or (for relative paths) any parent component under cwd is a symlink or escapes cwd."""
+    if path.is_symlink():
+        return True
+    if not path.is_absolute():
+        cwd = Path.cwd()
+        cur = cwd
+        for part in path.parts:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        try:
+            if not (cwd / path).resolve().is_relative_to(cwd.resolve()):
+                return True
+        except OSError:
+            return True
+    return False
+
 def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
     """Fail-closed validator for verify/heal-policy.json. Rejects literal secrets and shell-eval adapters."""
     errs: list[str] = []
@@ -3600,9 +3840,10 @@ def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
             errs.append("ci_healing must be a JSON object")
         else:
             ci = out["ci_healing"]
-            mode = str(ci_raw.get("mode", ci["mode"])).strip()
+            mode_raw = ci_raw.get("mode", ci["mode"])
+            mode = mode_raw.strip() if isinstance(mode_raw, str) else ""
             if mode not in VALID_CI_HEAL_MODES:
-                errs.append(f"ci_healing.mode: invalid '{mode}' (expected one of {sorted(VALID_CI_HEAL_MODES)})")
+                errs.append(f"ci_healing.mode: invalid '{mode_raw}' (expected one of {sorted(VALID_CI_HEAL_MODES)})")
             else:
                 ci["mode"] = mode
             ci["max_infra_reruns"] = _check_int_range(ci_raw.get("max_infra_reruns"), "ci_healing.max_infra_reruns", 0, 10, errs, ci["max_infra_reruns"])
@@ -3627,8 +3868,18 @@ def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
                 else:
                     clean_brs: list[str] = []
                     for b in brs:
-                        bs = str(b or "").strip()
-                        if not bs or not _SAFE_BRANCH_RE.fullmatch(bs) or ".." in bs or bs.startswith("-"):
+                        if not isinstance(b, str):
+                            errs.append(f"ci_healing.allow_auto_revert_branches: unsafe branch name {b!r}")
+                            continue
+                        bs = b.strip()
+                        if (
+                            not bs
+                            or not _SAFE_BRANCH_RE.fullmatch(bs)
+                            or ".." in bs
+                            or "//" in bs
+                            or bs.startswith(("-", "/"))
+                            or bs.endswith("/")
+                        ):
                             errs.append(f"ci_healing.allow_auto_revert_branches: unsafe branch name {b!r}")
                         else:
                             clean_brs.append(bs)
@@ -3649,9 +3900,10 @@ def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
             errs.append("prod_healing must be a JSON object")
         else:
             pr = out["prod_healing"]
-            mode = str(pr_raw.get("mode", pr["mode"])).strip()
+            mode_raw = pr_raw.get("mode", pr["mode"])
+            mode = mode_raw.strip() if isinstance(mode_raw, str) else ""
             if mode not in VALID_PROD_HEAL_MODES:
-                errs.append(f"prod_healing.mode: invalid '{mode}' (expected one of {sorted(VALID_PROD_HEAL_MODES)})")
+                errs.append(f"prod_healing.mode: invalid '{mode_raw}' (expected one of {sorted(VALID_PROD_HEAL_MODES)})")
             else:
                 pr["mode"] = mode
             pr["deploy_window_hours"] = _check_int_range(pr_raw.get("deploy_window_hours"), "prod_healing.deploy_window_hours", 1, 168, errs, pr["deploy_window_hours"])
@@ -3683,38 +3935,44 @@ def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
                         if not isinstance(pb, dict):
                             errs.append(f"prod_healing.probes[{idx}] must be an object")
                             continue
-                        pname = str(pb.get("name") or "").strip()
-                        purl = str(pb.get("url") or "").strip()
-                        purl_env = str(pb.get("url_env") or "").strip()
+                        err_before = len(errs)
+                        pname = pb.get("name").strip() if isinstance(pb.get("name"), str) else ""
+                        purl = pb.get("url").strip() if isinstance(pb.get("url"), str) else ""
+                        purl_env = pb.get("url_env").strip() if isinstance(pb.get("url_env"), str) else ""
                         if not pname:
                             errs.append(f"prod_healing.probes[{idx}].name is required")
-                        if purl and not purl.startswith(("https://", "http://")):
-                            errs.append(f"prod_healing.probes[{idx}].url must start with https:// or http://")
+                        if pb.get("url") is not None and not isinstance(pb.get("url"), str):
+                            errs.append(f"prod_healing.probes[{idx}].url must be a string")
+                        elif purl:
+                            _validate_heal_http_url(purl, f"prod_healing.probes[{idx}].url", errs)
                         if purl_env and not _ENV_NAME_RE.fullmatch(purl_env):
                             errs.append(f"prod_healing.probes[{idx}].url_env must be an uppercase env var name")
                         if not purl and not purl_env:
                             errs.append(f"prod_healing.probes[{idx}] requires 'url' or 'url_env'")
-                        if "token" in pb or "secret" in pb or "password" in pb or "authorization" in pb:
+                        if any(str(k).lower() in _PROBE_FORBIDDEN_KEYS for k in pb):
                             errs.append(f"prod_healing.probes[{idx}]: literal credentials forbidden; use token_env")
-                        tok_env = str(pb.get("token_env") or "").strip()
-                        if tok_env and not _ENV_NAME_RE.fullmatch(tok_env):
+                        tok_env = pb.get("token_env").strip() if isinstance(pb.get("token_env"), str) else ""
+                        if pb.get("token_env") is not None and not isinstance(pb.get("token_env"), str):
+                            errs.append(f"prod_healing.probes[{idx}].token_env must be a string")
+                        elif tok_env and not _ENV_NAME_RE.fullmatch(tok_env):
                             errs.append(f"prod_healing.probes[{idx}].token_env must be an uppercase env var name")
                         exp_status = _check_int_range(pb.get("expect_status"), f"prod_healing.probes[{idx}].expect_status", 100, 599, errs, 200)
                         max_ms = _check_int_range(pb.get("max_latency_ms"), f"prod_healing.probes[{idx}].max_latency_ms", 50, 60000, errs, 5000)
                         t_sec = _check_int_range(pb.get("timeout_seconds"), f"prod_healing.probes[{idx}].timeout_seconds", 1, 60, errs, 10)
-                        allow_loop = bool(pb.get("allow_loopback", False))
-                        clean_probes.append({
-                            "name": pname,
-                            "url": purl,
-                            "url_env": purl_env,
-                            "token_env": tok_env,
-                            "expect_status": exp_status,
-                            "expect_json_key": str(pb.get("expect_json_key") or "").strip(),
-                            "expect_json_value": pb.get("expect_json_value"),
-                            "max_latency_ms": max_ms,
-                            "timeout_seconds": t_sec,
-                            "allow_loopback": allow_loop,
-                        })
+                        allow_loop = _check_bool(pb.get("allow_loopback"), f"prod_healing.probes[{idx}].allow_loopback", errs, False)
+                        if len(errs) == err_before:
+                            clean_probes.append({
+                                "name": pname,
+                                "url": purl,
+                                "url_env": purl_env,
+                                "token_env": tok_env,
+                                "expect_status": exp_status,
+                                "expect_json_key": str(pb.get("expect_json_key") or "").strip(),
+                                "expect_json_value": pb.get("expect_json_value"),
+                                "max_latency_ms": max_ms,
+                                "timeout_seconds": t_sec,
+                                "allow_loopback": allow_loop,
+                            })
                     pr["probes"] = clean_probes
             acts = pr_raw.get("actions")
             if acts is not None:
@@ -3729,34 +3987,44 @@ def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
                         if not isinstance(acfg, dict):
                             errs.append(f"prod_healing.actions.{aname} must be a JSON object")
                             continue
-                        for forbidden_k in ("token", "secret", "password", "api_key", "authorization", "shell", "cmd"):
-                            if forbidden_k in acfg:
-                                errs.append(f"prod_healing.actions.{aname}.{forbidden_k}: forbidden key (use *_env or allowlisted argv)")
-                        tier = str(acfg.get("tier") or "H2").strip().upper()
+                        err_before = len(errs)
+                        for raw_k in acfg:
+                            if str(raw_k).lower() in _ACTION_FORBIDDEN_KEYS:
+                                errs.append(f"prod_healing.actions.{aname}.{raw_k}: forbidden key (use *_env or allowlisted argv)")
+                        tier_raw = acfg.get("tier", "H2")
+                        tier = tier_raw.strip().upper() if isinstance(tier_raw, str) else ""
                         if tier not in VALID_HEAL_TIERS:
-                            errs.append(f"prod_healing.actions.{aname}.tier: invalid '{tier}' (expected H0|H1|H2)")
-                        adapter = str(acfg.get("adapter") or "webhook").strip().lower()
+                            errs.append(f"prod_healing.actions.{aname}.tier: invalid '{tier_raw}' (expected H0|H1|H2)")
+                        adapter_raw = acfg.get("adapter", "webhook")
+                        adapter = adapter_raw.strip().lower() if isinstance(adapter_raw, str) else ""
                         if adapter not in VALID_HEAL_ADAPTERS:
-                            errs.append(f"prod_healing.actions.{aname}.adapter: invalid '{adapter}' (expected webhook|argv)")
+                            errs.append(f"prod_healing.actions.{aname}.adapter: invalid '{adapter_raw}' (expected webhook|argv)")
                         entry: dict = {
                             "tier": tier,
                             "adapter": adapter,
                             "timeout_seconds": _check_int_range(acfg.get("timeout_seconds"), f"prod_healing.actions.{aname}.timeout_seconds", 1, 120, errs, 30),
-                            "require_migration_safe": bool(acfg.get("require_migration_safe", aname == "rollback_release")),
-                            "allow_loopback": bool(acfg.get("allow_loopback", False)),
+                            "require_migration_safe": _check_bool(
+                                acfg.get("require_migration_safe"),
+                                f"prod_healing.actions.{aname}.require_migration_safe",
+                                errs,
+                                aname == "rollback_release",
+                            ),
+                            "allow_loopback": _check_bool(acfg.get("allow_loopback"), f"prod_healing.actions.{aname}.allow_loopback", errs, False),
                         }
                         if "max_per_window" in acfg:
                             entry["max_per_window"] = _check_int_range(acfg.get("max_per_window"), f"prod_healing.actions.{aname}.max_per_window", 1, 10, errs, 1)
                         if adapter == "webhook":
-                            url_env = str(acfg.get("url_env") or "").strip()
-                            url_lit = str(acfg.get("url") or "").strip()
-                            tok_env = str(acfg.get("token_env") or "").strip()
+                            url_env = acfg.get("url_env").strip() if isinstance(acfg.get("url_env"), str) else ""
+                            url_lit = acfg.get("url").strip() if isinstance(acfg.get("url"), str) else ""
+                            tok_env = acfg.get("token_env").strip() if isinstance(acfg.get("token_env"), str) else ""
                             if not url_env and not url_lit:
                                 errs.append(f"prod_healing.actions.{aname}: webhook requires url_env (or url)")
                             if url_env and not _ENV_NAME_RE.fullmatch(url_env):
                                 errs.append(f"prod_healing.actions.{aname}.url_env must be an uppercase env var name")
-                            if url_lit and not url_lit.startswith(("https://", "http://")):
-                                errs.append(f"prod_healing.actions.{aname}.url must start with https:// or http://")
+                            if acfg.get("url") is not None and not isinstance(acfg.get("url"), str):
+                                errs.append(f"prod_healing.actions.{aname}.url must be a string")
+                            elif url_lit:
+                                _validate_heal_http_url(url_lit, f"prod_healing.actions.{aname}.url", errs)
                             if tok_env and not _ENV_NAME_RE.fullmatch(tok_env):
                                 errs.append(f"prod_healing.actions.{aname}.token_env must be an uppercase env var name")
                             entry["url_env"] = url_env
@@ -3771,15 +4039,18 @@ def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
                                 if bin_name in _DISALLOWED_ARGV_BINS:
                                     errs.append(f"prod_healing.actions.{aname}.argv: shell interpreter '{bin_name}' forbidden")
                                 for aidx, tok in enumerate(argv):
-                                    if _SHELL_META_RE.search(tok):
+                                    if "\x00" in tok or _SHELL_META_RE.search(tok):
                                         errs.append(f"prod_healing.actions.{aname}.argv[{aidx}]: shell metacharacters forbidden")
+                                    if SECRET_RE.search(tok) or high_entropy_secret_hit(tok):
+                                        errs.append(f"prod_healing.actions.{aname}.argv[{aidx}]: literal credentials forbidden; use env_vars")
                                 entry["argv"] = [x.strip() for x in argv]
                             env_allow = acfg.get("env_vars", [])
                             if not isinstance(env_allow, list) or not all(isinstance(x, str) and _ENV_NAME_RE.fullmatch(x.strip()) for x in env_allow):
                                 errs.append(f"prod_healing.actions.{aname}.env_vars must be a list of uppercase env var names")
                             else:
                                 entry["env_vars"] = [x.strip() for x in env_allow]
-                        clean_acts[aname] = entry
+                        if len(errs) == err_before:
+                            clean_acts[aname] = entry
                     pr["actions"] = clean_acts
             brk = pr_raw.get("breaker")
             if brk is not None:
@@ -3791,6 +4062,8 @@ def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
                         "max_mitigations": _check_int_range(brk.get("max_mitigations"), "prod_healing.breaker.max_mitigations", 1, 20, errs, 2),
                     }
 
+    if errs:
+        return default_heal_policy(), errs
     return out, errs
 
 def load_heal_policy(base_ref: str = "", path: str = HEAL_POLICY_PATH) -> tuple[dict, list[str], str]:
@@ -3800,12 +4073,13 @@ def load_heal_policy(base_ref: str = "", path: str = HEAL_POLICY_PATH) -> tuple[
     if base_ref:
         if not ref_exists(base_ref):
             return default_heal_policy(), [f"invalid base ref '{base_ref}' for heal-policy"], "error"
-        raw_txt = git_show_text(base_ref, path)
+        rel = norm_rel_path(path)
+        raw_txt = git_show_text(base_ref, rel) if rel else ""
         if raw_txt:
-            source = f"{base_ref}:{path}"
+            source = f"{base_ref}:{rel}"
     else:
         p = Path(path)
-        if p.is_symlink():
+        if _has_local_symlink_escape(p):
             return default_heal_policy(), [f"{path}: symlink rejected for immutable heal-policy"], "error"
         if p.is_file():
             try:
@@ -3814,17 +4088,22 @@ def load_heal_policy(base_ref: str = "", path: str = HEAL_POLICY_PATH) -> tuple[
             except OSError as exc:
                 return default_heal_policy(), [f"failed to read {path}: {exc}"], "error"
     if not raw_txt.strip():
+        if source != "default":
+            return default_heal_policy(), [f"{source}: empty heal-policy file"], source
         return default_heal_policy(), [], source
+    def _no_nan(tok: str):
+        raise ValueError(f"non-standard JSON constant {tok!r} forbidden")
     try:
-        parsed = json.loads(raw_txt)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw_txt, parse_constant=_no_nan)
+    except (json.JSONDecodeError, ValueError) as exc:
         return default_heal_policy(), [f"{source}: invalid JSON ({exc})"], source
     pol, errs = validate_heal_policy(parsed)
-    return pol, errs, source
+    return (default_heal_policy() if errs else pol), errs, source
 
 def frame_untrusted_evidence(text: str, source: str, *, max_bytes: int = 16384) -> str:
     """Redact secrets, bound size, defang prompt-injection sentinels, and frame in <untrusted_source>."""
-    safe_src = re.sub(r'[^A-Za-z0-9._:/@#+-]+', "_", str(source or "external")).strip("_") or "external"
+    redacted_src = redact_secrets(str(source or "external"))
+    safe_src = re.sub(r'[^A-Za-z0-9._:/@#+-]+', "_", redacted_src).strip("_") or "external"
     redacted = redact_secrets(str(text or ""))
     raw_bytes = redacted.encode("utf-8", errors="replace")
     truncated = False
@@ -3842,7 +4121,7 @@ def _parse_iso_utc(ts: str) -> datetime.datetime | None:
     s = str(ts or "").strip()
     if not s:
         return None
-    if s.endswith("Z"):
+    if s.endswith(("Z", "z")):
         s = s[:-1] + "+00:00"
     try:
         dt = datetime.datetime.fromisoformat(s)
@@ -3866,28 +4145,48 @@ def eval_circuit_breaker(
     events_dir: Path | None = None,
 ) -> dict:
     """Evaluate sliding-window circuit breaker, per-fingerprint attempt cap, and cooldown over verify/events/<shard>.jsonl."""
-    now = (now_utc or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    if now_utc is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    elif now_utc.tzinfo is None:
+        now = now_utc.replace(tzinfo=datetime.timezone.utc)
+    else:
+        now = now_utc.astimezone(datetime.timezone.utc)
     cutoff = now - datetime.timedelta(minutes=max(1, int(window_minutes)))
+    skew_horizon = now + datetime.timedelta(seconds=60)
     atypes = set(action_types)
     evs: list[dict] = []
     safe_shard = re.sub(r"[^A-Za-z0-9._-]+", "-", str(shard or "repo")).strip("-.") or "repo"
     target_name = f"{safe_shard}.jsonl"
+    raw_txt = ""
     if events_dir is not None:
         jf = Path(events_dir) / target_name
-        if jf.is_file():
-            for ln in jf.read_text(encoding="utf-8", errors="replace").splitlines():
-                ln = ln.strip()
-                if not ln:
-                    continue
-                try:
-                    obj = json.loads(ln)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict) and obj.get("type"):
-                    evs.append(obj)
+        if jf.is_file() and not jf.is_symlink():
+            raw_txt = jf.read_text(encoding="utf-8", errors="replace")
     else:
-        all_evs = load_events(ref=ref, include_local_log=False)
-        evs = [e for e in all_evs if str(e.get("type") or "") in atypes]
+        rel_ev = f"verify/events/{target_name}"
+        if ref and ref_exists(ref):
+            raw_txt = git_show_text(ref, rel_ev)
+        elif not ref:
+            jf = Path(rel_ev)
+            if jf.is_file() and not jf.is_symlink():
+                raw_txt = jf.read_text(encoding="utf-8", errors="replace")
+    seen_ids: set[str] = set()
+    for ln in raw_txt.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or not obj.get("type"):
+            continue
+        eid = str(obj.get("id") or "")
+        if eid:
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+        evs.append(obj)
 
     matched: list[tuple[datetime.datetime, dict]] = []
     for ev in evs:
@@ -3899,9 +4198,10 @@ def eval_circuit_breaker(
         matched.append((dt, ev))
     matched.sort(key=lambda pair: pair[0])
 
-    window_events = [(dt, ev) for dt, ev in matched if cutoff <= dt <= now + datetime.timedelta(seconds=60)]
+    window_events = [(dt, ev) for dt, ev in matched if cutoff <= dt <= skew_horizon]
     window_count = len(window_events)
-    breaker_open = window_count >= max(1, int(max_actions))
+    window_limit = max(0, int(max_actions))
+    breaker_open = window_count >= window_limit
 
     fp_norm = str(fingerprint or "").strip().lower()
     fp_count = 0
@@ -3916,16 +4216,18 @@ def eval_circuit_breaker(
     cooldown_active = False
     cooldown_remaining_s = 0
     if cooldown_minutes > 0 and matched:
-        last_dt = matched[-1][0]
-        elapsed_s = (now - last_dt).total_seconds()
-        need_s = float(cooldown_minutes) * 60.0
-        if 0 <= elapsed_s < need_s:
-            cooldown_active = True
-            cooldown_remaining_s = int(need_s - elapsed_s + 0.999)
+        elig_dts = [dt for dt, _ in matched if dt <= skew_horizon]
+        if elig_dts:
+            last_dt = elig_dts[-1]
+            elapsed_s = (now - last_dt).total_seconds()
+            need_s = float(cooldown_minutes) * 60.0
+            if elapsed_s < need_s:
+                cooldown_active = True
+                cooldown_remaining_s = int(math.ceil(need_s - max(0.0, elapsed_s)))
 
     blocked_reasons: list[str] = []
     if breaker_open:
-        blocked_reasons.append(f"circuit_breaker_open ({window_count}/{max_actions} actions in {window_minutes}m)")
+        blocked_reasons.append(f"circuit_breaker_open ({window_count}/{window_limit} actions in {window_minutes}m)")
     if fp_exhausted:
         blocked_reasons.append(f"attempt_cap_reached ({fp_count}/{max_per_fingerprint} for fingerprint {fp_norm})")
     if cooldown_active:
@@ -3935,7 +4237,7 @@ def eval_circuit_breaker(
         "allowed": not blocked_reasons,
         "breaker_open": breaker_open,
         "window_count": window_count,
-        "window_limit": int(max_actions),
+        "window_limit": window_limit,
         "window_minutes": int(window_minutes),
         "fingerprint": fp_norm,
         "fingerprint_count": fp_count,
@@ -3957,7 +4259,8 @@ def format_a2_escalation(
 ) -> str:
     """Format a secret-redacted single-line A2 [ESCALATION] message per docs/OPERATIONS.md §6.3."""
     def _one(s: str) -> str:
-        return _UNICODE_NL_RE.sub(" ", redact_secrets(str(s or ""))).strip()
+        clean = str(s or "").replace("\x00", "")
+        return _UNICODE_NL_RE.sub(" ", defang_untrusted(redact_secrets(clean))).strip()
     hhmm = _one(since_hhmm) or datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M UTC")
     return (
         f"[ESCALATION] {_one(project) or 'repo'}: {_one(what)} since {hhmm}. "
@@ -3974,7 +4277,27 @@ def summarize_heal_state(
     pol, pol_errs, pol_src = load_heal_policy(base_ref=base_ref)
     ci_cfg = pol["ci_healing"]
     pr_cfg = pol["prod_healing"]
+    use_ref_files = bool(events_dir is None and base_ref and ref_exists(base_ref) and rev_sha(base_ref) != rev_sha("HEAD"))
     evs = load_events(since_days=since_days, ref=("" if events_dir is not None else base_ref), include_local_log=False, events_dir=events_dir)
+    local_ev_dir = Path("verify/events")
+    merge_local_heal = bool(
+        events_dir is None
+        and not use_ref_files
+        and base_ref
+        and (
+            (local_ev_dir / "ci-heal.jsonl").is_file()
+            or (local_ev_dir / "prod-heal.jsonl").is_file()
+        )
+    )
+    if merge_local_heal:
+        seen_ids = {str(e.get("id") or "") for e in evs if e.get("id")}
+        for lev in load_events(since_days=since_days, ref="", include_local_log=False, events_dir=local_ev_dir):
+            lid = str(lev.get("id") or "")
+            if lid and lid in seen_ids:
+                continue
+            if lid:
+                seen_ids.add(lid)
+            evs.append(lev)
     ci_reruns = ci_fixes = ci_reverts = ci_escalations = 0
     prod_mitigations = prod_escalations = 0
     blocked_shas: list[str] = []
@@ -4013,8 +4336,48 @@ def summarize_heal_state(
         ref=("" if events_dir is not None else base_ref),
         events_dir=events_dir,
     )
-    repair_packets = sorted(p.as_posix() for p in Path("handoffs").glob("ci-heal-*.md")) if Path("handoffs").is_dir() else []
-    incidents = sorted(p.as_posix() for p in Path("verify/incidents").glob("INC-*.md")) if Path("verify/incidents").is_dir() else []
+    if merge_local_heal:
+        if (local_ev_dir / "ci-heal.jsonl").is_file():
+            ci_loc = eval_circuit_breaker(
+                "ci-heal",
+                window_minutes=ci_cfg["breaker"]["window_minutes"],
+                max_actions=ci_cfg["breaker"]["max_actions"],
+                action_types=("ci_rerun", "ci_healed", "ci_revert", "ci_rebased"),
+                events_dir=local_ev_dir,
+            )
+            ci_brk["breaker_open"] = bool(ci_brk["breaker_open"] or ci_loc["breaker_open"])
+        if (local_ev_dir / "prod-heal.jsonl").is_file():
+            pr_loc = eval_circuit_breaker(
+                "prod-heal",
+                window_minutes=pr_cfg["breaker"]["window_minutes"],
+                max_actions=pr_cfg["breaker"]["max_mitigations"],
+                action_types=("prod_mitigation",),
+                cooldown_minutes=pr_cfg["cooldown_minutes"],
+                events_dir=local_ev_dir,
+            )
+            pr_brk["breaker_open"] = bool(pr_brk["breaker_open"] or pr_loc["breaker_open"])
+            pr_brk["cooldown_active"] = bool(pr_brk["cooldown_active"] or pr_loc["cooldown_active"])
+    if use_ref_files:
+        repair_packets: list[str] = []
+        incidents: list[str] = []
+        ls = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", base_ref, "handoffs/", "verify/incidents/"],
+            capture_output=True,
+        )
+        if ls.returncode == 0:
+            for raw in ls.stdout.split(b"\0"):
+                if not raw:
+                    continue
+                p = raw.decode("utf-8", errors="replace")
+                if re.fullmatch(r"handoffs/ci-heal-[^/]+\.md", p):
+                    repair_packets.append(p)
+                elif re.fullmatch(r"verify/incidents/INC-[^/]+\.md", p):
+                    incidents.append(p)
+            repair_packets.sort()
+            incidents.sort()
+    else:
+        repair_packets = sorted(p.as_posix() for p in Path("handoffs").glob("ci-heal-*.md")) if Path("handoffs").is_dir() else []
+        incidents = sorted(p.as_posix() for p in Path("verify/incidents").glob("INC-*.md")) if Path("verify/incidents").is_dir() else []
     return {
         "policy_source": pol_src,
         "policy_errors": pol_errs,

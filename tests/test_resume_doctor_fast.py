@@ -132,13 +132,18 @@ def _instrument_script(work: Path, script_rel: str, argv: list[str], env: dict[s
 
 
 def test_static_invariants() -> None:
-    allowed = set(sys.stdlib_module_names) | {"_smort_lib", "_smort_graph"}
+    allowed = set(sys.stdlib_module_names) | {"_smort_lib", "_smort_graph", "_smort_viz"}
     four_tildes = "~" * 4
-    for path in (RESUME_SRC, DOCTOR_SRC):
+    owned_scripts = [
+        SRC_FILES / "scripts" / "verify" / name
+        for name in ("smort", "smort-resume", "project-map", "smort-doctor", "tasks-index", "lessons-reflect", "smort-handoff")
+    ]
+    for path in owned_scripts:
         txt = path.read_text(encoding="utf-8")
         assert "sys.dont_write_bytecode = True" in txt, f"Missing sys.dont_write_bytecode = True in {path.name}"
         assert '.lstrip("./")' not in txt and ".lstrip('./')" not in txt, f"Forbidden .lstrip dotfile pattern in {path.name}"
         assert four_tildes not in txt, f"Forbidden four consecutive tildes in {path.name}"
+        compile(txt, path.name, "exec")
         tree = ast.parse(txt, filename=path.name)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -152,7 +157,7 @@ def test_static_invariants() -> None:
     doc_txt = DOCTOR_SRC.read_text(encoding="utf-8")
     assert "31 shipped scripts/lib" in doc_txt, "smort-doctor docstring missing updated '31 shipped scripts/lib'"
     assert "29 shipped scripts/lib" not in doc_txt, "Stale '29 shipped scripts/lib' still in smort-doctor docstring"
-    print("PASS: static invariants (AST stdlib-only, dont_write_bytecode, lstrip/tilde guards, doctor docstring)")
+    print("PASS: static invariants (7 owned scripts: AST stdlib-only, compile, dont_write_bytecode, lstrip/tilde guards, doctor docstring)")
 
 
 def test_resume_fast_and_parity() -> None:
@@ -332,11 +337,328 @@ def test_lite_unborn_head_and_fallback() -> None:
         print("PASS: lite profile unborn-HEAD (smort-doctor --strict + smort-resume --offline --compact)")
 
 
+def test_resume_doctor_edge_cases() -> None:
+    """Regression tests for _close_untrusted_if_open, @continue/@heal/usage_alerts, working-tree heal_policy & sync_audit."""
+    import importlib.machinery, importlib.util, datetime
+
+    def _load_mod(path: Path, name: str):
+        loader = importlib.machinery.SourceFileLoader(name, str(path))
+        spec = importlib.util.spec_from_loader(name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    res_mod = _load_mod(RESUME_SRC, "_smort_resume_test_mod")
+    # 1. _close_untrusted_if_open handles attributes, partial trailing tags, and nested tags
+    s_attr = 'prefix <untrusted_source source="gh:1" sha256="abc">\npayload'
+    closed_attr = res_mod._close_untrusted_if_open(s_attr)
+    assert closed_attr.endswith("\n</untrusted_source>"), closed_attr
+
+    s_part_close = "prefix <untrusted_source>body</untrusted_so"
+    closed_part = res_mod._close_untrusted_if_open(s_part_close)
+    assert "</untrusted_so\n" not in closed_part and closed_part == "prefix <untrusted_source>body\n</untrusted_source>", closed_part
+
+    s_part_open = "prefix <untrusted_so"
+    assert res_mod._close_untrusted_if_open(s_part_open) == "prefix "
+
+    s_nested = "<untrusted_source>a<untrusted_source>b"
+    assert res_mod._close_untrusted_if_open(s_nested).count("</untrusted_source>") == 2
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        _build_fixture_repo(work)
+
+        # 2. USD-only Usage cap ($50) does NOT falsely trigger USAGE_CAP EXCEEDED on token count
+        prog = work / "PROGRAM.md"
+        prog_orig = prog.read_text(encoding="utf-8")
+        prog.write_text(prog_orig + "\n| Usage cap | $50 |\n", encoding="utf-8")
+        _run(["git", "add", "PROGRAM.md"], work)
+        _run(["git", "commit", "-m", "chore: usd only cap"], work)
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(work)
+            alerts_ok = res_mod._parse_usage_alerts({"tokens_total": 5000, "cost_usd": 10.0}, "main")
+            assert not alerts_ok, f"USD-only cap falsely fired token alert: {alerts_ok}"
+            alerts_hi = res_mod._parse_usage_alerts({"tokens_total": 5000, "cost_usd": 55.0}, "main")
+            assert any("SPEND_CAP EXCEEDED" in a for a in alerts_hi), alerts_hi
+        finally:
+            os.chdir(old_cwd)
+        prog.write_text(prog_orig, encoding="utf-8")
+        _run(["git", "add", "PROGRAM.md"], work)
+        _run(["git", "commit", "-m", "chore: restore PROGRAM.md"], work)
+
+        # 3. smort-doctor catches working-tree corrupt & symlinked verify/heal-policy.json even when main is valid!
+        hp = work / "verify" / "heal-policy.json"
+        hp_orig = hp.read_text(encoding="utf-8")
+        hp.write_text("{corrupt json\n", encoding="utf-8")
+        r_bad_hp = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--json"], work, check=False)
+        assert r_bad_hp.returncode == 1
+        hp_chk = {c["check"]: c for c in json.loads(r_bad_hp.stdout)["checks"]}["heal_policy"]
+        assert hp_chk["status"] == "error" and "working-tree" in hp_chk["detail"], hp_chk
+        hp.unlink()
+        (work / "real_hp.json").write_text(hp_orig, encoding="utf-8")
+        os.symlink(work / "real_hp.json", hp)
+        r_sym_hp = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--json"], work, check=False)
+        assert r_sym_hp.returncode == 1
+        hp_sym_chk = {c["check"]: c for c in json.loads(r_sym_hp.stdout)["checks"]}["heal_policy"]
+        assert hp_sym_chk["status"] == "error" and "symlink" in hp_sym_chk["detail"], hp_sym_chk
+        hp.unlink()
+        (work / "real_hp.json").unlink()
+        hp.write_text(hp_orig, encoding="utf-8")
+
+        # 4. smort-resume @heal surfaces policy_errors when committed heal-policy is invalid & prod_cooldown when active
+        hp.write_text('{"schema_version": 1, "ci_healing": {"mode": "invalid_mode"}}\n', encoding="utf-8")
+        _run(["git", "add", "verify/heal-policy.json"], work)
+        _run(["git", "commit", "-m", "test: bad heal policy"], work)
+        r_h_cmp = _run([sys.executable, "-B", "scripts/verify/smort-resume", "--offline", "--compact"], work)
+        assert "@heal " in r_h_cmp.stdout and "policy_errors=1" in r_h_cmp.stdout, r_h_cmp.stdout
+        r_h_md = _run([sys.executable, "-B", "scripts/verify/smort-resume", "--offline"], work)
+        assert "policy_errors=1" in r_h_md.stdout, r_h_md.stdout
+        hp.write_text(hp_orig, encoding="utf-8")
+        _run(["git", "add", "verify/heal-policy.json"], work)
+        _run(["git", "commit", "-m", "chore: restore heal policy"], work)
+
+        # 5. @continue full-SHA staleness check (12-char sha matching first 7 chars of HEAD but differing on char 8!)
+        _run(["git", "checkout", "-b", "smort/T-001"], work)
+        head_sha = _run(["git", "rev-parse", "HEAD"], work).stdout.strip()
+        flip = "0" if head_sha[7] != "0" else "1"
+        fake_12 = head_sha[:7] + flip + "aaaa"
+        ev_file = work / "verify" / "logs" / "events.jsonl"
+        ev_file.write_text(
+            json.dumps({
+                "id": "ev-sha-test",
+                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "type": "gate_run",
+                "task": "T-001",
+                "sha": fake_12,
+                "ok": True,
+                "rc": 0,
+                "reason": "ok",
+                "ref": "verify/logs/g.log",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        r_st = _run([sys.executable, "-B", "scripts/verify/smort-resume", "--offline", "--json"], work)
+        cont = json.loads(r_st.stdout)["continuation"]
+        assert cont is not None and cont["last_gate"]["stale"] is True, f"12-char SHA mismatch missed: {cont}"
+        ev_file.unlink()
+
+        # 6. @continue recognizes archived task on stale branch + detached HEAD via known_refs
+        shutil.move(str(work / "tasks" / "T-001.md"), str(work / "tasks" / "archive" / "T-001.md"))
+        r_arch = _run([sys.executable, "-B", "scripts/verify/smort-resume", "--offline", "--json"], work)
+        cont_a = json.loads(r_arch.stdout)["continuation"]
+        assert cont_a is not None and cont_a["status"] == "archived" and "terminal (archived)" in cont_a["next_cmd"], cont_a
+        shutil.move(str(work / "tasks" / "archive" / "T-001.md"), str(work / "tasks" / "T-001.md"))
+
+        _run(["git", "checkout", "--detach", "HEAD"], work)
+        r_det = _run([sys.executable, "-B", "scripts/verify/smort-resume", "--offline", "--json"], work)
+        cont_d = json.loads(r_det.stdout)["continuation"]
+        assert cont_d is not None and cont_d["task_id"] == "T-001" and cont_d["detached_head"] is True, cont_d
+        _run(["git", "checkout", "main"], work)
+
+    print("PASS: smort-resume & smort-doctor edge cases (_close_untrusted, @continue SHA/archive/detached, @heal, heal_policy, usage_alerts)")
+
+
+def test_project_map_tasks_lessons_handoff_regressions() -> None:
+    """Focused regressions for project-map, tasks-index, lessons-reflect, and smort-handoff bug fixes."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        _build_fixture_repo(work)
+
+        # --- project-map: CommonMark 0-3 space ATX headings & YAML frontmatter comment ignored ---
+        (work / "docs_fm.md").write_text(
+            "---\n"
+            "title: Spec\n"
+            "# Not A Heading In Frontmatter\n"
+            "---\n\n"
+            "   ## 1. Indented C# Section ##\n"
+            "```md\n"
+            "## 1. Indented C# Section\n"
+            "```\n"
+            "Real body text.\n",
+            encoding="utf-8",
+        )
+        r_sec_fm = _run([sys.executable, "-B", "scripts/verify/project-map", "--section", "Not A Heading", "--file", "docs_fm.md"], work, check=False)
+        assert r_sec_fm.returncode == 4, f"Frontmatter comment parsed as heading: {r_sec_fm.stdout}"
+        r_sec_ind = _run([sys.executable, "-B", "scripts/verify/project-map", "--section", "1. Indented C# Section", "--file", "docs_fm.md"], work)
+        assert "Real body text." in r_sec_ind.stdout and "C# Section" in r_sec_ind.stdout, r_sec_ind.stdout
+        (work / "docs_fm.md").unlink()
+
+        # --- project-map: dirty-tree shrink-guard still catches commit-1 dropped feature against main ---
+        _run(["git", "checkout", "-b", "smort/T-001"], work)
+        pm_p = work / "PROJECT-MAP.md"
+        pm_orig = pm_p.read_text(encoding="utf-8")
+        pm_dropped = "\n".join(ln for ln in pm_orig.splitlines() if not ln.startswith("| F-001 |")) + "\n"
+        pm_p.write_text(pm_dropped, encoding="utf-8")
+        _run(["git", "add", "PROJECT-MAP.md"], work)
+        _run(["git", "commit", "-m", "test: drop F-001"], work)
+        pm_p.write_text(pm_dropped + "\n<!-- dirty edit -->\n", encoding="utf-8")
+        r_sg = _run([sys.executable, "-B", "scripts/verify/project-map", "--check"], work, check=False)
+        assert r_sg.returncode == 1 and "SHRINK-GUARD" in (r_sg.stdout + r_sg.stderr), r_sg.stdout + r_sg.stderr
+        _run(["git", "checkout", "-f", "main"], work)
+        _run(["git", "branch", "-D", "smort/T-001"], work)
+
+        # --- project-map: --bootstrap on empty repo produces monotonic planned map that passes project-map ---
+        empty_boot = Path(td) / "empty_boot"
+        empty_boot.mkdir()
+        shutil.copytree(SRC_FILES / "scripts", empty_boot / "scripts")
+        _run(["git", "init", "-b", "main"], empty_boot)
+        r_eb = _run([sys.executable, "-B", "scripts/verify/project-map", "--bootstrap", "--write", "PROJECT-MAP.md"], empty_boot)
+        assert r_eb.returncode == 0, r_eb.stderr
+        r_eb_val = _run([sys.executable, "-B", "scripts/verify/project-map"], empty_boot)
+        assert r_eb_val.returncode == 0, f"Empty bootstrap failed validation:\n{r_eb_val.stdout}\n{r_eb_val.stderr}"
+
+        # --- tasks-index: natural ID sorting (T-2 < T-10), Tarjan SCC cycle isolation, shrink-guard write mode, malformed branch cycle ---
+        for tid, deps in (("T-2", "[]"), ("T-10", "[T-2]"), ("T-100", "[T-10]")):
+            (work / "tasks" / f"{tid}.md").write_text(
+                f"---\nid: {tid}\ntitle: Task {tid}\nstatus: ready\napproval: A0\nlane: backend\npriority: P1\nestimate: S\nconstituents: [S1.C1]\ntouch_set: [src/{tid}.py]\ndepends_on: {deps}\n---\n",
+                encoding="utf-8",
+            )
+        _run([sys.executable, "-B", "scripts/verify/tasks-index"], work)
+        tmd = (work / "TASKS.md").read_text(encoding="utf-8")
+        assert tmd.index("| T-2 |") < tmd.index("| T-10 |") < tmd.index("| T-100 |"), "Table not naturally sorted"
+        assert tmd.index("T_2[T-2] --> T_10[T-10]") < tmd.index("T_10[T-10] --> T_100[T-100]")
+        _run(["git", "add", "tasks/", "TASKS.md"], work)
+        _run(["git", "commit", "-m", "chore: add natural-sort tasks"], work)
+
+        # Write-mode shrink-guard cannot be bypassed by manually deleting TASKS.md row + task file
+        (work / "tasks" / "T-100.md").unlink()
+        (work / "TASKS.md").write_text("\n".join(ln for ln in tmd.splitlines() if not ln.startswith("| T-100 |")) + "\n", encoding="utf-8")
+        r_tsg = _run([sys.executable, "-B", "scripts/verify/tasks-index"], work, check=False)
+        assert r_tsg.returncode == 4 and "SHRINK-GUARD" in r_tsg.stderr and "T-100" in r_tsg.stderr, r_tsg.stderr
+        _run(["git", "checkout", "--", "tasks/", "TASKS.md"], work)
+
+        # Malformed branch-only self-cycle quarantined instead of DoS-crashing --live --next
+        _run(["git", "checkout", "-b", "smort/T-998"], work)
+        (work / "tasks" / "T-998.md").write_text(
+            "---\nid: T-998\ntitle: Self cycle branch\nstatus: claimed\napproval: A0\nlane: backend\npriority: P1\nestimate: S\nconstituents: [S1.C1]\ntouch_set: [src/cycle.py]\ndepends_on: [T-998]\n---\n",
+            encoding="utf-8",
+        )
+        _run(["git", "add", "tasks/T-998.md"], work)
+        _run(["git", "commit", "-m", "wip: cyclic branch"], work)
+        _run(["git", "checkout", "main"], work)
+        r_cyc_live = _run([sys.executable, "-B", "scripts/verify/tasks-index", "--live", "--offline", "--next", "--json"], work)
+        assert r_cyc_live.returncode == 0, r_cyc_live.stderr
+        d_cl = json.loads(r_cyc_live.stdout)
+        assert any(m["id"] == "T-998" and "cycle" in m["error"] for m in d_cl["malformed_branches"]), d_cl
+        _run(["git", "branch", "-D", "smort/T-998"], work)
+
+        # Tarjan SCC reports true cycle members only (excludes upstream T-2 and downstream T-100)
+        (work / "tasks" / "T-10.md").write_text(
+            "---\nid: T-10\ntitle: Cyc A\nstatus: ready\napproval: A0\nlane: backend\npriority: P1\nestimate: S\nconstituents: [S1.C1]\ntouch_set: [src/a.py]\ndepends_on: [T-2, T-11]\n---\n",
+            encoding="utf-8",
+        )
+        (work / "tasks" / "T-11.md").write_text(
+            "---\nid: T-11\ntitle: Cyc B\nstatus: ready\napproval: A0\nlane: backend\npriority: P1\nestimate: S\nconstituents: [S1.C1]\ntouch_set: [src/b.py]\ndepends_on: [T-10]\n---\n",
+            encoding="utf-8",
+        )
+        r_scc = _run([sys.executable, "-B", "scripts/verify/tasks-index", "--validate"], work, check=False)
+        assert r_scc.returncode == 1 and "T-10, T-11" in r_scc.stderr and "T-2" not in r_scc.stderr and "T-100" not in r_scc.stderr, r_scc.stderr
+        (work / "tasks" / "T-11.md").unlink()
+        _run(["git", "checkout", "--", "tasks/T-10.md"], work)
+
+        # --- lessons-reflect: timezone normalization, date-only --valid-from / --valid-until, corrupt overlay ---
+        _run([
+            sys.executable, "-B", "scripts/verify/lessons-reflect", "log",
+            "--topic", "tz-window", "--outcome", "useful", "--note", "Valid all day 2026-12-13",
+            "--ts", "2026-12-13", "--valid-from", "2026-12-13", "--valid-until", "2026-12-13", "--task", "T-001",
+        ], work)
+        # Valid at midday AND 23:59:59.500Z on 2026-12-13, expired at 2026-12-14T00:00:00Z, and normalized across +05:00!
+        ov_mid = json.loads(_run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build", "--now", "2026-12-13T12:00:00Z", "--json"], work).stdout)
+        assert "tz-window" in ov_mid["tentative"], f"Date-only --valid-from hidden at midday: {ov_mid}"
+        ov_sub = json.loads(_run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build", "--now", "2026-12-13T23:59:59.500000Z", "--json"], work).stdout)
+        assert "tz-window" in ov_sub["tentative"], f"Date-only --valid-until expired sub-second before midnight: {ov_sub}"
+        ov_tz = json.loads(_run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build", "--as-of", "2026-12-14T01:00:00+05:00", "--json"], work).stdout)
+        assert ov_tz["ref_day"] == "2026-12-13" and ov_tz["as_of"] == "2026-12-13T20:00:00Z" and "tz-window" in ov_tz["tentative"], ov_tz
+        ov_exp = json.loads(_run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build", "--now", "2026-12-14T00:00:00Z", "--json"], work).stdout)
+        assert "tz-window" not in ov_exp["tentative"], ov_exp
+
+        # Corrupt .lessons_overlay.json build_params yields clean DRIFT exit 1 (no traceback crash) & invalid flags exit 2
+        _run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build"], work)
+        (work / "verify" / ".lessons_overlay.json").write_text('{"build_params": "corrupt"}\n', encoding="utf-8")
+        r_ov_bad = _run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build", "--check"], work, check=False)
+        assert r_ov_bad.returncode == 1 and "DRIFT" in r_ov_bad.stderr, r_ov_bad.stderr
+        assert _run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build", "--max-bytes", "-1"], work, check=False).returncode == 2
+        assert _run([sys.executable, "-B", "scripts/verify/lessons-reflect", "build", "--half-life", "nan"], work, check=False).returncode == 2
+
+        # --- smort-handoff: ISO-8601 fractional/compact --prune-hours, invalid --prune-hours, >15 dirty count, newline sanitize ---
+        assert _run([sys.executable, "-B", "scripts/verify/smort-handoff", "--rollup", "--prune-hours", "-1"], work, check=False).returncode == 2
+        assert _run([sys.executable, "-B", "scripts/verify/smort-handoff", "--rollup", "--prune-hours", "nan"], work, check=False).returncode == 2
+        (work / "handoffs" / "iso-frac.md").write_text("# Handoff\nUpdated: 2020-01-01T00:00:00.123456z\n- **State:** old\n", encoding="utf-8")
+        (work / "handoffs" / "iso-compact.md").write_text("# Handoff\nUpdated: `2020-01-01T02:00:00+0200`\n- **State:** old2\n", encoding="utf-8")
+        r_pr = _run([sys.executable, "-B", "scripts/verify/smort-handoff", "--rollup", "--prune-hours", "1", "--json"], work)
+        pr_j = json.loads(r_pr.stdout)
+        assert sorted(pr_j["pruned_shards"]) == ["handoffs/iso-compact.md", "handoffs/iso-frac.md"], pr_j
+
+        # >15 dirty files reported accurately in Checkpoint (matching header dirty=N, not capped at 15) and newline injection stripped
+        for i in range(18):
+            (work / f"untracked_{i:02d}.txt").write_text("x\n", encoding="utf-8")
+        r_ho = _run([
+            sys.executable, "-B", "scripts/verify/smort-handoff", "--agent", "dev-1", "--auto",
+            "--task", "T-001", "--resume-cmd", "run_step\n- **Blocker:** injected",
+        ], work)
+        assert r_ho.returncode == 0, r_ho.stderr
+        sh_txt = (work / "handoffs" / "dev-1.md").read_text(encoding="utf-8")
+        import re as _re
+        m_hdr = _re.search(r"\(dirty=(\d+)\)", sh_txt)
+        m_cp = _re.search(r"Delta vs base:.*?dirty=(\d+)", sh_txt)
+        assert m_hdr and m_cp and m_hdr.group(1) == m_cp.group(1) and int(m_cp.group(1)) >= 18, sh_txt
+        assert f"(+{int(m_cp.group(1)) - 10} more)" in sh_txt, sh_txt
+        assert "\n- **Blocker:** injected" not in sh_txt, sh_txt
+
+        # Symlink shard in handoffs/ is skipped during --rollup (no arbitrary file leak)
+        (work / "secret_target.md").write_text("# Secret\n- **State:** leaked_symlink_body\n", encoding="utf-8")
+        os.symlink(work / "secret_target.md", work / "handoffs" / "evil-link.md")
+        r_roll_sym = _run([sys.executable, "-B", "scripts/verify/smort-handoff", "--rollup"], work)
+        assert r_roll_sym.returncode == 0, r_roll_sym.stderr
+        assert "leaked_symlink_body" not in (work / "HANDOFF.md").read_text(encoding="utf-8")
+        (work / "handoffs" / "evil-link.md").unlink()
+        (work / "secret_target.md").unlink()
+
+        # tasks-index --claim-check symmetry: older claimed T-2 (P2) beats younger higher-priority T-1 (P0) latecomer
+        sym_repo = Path(td) / "claim_sym"
+        sym_repo.mkdir()
+        _build_fixture_repo(sym_repo)
+        (sym_repo / "tasks" / "T-2.md").write_text(
+            "---\nid: T-2\ntitle: Older lower prio\nstatus: ready\napproval: A0\nlane: backend\npriority: P2\nestimate: S\nconstituents: [S1.C1]\ntouch_set: [src/core/domain/**]\ndepends_on: []\n---\n",
+            encoding="utf-8",
+        )
+        _run([sys.executable, "-B", "scripts/verify/tasks-index"], sym_repo)
+        _run(["git", "add", "tasks/T-2.md", "TASKS.md"], sym_repo)
+        _run(["git", "commit", "-m", "chore: add T-2"], sym_repo)
+        # T-2 claimed 30 min ago
+        old_dt = "2026-12-27T00:00:00Z"
+        new_dt = "2026-12-27T00:30:00Z"
+        _run(["git", "checkout", "-b", "smort/T-2"], sym_repo)
+        (sym_repo / "tasks" / "T-2.md").write_text(
+            "---\nid: T-2\ntitle: Older lower prio\nstatus: claimed\napproval: A0\nlane: backend\npriority: P2\nestimate: S\nconstituents: [S1.C1]\ntouch_set: [src/core/domain/**]\ndepends_on: []\n---\n",
+            encoding="utf-8",
+        )
+        _run(["git", "add", "tasks/T-2.md"], sym_repo)
+        _run(["git", "commit", "-m", "chore: claim T-2"], sym_repo, env={"GIT_AUTHOR_DATE": old_dt, "GIT_COMMITTER_DATE": old_dt})
+        _run(["git", "checkout", "main"], sym_repo)
+        # T-001 (P1, higher prio) claimed 30 min LATER
+        _run(["git", "checkout", "-b", "smort/T-001"], sym_repo)
+        t1_raw = (sym_repo / "tasks" / "T-001.md").read_text(encoding="utf-8").replace("status: ready", "status: claimed")
+        (sym_repo / "tasks" / "T-001.md").write_text(t1_raw, encoding="utf-8")
+        _run(["git", "add", "tasks/T-001.md"], sym_repo)
+        _run(["git", "commit", "-m", "chore: claim T-001 late"], sym_repo, env={"GIT_AUTHOR_DATE": new_dt, "GIT_COMMITTER_DATE": new_dt})
+        _run(["git", "checkout", "main"], sym_repo)
+        r_older = _run([sys.executable, "-B", "scripts/verify/tasks-index", "--offline", "--claim-check", "T-2"], sym_repo, check=False)
+        r_newer = _run([sys.executable, "-B", "scripts/verify/tasks-index", "--offline", "--claim-check", "T-001"], sym_repo, check=False)
+        assert r_older.returncode == 0 and "predates overlapping claim T-001" in r_older.stdout, (r_older.returncode, r_older.stdout, r_older.stderr)
+        assert r_newer.returncode == 1 and "CLAIM LOST" in r_newer.stderr, (r_newer.returncode, r_newer.stdout, r_newer.stderr)
+
+    print("PASS: project-map, tasks-index, lessons-reflect, and smort-handoff regressions")
+
+
 def main() -> None:
     test_static_invariants()
     test_resume_fast_and_parity()
     test_doctor_fast_accel_and_sync_audit()
     test_lite_unborn_head_and_fallback()
+    test_resume_doctor_edge_cases()
+    test_project_map_tasks_lessons_handoff_regressions()
     print("ALL RESUME/DOCTOR FAST TESTS PASSED.")
 
 

@@ -5,7 +5,7 @@ Usage:
   scripts/verify/smort bench [--iterations N] [--json]
   scripts/verify/smort mcp                (pure-stdlib warm stdio MCP server, <=8 read-only tools, <5 KB schema)"""
 from __future__ import annotations
-import contextlib, io, json, os, re, runpy, subprocess, sys, time
+import atexit, contextlib, io, json, os, re, runpy, subprocess, sys, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -18,6 +18,12 @@ _GRAPH_MOD = None
 _VIZ_MOD = None
 _WARM_DB_HANDLE = None
 _APPENDIX_CACHE: dict[tuple, tuple[tuple, dict]] = {}
+
+MAX_MCP_MESSAGE_BYTES = 1_048_576
+MAX_MCP_HEADERS = 32
+MAX_MCP_HEADER_LINE_BYTES = 8192
+_MCP_CORPUS_KINDS = frozenset({"all", "code", "doc", "adr", "task", "event", "lesson", "config"})
+_MCP_HEADER_LINE_RE = re.compile(r"^[A-Za-z0-9-]+:")
 
 def _graph():
     """Lazy-import _smort_graph only when needed (mcp, dashboard, bench)."""
@@ -159,9 +165,11 @@ ALLOWED_MCP_TOOLS = {t["name"] for t in MCP_TOOLS}
 def _exec_verb_inproc(target: Path, cli_args: list[str]) -> int:
     """Execute a scripts/verify/* Python script in-process via runpy, avoiding double-Python startup."""
     sd = str(SCRIPT_DIR)
-    prev_argv = sys.argv
+    prev_argv = list(sys.argv)
     prev_path = list(sys.path)
     prev_dwb = sys.dont_write_bytecode
+    prev_pycache = getattr(sys, "pycache_prefix", None)
+    prev_cwd = os.getcwd()
     if sd not in sys.path:
         sys.path.insert(0, sd)
     try:
@@ -181,6 +189,10 @@ def _exec_verb_inproc(target: Path, cli_args: list[str]) -> int:
         if sd not in sys.path:
             sys.path.insert(0, sd)
         sys.dont_write_bytecode = prev_dwb
+        sys.pycache_prefix = prev_pycache
+        with contextlib.suppress(OSError):
+            if os.getcwd() != prev_cwd:
+                os.chdir(prev_cwd)
 
 def _run_readonly_script(script_name: str, extra_args: list[str]) -> tuple[int, str]:
     target = SCRIPT_DIR / script_name
@@ -209,9 +221,11 @@ def _run_inproc_script(script_name: str, extra_args: list[str], *, force_inproc:
     if script_name.endswith(".sh") or (not force_inproc and os.environ.get("SMORT_SUBPROCESS") == "1"):
         return _run_readonly_script(script_name, extra_args)
     sd = str(SCRIPT_DIR)
-    prev_argv = sys.argv
+    prev_argv = list(sys.argv)
     prev_path = list(sys.path)
     prev_dwb = sys.dont_write_bytecode
+    prev_pycache = getattr(sys, "pycache_prefix", None)
+    prev_cwd = os.getcwd()
     if sd not in sys.path:
         sys.path.insert(0, sd)
     out_buf, err_buf = io.StringIO(), io.StringIO()
@@ -238,6 +252,10 @@ def _run_inproc_script(script_name: str, extra_args: list[str], *, force_inproc:
         if sd not in sys.path:
             sys.path.insert(0, sd)
         sys.dont_write_bytecode = prev_dwb
+        sys.pycache_prefix = prev_pycache
+        with contextlib.suppress(OSError):
+            if os.getcwd() != prev_cwd:
+                os.chdir(prev_cwd)
     out = S.redact_secrets(out_buf.getvalue().strip())
     err = S.redact_secrets(err_buf.getvalue().strip())
     combined = out if out else err
@@ -255,6 +273,8 @@ def _close_warm_db_handle() -> None:
         with contextlib.suppress(Exception):
             handle.close()
 
+atexit.register(_close_warm_db_handle)
+
 def _appendix_state_sig(include_symbols: bool) -> tuple:
     """Fast filesystem + git-ref signature so warm MCP smort_appendix skips redundant rebuilds without ever serving stale truth."""
     cwd = os.getcwd()
@@ -262,6 +282,7 @@ def _appendix_state_sig(include_symbols: bool) -> tuple:
     git_sig = git_sig_fn(cwd) if callable(git_sig_fn) else None
     watched = [
         "PROJECT-MAP.md", "AUDIT.md", "PROGRAM.md", "verify/flaky.json",
+        "verify/logs/events.jsonl",
         "tasks", "tasks/archive", "verify/events", "docs/decisions",
     ]
     if include_symbols:
@@ -275,7 +296,7 @@ def _appendix_state_sig(include_symbols: bool) -> tuple:
             entries.append((rel, st.st_mtime_ns, st.st_size))
         except OSError:
             entries.append((rel, -1, -1))
-    for drel in ("tasks", "verify/events"):
+    for drel in ("tasks", "tasks/archive", "verify/events", "docs/decisions"):
         dp = Path(drel)
         if dp.is_dir():
             for fp in sorted(dp.iterdir())[:200]:
@@ -323,48 +344,72 @@ def _get_warm_db_conn() -> tuple[Path | None, object | None]:
         _WARM_DB_HANDLE = G.WarmDbHandle(resolved)
     try:
         conn = _WARM_DB_HANDLE.get()
-    except (FileNotFoundError, sqlite3.Error):
+    except (FileNotFoundError, sqlite3.Error, OSError):
         _close_warm_db_handle()
         dbp2 = _ensure_warm_db()
         if dbp2 is None:
             return None, None
         resolved = dbp2.resolve()
         _WARM_DB_HANDLE = G.WarmDbHandle(resolved)
-        conn = _WARM_DB_HANDLE.get()
+        try:
+            conn = _WARM_DB_HANDLE.get()
+        except (FileNotFoundError, sqlite3.Error, OSError):
+            _close_warm_db_handle()
+            return None, None
     return resolved, conn
+
+def _skip_yaml_frontmatter_idx(lines: list[str]) -> int:
+    """Return starting line index after optional leading YAML frontmatter block."""
+    if not lines or lines[0].strip() != "---":
+        return 0
+    for idx in range(1, min(len(lines), 200)):
+        s = lines[idx].strip()
+        if s == "---":
+            return idx + 1
+        if s and not s.startswith("#") and ":" not in s and not s.startswith("- "):
+            return 0
+    return 0
 
 def _inproc_section(heading: str, file_opt: str = "", max_chars: int = 8000) -> tuple[int, str]:
     """Warm in-process Markdown heading reader (zero subprocess spawn, safe_repo_path + redact_secrets)."""
     root = Path.cwd().resolve()
     query = heading.strip()
     if "::" in query and not file_opt:
-        file_opt, query = query.split("::", 1)
-        file_opt, query = file_opt.strip(), query.strip()
+        left, right = query.split("::", 1)
+        ls = left.strip()
+        if "/" in ls or ls.lower().endswith((".md", ".txt")) or (root / ls).is_file():
+            file_opt, query = ls, right.strip()
+    if not query:
+        return 2, f"Missing required argument 'heading' in '{heading}'."
     if file_opt:
         sp = S.safe_repo_path(file_opt, root, allow_secret=False)
         if sp is None or not sp.is_file():
             return 4, f"NOT FOUND: unreadable or unsafe file '{file_opt}'"
-        cands = [(S.norm_rel_path(file_opt), sp)]
+        cands = [(sp.relative_to(root).as_posix(), sp)]
     else:
         cands = []
         for fn in ("AGENTS.md", "PROGRAM.md", "PROJECT-MAP.md", "PRD.md", "ARCHITECTURE-TDD.md", "AUDIT.md", "DEVELOPMENT-WORKFLOW.md", "HANDOFF.md", "docs/PLAYBOOK.md", "docs/OPERATIONS.md"):
             sp = S.safe_repo_path(fn, root, allow_secret=False)
             if sp is not None and sp.is_file():
                 cands.append((fn, sp))
-    ql = query.lower()
+    ql = re.sub(r"^(?:§\s*|section\s+)", "", query, flags=re.I).lower()
+    if not ql:
+        return 2, f"Missing required argument 'heading' in '{heading}'."
     hits: list[tuple[int, str, str, int, str]] = []
     for rel, fp in cands:
         try:
             lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
+        start_scan = _skip_yaml_frontmatter_idx(lines)
         fence_ch, fence_len = "", 0
         sec_starts: list[tuple[int, int, str]] = []
-        for idx, ln in enumerate(lines):
+        for idx in range(start_scan, len(lines)):
+            ln = lines[idx]
             fence_ch, fence_len, toggled = S.step_fence(ln, fence_ch, fence_len)
             if fence_ch or toggled:
                 continue
-            hm = re.match(r"^(#{1,6})\s+(.+?)\s*$", ln)
+            hm = re.match(r"^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+)?\s*$", ln)
             if hm:
                 sec_starts.append((idx, len(hm.group(1)), hm.group(2).strip()))
         for si, (start_i, lvl, title) in enumerate(sec_starts):
@@ -378,13 +423,14 @@ def _inproc_section(heading: str, file_opt: str = "", max_chars: int = 8000) -> 
                     end_i = nxt_i
                     break
             body = S.redact_secrets("\n".join(lines[start_i:end_i]).strip())
-            hits.append((score, rel, title, start_i + 1, body))
+            safe_title = S.redact_secrets(title)
+            hits.append((score, rel, safe_title, start_i + 1, body))
     if not hits:
-        return 4, f"NOT FOUND: section '{heading}' not found."
+        return 4, f"NOT FOUND: section '{S.redact_secrets(heading)}' not found."
     exact = [h for h in hits if h[0] == 2]
     chosen = exact if exact else hits
     if len(chosen) > 1:
-        lines_out = [f"AMBIGUOUS: '{heading}' matched {len(chosen)} sections:"]
+        lines_out = [f"AMBIGUOUS: '{S.redact_secrets(heading)}' matched {len(chosen)} sections:"]
         for _, rel, title, lno, _ in chosen[:8]:
             lines_out.append(f"  {rel}:L{lno}  {title}")
         return 3, "\n".join(lines_out)
@@ -393,69 +439,132 @@ def _inproc_section(heading: str, file_opt: str = "", max_chars: int = 8000) -> 
         body = body[:max_chars] + f"\n[truncated at {max_chars} chars]"
     return 0, f"# {rel}:L{lno} ({title})\n{body}"
 
+def _is_int_strict(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+def _validate_mcp_tool_args(name: str, args: dict) -> str | None:
+    """Validate MCP tool arguments strictly; return error string (mapped to JSON-RPC -32602) or None."""
+    if not isinstance(args, dict):
+        return "Invalid params: 'arguments' must be an object."
+    def _req_str(k: str) -> str | None:
+        v = args.get(k)
+        if not isinstance(v, str) or not v.strip():
+            return f"Missing or invalid required string argument '{k}'."
+        return None
+    def _opt_str(k: str) -> str | None:
+        v = args.get(k)
+        if v is not None and not isinstance(v, str):
+            return f"Invalid argument '{k}': expected string."
+        return None
+    def _opt_bool(k: str) -> str | None:
+        v = args.get(k)
+        if v is not None and not isinstance(v, bool):
+            return f"Invalid argument '{k}': expected boolean."
+        return None
+    if name == "smort_resume":
+        return _opt_str("lane") or _opt_str("agent") or _opt_bool("offline")
+    if name == "smort_search":
+        err = _req_str("query") or _opt_str("kind") or _opt_str("file") or _opt_bool("graph")
+        if err:
+            return err
+        kind = args.get("kind")
+        if kind is not None and kind not in _MCP_CORPUS_KINDS:
+            return f"Invalid argument 'kind': '{kind}'."
+        top_v = args.get("top")
+        if top_v is not None and (not _is_int_strict(top_v) or top_v < 1 or top_v > 100):
+            return "Invalid argument 'top': expected integer in 1..100."
+        bud_v = args.get("budget")
+        if bud_v is not None and (not _is_int_strict(bud_v) or bud_v < 256 or bud_v > 100_000):
+            return "Invalid argument 'budget': expected integer in 256..100000."
+        return None
+    if name == "smort_def":
+        return _req_str("symbol")
+    if name in ("smort_affected", "smort_explain"):
+        return _req_str("target")
+    if name == "smort_path":
+        return _req_str("source") or _req_str("target")
+    if name == "smort_appendix":
+        return _opt_bool("offline") or _opt_bool("compact")
+    if name == "smort_section":
+        return _req_str("heading") or _opt_str("file")
+    return None
+
 def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
     if name not in ALLOWED_MCP_TOOLS:
         return True, f"Refused: unknown or non-read-only tool '{name}'."
     args = arguments if isinstance(arguments, dict) else {}
+    val_err = _validate_mcp_tool_args(name, args)
+    if val_err:
+        return True, val_err
     if name == "smort_resume":
         getattr(S, "invalidate_git_cache", lambda: None)()
-        cli = ["--lane", str(args.get("lane") or "solo"), "--compact"]
+        lane = str(args.get("lane") or "solo").strip() or "solo"
+        cli = [f"--lane={lane}", "--compact"]
         if args.get("agent"):
-            cli += ["--agent", str(args["agent"])]
+            cli.append(f"--agent={str(args['agent'])}")
         if args.get("offline", True):
             cli.append("--offline")
         rc, out = _run_inproc_script("smort-resume", cli)
-        return rc != 0, out
+        return rc != 0, S.redact_secrets(out)
     if name == "smort_search":
+        import sqlite3
         G = _graph()
         q = str(args.get("query") or "").strip()
-        if not q:
-            return True, "Missing required argument 'query'."
         dbp, conn = _get_warm_db_conn()
         if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
         kind = str(args.get("kind") or "all")
-        if kind not in G.CORPUS_KINDS:
-            return True, f"Invalid kind '{kind}'."
-        top_n = max(1, int(args.get("top") or 10))
-        budget = max(256, int(args.get("budget") or 4000))
+        top_n = int(args["top"]) if args.get("top") is not None else 10
+        budget = int(args["budget"]) if args.get("budget") is not None else 4000
         inc_g = bool(args.get("graph", False))
-        payload = G.search_db(
-            dbp, q, kind=kind, file_glob=str(args.get("file") or ""),
-            top_n=top_n, context_lines=2, root_dir=Path.cwd(),
-            enable_literal_floor=True, include_graph=inc_g, conn=conn,
-        )
+        try:
+            payload = G.search_db(
+                dbp, q, kind=kind, file_glob=str(args.get("file") or ""),
+                top_n=top_n, context_lines=2, root_dir=Path.cwd(),
+                enable_literal_floor=True, include_graph=inc_g, conn=conn,
+            )
+        except sqlite3.Error as exc:
+            _close_warm_db_handle()
+            return True, S.redact_secrets(f"ERROR: SQLite query failed: {exc}")
         out = G.format_leane(payload, max_bytes=budget)
         if inc_g and payload.get("graph_edges"):
+            if out and not out.endswith("\n"):
+                out += "\n"
             out += "\n".join(
                 f"@edge from={e['from']} rel={e['rel']} to={e['to']} at={e['source_file']}:L{e['line']}"
                 for e in payload["graph_edges"][:12]
             ) + "\n"
-        return False, out.strip()
+        return False, S.redact_secrets(out.strip())
     if name == "smort_def":
+        import sqlite3
         G = _graph()
         sym = str(args.get("symbol") or "").strip()
-        if not sym:
-            return True, "Missing required argument 'symbol'."
         dbp, conn = _get_warm_db_conn()
         if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        rc, defs = G.query_def(conn, sym)
+        try:
+            rc, defs = G.query_def(conn, sym)
+        except sqlite3.Error as exc:
+            _close_warm_db_handle()
+            return True, S.redact_secrets(f"ERROR: SQLite query failed: {exc}")
         if rc != 0:
-            return False, f'@no sym="{S.compact_escape(sym)}" why=not-found'
+            return False, S.redact_secrets(f'@no sym="{S.compact_escape(sym)}" why=not-found')
         lines = [
             f'@def f={d["file"]}:L{d["line"]}-L{d["end_line"]} kind={d["kind"]} sym={d["qualname"]} sig="{S.compact_escape(d["signature"][:100])}"'
             for d in defs[:15]
         ]
-        return False, "\n".join(lines)
+        return False, S.redact_secrets("\n".join(lines))
     if name == "smort_affected":
+        import sqlite3
         G = _graph()
         tgt = str(args.get("target") or "").strip()
-        if not tgt:
-            return True, "Missing required argument 'target'."
         dbp, conn = _get_warm_db_conn()
         if dbp is not None and conn is not None:
-            rc, res = G.explain_target(conn, tgt)
+            try:
+                rc, res = G.explain_target(conn, tgt)
+            except sqlite3.Error:
+                _close_warm_db_handle()
+                rc, res = 1, {}
             if rc == 0 and res["node"]["id"].startswith("file:"):
                 fp = res["node"]["path"]
                 down = res.get("downstream") or []
@@ -464,20 +573,27 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
                     items = res.get(key) or []
                     if items:
                         lines.append(f"@{bkt}s {','.join(it['id'] for it in items[:8])}")
-                return False, "\n".join(lines)
-        rc, out = _run_inproc_script("code-index", ["affected", tgt, "--compact"])
-        return rc not in (0, 3, 4), out
+                return False, S.redact_secrets("\n".join(lines))
+        cli = ["affected", "--compact"]
+        if S.find_existing_code_index_path() is not None:
+            cli.append("--no-rebuild")
+        cli.extend(["--", tgt])
+        rc, out = _run_inproc_script("code-index", cli)
+        return rc not in (0, 3, 4), S.redact_secrets(out)
     if name == "smort_explain":
+        import sqlite3
         G = _graph()
         tgt = str(args.get("target") or "").strip()
-        if not tgt:
-            return True, "Missing required argument 'target'."
         dbp, conn = _get_warm_db_conn()
         if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        rc, res = G.explain_target(conn, tgt)
+        try:
+            rc, res = G.explain_target(conn, tgt)
+        except sqlite3.Error as exc:
+            _close_warm_db_handle()
+            return True, S.redact_secrets(f"ERROR: SQLite query failed: {exc}")
         if rc != 0:
-            return False, res.get("error", f"NOT FOUND: '{tgt}'")
+            return False, S.redact_secrets(res.get("error", f"NOT FOUND: '{tgt}'"))
         nd = res["node"]
         tr = res.get("truth") or {}
         cm = res.get("community") or {}
@@ -495,23 +611,26 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         for lbl, key in (("Tests", "tests"), ("ADRs", "adrs"), ("Tasks", "tasks"), ("Findings", "findings"), ("Lessons", "lessons")):
             if res.get(key):
                 out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:70] for x in res[key][:6]))
-        return False, "\n".join(out_ls)
+        return False, S.redact_secrets("\n".join(out_ls))
     if name == "smort_path":
+        import sqlite3
         G = _graph()
         src = str(args.get("source") or "").strip()
         dst = str(args.get("target") or "").strip()
-        if not src or not dst:
-            return True, "Missing required arguments 'source' and 'target'."
         dbp, conn = _get_warm_db_conn()
         if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
-        rc, res = G.find_shortest_path(conn, src, dst)
+        try:
+            rc, res = G.find_shortest_path(conn, src, dst)
+        except sqlite3.Error as exc:
+            _close_warm_db_handle()
+            return True, S.redact_secrets(f"ERROR: SQLite query failed: {exc}")
         if rc != 0:
-            return False, res.get("error", "NOT FOUND")
+            return False, S.redact_secrets(res.get("error", "NOT FOUND"))
         out_ls = [f"Path {res['source']} -> {res['target']} ({len(res['hops'])} hop(s), weakest={res['weakest_confidence']}, cost={res['cost']}):"]
         for h in res["hops"]:
             out_ls.append(f"  {h['from']} --[{h['rel']} | {h['confidence']}]--> {h['to']}  ({h['source_file']}:L{h['line']})")
-        return False, "\n".join(out_ls)
+        return False, S.redact_secrets("\n".join(out_ls))
     if name == "smort_appendix":
         offline = bool(args.get("offline", True))
         compact = bool(args.get("compact", False))
@@ -524,72 +643,177 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
                 for cid, info in sorted(consts.items())
                 if info.get("truth_badge") in ("STALE", "DEGRADED")
             ) or "none"
-            return False, (
+            return False, S.redact_secrets(
                 f"@ok working={s['working']}/{s['constituents_total']} stale={s['stale']} degraded={s['degraded']} "
                 f"in_progress={s['in_progress']} lacking={s['lacking']} attention={att}"
             )
-        return False, S.render_codebase_appendix_md(app).strip()
+        return False, S.redact_secrets(S.render_codebase_appendix_md(app).strip())
     if name == "smort_section":
         hd = str(args.get("heading") or "").strip()
-        if not hd:
-            return True, "Missing required argument 'heading'."
         rc, out = _inproc_section(hd, str(args.get("file") or ""))
-        return rc not in (0, 3, 4), out
+        return rc not in (0, 3, 4), S.redact_secrets(out)
     return True, f"Unhandled tool '{name}'."
 
-def _read_jsonrpc_message(stream) -> tuple[dict | None, bool]:
-    """Read either newline-delimited JSON-RPC or Content-Length framed JSON-RPC from stdin."""
+def _read_exact(raw_stream, n: int, *, is_bytes: bool) -> bytes | str:
+    """Read up to exactly n bytes (or chars for text fallback), handling short reads."""
+    chunks: list = []
+    rem = n
+    while rem > 0:
+        chunk = raw_stream.read(rem)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        rem -= len(chunk)
+    return (b"".join(chunks) if is_bytes else "".join(chunks))
+
+def _read_jsonrpc_frame(stream) -> tuple[str, object, bool]:
+    """Read either newline-delimited JSON-RPC or Content-Length framed JSON-RPC with strict size & header bounds.
+    Returns (kind, payload, framed) where kind is 'eof', 'msg', or 'error' ((code, message, fatal))."""
+    raw_stream = getattr(stream, "buffer", None)
+    is_bytes = raw_stream is not None
+    if raw_stream is None:
+        raw_stream = stream
     while True:
-        line = stream.readline()
+        line = raw_stream.readline(MAX_MCP_MESSAGE_BYTES + 1)
         if not line:
-            return None, False
-        s = line.strip()
+            return "eof", None, False
+        if isinstance(line, bytes):
+            is_bytes = True
+            line_b = line
+            if len(line_b) > MAX_MCP_MESSAGE_BYTES:
+                return "error", (-32600, f"Invalid Request: line exceeds {MAX_MCP_MESSAGE_BYTES} bytes", True), False
+            try:
+                line_s = line_b.decode("utf-8")
+            except UnicodeDecodeError:
+                return "error", (-32700, "Parse error: invalid UTF-8 input", False), False
+        else:
+            is_bytes = False
+            if len(line.encode("utf-8")) > MAX_MCP_MESSAGE_BYTES:
+                return "error", (-32600, f"Invalid Request: line exceeds {MAX_MCP_MESSAGE_BYTES} bytes", True), False
+            line_s = line
+        s = line_s.strip()
         if not s:
             continue
-        if s.lower().startswith("content-length:"):
-            try:
-                clen = int(s.split(":", 1)[1].strip())
-            except ValueError:
-                return None, True
+        if _MCP_HEADER_LINE_RE.match(s) and not s.startswith(("{", "[")):
+            if len(line_s) > MAX_MCP_HEADER_LINE_BYTES:
+                return "error", (-32600, "Invalid Request: oversized framing header", True), True
+            headers: dict[str, str] = {}
+            hdr_count = 0
+            cur_s = s
             while True:
-                hdr = stream.readline()
-                if not hdr or not hdr.strip():
+                hdr_count += 1
+                if hdr_count > MAX_MCP_HEADERS:
+                    return "error", (-32600, "Invalid Request: too many framing headers", True), True
+                if ":" not in cur_s:
+                    return "error", (-32600, "Invalid Request: malformed framing header", True), True
+                k, v = cur_s.split(":", 1)
+                kl = k.strip().lower()
+                vs = v.strip()
+                if kl == "content-length" and kl in headers and headers[kl] != vs:
+                    return "error", (-32600, "Invalid Request: conflicting Content-Length headers", True), True
+                headers[kl] = vs
+                nxt = raw_stream.readline(MAX_MCP_HEADER_LINE_BYTES + 1)
+                if not nxt:
+                    return "error", (-32700, "Parse error: unexpected EOF in framing headers", True), True
+                if len(nxt) > MAX_MCP_HEADER_LINE_BYTES:
+                    return "error", (-32600, "Invalid Request: oversized framing header", True), True
+                nxt_s = nxt.decode("utf-8", errors="replace") if isinstance(nxt, bytes) else nxt
+                cur_s = nxt_s.strip()
+                if not cur_s:
                     break
-            body = stream.read(clen)
+            raw_cl = headers.get("content-length")
+            if raw_cl is None:
+                return "error", (-32600, "Invalid Request: missing Content-Length header", True), True
             try:
-                return json.loads(body), True
+                clen = int(raw_cl)
+            except ValueError:
+                return "error", (-32600, "Invalid Request: non-integer Content-Length", True), True
+            if clen < 0 or clen > MAX_MCP_MESSAGE_BYTES:
+                return "error", (-32600, f"Invalid Request: Content-Length out of range (0..{MAX_MCP_MESSAGE_BYTES})", True), True
+            body = _read_exact(raw_stream, clen, is_bytes=is_bytes)
+            if len(body) < clen:
+                return "error", (-32700, "Parse error: truncated Content-Length body", True), True
+            if isinstance(body, bytes):
+                try:
+                    body_s = body.decode("utf-8")
+                except UnicodeDecodeError:
+                    return "error", (-32700, "Parse error: invalid UTF-8 body", False), True
+            else:
+                body_s = body
+            try:
+                return "msg", json.loads(body_s), True
             except Exception:
-                return None, True
+                return "error", (-32700, "Parse error: invalid JSON payload", False), True
         try:
-            return json.loads(s), False
+            return "msg", json.loads(s), False
         except Exception:
-            return None, False
+            return "error", (-32700, "Parse error: invalid JSON payload", False), False
+
+def _read_jsonrpc_message(stream) -> tuple[dict | None, bool]:
+    """Backwards-compatible wrapper returning (parsed_obj_or_None, framed)."""
+    kind, payload, framed = _read_jsonrpc_frame(stream)
+    return (payload, framed) if kind == "msg" else (None, framed)
 
 def _write_jsonrpc_message(obj: dict, framed: bool) -> None:
     raw = json.dumps(obj, separators=(",", ":"))
     if framed:
         b = raw.encode("utf-8")
+        out_b = f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write(out_b)
+            buf.flush()
+            return
         sys.stdout.write(f"Content-Length: {len(b)}\r\n\r\n")
         sys.stdout.write(raw)
     else:
         sys.stdout.write(raw + "\n")
     sys.stdout.flush()
 
+def _write_jsonrpc_error(req_id: object, code: int, message: str, framed: bool) -> None:
+    _write_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": S.redact_secrets(message)}},
+        framed,
+    )
+
 def run_mcp_server() -> None:
     """Strictly read-only stdio JSON-RPC 2.0 MCP server (zero external deps, persistent warm DB handle)."""
     try:
         while True:
-            msg, framed = _read_jsonrpc_message(sys.stdin)
-            if msg is None:
+            kind, payload, framed = _read_jsonrpc_frame(sys.stdin)
+            if kind == "eof":
                 break
-            if not isinstance(msg, dict):
+            if kind == "error":
+                code, err_msg, fatal = payload
+                _write_jsonrpc_error(None, code, err_msg, framed)
+                if fatal:
+                    break
                 continue
+            msg = payload
+            if not isinstance(msg, dict):
+                _write_jsonrpc_error(None, -32600, "Invalid Request: expected JSON object", framed)
+                continue
+            has_id = "id" in msg
             req_id = msg.get("id")
-            method = str(msg.get("method") or "")
-            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if has_id and req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int, float))):
+                _write_jsonrpc_error(None, -32600, "Invalid Request: invalid 'id' type", framed)
+                continue
+            if msg.get("jsonrpc") != "2.0":
+                _write_jsonrpc_error(req_id if has_id else None, -32600, "Invalid Request: 'jsonrpc' must be '2.0'", framed)
+                continue
+            method = msg.get("method")
+            if not isinstance(method, str) or not method.strip():
+                _write_jsonrpc_error(req_id if has_id else None, -32600, "Invalid Request: 'method' must be a non-empty string", framed)
+                continue
+            raw_params = msg.get("params")
+            if raw_params is not None and not isinstance(raw_params, dict):
+                if has_id:
+                    _write_jsonrpc_error(req_id, -32602, "Invalid params: 'params' must be an object", framed)
+                continue
+            params = raw_params or {}
 
             # Notifications have no id -> never reply
-            if req_id is None and method.startswith("notifications/"):
+            if not has_id or (req_id is None and method.startswith("notifications/")):
                 continue
             if method == "initialize":
                 _write_jsonrpc_message({
@@ -605,25 +829,33 @@ def run_mcp_server() -> None:
             elif method == "tools/list":
                 _write_jsonrpc_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}, framed)
             elif method == "tools/call":
-                tname = str(params.get("name") or "")
-                targs = params.get("arguments") or {}
-                if tname not in ALLOWED_MCP_TOOLS:
-                    _write_jsonrpc_message({
-                        "jsonrpc": "2.0", "id": req_id,
-                        "error": {"code": -32601, "message": f"Unknown or non-read-only tool: {tname}"},
-                    }, framed)
+                tname = params.get("name")
+                if not isinstance(tname, str) or not tname.strip():
+                    _write_jsonrpc_error(req_id, -32602, "Invalid params: 'name' must be a non-empty string", framed)
                     continue
-                is_err, text = _dispatch_mcp_tool(tname, targs)
+                targs = params.get("arguments")
+                if targs is None:
+                    targs = {}
+                elif not isinstance(targs, dict):
+                    _write_jsonrpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object", framed)
+                    continue
+                if tname not in ALLOWED_MCP_TOOLS:
+                    _write_jsonrpc_error(req_id, -32601, f"Unknown or non-read-only tool: {tname}", framed)
+                    continue
+                val_err = _validate_mcp_tool_args(tname, targs)
+                if val_err:
+                    _write_jsonrpc_error(req_id, -32602, val_err, framed)
+                    continue
+                try:
+                    is_err, text = _dispatch_mcp_tool(tname, targs)
+                except Exception as exc:
+                    is_err, text = True, f"ERROR: tool '{tname}' failed: {exc}"
                 _write_jsonrpc_message({
                     "jsonrpc": "2.0", "id": req_id,
                     "result": {"content": [{"type": "text", "text": S.redact_secrets(text)}], "isError": bool(is_err)},
                 }, framed)
             else:
-                if req_id is not None:
-                    _write_jsonrpc_message({
-                        "jsonrpc": "2.0", "id": req_id,
-                        "error": {"code": -32601, "message": f"Method not found: {method}"},
-                    }, framed)
+                _write_jsonrpc_error(req_id, -32601, f"Method not found: {method}", framed)
     finally:
         _close_warm_db_handle()
 

@@ -9,7 +9,7 @@ plus atomic task metadata + ## Verifier report without mutating the verifier's a
 under multi-worktree fleets.
 Exit codes: 0 verified (or dry-run ok), 1 self-verify/tamper/gate/git failure, 2 usage/unverifiable gate, 4 task/branch not found."""
 from __future__ import annotations
-import argparse, datetime, json, math, os, re, shutil, signal, stat, subprocess, sys, tempfile
+import argparse, datetime, errno, json, math, os, re, shutil, signal, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -20,15 +20,18 @@ INTEGRATION_ALLOWED_BRANCHES = frozenset({"main", "master", "smort/dev", "smort/
 VERIFIER_GIT_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=ssh", "-c", "core.fsmonitor=false")
 _METRICS_SCALAR_KEYS = ("test_count", "coverage_pct", "mutation_pct")
 _METRICS_DICT_KEYS = ("debt", "perf")
-_ADR_ID_RE = re.compile(r"\bD-\d{3,}\b")
+_ADR_ID_RE = re.compile(r"\bD-\d{3,}\b", re.I)
 SENSITIVE_ENV_EXACT = {
-    "SMORT_SIGN_KEY", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+    "SMORT_SIGN_KEY", "SMORT_VERIFIER_INTEGRATION_OK", "SMORT_ALLOW_MAIN_PUSH", "SMORT_LANE",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
     "GH_TOKEN", "GITHUB_TOKEN", "NPM_TOKEN", "PYPI_TOKEN", "CARGO_REGISTRY_TOKEN",
-    "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PYTHONPATH", "PYTHONSTARTUP",
-    "PYTHONUSERBASE", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "JAVA_TOOL_OPTIONS",
+    "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "IFS", "CDPATH",
+    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "PYTHONHOME",
+    "NODE_OPTIONS", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+    "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
 }
-SENSITIVE_ENV_PREFIXES = ("AWS_", "GIT_", "LD_", "DYLD_")
-SENSITIVE_ENV_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIAL|AUTH_HEADER|COOKIE|DATABASE_URL|_DSN$|^DSN$)")
+SENSITIVE_ENV_PREFIXES = ("AWS_", "GIT_", "LD_", "DYLD_", "BASH_FUNC_")
+SENSITIVE_ENV_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|SIGNING_KEY|API_KEY|ACCESS_KEY|CREDENTIAL|AUTH_HEADER|AUTHORIZATION|BEARER|COOKIE|DATABASE_URL|_DSN$|^DSN$)")
 SENSITIVE_ENV_KEEP = frozenset({"SECRET_SCANNER_CMD"})
 
 def scrub_gate_env(integration_ok: bool = False) -> dict[str, str]:
@@ -49,21 +52,41 @@ def scrub_gate_env(integration_ok: bool = False) -> dict[str, str]:
 def _is_finite_num(v: object) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
+def _rmtree_force(path: str | Path) -> None:
+    """Recursively remove a temp directory even when Git packs or untrusted tests leave read-only dirs/files."""
+    def _on_err(func, fpath, _exc):
+        try:
+            parent = os.path.dirname(fpath)
+            if parent:
+                os.chmod(parent, 0o700)
+            os.chmod(fpath, 0o700)
+            func(fpath)
+        except OSError:
+            pass
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_err)
+    else:
+        shutil.rmtree(path, onerror=_on_err)
+
 def _read_safe_metrics(metrics_path: Path) -> tuple[dict, str]:
-    """Read SMORT_METRICS_OUT safely (no symlinks, strict numeric whitelist, secret-redacted)."""
+    """Read SMORT_METRICS_OUT safely (no symlinks/FIFOs/hardlinks, strict numeric whitelist, secret-redacted)."""
     if metrics_path.is_symlink():
         return {}, f"SMORT_METRICS_OUT symlink rejected: {metrics_path}"
-    if not metrics_path.exists():
-        return {}, ""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(metrics_path), flags)
+    except FileNotFoundError:
+        return {}, ""
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return {}, f"SMORT_METRICS_OUT symlink rejected: {metrics_path}"
         return {}, f"SMORT_METRICS_OUT open failed ({metrics_path}): {exc}"
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return {}, f"SMORT_METRICS_OUT must be a regular file: {metrics_path}"
+        if st.st_nlink > 1:
+            return {}, f"SMORT_METRICS_OUT hardlink rejected: {metrics_path}"
         if st.st_size > 1_048_576:
             return {}, f"SMORT_METRICS_OUT exceeds 1 MiB limit: {st.st_size} bytes"
         with os.fdopen(fd, "rb") as fh:
@@ -72,6 +95,8 @@ def _read_safe_metrics(metrics_path: Path) -> tuple[dict, str]:
     finally:
         if fd >= 0:
             os.close(fd)
+    if len(raw_bytes) > 1_048_576:
+        return {}, f"SMORT_METRICS_OUT exceeds 1 MiB limit: {len(raw_bytes)} bytes"
     try:
         raw = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
@@ -99,7 +124,7 @@ def _read_safe_metrics(metrics_path: Path) -> tuple[dict, str]:
                     return {}, f"SMORT_METRICS_OUT invalid key in '{dk}'"
                 if not _is_finite_num(sv):
                     return {}, f"SMORT_METRICS_OUT invalid numeric value for '{dk}.{sk}'"
-                sub[sk] = int(sv) if isinstance(sv, int) else float(sv)
+                sub[S.redact_secrets(sk)] = int(sv) if isinstance(sv, int) else float(sv)
             clean[dk] = sub
     return S._redact_obj(clean), ""
 
@@ -134,6 +159,9 @@ def _create_isolated_clone(repo_root: Path, wt_dir: str, source_sha: str, base_s
     )
     if fr.returncode != 0:
         return False, f"isolated clone fetch failed: {fr.stderr.strip() or fr.stdout.strip()}"
+    # Sever origin URL/pushurl pointing at verifier repo_root while keeping refs/remotes/origin/* intact
+    subprocess.run(["git", *VERIFIER_GIT_SAFE, "remote", "set-url", "origin", "/dev/null"], cwd=wt_dir, capture_output=True, text=True)
+    subprocess.run(["git", *VERIFIER_GIT_SAFE, "remote", "set-url", "--push", "origin", "/dev/null"], cwd=wt_dir, capture_output=True, text=True)
     co = subprocess.run(
         ["git", *VERIFIER_GIT_SAFE, "checkout", "--quiet", "--detach", "refs/smort/verify-head"],
         cwd=wt_dir, capture_output=True, text=True,
@@ -211,8 +239,12 @@ def inspect_source_diff(base: str, source_sha: str, lane: str) -> tuple[list[str
         blobs = S.batch_git_cat_bytes([f"{source_sha}:{p}" for p in readable])
         for p in readable:
             raw = blobs.get(f"{source_sha}:{p}")
-            if raw is not None:
-                blob_lines[p] = len(raw.splitlines())
+            if raw is None:
+                fb = subprocess.run(["git", *VERIFIER_GIT_SAFE, "cat-file", "blob", f"{source_sha}:{p}"], capture_output=True)
+                if fb.returncode != 0:
+                    return [], rows, {}, f"unable to read blob line count for '{p}' at {source_sha[:12]}"
+                raw = fb.stdout
+            blob_lines[p] = len(raw.splitlines())
     return [], rows, blob_lines, ""
 
 def format_attested_task(text: str, updates: dict[str, str], report_body: str, findings_jsonl: str = "", log_entry: str = "") -> str:
@@ -243,19 +275,25 @@ def format_attested_task(text: str, updates: dict[str, str], report_body: str, f
         full = S.append_task_log_entry(full, log_entry)
     return full
 
-def load_review_rules_checked(manifest_path: str) -> list[dict]:
+def load_review_manifest_meta(manifest_path: str) -> tuple[str, str, list[dict]]:
     if not manifest_path:
-        return []
+        return "", "", []
     try:
         raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and isinstance(raw.get("review_rules_checked"), list):
-            return [x for x in raw["review_rules_checked"] if isinstance(x, dict)]
+        if isinstance(raw, dict):
+            m_task = str(raw.get("task") or "").strip()
+            m_sha = str(raw.get("source_sha") or "").strip()
+            rr = [x for x in raw.get("review_rules_checked", []) if isinstance(x, dict)] if isinstance(raw.get("review_rules_checked"), list) else []
+            return m_task, m_sha, rr
     except Exception:
         pass
-    return []
+    return "", "", []
+
+def load_review_rules_checked(manifest_path: str) -> list[dict]:
+    return load_review_manifest_meta(manifest_path)[2]
 
 def worktree_path_for_branch(branch_ref: str) -> str:
-    wt = subprocess.run(["git", "worktree", "list", "--porcelain"], capture_output=True, text=True)
+    wt = subprocess.run(["git", *VERIFIER_GIT_SAFE, "worktree", "list", "--porcelain"], capture_output=True, text=True)
     if wt.returncode != 0:
         return ""
     cur_wt = ""
@@ -393,6 +431,13 @@ def main():
         reason_sig = "MATURITY_TARGET=hardened (T3)" if (maturity_target == "hardened" and not signers_active) else "verify/allowed_signers is active"
         print(f"ERROR: {reason_sig} — pass --sign-key <path> (or set SMORT_SIGN_KEY) before --execute", file=sys.stderr)
         sys.exit(2)
+    if do_exec and sign_key:
+        if not Path(sign_key).is_file():
+            print(f"ERROR: --sign-key file not found: {sign_key}", file=sys.stderr)
+            sys.exit(2)
+        if not shutil.which("ssh-keygen"):
+            print("ERROR: ssh-keygen not found in PATH (install OpenSSH to sign attestations)", file=sys.stderr)
+            sys.exit(2)
 
     task_rel, fm, task_raw = S.read_task_on_ref(source_sha, tid)
     if not fm:
@@ -456,6 +501,20 @@ def main():
             read_cov = [{"path": r["path"], "lines": 0, "lines_read": 0, "total": 0, "status": "in-scope", "reason": r.get("reason") or ""} for r in scope_rows]
         else:
             read_cov, cov_problems, coverage_rate = S.apply_review_manifest(scope_rows, manifest_entries, blob_lines=blob_lines)
+            man_task, man_sha, _ = load_review_manifest_meta(args.review_manifest)
+            if man_task and man_task.upper() != tid.upper():
+                cov_problems.append(f"review manifest task mismatch ({man_task} != {tid})")
+            if man_sha and man_sha != source_sha:
+                cov_problems.append(f"stale review manifest source_sha ({man_sha[:12]} != {source_sha[:12]})")
+            scope_by_path = {r["path"]: r for r in scope_rows}
+            for ent in manifest_entries:
+                row = scope_by_path.get(ent["path"])
+                if not row or row.get("reason") or str(row.get("git_status") or "").startswith("D"):
+                    continue
+                if ent["status"] == "reviewed" and ent["total"] > 0 and ent["lines_read"] < ent["total"]:
+                    msg = f"incomplete review: {ent['path']} ({ent['lines_read']}/{ent['total']})"
+                    if not any(ent["path"] in p and "incomplete review" in p for p in cov_problems):
+                        cov_problems.append(msg)
     if cov_problems:
         verdict = "unverifiable (partial review)"
         if args.json:
@@ -481,8 +540,13 @@ def main():
         print(f"UNMET ADR PREREQUISITE BLOCKED: {tid} requires accepted decision(s): {', '.join(policy['unmet_decisions'])}", file=sys.stderr)
         sys.exit(1)
     no_red_reason = ""
+    no_red_decision = ""
     if args.allow_no_red:
         no_red_reason = args.allow_no_red_reason.strip() or "(no reason given)"
+        cited_adrs = [d.upper() for d in _ADR_ID_RE.findall(args.allow_no_red_reason or "")]
+        accepted_adrs = [d for d in cited_adrs if S.decision_status(d, ref=base) == "accepted"]
+        if accepted_adrs:
+            no_red_decision = accepted_adrs[0]
     if policy["requires_red_green"]:
         if not args.allow_no_red and (not args.red_sha or not args.verify_red_cmd):
             print(
@@ -492,9 +556,7 @@ def main():
             )
             sys.exit(2)
         if args.allow_no_red and (policy["tier"] == "T3" or policy["maturity_target"] == "hardened"):
-            cited_adrs = _ADR_ID_RE.findall(args.allow_no_red_reason or "")
-            accepted_adrs = [d for d in cited_adrs if S.decision_status(d, ref=base) == "accepted"]
-            if not accepted_adrs:
+            if not no_red_decision:
                 print(
                     f"MATURITY POLICY ({policy['maturity_target']}/{policy['tier']}): --allow-no-red at T3 hardened requires "
                     "--allow-no-red-reason citing an accepted D-nnn decision on base",
@@ -610,10 +672,11 @@ def main():
             )
             sys.exit(1)
 
-    def _on_term(_signum, _frame):
-        raise SystemExit(143)
+    def _on_term(signum, _frame):
+        raise SystemExit(128 + signum)
 
     prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    prev_sighup = signal.signal(signal.SIGHUP, _on_term) if hasattr(signal, "SIGHUP") else None
     try:
         wt_base = tempfile.mkdtemp(prefix="smort-verify-wt-")
         wt_dir = str(Path(wt_base) / "wt")
@@ -776,9 +839,10 @@ def main():
                 "ac_results": [{"id": r["id"], "type": r["type"], "passed": bool(r.get("passed"))} for r in ac_results],
                 "red_green": {
                     "red_sha": args.red_sha,
-                    "verified_cmd": bool(args.verify_red_cmd),
+                    "verified_cmd": bool(args.red_sha.strip() and args.verify_red_cmd.strip()),
                     "allow_no_red": bool(args.allow_no_red),
                     "allow_no_red_reason": no_red_reason,
+                    **({"decision": no_red_decision} if no_red_decision else {}),
                 },
                 "metrics": observed_metrics,
                 "review_rules_checked": rules_checked,
@@ -790,16 +854,19 @@ def main():
                 saved_note = S.write_verify_note(attested_full_sha, note_payload, sign_key=sign_key)
                 note_written = True
                 signed = bool(saved_note.get("sig"))
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 sys.exit(1)
 
             if not args.notes_only:
                 if not checked_wt:
+                    ur_cmd = ["git", *VERIFIER_GIT_SAFE, "update-ref", full_local_ref, attested_full_sha]
                     if old_local:
-                        subprocess.run(["git", *VERIFIER_GIT_SAFE, "update-ref", full_local_ref, attested_full_sha, old_local], check=True)
-                    else:
-                        subprocess.run(["git", *VERIFIER_GIT_SAFE, "update-ref", full_local_ref, attested_full_sha], check=True)
+                        ur_cmd.append(old_local)
+                    ur = subprocess.run(ur_cmd, capture_output=True, text=True)
+                    if ur.returncode != 0:
+                        print(f"ERROR: git update-ref {full_local_ref} failed: {ur.stderr.strip() or ur.stdout.strip()}", file=sys.stderr)
+                        sys.exit(1)
                 elif Path(checked_wt).resolve() == repo_root:
                     ff = subprocess.run(["git", *VERIFIER_GIT_SAFE, "merge", "--ff-only", attested_full_sha], capture_output=True, text=True)
                     if ff.returncode != 0:
@@ -825,8 +892,10 @@ def main():
                 pushed = True
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
+        if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, prev_sighup)
         if wt_base:
-            shutil.rmtree(wt_base, ignore_errors=True)
+            _rmtree_force(wt_base)
 
     read_first = S.read_first_bytes()
     is_blocked = (new_status == "blocked")

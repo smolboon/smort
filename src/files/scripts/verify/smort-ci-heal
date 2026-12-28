@@ -27,7 +27,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -89,12 +89,13 @@ FLAKY_MARKER_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("race_detected", re.compile(r"\b(?:WARNING:\s*DATA RACE|race detected)\b", re.I)),
 )
 
-# Failure test extractors
-_PYTEST_FAIL_RE = re.compile(r"^(?:FAILED|ERROR)\s+([^\s]+?::[^\s]+)(?:\s+-\s+.*)?$")
+# Failure test extractors (linear-time / ReDoS-safe)
+_PYTEST_FAIL_RE = re.compile(r"^(?:FAILED|ERROR)[ \t]+(\S+)(?:[ \t]+-[ \t]+.*)?$")
 _UNITTEST_FAIL_RE = re.compile(r"^(?:FAIL|ERROR):\s+([A-Za-z0-9_.-]+)\s+\(([^)]+)\)\s*$")
 _GO_FAIL_RE = re.compile(r"^---\s+FAIL:\s+([A-Za-z0-9_./-]+)\s*\(")
 _RUST_FAIL_RE = re.compile(r"^test\s+([A-Za-z0-9_:$./-]+)\s+\.\.\.\s+FAILED\s*$")
-_JEST_FAIL_RE = re.compile(r"^\s*(?:●|✕|×|FAIL)\s+(.+?)(?:\s+\(\d+\s*m?s\))?\s*$")
+_JEST_FAIL_RE = re.compile(r"^\s*(?:●|✕|×|FAIL)\s+(.+)$")
+_JEST_DUR_SUFFIX_RE = re.compile(r"\s+\(\d+\s*m?s\)\s*$")
 
 # File:line extractors across Python / pytest / TS / Go / Rust / GCC / generic compilers
 _PY_TB_FILE_RE = re.compile(r'File\s+"([^"]+)",\s+line\s+(\d+)')
@@ -122,21 +123,25 @@ _SKIP_PATH_FRAGMENTS = (
 _RUNNER_PREFIX_RE = re.compile(
     r"^(?:/home/runner/work/[^/]+/[^/]+/|/github/workspace/|/workspace/|/Users/[^/]+/work/[^/]+/[^/]+/)"
 )
+_RUNNER_PREFIX_INLINE_RE = re.compile(
+    r"(?:/home/runner/work/[^/\s\"']+/[^/\s\"']+/|/github/workspace/|/workspace/|/Users/[^/\s\"']+/work/[^/\s\"']+/[^/\s\"']+/)"
+)
 
 # Fingerprint volatile-token normalizers
 _ISO_TS_RE = re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
 _SHORT_TS_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b")
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 _HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
-_PID_RE = re.compile(r"(?i)\b(?:pid|tid|worker|process)\s*[:=#]?\s*\d+\b")
+_PID_RE = re.compile(r"(?i)\b(?:pid|tid|worker|process)(?:[ \t]*[:=#][ \t]*|[ \t]+)?\d+\b")
 _BRACKET_PID_RE = re.compile(r"\[\d{2,8}\]")
 _TMP_PATH_RE = re.compile(
     r"(?:/private)?/(?:var/folders|tmp)/[A-Za-z0-9_.+@-]+(?:/[A-Za-z0-9_.+@-]+)*"
     r"|[A-Za-z]:\\Users\\[^\\\s]+\\AppData\\Local\\Temp\\[A-Za-z0-9_.\\-]+"
 )
-_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|minutes)\b", re.I)
+_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?[ \t]*(?:ms|s|sec|secs|seconds|minutes)\b", re.I)
 _LOCAL_PORT_RE = re.compile(r"\b(localhost|127\.0\.0\.1):\d+\b")
 _LINE_NUM_RE = re.compile(r":\d+(?::\d+)?\b")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _ERR_SIGNAL_RE = re.compile(
     r"(?:AssertionError|TypeError|ValueError|KeyError|AttributeError|ImportError|ModuleNotFoundError|"
     r"RuntimeError|SyntaxError|NameError|IndexError|ZeroDivisionError|FileNotFoundError|"
@@ -148,9 +153,17 @@ _ERR_SIGNAL_RE = re.compile(
     r"WARNING:\s*DATA RACE|race detected)",
     re.I,
 )
+_ERR_SIGNAL_LOW_RE = re.compile(_ERR_SIGNAL_RE.pattern.lower())
 _SAFE_RUN_ID_RE = re.compile(r"^[0-9]{1,32}$")
 _SAFE_TASK_RE = re.compile(r"^T-\d+$", re.I)
-_DTD_OR_ENTITY_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.I)
+_SAFE_REF_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/~^@{}][A-Za-z0-9._/~^@{}-]{0,199}$")
+_CONVENTIONAL_REVERT_RE = re.compile(r"""^revert(?:\s*["':]|\s*\([^)]+\)\s*:)""", re.I)
+_ARGV_WRAPPER_BINS = frozenset({"env", "nohup", "nice", "stdbuf", "timeout", "sudo", "su", "doas", "command", "xargs"})
+_MAX_JUNIT_BYTES = 10 * 1024 * 1024
+_MAX_JUNIT_DEPTH = 256
+_MAX_JUNIT_ELEMENTS = 500_000
+_MAX_JUNIT_CHUNKS_BYTES = 512 * 1024
+_MAX_LOG_READ_BYTES = 64 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -220,25 +233,74 @@ def _strip_log_line_prefix(line: str) -> str:
     return _GHA_LINE_PREFIX_RE.sub("", line or "", count=1).strip()
 
 
+def _clean_meta_str(val: object, *, max_len: int = 240) -> str:
+    """Single-line, secret-redacted, prompt-defanged, NUL-free metadata string."""
+    s = str(val or "").replace("\x00", "")
+    s = S._UNICODE_NL_RE.sub(" ", S.defang_untrusted(S.redact_secrets(s))).strip()
+    if max_len > 0 and len(s) > max_len:
+        s = s[:max_len].rstrip()
+    return s
+
+
+def _safe_write_output_file(path: Path, content: str) -> str:
+    if path.is_symlink():
+        return f"refusing to overwrite symlink: {path}"
+    for part in path.parts:
+        if part == ".git":
+            return f"refusing to write inside .git: {path}"
+    if S.is_env_file(path.as_posix()) or S.is_secret_review_path(path.as_posix()):
+        return f"refusing to write secret file path: {path}"
+    try:
+        S.atomic_write_text(path, content)
+    except OSError as exc:
+        return f"failed to write {path}: {exc}"
+    return ""
+
+
+def _md_code_span(val: object, *, max_len: int = 240) -> str:
+    """Render an untrusted scalar safely inside a Markdown inline code span."""
+    s = _clean_meta_str(val, max_len=max_len).replace("`", "'")
+    return f"`{s}`"
+
+
+def _is_safe_git_ref_token(ref: str) -> bool:
+    s = (ref or "").strip()
+    if not s or s.startswith("-") or ".." in s or "\x00" in s:
+        return False
+    return bool(_SAFE_REF_TOKEN_RE.fullmatch(s))
+
+
 def _extract_failing_tests(text: str) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
 
     def _add(item: str) -> None:
-        clean = S.redact_secrets(S.defang_untrusted(item.strip()))
+        clean = _clean_meta_str(item, max_len=240)
         if not clean or clean in seen or len(out) >= 50:
             return
         seen.add(clean)
         out.append(clean)
 
     for raw_ln in (text or "").splitlines():
+        if len(out) >= 50:
+            break
+        if (
+            "FAIL" not in raw_ln
+            and "ERROR" not in raw_ln
+            and "● " not in raw_ln
+            and "✕ " not in raw_ln
+            and "× " not in raw_ln
+        ):
+            continue
         ln = _strip_log_line_prefix(raw_ln)
         if not ln:
             continue
         m = _PYTEST_FAIL_RE.match(ln)
         if m:
-            _add(m.group(1))
-            continue
+            tok = m.group(1)
+            if "::" in tok and not tok.startswith("::") and not tok.endswith("::"):
+                _add(tok)
+                continue
         m = _UNITTEST_FAIL_RE.match(ln)
         if m:
             _add(f"{m.group(2)}::{m.group(1)}")
@@ -254,7 +316,9 @@ def _extract_failing_tests(text: str) -> list[str]:
         if ln.startswith(("● ", "✕ ", "× ")):
             m = _JEST_FAIL_RE.match(ln)
             if m:
-                _add(m.group(1))
+                body = _JEST_DUR_SUFFIX_RE.sub("", m.group(1)).strip()
+                if body:
+                    _add(body)
                 continue
     return out
 
@@ -262,8 +326,11 @@ def _extract_failing_tests(text: str) -> list[str]:
 def _extract_failing_files(text: str) -> list[dict]:
     out: list[dict] = []
     seen: set[tuple[str, int | None]] = set()
+    seen_paths: set[str] = set()
 
     def _add(raw_path: str, raw_line: str | int | None) -> None:
+        if len(out) >= 50:
+            return
         rel = _normalize_repo_file_path(raw_path)
         if not rel:
             return
@@ -273,24 +340,32 @@ def _extract_failing_files(text: str) -> list[dict]:
             if val > 0:
                 ln_no = val
         key = (rel, ln_no)
-        if key in seen or len(out) >= 50:
+        if key in seen:
             return
         seen.add(key)
+        seen_paths.add(rel)
         out.append({"path": rel, "line": ln_no})
 
     for raw_ln in (text or "").splitlines():
-        for m in _PY_TB_FILE_RE.finditer(raw_ln):
-            _add(m.group(1), m.group(2))
-        for m in _TSC_FILE_RE.finditer(raw_ln):
-            _add(m.group(1), m.group(2))
-        for m in _RUST_FILE_RE.finditer(raw_ln):
-            _add(m.group(1), m.group(2))
-        for m in _GEN_FILE_LINE_RE.finditer(raw_ln):
-            _add(m.group(1), m.group(2))
-        for m in _WORKFLOW_PATH_ONLY_RE.finditer(raw_ln):
-            rel = _normalize_repo_file_path(m.group(1))
-            if rel and not any(entry["path"] == rel for entry in out):
-                _add(rel, None)
+        if len(out) >= 50:
+            break
+        if 'File "' in raw_ln:
+            for m in _PY_TB_FILE_RE.finditer(raw_ln):
+                _add(m.group(1), m.group(2))
+        if "(" in raw_ln and "error" in raw_ln:
+            for m in _TSC_FILE_RE.finditer(raw_ln):
+                _add(m.group(1), m.group(2))
+        if "-->" in raw_ln and ".rs:" in raw_ln:
+            for m in _RUST_FILE_RE.finditer(raw_ln):
+                _add(m.group(1), m.group(2))
+        if ":" in raw_ln and "." in raw_ln:
+            for m in _GEN_FILE_LINE_RE.finditer(raw_ln):
+                _add(m.group(1), m.group(2))
+        if ".github/workflows/" in raw_ln:
+            for m in _WORKFLOW_PATH_ONLY_RE.finditer(raw_ln):
+                rel = _normalize_repo_file_path(m.group(1))
+                if rel and rel not in seen_paths:
+                    _add(rel, None)
     return out
 
 
@@ -309,25 +384,73 @@ def _unique_paths(failing_files: list) -> list[str]:
     return out
 
 
+def _sanitize_excerpt_chunk(chunk: str, *, had_pem: bool = False) -> str:
+    txt = chunk
+    if had_pem and "-----END " in txt and "-----BEGIN " not in txt:
+        m_end = _PEM_END_RE.search(txt)
+        if m_end:
+            txt = "[redacted]" + txt[m_end.end():]
+    return S.defang_untrusted(S.redact_secrets(txt))
+
+
 def _bound_excerpt(text: str, max_bytes: int = 16384) -> str:
     """Redact secrets, defang prompt-injection sentinels, and bound excerpt preserving error lines."""
-    clean = S.defang_untrusted(S.redact_secrets(str(text or "")))
+    raw = str(text or "")
     if max_bytes <= 0:
-        return clean
-    raw_b = clean.encode("utf-8", errors="replace")
+        return S.defang_untrusted(S.redact_secrets(raw))
+    raw_b = raw.encode("utf-8", errors="replace")
     if len(raw_b) <= max_bytes:
-        return clean
-    lines = clean.splitlines()
-    sig_lines = [ln for ln in lines if _ERR_SIGNAL_RE.search(ln)]
+        clean = S.defang_untrusted(S.redact_secrets(raw))
+        cb = clean.encode("utf-8", errors="replace")
+        return cb[:max_bytes].decode("utf-8", errors="ignore") if len(cb) > max_bytes else clean
+
+    had_pem = "-----BEGIN " in raw
     head_budget = min(2048, max_bytes // 4)
     tail_budget = max_bytes - head_budget
-    head_txt = raw_b[:head_budget].decode("utf-8", errors="ignore")
-    mid_txt = "\n".join(sig_lines[:40])
+
+    # Extend head/tail slightly to line boundaries before redacting so secrets split at budget borders stay redacted.
+    head_end = min(len(raw_b), head_budget + 512)
+    nl_pos = raw_b.find(b"\n", head_budget, head_end)
+    head_slice = raw_b[: nl_pos if nl_pos != -1 else head_end].decode("utf-8", errors="ignore")
+    head_clean = _sanitize_excerpt_chunk(head_slice, had_pem=had_pem)
+    head_cb = head_clean.encode("utf-8", errors="replace")
+    head_txt = head_cb[:head_budget].decode("utf-8", errors="ignore") if len(head_cb) > head_budget else head_clean
+
+    sig_lines: list[str] = []
+    seen_ls: set[int] = set()
+    raw_low = raw.lower()
+    if len(raw_low) == len(raw):
+        for match in _ERR_SIGNAL_LOW_RE.finditer(raw_low):
+            ls = raw_low.rfind("\n", 0, match.start()) + 1
+            if ls in seen_ls:
+                continue
+            seen_ls.add(ls)
+            le = raw_low.find("\n", match.end())
+            ln = raw[ls:] if le == -1 else raw[ls:le]
+            if ln.endswith("\r"):
+                ln = ln[:-1]
+            sig_lines.append(_sanitize_excerpt_chunk(ln, had_pem=had_pem))
+            if len(sig_lines) >= 40:
+                break
+    else:
+        for ln in raw.splitlines():
+            if _ERR_SIGNAL_RE.search(ln):
+                sig_lines.append(_sanitize_excerpt_chunk(ln, had_pem=had_pem))
+                if len(sig_lines) >= 40:
+                    break
+    mid_txt = "\n".join(sig_lines)
     mid_b = mid_txt.encode("utf-8", errors="replace")
     if len(mid_b) > tail_budget // 2:
         mid_txt = mid_b[: tail_budget // 2].decode("utf-8", errors="ignore")
+
     rem = max(512, max_bytes - len(head_txt.encode("utf-8")) - len(mid_txt.encode("utf-8")) - 64)
-    tail_txt = raw_b[-rem:].decode("utf-8", errors="ignore")
+    tail_start = max(0, len(raw_b) - (rem + 512))
+    nl_tail = raw_b.find(b"\n", tail_start, min(len(raw_b), tail_start + 512))
+    tail_slice = raw_b[(nl_tail + 1) if nl_tail != -1 else tail_start :].decode("utf-8", errors="ignore")
+    tail_clean = _sanitize_excerpt_chunk(tail_slice, had_pem=had_pem)
+    tail_cb = tail_clean.encode("utf-8", errors="replace")
+    tail_txt = tail_cb[-rem:].decode("utf-8", errors="ignore") if len(tail_cb) > rem else tail_clean
+
     parts = [head_txt.rstrip(), "[... excerpt truncated ...]", mid_txt.strip(), "[... tail ...]", tail_txt.lstrip()]
     combined = "\n".join(p for p in parts if p)
     cb = combined.encode("utf-8", errors="replace")
@@ -337,11 +460,12 @@ def _bound_excerpt(text: str, max_bytes: int = 16384) -> str:
 
 
 def _normalize_for_fingerprint(text: str) -> str:
-    """Strip volatile tokens (timestamps, PIDs, hex addrs, temp paths, UUIDs, durations) for stable fingerprinting."""
+    """Strip volatile tokens (timestamps, PIDs, hex addrs, temp paths, runner paths, UUIDs, durations) for stable fingerprinting."""
     s = S.redact_secrets(str(text or ""))
     s = _ISO_TS_RE.sub("<TS>", s)
     s = _SHORT_TS_RE.sub("<TS>", s)
     s = _UUID_RE.sub("<UUID>", s)
+    s = _RUNNER_PREFIX_INLINE_RE.sub("", s)
     s = _TMP_PATH_RE.sub("<TMP>", s)
     s = _HEX_ADDR_RE.sub("<HEX>", s)
     s = _PID_RE.sub("<PID>", s)
@@ -354,22 +478,25 @@ def _normalize_for_fingerprint(text: str) -> str:
 
 
 def _pick_error_summary_line(text: str, category: str) -> str:
-    lines = [_strip_log_line_prefix(ln) for ln in (text or "").splitlines()]
-    lines = [ln for ln in lines if ln]
-    for ln in lines:
+    non_empty: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        ln = _strip_log_line_prefix(raw_ln)
+        if not ln:
+            continue
         if _ERR_SIGNAL_RE.search(ln):
             return ln
+        non_empty.append(ln)
     if category == "CI_INFRA_TRANSIENT":
         for _, pat in INFRA_TRANSIENT_PATTERNS:
-            for ln in lines:
+            for ln in non_empty:
                 if pat.search(ln):
                     return ln
     if category == "CI_WORKFLOW_OR_POLICY":
         for _, pat in WORKFLOW_OR_POLICY_PATTERNS:
-            for ln in lines:
+            for ln in non_empty:
                 if pat.search(ln):
                     return ln
-    return lines[-1] if lines else "unknown"
+    return non_empty[-1] if non_empty else "unknown"
 
 
 def compute_fingerprint(
@@ -381,9 +508,9 @@ def compute_fingerprint(
 ) -> str:
     job_norm = re.sub(r"\s+", " ", str(job or "default")).strip().lower()
     if failing_tests:
-        canon_target = ",".join(sorted(_normalize_for_fingerprint(t) for t in failing_tests[:3]))
+        canon_target = ",".join(sorted({_normalize_for_fingerprint(t) for t in failing_tests if str(t).strip()})[:3])
     elif failing_paths:
-        canon_target = ",".join(sorted(failing_paths[:3]))
+        canon_target = ",".join(sorted({str(p).strip() for p in failing_paths if str(p).strip()})[:3])
     else:
         canon_target = "unknown"
     norm_err = _normalize_for_fingerprint(_pick_error_summary_line(raw_text, category))
@@ -393,35 +520,61 @@ def compute_fingerprint(
 
 def _safe_packet_slug(branch: str, task: str, fingerprint: str) -> str:
     base = task.strip() if task else (S.strip_origin(branch) or "ci")
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-.") or "ci"
-    cleaned = cleaned[:40]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", base)
+    cleaned = re.sub(r"\.{2,}", "-", cleaned)
+    cleaned = cleaned.strip("-.")[:40].strip("-.") or "ci"
     fp8 = re.sub(r"[^a-f0-9]+", "", (fingerprint or "").lower())[:8] or "00000000"
     return f"{cleaned}-{fp8}"
 
 
+def _parse_jsonl_events_text(raw_txt: str) -> list[dict]:
+    out: list[dict] = []
+    for ln in (raw_txt or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("type"):
+            out.append(obj)
+    return out
+
+
 def _read_ci_heal_events(events_dir: Path | None, base_ref: str = "") -> list[dict]:
-    """Load deduplicated events from events_dir (or local verify/events + optional base_ref)."""
+    """Load deduplicated events from events_dir (or local verify/events + authoritative base_ref git blob)."""
     if events_dir is not None:
         return S.load_events(events_dir=events_dir, include_local_log=False)
     evs: list[dict] = []
-    seen: set[str] = set()
+    seen_ids: set[str] = set()
+    seen_sigs: set[tuple[str, str, str, str]] = set()
+
+    def _add(ev: dict) -> None:
+        eid = str(ev.get("id") or "")
+        if eid:
+            if eid in seen_ids:
+                return
+            seen_ids.add(eid)
+        else:
+            ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+            sig = (str(ev.get("ts") or ""), str(ev.get("type") or ""), str(ev.get("sha") or ""), str(ex.get("fingerprint") or ""))
+            if sig in seen_sigs:
+                return
+            seen_sigs.add(sig)
+        evs.append(ev)
+
     if base_ref and S.ref_exists(base_ref):
-        for ev in S.load_events(ref=base_ref, include_local_log=False):
-            eid = str(ev.get("id") or "")
-            if eid and eid in seen:
-                continue
-            if eid:
-                seen.add(eid)
-            evs.append(ev)
+        # Always read the authoritative git blob at base_ref (even when HEAD == base_ref and working tree was overwritten).
+        for ev in _parse_jsonl_events_text(S.git_show_text(base_ref, "verify/events/ci-heal.jsonl")):
+            _add(ev)
+        if S.rev_sha(base_ref) != S.rev_sha("HEAD"):
+            for ev in S.load_events(ref=base_ref, include_local_log=False):
+                _add(ev)
     local_dir = Path("verify/events")
     if local_dir.is_dir():
         for ev in S.load_events(events_dir=local_dir, include_local_log=False):
-            eid = str(ev.get("id") or "")
-            if eid and eid in seen:
-                continue
-            if eid:
-                seen.add(eid)
-            evs.append(ev)
+            _add(ev)
     evs.sort(key=lambda e: (str(e.get("ts", "")), str(e.get("id", ""))))
     return evs
 
@@ -430,82 +583,284 @@ def _effective_breaker_events_dir(events_dir: Path | None) -> Path | None:
     if events_dir is not None:
         return events_dir
     local_file = Path("verify/events/ci-heal.jsonl")
-    if local_file.is_file():
+    if local_file.is_file() and not local_file.is_symlink():
         return Path("verify/events")
     return None
 
 
+def _eval_ci_breaker_fail_closed(
+    *,
+    window_minutes: int,
+    max_actions: int,
+    fingerprint: str = "",
+    max_per_fingerprint: int = 0,
+    base_ref: str = "",
+    events_dir: Path | None = None,
+) -> dict:
+    """Evaluate circuit breaker fail-closed across deduplicated union of local verify/events/ci-heal.jsonl and base_ref."""
+    if events_dir is not None:
+        return S.eval_circuit_breaker(
+            "ci-heal",
+            window_minutes=window_minutes,
+            max_actions=max_actions,
+            action_types=CI_ACTION_EVENT_TYPES,
+            fingerprint=fingerprint,
+            max_per_fingerprint=max_per_fingerprint,
+            ref="",
+            events_dir=events_dir,
+        )
+    local_file = Path("verify/events/ci-heal.jsonl")
+    has_base = bool(base_ref and S.ref_exists(base_ref))
+    if not (local_file.is_file() and not local_file.is_symlink() and has_base):
+        brk_edir = _effective_breaker_events_dir(None)
+        return S.eval_circuit_breaker(
+            "ci-heal",
+            window_minutes=window_minutes,
+            max_actions=max_actions,
+            action_types=CI_ACTION_EVENT_TYPES,
+            fingerprint=fingerprint,
+            max_per_fingerprint=max_per_fingerprint,
+            ref=("" if brk_edir is not None else base_ref),
+            events_dir=brk_edir,
+        )
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cutoff = now - datetime.timedelta(minutes=max(1, int(window_minutes)))
+    skew_horizon = now + datetime.timedelta(seconds=60)
+    atypes = set(CI_ACTION_EVENT_TYPES)
+    evs: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_sigs: set[tuple[str, str, str, str]] = set()
+    for raw_txt in (
+        S.git_show_text(base_ref, "verify/events/ci-heal.jsonl"),
+        local_file.read_text(encoding="utf-8", errors="replace"),
+    ):
+        for ev in _parse_jsonl_events_text(raw_txt):
+            eid = str(ev.get("id") or "")
+            if eid:
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+            else:
+                ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+                sig = (str(ev.get("ts") or ""), str(ev.get("type") or ""), str(ev.get("sha") or ""), str(ex.get("fingerprint") or ""))
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+            evs.append(ev)
+    matched: list[tuple[datetime.datetime, dict]] = []
+    for ev in evs:
+        if str(ev.get("type") or "") not in atypes:
+            continue
+        dt = S._parse_iso_utc(str(ev.get("ts") or ""))
+        if dt is not None:
+            matched.append((dt, ev))
+    matched.sort(key=lambda pair: pair[0])
+    window_count = sum(1 for dt, _ in matched if cutoff <= dt <= skew_horizon)
+    window_limit = max(0, int(max_actions))
+    breaker_open = window_count >= window_limit
+    fp_norm = str(fingerprint or "").strip().lower()
+    fp_count = 0
+    if fp_norm:
+        for _, ev in matched:
+            ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+            if str(ex.get("fingerprint") or "").strip().lower() == fp_norm:
+                fp_count += 1
+    fp_exhausted = bool(fp_norm and max_per_fingerprint > 0 and fp_count >= max_per_fingerprint)
+    blocked_reasons: list[str] = []
+    if breaker_open:
+        blocked_reasons.append(f"circuit_breaker_open ({window_count}/{window_limit} actions in {window_minutes}m)")
+    if fp_exhausted:
+        blocked_reasons.append(f"attempt_cap_reached ({fp_count}/{max_per_fingerprint} for fingerprint {fp_norm})")
+    return {
+        "allowed": not blocked_reasons,
+        "breaker_open": breaker_open,
+        "window_count": window_count,
+        "window_limit": window_limit,
+        "window_minutes": int(window_minutes),
+        "fingerprint": fp_norm,
+        "fingerprint_count": fp_count,
+        "fingerprint_limit": int(max_per_fingerprint),
+        "fingerprint_exhausted": fp_exhausted,
+        "cooldown_active": False,
+        "cooldown_remaining_s": 0,
+        "blocked_reasons": blocked_reasons,
+    }
+
+
 def _parse_safe_argv(cmd_str: str, flag_name: str) -> tuple[list[str], str]:
+    if "\x00" in (cmd_str or ""):
+        return [], f"{flag_name}: NUL byte forbidden in command"
     try:
         argv = shlex.split(cmd_str)
     except ValueError as exc:
         return [], f"{flag_name}: invalid command syntax ({exc})"
     if not argv:
         return [], f"{flag_name}: empty command"
-    bin_name = Path(argv[0]).name.lower()
-    if bin_name in S._DISALLOWED_ARGV_BINS:
-        return [], f"{flag_name}: shell interpreter '{bin_name}' forbidden (pass explicit executable argv)"
+    if any("\x00" in tok for tok in argv):
+        return [], f"{flag_name}: NUL byte forbidden in command"
+    idx = 0
+    while idx < len(argv):
+        bin_name = Path(argv[idx]).name.lower()
+        if bin_name in S._DISALLOWED_ARGV_BINS:
+            return [], f"{flag_name}: shell interpreter '{bin_name}' forbidden (pass explicit executable argv)"
+        if bin_name == "env":
+            idx += 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok.startswith("-"):
+                    if "S" in tok or tok.startswith("--split-string"):
+                        return [], f"{flag_name}: 'env -S' shell-style splitting forbidden"
+                    idx += 2 if tok in ("-u", "-C", "--unset", "--chdir") else 1
+                    continue
+                if "=" in tok and not tok.startswith("="):
+                    idx += 1
+                    continue
+                break
+            if idx >= len(argv):
+                return [], f"{flag_name}: 'env' wrapper missing executable"
+            continue
+        if bin_name in _ARGV_WRAPPER_BINS:
+            return [], f"{flag_name}: command wrapper '{bin_name}' forbidden (pass explicit executable argv)"
+        break
     return argv, ""
 
 
 # ---------------------------------------------------------------------------
 # Subcommand 1: ingest
 # ---------------------------------------------------------------------------
+class _JUnitSecurityError(Exception):
+    """Raised when JUnit XML violates DTD/entity/depth/element safety caps."""
+
+
 def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
-    """Safely parse JUnit XML without external entities/DTDs."""
+    """Safely stream-parse JUnit XML via expat without external entities, DTDs, or DOM DoS."""
+    if path.is_symlink():
+        return [], [], "", f"JUnit XML '{path}' rejected: symlink forbidden"
+    if not path.is_file():
+        return [], [], "", f"failed to read JUnit XML '{path}': file not found"
     try:
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_JUNIT_BYTES + 1)
     except OSError as exc:
         return [], [], "", f"failed to read JUnit XML '{path}': {exc}"
-    if len(raw_bytes) > 10 * 1024 * 1024:
+    if len(raw_bytes) > _MAX_JUNIT_BYTES:
         return [], [], "", f"JUnit XML '{path}' exceeds 10 MiB safety cap"
-    raw_str = raw_bytes.decode("utf-8", errors="replace")
-    if _DTD_OR_ENTITY_RE.search(raw_str):
-        return [], [], "", f"JUnit XML '{path}' rejected: DOCTYPE/ENTITY declarations forbidden"
-    try:
-        root = ET.fromstring(raw_str)
-    except ET.ParseError as exc:
-        return [], [], "", f"invalid JUnit XML '{path}': {exc}"
 
     failing_tests: list[str] = []
     seen_t: set[str] = set()
     failing_files: list[dict] = []
     seen_f: set[tuple[str, int | None]] = set()
     chunks: list[str] = []
+    chunks_bytes = 0
+    elem_count = 0
+    depth = 0
+    cur_tc: dict | None = None
+    in_fail_depth = 0
+    fail_buf: list[str] = []
+    fail_buf_bytes = 0
 
-    for elem in root.iter():
-        tag = elem.tag.rsplit("}", 1)[-1].lower()
-        if tag != "testcase":
-            continue
-        fail_nodes = [c for c in elem if c.tag.rsplit("}", 1)[-1].lower() in ("failure", "error")]
-        if not fail_nodes:
-            continue
-        cname = (elem.attrib.get("classname") or "").strip()
-        tname = (elem.attrib.get("name") or "").strip()
-        if cname and tname and not tname.startswith(cname):
-            full_t = f"{cname}::{tname}"
+    def _append_chunk(text_piece: str) -> None:
+        nonlocal chunks_bytes
+        if not text_piece or chunks_bytes >= _MAX_JUNIT_CHUNKS_BYTES:
+            return
+        piece_b = text_piece.encode("utf-8", errors="replace")
+        rem = _MAX_JUNIT_CHUNKS_BYTES - chunks_bytes
+        if len(piece_b) > rem:
+            text_piece = piece_b[:rem].decode("utf-8", errors="ignore")
+            chunks_bytes = _MAX_JUNIT_CHUNKS_BYTES
         else:
-            full_t = tname or cname or "unknown_test"
-        clean_t = S.redact_secrets(S.defang_untrusted(full_t))
-        if clean_t and clean_t not in seen_t and len(failing_tests) < 50:
-            seen_t.add(clean_t)
-            failing_tests.append(clean_t)
-        f_attr = (elem.attrib.get("file") or "").strip()
-        l_attr = (elem.attrib.get("line") or "").strip()
-        if f_attr:
-            rel = _normalize_repo_file_path(f_attr)
-            ln_no = int(l_attr) if l_attr.isdigit() and int(l_attr) > 0 else None
-            if rel and (rel, ln_no) not in seen_f:
-                seen_f.add((rel, ln_no))
-                failing_files.append({"path": rel, "line": ln_no})
-        for fn in fail_nodes:
-            ftype = (fn.attrib.get("type") or fn.tag.rsplit("}", 1)[-1]).strip()
-            fmsg = (fn.attrib.get("message") or "").strip()
-            body = (fn.text or "").strip()
-            header = f"FAILED {full_t}" + (f" ({ftype}: {fmsg})" if (ftype or fmsg) else "")
-            chunks.append(header)
+            chunks_bytes += len(piece_b)
+        if text_piece:
+            chunks.append(text_piece)
+
+    def _reject_dtd(*_args: object) -> None:
+        raise _JUnitSecurityError(f"JUnit XML '{path}' rejected: DOCTYPE/ENTITY declarations forbidden")
+
+    def _reject_ext(*_args: object) -> int:
+        raise _JUnitSecurityError(f"JUnit XML '{path}' rejected: DOCTYPE/ENTITY declarations forbidden")
+
+    def _on_start(name: str, attrs: dict[str, str]) -> None:
+        nonlocal elem_count, depth, cur_tc, in_fail_depth, fail_buf, fail_buf_bytes
+        elem_count += 1
+        if elem_count > _MAX_JUNIT_ELEMENTS:
+            raise _JUnitSecurityError(f"JUnit XML '{path}' exceeds {_MAX_JUNIT_ELEMENTS} element safety cap")
+        depth += 1
+        if depth > _MAX_JUNIT_DEPTH:
+            raise _JUnitSecurityError(f"JUnit XML '{path}' exceeds {_MAX_JUNIT_DEPTH} nesting depth cap")
+        tag = name.rsplit(":", 1)[-1].lower()
+        if tag == "testcase" and cur_tc is None:
+            cname = str(attrs.get("classname") or "").strip()
+            tname = str(attrs.get("name") or "").strip()
+            if cname and tname and not tname.startswith(cname):
+                full_t = f"{cname}::{tname}"
+            else:
+                full_t = tname or cname or "unknown_test"
+            cur_tc = {
+                "depth": depth,
+                "full_t": full_t,
+                "file": str(attrs.get("file") or "").strip(),
+                "line": str(attrs.get("line") or "").strip(),
+                "recorded": False,
+            }
+        elif cur_tc is not None and in_fail_depth == 0 and depth == cur_tc["depth"] + 1 and tag in ("failure", "error"):
+            in_fail_depth = depth
+            fail_buf = []
+            fail_buf_bytes = 0
+            if not cur_tc["recorded"]:
+                cur_tc["recorded"] = True
+                clean_t = _clean_meta_str(cur_tc["full_t"], max_len=240)
+                if clean_t and clean_t not in seen_t and len(failing_tests) < 50:
+                    seen_t.add(clean_t)
+                    failing_tests.append(clean_t)
+                f_attr = cur_tc["file"]
+                l_attr = cur_tc["line"]
+                if f_attr and len(failing_files) < 50:
+                    rel = _normalize_repo_file_path(f_attr)
+                    ln_no = int(l_attr) if l_attr.isdigit() and int(l_attr) > 0 else None
+                    if rel and (rel, ln_no) not in seen_f:
+                        seen_f.add((rel, ln_no))
+                        failing_files.append({"path": rel, "line": ln_no})
+            ftype = str(attrs.get("type") or tag).strip()
+            fmsg = str(attrs.get("message") or "").strip()
+            header = f"FAILED {cur_tc['full_t']}" + (f" ({ftype}: {fmsg})" if (ftype or fmsg) else "")
+            _append_chunk(header)
+
+    def _on_data(data: str) -> None:
+        nonlocal fail_buf_bytes
+        if in_fail_depth > 0 and chunks_bytes < _MAX_JUNIT_CHUNKS_BYTES and fail_buf_bytes < _MAX_JUNIT_CHUNKS_BYTES:
+            fail_buf.append(data)
+            fail_buf_bytes += len(data)
+
+    def _on_end(name: str) -> None:
+        nonlocal depth, cur_tc, in_fail_depth, fail_buf, fail_buf_bytes
+        if in_fail_depth > 0 and depth == in_fail_depth:
+            body = "".join(fail_buf).strip()
             if body:
-                chunks.append(body)
+                _append_chunk(body)
+            in_fail_depth = 0
+            fail_buf = []
+            fail_buf_bytes = 0
+        if cur_tc is not None and depth == cur_tc["depth"]:
+            cur_tc = None
+        depth = max(0, depth - 1)
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _reject_dtd
+    parser.EntityDeclHandler = _reject_dtd
+    parser.UnparsedEntityDeclHandler = _reject_dtd
+    parser.ExternalEntityRefHandler = _reject_ext
+    parser.StartElementHandler = _on_start
+    parser.EndElementHandler = _on_end
+    parser.CharacterDataHandler = _on_data
+    try:
+        parser.Parse(raw_bytes, True)
+    except _JUnitSecurityError as exc:
+        return [], [], "", str(exc)
+    except expat.ExpatError as exc:
+        return [], [], "", f"invalid JUnit XML '{path}': {exc}"
 
     combined_text = "\n".join(chunks)
     for item in _extract_failing_files(combined_text):
@@ -600,14 +955,17 @@ def ingest_evidence(
     elif log_path:
         if log_path == "-":
             src_label = "log:stdin"
-            raw_text = sys.stdin.read()
+            raw_text = sys.stdin.read(_MAX_LOG_READ_BYTES)
         else:
             lp = Path(log_path)
+            if lp.is_symlink():
+                return None, f"refusing to read symlink log file: {log_path}"
             if not lp.is_file():
                 return None, f"log file not found: {log_path}"
             src_label = f"log:{lp.name}"
             try:
-                raw_text = lp.read_text(encoding="utf-8", errors="replace")
+                with lp.open("rb") as fh:
+                    raw_text = fh.read(_MAX_LOG_READ_BYTES).decode("utf-8", errors="replace")
             except OSError as exc:
                 return None, f"failed to read log '{log_path}': {exc}"
 
@@ -615,13 +973,16 @@ def ingest_evidence(
         try:
             if event_json_path == "-":
                 src_label = "event:stdin"
-                raw_j = sys.stdin.read()
+                raw_j = sys.stdin.read(_MAX_LOG_READ_BYTES)
             else:
                 ep = Path(event_json_path)
+                if ep.is_symlink():
+                    return None, f"refusing to read symlink event JSON: {event_json_path}"
                 if not ep.is_file():
                     return None, f"event JSON not found: {event_json_path}"
                 src_label = f"event:{ep.name}"
-                raw_j = ep.read_text(encoding="utf-8", errors="replace")
+                with ep.open("rb") as fh:
+                    raw_j = fh.read(_MAX_LOG_READ_BYTES).decode("utf-8", errors="replace")
             obj = json.loads(raw_j)
             if not isinstance(obj, dict):
                 return None, "event JSON root must be an object"
@@ -636,12 +997,12 @@ def ingest_evidence(
         meta_task = str(obj.get("task") or "")
         raw_text = str(obj.get("log") or obj.get("raw_log") or obj.get("raw_excerpt") or obj.get("error") or "")
         if isinstance(obj.get("failing_tests"), list):
-            pre_tests = [S.redact_secrets(S.defang_untrusted(str(t))) for t in obj["failing_tests"] if str(t).strip()]
+            pre_tests = [_clean_meta_str(t, max_len=240) for t in obj["failing_tests"] if str(t).strip()]
         if isinstance(obj.get("failing_files"), list):
             for ff in obj["failing_files"]:
                 if isinstance(ff, dict):
                     rel = _normalize_repo_file_path(str(ff.get("path") or ""))
-                    ln_v = ff.get("line") if isinstance(ff.get("line"), int) and ff.get("line") > 0 else None
+                    ln_v = ff.get("line") if isinstance(ff.get("line"), int) and not isinstance(ff.get("line"), bool) and ff.get("line") > 0 else None
                     if rel:
                         pre_files.append({"path": rel, "line": ln_v})
                 elif isinstance(ff, str):
@@ -651,9 +1012,9 @@ def ingest_evidence(
                     if rel:
                         pre_files.append({"path": rel, "line": ln_v})
 
-    final_branch = S.redact_secrets(S.defang_untrusted((branch or meta_branch).strip()))
+    final_branch = _clean_meta_str(branch or meta_branch, max_len=200)
     final_sha = re.sub(r"[^A-Fa-f0-9]", "", (sha or meta_sha).strip())[:40]
-    final_job = S.redact_secrets(S.defang_untrusted((job or meta_job).strip()))
+    final_job = _clean_meta_str(job or meta_job, max_len=200)
     final_task = (task or meta_task).strip().upper()
     if final_task and not _SAFE_TASK_RE.fullmatch(final_task):
         final_task = ""
@@ -678,18 +1039,19 @@ def ingest_evidence(
             seen_f.add(key)
             files.append(item)
 
+    clean_src = _clean_meta_str(src_label, max_len=160) or "ci"
     excerpt = _bound_excerpt(raw_text, max_bytes=max_bytes)
-    framed = S.frame_untrusted_evidence(excerpt, src_label, max_bytes=max_bytes)
+    framed = S.frame_untrusted_evidence(excerpt, clean_src, max_bytes=max_bytes)
 
     return {
         "schema_version": 1,
-        "source": S.redact_secrets(src_label),
+        "source": clean_src,
         "branch": final_branch,
         "sha": final_sha,
         "job": final_job,
         "task": final_task,
-        "run_id": S.redact_secrets(meta_run_id),
-        "url": S.redact_secrets(meta_url),
+        "run_id": _clean_meta_str(meta_run_id, max_len=64),
+        "url": _clean_meta_str(meta_url, max_len=300),
         "failing_tests": tests,
         "failing_files": files,
         "failing_paths": _unique_paths(files),
@@ -1084,16 +1446,13 @@ def build_plan(
         if cat in ("CI_INFRA_TRANSIENT", "CI_FLAKY_TEST")
         else int(ci_cfg["max_fix_attempts_per_fingerprint"])
     )
-    brk_edir = _effective_breaker_events_dir(events_dir)
-    brk = S.eval_circuit_breaker(
-        "ci-heal",
+    brk = _eval_ci_breaker_fail_closed(
         window_minutes=int(ci_cfg["breaker"]["window_minutes"]),
         max_actions=int(ci_cfg["breaker"]["max_actions"]),
-        action_types=CI_ACTION_EVENT_TYPES,
         fingerprint=fp,
         max_per_fingerprint=max_per_fp,
-        ref=("" if brk_edir is not None else base_ref),
-        events_dir=brk_edir,
+        base_ref=base_ref,
+        events_dir=events_dir,
     )
 
     # Per-PR attempt cap across branch
@@ -1266,46 +1625,47 @@ def _render_repair_packet_md(
     extra_title: str = "",
     conflict_files: list[str] | None = None,
 ) -> str:
-    cat = classified["category"]
-    fp = classified["fingerprint"]
-    branch = classified.get("branch") or "(unknown)"
-    sha = classified.get("sha") or "(unknown)"
-    job = classified.get("job") or "(unknown)"
-    task = classified.get("task") or "(unassigned)"
-    base_ref = classified.get("base_ref") or "smort/dev"
-    run_id = classified.get("run_id") or "(local)"
+    cat = _clean_meta_str(classified.get("category") or "CI_CODE_REGRESSION", max_len=64)
+    fp = _clean_meta_str(classified.get("fingerprint") or "00000000", max_len=32)
+    branch = _clean_meta_str(classified.get("branch"), max_len=200) or "(unknown)"
+    sha = re.sub(r"[^A-Fa-f0-9]", "", str(classified.get("sha") or ""))[:40] or "(unknown)"
+    job = _clean_meta_str(classified.get("job"), max_len=200) or "(unknown)"
+    task = _clean_meta_str(classified.get("task"), max_len=32) or "(unassigned)"
+    raw_base_ref = str(classified.get("base_ref") or "").strip()
+    base_ref = raw_base_ref if _is_safe_git_ref_token(raw_base_ref) else "smort/dev"
+    run_id = _clean_meta_str(classified.get("run_id"), max_len=64) or "(local)"
     a1_note = (
         "A1 (`awaiting-slot` — NEVER auto-merge; workflow/policy edits require owner review)"
         if plan.get("a1_awaiting_slot") or cat == "CI_WORKFLOW_OR_POLICY"
         else "PR autofix (bounded; must pass clean verification)"
     )
-    heading = extra_title or f"CI Heal Repair Packet — `{cat}` (`{fp}`)"
+    heading = _clean_meta_str(extra_title, max_len=160) if extra_title else f"CI Heal Repair Packet — {_md_code_span(cat)} ({_md_code_span(fp)})"
 
     lines: list[str] = [
         f"# {heading}",
         "",
-        f"- **Category:** `{cat}` · **Confidence:** `{classified.get('confidence', 'medium')}`",
-        f"- **Fingerprint:** `{fp}` · **Attempt:** `{attempt}/{max_attempts}`",
-        f"- **Branch:** `{branch}` · **SHA:** `{sha[:12] if sha != '(unknown)' else sha}` · **Task:** `{task}`",
-        f"- **Job:** `{job}` · **Run ID:** `{run_id}`",
+        f"- **Category:** {_md_code_span(cat)} · **Confidence:** {_md_code_span(classified.get('confidence', 'medium'))}",
+        f"- **Fingerprint:** {_md_code_span(fp)} · **Attempt:** `{attempt}/{max_attempts}`",
+        f"- **Branch:** {_md_code_span(branch)} · **SHA:** {_md_code_span(sha[:12] if sha != '(unknown)' else sha)} · **Task:** {_md_code_span(task)}",
+        f"- **Job:** {_md_code_span(job)} · **Run ID:** {_md_code_span(run_id)}",
         f"- **Routing / Approval:** {a1_note}",
         f"- **Generated (UTC):** `{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`",
         "",
         "## Classification Reasons",
     ]
     for r in classified.get("reasons") or ["deterministic CI failure"]:
-        lines.append(f"- {S.redact_secrets(S.defang_untrusted(str(r)))}")
+        lines.append(f"- {_clean_meta_str(r, max_len=400)}")
 
     if conflict_files:
         lines.extend(["", "## Rebase Conflict Files"])
         for cf in conflict_files:
-            lines.append(f"- `{cf}`")
+            lines.append(f"- {_md_code_span(cf)}")
 
     lines.extend(["", "## Failing Tests"])
     ftests = classified.get("failing_tests") or []
     if ftests:
         for t in ftests[:30]:
-            lines.append(f"- `{t}`")
+            lines.append(f"- {_md_code_span(t)}")
     else:
         lines.append("- (none extracted)")
 
@@ -1314,10 +1674,10 @@ def _render_repair_packet_md(
     if ffiles:
         for ff in ffiles[:30]:
             if isinstance(ff, dict):
-                loc = f"{ff['path']}:{ff['line']}" if ff.get("line") else ff["path"]
+                loc = f"{ff.get('path', '')}:{ff['line']}" if ff.get("line") else str(ff.get("path") or "")
             else:
                 loc = str(ff)
-            lines.append(f"- `{loc}`")
+            lines.append(f"- {_md_code_span(loc)}")
     else:
         lines.append("- (none extracted)")
 
@@ -1325,7 +1685,7 @@ def _render_repair_packet_md(
     afiles = classified.get("affected_files") or []
     if afiles:
         for af in afiles[:30]:
-            lines.append(f"- `{af}`")
+            lines.append(f"- {_md_code_span(af)}")
     else:
         lines.append("- (none)")
 
@@ -1376,9 +1736,9 @@ def _run_rerun_command(
         argv = ["gh", "run", "rerun", run_id, "--failed"]
 
     env = os.environ.copy()
-    env["SMORT_RUN_ID"] = run_id
-    env["SMORT_FINGERPRINT"] = fingerprint
-    env["SMORT_CATEGORY"] = category
+    env["SMORT_RUN_ID"] = _clean_meta_str(run_id, max_len=64)
+    env["SMORT_FINGERPRINT"] = _clean_meta_str(fingerprint, max_len=64)
+    env["SMORT_CATEGORY"] = _clean_meta_str(category, max_len=64)
     try:
         res = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
         out = S.redact_secrets((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip()
@@ -1399,16 +1759,39 @@ def _git_identity_args() -> list[str]:
     return args
 
 
+def _cleanup_worktree(wt: Path) -> None:
+    """Remove isolated git worktree and prune stale registrations on any error."""
+    rc, _, _ = _git_output(["worktree", "remove", "--force", str(wt)])
+    if rc != 0:
+        _git_output(["worktree", "prune"])
+
+
 def _commit_is_revert(full_sha: str) -> bool:
     rc, msg, _ = _git_output(["show", "-s", "--format=%B", full_sha])
     if rc != 0:
         return False
     first = (msg.splitlines()[0] if msg.splitlines() else "").strip()
-    if first.startswith('Revert "') or first.startswith("Revert '"):
+    if _CONVENTIONAL_REVERT_RE.match(first):
         return True
     if "This reverts commit " in msg or "smort-ci-heal: auto-revert" in msg:
         return True
     return False
+
+
+def _already_reverted_in_git_history(full_sha: str, target_ref: str) -> str:
+    """Return reverting commit SHA if target_ref history after full_sha already contains 'This reverts commit <full_sha>'."""
+    rc, out, _ = _git_output(["log", "-n", "50", "--format=SMORT_REV:%H%n%B", f"{full_sha}..{target_ref}"])
+    if rc != 0 or not out:
+        return ""
+    needle_full = f"This reverts commit {full_sha}"
+    needle_short = f"This reverts commit {full_sha[:7]}"
+    cur_sha = ""
+    for ln in out.splitlines():
+        if ln.startswith("SMORT_REV:"):
+            cur_sha = ln[len("SMORT_REV:"):].strip()
+        elif needle_full in ln or (len(full_sha) >= 7 and needle_short in ln):
+            return cur_sha or "git-history"
+    return ""
 
 
 def run_revert(
@@ -1427,9 +1810,16 @@ def run_revert(
     if pol_errs:
         return {"ok": False, "error": "invalid heal-policy", "policy_errors": pol_errs, "policy_source": pol_src}, 2
 
+    raw_culprit = (culprit_sha or "").strip()
+    if not _is_safe_git_ref_token(raw_culprit):
+        return {"ok": False, "error": f"unsafe culprit commit ref '{_clean_meta_str(raw_culprit, max_len=64)}'"}, 2
+    raw_target = (target or "smort/dev").strip() or "smort/dev"
+    if not _is_safe_git_ref_token(raw_target):
+        return {"ok": False, "error": f"unsafe target branch ref '{_clean_meta_str(raw_target, max_len=64)}'"}, 2
+
     ci_cfg = pol["ci_healing"]
     allow_branches = list(ci_cfg["allow_auto_revert_branches"])
-    target_clean = S.strip_origin(target.strip() or "smort/dev")
+    target_clean = S.strip_origin(raw_target)
     proj = _project_name()
 
     # 1. Validate target branch against allow_auto_revert_branches
@@ -1437,23 +1827,24 @@ def run_revert(
     adr_override_used = False
     if not branch_allowed:
         if force_branch and allow_adr:
-            adr_st = S.decision_status(allow_adr, ref=base_ref or target_clean)
+            adr_ref = base_ref or (raw_target if S.ref_exists(raw_target) else target_clean)
+            adr_st = S.decision_status(allow_adr, ref=adr_ref)
             if adr_st == "accepted":
                 branch_allowed = True
                 adr_override_used = True
     if not branch_allowed:
         esc = S.format_a2_escalation(
             proj,
-            f"auto-revert refused on protected/unlisted branch '{target_clean}' for {culprit_sha[:12]}",
+            f"auto-revert refused on protected/unlisted branch '{target_clean}' for {raw_culprit[:12]}",
             f"branch '{target_clean}' is not in allow_auto_revert_branches={allow_branches}",
             "blocked automatic revert before creating branch or mutating git state",
-            f"manually verify and revert {culprit_sha[:12]} on '{target_clean}' (or accept ADR)",
+            f"manually verify and revert {raw_culprit[:12]} on '{target_clean}' (or accept ADR)",
         )
         return {
             "ok": False,
             "executed": False,
             "target": target_clean,
-            "culprit_sha": culprit_sha,
+            "culprit_sha": raw_culprit,
             "allow_auto_revert_branches": allow_branches,
             "reason": f"target branch '{target_clean}' is not in allow_auto_revert_branches ({allow_branches})",
             "escalation_message": esc,
@@ -1463,20 +1854,20 @@ def run_revert(
         return {"ok": False, "error": "not inside a git repository"}, 2
 
     # Resolve target ref and culprit SHA
-    target_ref = target if S.ref_exists(target) else (target_clean if S.ref_exists(target_clean) else "")
+    target_ref = raw_target if S.ref_exists(raw_target) else (target_clean if S.ref_exists(target_clean) else "")
     if not target_ref:
-        return {"ok": False, "error": f"target branch/ref '{target}' not found"}, 2
+        return {"ok": False, "error": f"target branch/ref '{raw_target}' not found"}, 2
 
-    full_sha = S.rev_sha(culprit_sha)
+    full_sha = S.rev_sha(raw_culprit)
     if not full_sha:
-        return {"ok": False, "error": f"culprit commit '{culprit_sha}' not found"}, 2
+        return {"ok": False, "error": f"culprit commit '{raw_culprit}' not found"}, 2
 
     # Ensure culprit_sha is an ancestor of target_ref
     anc_rc, _, _ = _git_output(["merge-base", "--is-ancestor", full_sha, target_ref])
     if anc_rc != 0:
         return {"ok": False, "error": f"culprit commit {full_sha[:12]} is not an ancestor of '{target_ref}'"}, 1
 
-    # 2. Anti-oscillation guard #1: never auto-revert a revert commit
+    # 2. Anti-oscillation guard #1: never auto-revert a revert commit (by message OR recorded revert_sha)
     if _commit_is_revert(full_sha):
         esc = S.format_a2_escalation(
             proj,
@@ -1495,14 +1886,32 @@ def run_revert(
             "escalation_message": esc,
         }, 1
 
-    # 3. Anti-oscillation guard #2: never revert the same culprit_sha twice
+    # 3. Anti-oscillation guard #2: never revert the same culprit_sha twice OR a recorded revert_sha
     evs = _read_ci_heal_events(events_dir, base_ref=base_ref)
     for ev in evs:
         if str(ev.get("type") or "") != "ci_revert":
             continue
         ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+        prev_rev_sha = str(ex.get("revert_sha") or ev.get("sha") or "").strip()
+        if len(prev_rev_sha) >= 7 and (prev_rev_sha == full_sha or prev_rev_sha.startswith(full_sha) or full_sha.startswith(prev_rev_sha)):
+            esc = S.format_a2_escalation(
+                proj,
+                f"anti-oscillation blocked revert of recorded ci_revert commit {full_sha[:12]} on '{target_clean}'",
+                "auto-reverting a previously generated revert commit risks an infinite revert loop",
+                "refused revert without modifying git refs",
+                f"inspect history around {full_sha[:12]} and resolve manually",
+            )
+            return {
+                "ok": False,
+                "executed": False,
+                "anti_oscillation": True,
+                "target": target_clean,
+                "culprit_sha": full_sha,
+                "reason": f"anti-oscillation: refusing to auto-revert recorded revert commit {full_sha[:7]}",
+                "escalation_message": esc,
+            }, 1
         prev_culprit = str(ex.get("culprit_sha") or "").strip()
-        if prev_culprit and (prev_culprit == full_sha or prev_culprit.startswith(full_sha) or full_sha.startswith(prev_culprit)):
+        if len(prev_culprit) >= 7 and (prev_culprit == full_sha or prev_culprit.startswith(full_sha) or full_sha.startswith(prev_culprit)):
             esc = S.format_a2_escalation(
                 proj,
                 f"anti-oscillation blocked duplicate revert of {full_sha[:12]} on '{target_clean}'",
@@ -1522,18 +1931,37 @@ def run_revert(
                 "escalation_message": esc,
             }, 1
 
-    # 4. Circuit breaker check
+    # Also catch manual or out-of-band reverts already present in target_ref git history
+    hist_rev = _already_reverted_in_git_history(full_sha, target_ref)
+    if hist_rev:
+        esc = S.format_a2_escalation(
+            proj,
+            f"anti-oscillation blocked duplicate revert of {full_sha[:12]} on '{target_clean}'",
+            f"culprit {full_sha[:7]} was already reverted in git history by {hist_rev[:12]}",
+            "refused duplicate revert",
+            f"inspect commit {hist_rev[:12]} and CI failure root cause",
+        )
+        return {
+            "ok": False,
+            "executed": False,
+            "anti_oscillation": True,
+            "duplicate_revert": True,
+            "target": target_clean,
+            "culprit_sha": full_sha,
+            "previous_revert_commit": hist_rev,
+            "reason": f"anti-oscillation: culprit SHA {full_sha[:7]} was already reverted in git history ({hist_rev[:7]})",
+            "escalation_message": esc,
+        }, 1
+
+    # 4. Circuit breaker check (fail-closed across local + base_ref)
     fp = fingerprint or hashlib.sha256(f"CI_REVERT|{target_clean}|{full_sha}".encode("utf-8")).hexdigest()[:16]
-    brk_edir = _effective_breaker_events_dir(events_dir)
-    brk = S.eval_circuit_breaker(
-        "ci-heal",
+    brk = _eval_ci_breaker_fail_closed(
         window_minutes=int(ci_cfg["breaker"]["window_minutes"]),
         max_actions=int(ci_cfg["breaker"]["max_actions"]),
-        action_types=CI_ACTION_EVENT_TYPES,
         fingerprint=fp,
         max_per_fingerprint=1,
-        ref=("" if brk_edir is not None else base_ref),
-        events_dir=brk_edir,
+        base_ref=base_ref,
+        events_dir=events_dir,
     )
     if not brk["allowed"]:
         esc = S.format_a2_escalation(
@@ -1588,10 +2016,12 @@ def run_revert(
     id_args = _git_identity_args()
     with tempfile.TemporaryDirectory(prefix="smort-ci-revert-") as td:
         wt = Path(td) / "wt"
-        rc_add, _, err_add = _git_output(["worktree", "add", "--detach", str(wt), target_ref])
-        if rc_add != 0:
-            return {"ok": False, "executed": False, "error": f"git worktree add failed: {S.redact_secrets(err_add)}"}, 1
+        wt_added = False
         try:
+            rc_add, _, err_add = _git_output(["worktree", "add", "--detach", str(wt), target_ref])
+            if rc_add != 0:
+                return {"ok": False, "executed": False, "error": f"git worktree add failed: {S.redact_secrets(err_add)}"}, 1
+            wt_added = True
             rc_p, out_p, _ = _git_output(["rev-list", "--parents", "-n", "1", full_sha], cwd=wt)
             parents = out_p.strip().split()[1:] if rc_p == 0 else []
             rev_args = id_args + ["revert", "--no-edit"]
@@ -1617,7 +2047,10 @@ def run_revert(
             if rc_u != 0:
                 return {"ok": False, "executed": False, "error": f"git update-ref failed: {err_u}"}, 1
         finally:
-            _git_output(["worktree", "remove", "--force", str(wt)])
+            if wt_added or wt.exists():
+                _cleanup_worktree(wt)
+            else:
+                _git_output(["worktree", "prune"])
 
     S.invalidate_git_cache()
     ev = S.append_event(
@@ -1659,70 +2092,92 @@ def _run_isolated_rebase(
     events_dir: Path | None,
     handoffs_dir: Path,
 ) -> tuple[dict, int]:
-    base_ref = classified.get("base_ref") or ""
-    head_ref = classified.get("head_ref") or classified.get("branch") or "HEAD"
+    base_ref = str(classified.get("base_ref") or "").strip()
+    head_ref = str(classified.get("head_ref") or classified.get("branch") or "HEAD").strip()
     fp = classified["fingerprint"]
     cat = classified["category"]
     branch = classified.get("branch") or ""
     task = classified.get("task") or ""
-    if not base_ref or not S.ref_exists(base_ref) or not S.ref_exists(head_ref):
+    if (
+        not _is_safe_git_ref_token(base_ref)
+        or not _is_safe_git_ref_token(head_ref)
+        or not S.ref_exists(base_ref)
+        or not S.ref_exists(head_ref)
+    ):
         return {"ok": False, "executed": False, "reason": f"cannot rebase: invalid base='{base_ref}' or head='{head_ref}'"}, 1
 
     old_sha = S.rev_sha(head_ref)
     id_args = _git_identity_args()
+    rebase_clean = False
+    new_sha = ""
+    rebased_branch = ""
+    conflict_files: list[str] = []
     with tempfile.TemporaryDirectory(prefix="smort-ci-rebase-") as td:
         wt = Path(td) / "wt"
-        rc_add, _, err_add = _git_output(["worktree", "add", "--detach", str(wt), head_ref])
-        if rc_add != 0:
-            return {"ok": False, "executed": False, "reason": f"git worktree add failed: {S.redact_secrets(err_add)}"}, 1
+        wt_added = False
         try:
+            rc_add, _, err_add = _git_output(["worktree", "add", "--detach", str(wt), head_ref])
+            if rc_add != 0:
+                return {"ok": False, "executed": False, "reason": f"git worktree add failed: {S.redact_secrets(err_add)}"}, 1
+            wt_added = True
             rc_rb, out_rb, err_rb = _git_output(id_args + ["rebase", base_ref], cwd=wt)
             if rc_rb == 0:
-                rc_h, new_sha, _ = _git_output(["rev-parse", "HEAD"], cwd=wt)
-                new_sha = new_sha.strip() if rc_h == 0 else ""
+                rc_h, head_out, err_h = _git_output(["rev-parse", "HEAD"], cwd=wt)
+                new_sha = head_out.strip() if rc_h == 0 else ""
+                if not new_sha:
+                    return {"ok": False, "executed": False, "reason": f"rev-parse HEAD after rebase failed: {S.redact_secrets(err_h)}"}, 1
                 rebased_branch = f"smort/rebased-{_safe_packet_slug(branch, task, fp)}"
-                _git_output(["update-ref", f"refs/heads/{rebased_branch}", new_sha])
-                ev = S.append_event(
-                    "ci_rebased",
-                    shard="ci-heal",
-                    events_dir=events_dir,
-                    task=task,
-                    branch=branch,
-                    sha=new_sha,
-                    ok=True,
-                    rc=0,
-                    reason=f"clean isolated rebase onto {base_ref} ({rebased_branch})",
-                    extra={
-                        "fingerprint": fp,
-                        "category": cat,
-                        "base_ref": base_ref,
-                        "old_sha": old_sha,
-                        "new_sha": new_sha,
-                        "rebased_branch": rebased_branch,
-                    },
-                )
-                return {
-                    "ok": True,
-                    "executed": True,
-                    "action": "rebase_and_reverify",
-                    "rebase_clean": True,
-                    "base_ref": base_ref,
-                    "old_sha": old_sha,
-                    "new_sha": new_sha,
-                    "rebased_branch": rebased_branch,
-                    "event_id": (ev or {}).get("id", ""),
-                    "next_commands": [
-                        f"scripts/verify/gate --fast --base {base_ref}",
-                        f"scripts/verify/smort-verify --branch {rebased_branch} --base {base_ref}",
-                    ],
-                }, 0
-
-            # Rebase conflict -> collect conflicted files, abort, emit conflict repair packet
-            _, cf_out, _ = _git_output(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
-            conflict_files = [S.norm_rel_path(ln.strip()) for ln in cf_out.splitlines() if ln.strip()]
-            _git_output(["rebase", "--abort"], cwd=wt)
+                rc_u, _, err_u = _git_output(["update-ref", f"refs/heads/{rebased_branch}", new_sha])
+                if rc_u != 0:
+                    return {"ok": False, "executed": False, "reason": f"git update-ref failed for '{rebased_branch}': {S.redact_secrets(err_u)}"}, 1
+                rebase_clean = True
+            else:
+                # Rebase conflict -> collect conflicted files, abort, emit conflict repair packet
+                _, cf_out, _ = _git_output(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
+                conflict_files = [S.norm_rel_path(ln.strip()) for ln in cf_out.splitlines() if ln.strip()]
+                _git_output(["rebase", "--abort"], cwd=wt)
         finally:
-            _git_output(["worktree", "remove", "--force", str(wt)])
+            if wt_added or wt.exists():
+                _cleanup_worktree(wt)
+            else:
+                _git_output(["worktree", "prune"])
+
+    if rebase_clean:
+        S.invalidate_git_cache()
+        ev = S.append_event(
+            "ci_rebased",
+            shard="ci-heal",
+            events_dir=events_dir,
+            task=task,
+            branch=branch,
+            sha=new_sha,
+            ok=True,
+            rc=0,
+            reason=f"clean isolated rebase onto {base_ref} ({rebased_branch})",
+            extra={
+                "fingerprint": fp,
+                "category": cat,
+                "base_ref": base_ref,
+                "old_sha": old_sha,
+                "new_sha": new_sha,
+                "rebased_branch": rebased_branch,
+            },
+        )
+        return {
+            "ok": True,
+            "executed": True,
+            "action": "rebase_and_reverify",
+            "rebase_clean": True,
+            "base_ref": base_ref,
+            "old_sha": old_sha,
+            "new_sha": new_sha,
+            "rebased_branch": rebased_branch,
+            "event_id": (ev or {}).get("id", ""),
+            "next_commands": [
+                f"scripts/verify/gate --fast --base {base_ref}",
+                f"scripts/verify/smort-verify --branch {rebased_branch} --base {base_ref}",
+            ],
+        }, 0
 
     slug = _safe_packet_slug(branch, task, fp)
     packet_path = handoffs_dir / f"ci-heal-{slug}.md"
@@ -1737,7 +2192,9 @@ def _run_isolated_rebase(
         extra_title=f"CI Heal Rebase Conflict Packet — `{fp}`",
         conflict_files=conflict_files,
     )
-    S.atomic_write_text(packet_path, md)
+    w_err = _safe_write_output_file(packet_path, md)
+    if w_err:
+        return {"ok": False, "executed": False, "action": "rebase_and_reverify", "error": w_err}, 1
     ev = S.append_event(
         "ci_repair_packet",
         shard="ci-heal",
@@ -1810,6 +2267,7 @@ def execute_plan(
                     "fingerprint": fp,
                     "category": cat,
                     "level": "A2",
+                    "failing_files": classified.get("failing_paths", [])[:20],
                     "escalation_message": plan.get("escalation_message", ""),
                     "breaker": brk,
                 },
@@ -1844,6 +2302,7 @@ def execute_plan(
                     "fingerprint": fp,
                     "category": cat,
                     "level": "A2",
+                    "failing_files": classified.get("failing_paths", [])[:20],
                     "escalation_message": plan.get("escalation_message", ""),
                 },
             )
@@ -1883,6 +2342,17 @@ def execute_plan(
             "plan": plan,
         }, 0
 
+    # Validate explicit --rerun-cmd / --runner-cmd BEFORE mutating disk or appending events
+    if eff in ("rerun_infra", "quarantine_and_deflake") and rerun_cmd:
+        _, rr_err = _parse_safe_argv(rerun_cmd, "--rerun-cmd")
+        if rr_err:
+            return {"ok": False, "executed": False, "action": eff, "error": rr_err}, 2
+    r_argv: list[str] = []
+    if eff == "emit_repair_packet" and runner_cmd:
+        r_argv, r_err = _parse_safe_argv(runner_cmd, "--runner-cmd")
+        if r_err:
+            return {"ok": False, "executed": False, "action": eff, "error": r_err}, 2
+
     # Execute allowed action!
     if eff == "rerun_infra":
         rc, out, argv = _run_rerun_command(run_id=run_id, rerun_cmd=rerun_cmd, fingerprint=fp, category=cat)
@@ -1916,7 +2386,9 @@ def execute_plan(
         rerun_out = ""
         # Bounded rerun if within max_infra_reruns and rerun mechanism available
         if int(brk.get("fingerprint_count", 0)) < int(brk.get("fingerprint_limit", 2)) and (rerun_cmd or (run_id and _SAFE_RUN_ID_RE.fullmatch(run_id))):
-            rerun_rc, rerun_out, _ = _run_rerun_command(run_id=run_id, rerun_cmd=rerun_cmd, fingerprint=fp, category=cat)
+            rerun_rc, rerun_out, rr_argv = _run_rerun_command(run_id=run_id, rerun_cmd=rerun_cmd, fingerprint=fp, category=cat)
+            if rerun_rc == 2 and not rr_argv:
+                return {"ok": False, "executed": False, "action": eff, "error": rerun_out}, 2
             S.append_event(
                 "ci_rerun",
                 shard="ci-heal",
@@ -1940,7 +2412,9 @@ def execute_plan(
             max_attempts=max_att,
             extra_title=f"CI Heal De-Flake Packet — `{fp}`",
         )
-        S.atomic_write_text(packet_path, md)
+        w_err = _safe_write_output_file(packet_path, md)
+        if w_err:
+            return {"ok": False, "executed": False, "action": eff, "error": w_err}, 1
         ev = S.append_event(
             "ci_flake",
             shard="ci-heal",
@@ -1978,7 +2452,9 @@ def execute_plan(
         attempt = int(brk.get("fingerprint_count", 0)) + 1
         max_att = max(1, int(brk.get("fingerprint_limit", 2)))
         md = _render_repair_packet_md(classified, plan, attempt=attempt, max_attempts=max_att)
-        S.atomic_write_text(packet_path, md)
+        w_err = _safe_write_output_file(packet_path, md)
+        if w_err:
+            return {"ok": False, "executed": False, "action": eff, "error": w_err}, 1
         ev = S.append_event(
             "ci_repair_packet",
             shard="ci-heal",
@@ -2000,16 +2476,13 @@ def execute_plan(
         runner_rc: int | None = None
         runner_out = ""
         # Never auto-run fixer on A1 workflow/policy packets when allow_workflow_edits is false
-        if runner_cmd and eff == "emit_repair_packet":
-            r_argv, r_err = _parse_safe_argv(runner_cmd, "--runner-cmd")
-            if r_err:
-                return {"ok": False, "executed": True, "packet": packet_path.as_posix(), "error": r_err}, 2
+        if r_argv and eff == "emit_repair_packet":
             env = os.environ.copy()
             env["SMORT_REPAIR_PACKET"] = str(packet_path.resolve())
-            env["SMORT_FINGERPRINT"] = fp
-            env["SMORT_CATEGORY"] = cat
-            env["SMORT_BRANCH"] = branch
-            env["SMORT_TASK"] = task
+            env["SMORT_FINGERPRINT"] = _clean_meta_str(fp, max_len=64)
+            env["SMORT_CATEGORY"] = _clean_meta_str(cat, max_len=64)
+            env["SMORT_BRANCH"] = _clean_meta_str(branch, max_len=200)
+            env["SMORT_TASK"] = _clean_meta_str(task, max_len=32)
             try:
                 r_res = subprocess.run(r_argv, capture_output=True, text=True, timeout=300, env=env)
                 runner_rc = r_res.returncode
@@ -2107,32 +2580,59 @@ def _load_or_ingest(args: argparse.Namespace) -> tuple[dict | None, str]:
     inp = getattr(args, "input", "")
     if inp:
         try:
-            raw = sys.stdin.read() if inp == "-" else Path(inp).read_text(encoding="utf-8", errors="replace")
+            if inp == "-":
+                raw = sys.stdin.read(_MAX_LOG_READ_BYTES)
+            else:
+                ip = Path(inp)
+                if ip.is_symlink():
+                    return None, f"refusing to read symlink --input '{inp}'"
+                with ip.open("rb") as fh:
+                    raw = fh.read(_MAX_LOG_READ_BYTES).decode("utf-8", errors="replace")
             obj = json.loads(raw)
             if not isinstance(obj, dict):
                 return None, "--input JSON must be an object"
         except (OSError, json.JSONDecodeError) as exc:
             return None, f"failed to load --input '{inp}': {exc}"
-        # Allow CLI metadata overrides and always ensure redacted/framed fields exist
-        if getattr(args, "branch", ""):
-            obj["branch"] = S.redact_secrets(S.defang_untrusted(args.branch.strip()))
-        if getattr(args, "sha", ""):
-            obj["sha"] = re.sub(r"[^A-Fa-f0-9]", "", args.sha.strip())[:40]
-        if getattr(args, "job", ""):
-            obj["job"] = S.redact_secrets(S.defang_untrusted(args.job.strip()))
-        if getattr(args, "task", ""):
-            obj["task"] = args.task.strip().upper()
+        # Allow CLI metadata overrides and always sanitize/redact/defang untrusted packet fields
+        obj["source"] = _clean_meta_str(obj.get("source") or "input", max_len=160) or "input"
+        obj["branch"] = _clean_meta_str(getattr(args, "branch", "") or obj.get("branch") or "", max_len=200)
+        obj["sha"] = re.sub(r"[^A-Fa-f0-9]", "", str(getattr(args, "sha", "") or obj.get("sha") or "").strip())[:40]
+        obj["job"] = _clean_meta_str(getattr(args, "job", "") or obj.get("job") or "", max_len=200)
+        raw_task = str(getattr(args, "task", "") or obj.get("task") or "").strip().upper()
+        obj["task"] = raw_task if _SAFE_TASK_RE.fullmatch(raw_task) else ""
+        obj["run_id"] = _clean_meta_str(obj.get("run_id") or "", max_len=64)
+        obj["url"] = _clean_meta_str(obj.get("url") or "", max_len=300)
+        if isinstance(obj.get("failing_tests"), list):
+            obj["failing_tests"] = [_clean_meta_str(t, max_len=240) for t in obj["failing_tests"][:50] if str(t).strip()]
+        else:
+            obj["failing_tests"] = []
+        clean_ff: list[dict] = []
+        if isinstance(obj.get("failing_files"), list):
+            for ff in obj["failing_files"][:50]:
+                if isinstance(ff, dict):
+                    rel = _normalize_repo_file_path(str(ff.get("path") or ""))
+                    ln_v = ff.get("line") if isinstance(ff.get("line"), int) and not isinstance(ff.get("line"), bool) and ff.get("line") > 0 else None
+                    if rel:
+                        clean_ff.append({"path": rel, "line": ln_v})
+                elif isinstance(ff, str):
+                    parts = ff.split(":", 1)
+                    rel = _normalize_repo_file_path(parts[0])
+                    ln_v = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0 else None
+                    if rel:
+                        clean_ff.append({"path": rel, "line": ln_v})
+        obj["failing_files"] = clean_ff
+        if isinstance(obj.get("reasons"), list):
+            obj["reasons"] = [_clean_meta_str(r, max_len=400) for r in obj["reasons"][:30] if str(r).strip()]
         if "raw_excerpt" not in obj:
             obj["raw_excerpt"] = _bound_excerpt(str(obj.get("log") or ""), max_bytes=getattr(args, "max_bytes", 16384))
         else:
             obj["raw_excerpt"] = _bound_excerpt(str(obj["raw_excerpt"]), max_bytes=getattr(args, "max_bytes", 16384))
         obj["framed_evidence"] = S.frame_untrusted_evidence(
             obj["raw_excerpt"],
-            str(obj.get("source") or "input"),
+            obj["source"],
             max_bytes=getattr(args, "max_bytes", 16384),
         )
-        if "failing_paths" not in obj:
-            obj["failing_paths"] = _unique_paths(obj.get("failing_files") or [])
+        obj["failing_paths"] = _unique_paths(obj["failing_files"])
         return obj, ""
     return ingest_evidence(
         gh_run=args.gh_run,
@@ -2235,7 +2735,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
             return 2
         if args.out:
-            S.atomic_write_text(Path(args.out), json.dumps(rec, indent=2) + "\n")
+            w_err = _safe_write_output_file(Path(args.out), json.dumps(rec, indent=2) + "\n")
+            if w_err:
+                print(f"ERROR: {w_err}", file=sys.stderr)
+                return 1
         if args.json:
             print(json.dumps(rec, indent=2))
         else:
