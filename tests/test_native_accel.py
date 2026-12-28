@@ -98,7 +98,7 @@ def test_version(bin_path: Path) -> None:
     expected = {
         "engine": "smort-accel",
         "lang": "c23",
-        "ops": ["version", "strip-comments", "sha256", "entropy-scan", "bench-scan"],
+        "ops": ["version", "strip-comments", "sha256", "entropy-scan", "bench-scan", "literal-search"],
     }
     assert data == expected, f"version mismatch:\n  got:      {data}\n  expected: {expected}"
 
@@ -1119,6 +1119,481 @@ def run_ab_benchmark(bin_path: Path, work_dir: Path, rounds: int = 5) -> dict:
     }
 
 
+def test_literal_search(bin_path: Path, work_dir: Path) -> None:
+    ls_dir = work_dir / "literal_search_cases"
+    ls_dir.mkdir(exist_ok=True)
+
+    file_a = ls_dir / "a_first.py"
+    file_a.write_text(
+        "\n".join([
+            "line1 has alphaToken only",
+            "line2 unrelated",
+            "line3 unrelated",
+            "line4 unrelated",
+            "line5 has ALPHATOKEN and BetaToken together",
+            "line6 alphatoken again",
+            "line7 alphatoken again",
+            "line8 alphatoken again",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    file_b = ls_dir / "b_second.py"
+    file_b.write_text(
+        "\n".join([
+            "top unrelated",
+            "second has alphatoken",
+            "third unrelated",
+            "fourth has BETATOKEN plus AlphaToken",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    bin_file = ls_dir / "binary.dat"
+    bin_file.write_bytes(b"ALPHATOKEN\x00BETATOKEN\n")
+    bin_edge = ls_dir / "binary_edge.dat"
+    bin_edge.write_bytes((b"A" * 8191) + b"\x00ALPHATOKEN\n")
+    huge_file = ls_dir / "huge.txt"
+    huge_file.write_bytes(b"ALPHATOKEN BETATOKEN\n" + (b"x" * (8 * 1024 * 1024 + 64)))
+    missing_file = ls_dir / "does_not_exist.py"
+
+    # 1. Multi-term case-insensitive matching, case-insensitive term dedup, multi-term scoring & caps
+    res = subprocess.run(
+        [
+            str(bin_path), "literal-search",
+            "--max-hits", "3",
+            "--max-per-file", "2",
+            "--term", "AlphaToken",
+            "--term", "betatoken",
+            "--term", "ALPHATOKEN",
+            "--",
+            str(bin_file), str(bin_edge), str(huge_file), str(missing_file), str(file_a), str(file_b),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(res.stdout)
+    hits = data["hits"]
+    assert len(hits) == 3, f"Expected 3 hits, got {hits}"
+    assert [(h["file"], h["line"], h["score"]) for h in hits] == [
+        (str(file_a), 5, 2),
+        (str(file_b), 4, 2),
+        (str(file_a), 1, 1),
+    ], f"Unexpected literal-search ranking: {hits}"
+
+    # 2. --max-per-file 1 selects highest-scoring line per file (even if later in file!)
+    res_mpf = subprocess.run(
+        [
+            str(bin_path), "literal-search",
+            "--max-hits", "50",
+            "--max-per-file", "1",
+            "--term", "alphatoken",
+            "--term", "betatoken",
+            "--",
+            str(file_a), str(file_b),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    hits_mpf = json.loads(res_mpf.stdout)["hits"]
+    assert [(h["file"], h["line"], h["score"]) for h in hits_mpf] == [
+        (str(file_a), 5, 2),
+        (str(file_b), 4, 2),
+    ], f"Unexpected --max-per-file 1 hits: {hits_mpf}"
+
+    # 3. Mandatory secret redaction in snippets (high-entropy, vendor prefix, DSN, assignment, 200-char boundary, JSON escaping)
+    hi_sec = "k9M2pV7nQ4wR8zT1yU5bC3aD6fG0hJ2x"
+    gh_tok = "ghp" + "_" + "111122223333444455556666777788889999"
+    slack_hook = "https://hooks." + "slack.com/services/T12345678/B12345678/AbCdEfGhIjKlMnOpQrStUvWx"
+    db_pw = "mQ7vR2xK9pN4wL8zT1yU5bC3aD6fG0hJ"
+    assign_pw = "SuperSecretVal99"
+    sec_file = ls_dir / "secrets_snip.py"
+    sec_file.write_bytes(
+        (
+            f'AlphaToken API_KEY = "{hi_sec}"\n'
+            f'AlphaToken GH = "{gh_tok}"\n'
+            f'AlphaToken DSN = "postgres://svc:{db_pw}@db.internal:5432/prod"\n'
+            f'AlphaToken HOOK = "{slack_hook}"\n'
+            f'AlphaToken password = "{assign_pw}"\n'
+            f'AlphaToken {"x" * 183} {hi_sec} tail\n'
+            'AlphaToken "quoted\\" \\\\ path"\r\n'
+        ).encode("utf-8")
+    )
+    r_sec = subprocess.run(
+        [
+            str(bin_path), "literal-search",
+            "--max-hits", "20",
+            "--max-per-file", "10",
+            "--term", "alphatoken",
+            "--",
+            str(sec_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for leaked in (hi_sec, hi_sec[:12], gh_tok, slack_hook, db_pw, assign_pw):
+        assert leaked not in r_sec.stdout and leaked not in r_sec.stderr, f"Secret leaked in literal-search: {leaked!r}\n{r_sec.stdout}"
+    sec_hits = json.loads(r_sec.stdout)["hits"]
+    assert len(sec_hits) == 7, f"Expected 7 hits in sec_file, got {sec_hits}"
+    for idx_h in range(5):
+        assert "[REDACTED]" in sec_hits[idx_h]["snippet"], f"Expected [REDACTED] on line {idx_h + 1}: {sec_hits[idx_h]}"
+    for h in sec_hits:
+        assert len(h["snippet"]) <= 200, f"Snippet exceeded 200 chars: {len(h['snippet'])}"
+        assert "\n" not in h["snippet"] and "\r" not in h["snippet"], f"Raw newline in snippet: {h['snippet']!r}"
+    assert '"quoted\\" \\\\ path"' in sec_hits[6]["snippet"], sec_hits[6]
+
+    # 4. Usage errors return exit 2; 0 files after '--' returns empty hits cleanly
+    r_empty = subprocess.run(
+        [str(bin_path), "literal-search", "--term", "foo", "--"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(r_empty.stdout) == {"hits": []}
+    for bad_args in (
+        ["literal-search"],
+        ["literal-search", "--", str(file_a)],
+        ["literal-search", "--term", "foo", str(file_a)],
+        ["literal-search", "--max-hits", "0", "--term", "foo", "--", str(file_a)],
+        ["literal-search", "--max-per-file", "abc", "--term", "foo", "--", str(file_a)],
+    ):
+        r_bad = subprocess.run([str(bin_path), *bad_args], capture_output=True, text=True)
+        assert r_bad.returncode == 2, f"Expected rc=2 for {bad_args}, got {r_bad.returncode}"
+
+
+def test_entropy_scan_broad_mode(bin_path: Path, work_dir: Path) -> None:
+    med_sec = "AbCdEfGh98765432AbCdEf"  # entropy ~3.91 in [3.8, 4.2)
+    paren_sec = "Ab9(Cd8)Ef7(Gh6)Ij5(Kl4)Mn3"
+    hi_sec = "k9Qm4xPz8vR2nL7wJ5tB1cF6hY3dN0sA"
+    f = work_dir / "broad_entropy.txt"
+    f.write_text(
+        "\n".join([
+            f'AUTH_TOKEN = "{med_sec}"',
+            f'SECRET_KEY = "{paren_sec}"',
+            f"api_key={hi_sec}",
+            'FILE_DIGEST = "706f4a87a788d255243d7fd00997103c28fd8f690d088ef395087cc2950ada31"',
+            'DOCS_URL = "https://api.service.internal/v2/AbCdEfGhIjKlMnOpQrStUvWxYz012345"',
+            'SHORT_VAL = "ok123"',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [str(bin_path), "entropy-scan", "--min-entropy", "3.79", "--broad", str(f)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for sec in (med_sec, paren_sec, hi_sec):
+        assert sec not in res.stdout and sec not in res.stderr, "Raw secret leaked in broad mode!"
+    lines = [json.loads(ln)["line"] for ln in res.stdout.splitlines() if ln.strip()]
+    assert lines == [1, 2, 3], f"Unexpected broad entropy lines: {lines}"
+
+
+def test_ubsan_bounds_clean(work_dir: Path) -> str:
+    """Compile smort_accel.c with -fsanitize=undefined,bounds -fno-sanitize-recover=all and exercise all subcommands."""
+    cc = shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "No clang/gcc available for UBSan verification"
+    need_lm = sys.platform.startswith("linux")
+    extra_libs = ["-lm"] if need_lm else []
+    ub_bin = work_dir / "smort-accel-ubsan"
+
+    built_std = ""
+    last_err = ""
+    for std in ("c23", "c17"):
+        cmd = [
+            cc, f"-std={std}", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=undefined,bounds", "-fno-sanitize-recover=all",
+            str(SRC_C), "-o", str(ub_bin), *extra_libs,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            assert res.stderr.strip() == "", f"UBSan build warnings:\n{res.stderr}"
+            built_std = std
+            break
+        last_err = res.stderr
+    assert built_std, f"UBSan build failed:\n{last_err}"
+
+    ub_dir = work_dir / "ubsan_corpus"
+    ub_dir.mkdir(exist_ok=True)
+    empty_f = ub_dir / "empty.c"
+    empty_f.write_bytes(b"")
+    utf8_f = ub_dir / "utf8_long.py"
+    hi_sec = "k9M2pV7nQ4wR8zT1yU5bC3aD6fG0hJ2x"
+    utf8_f.write_text(
+        f'needle {"é" * 120} {hi_sec}\n'
+        f'needle {"a" * 195} {hi_sec}\n'
+        "/* unclosed comment\n",
+        encoding="utf-8",
+    )
+    bin_f = ub_dir / "bin.dat"
+    bin_f.write_bytes(b"needle\x00binary\n")
+
+    for argv, stdin_b in (
+        (["version"], None),
+        (["sha256", str(empty_f), str(utf8_f)], None),
+        (["strip-comments", ".rs"], "let x = '🦀'; /* /* nested */ */ // drop\n".encode("utf-8")),
+        (["entropy-scan", str(empty_f), str(utf8_f)], None),
+        (["entropy-scan", "--min-entropy", "3.79", "--broad", str(empty_f), str(utf8_f)], None),
+        (["bench-scan", str(empty_f), str(utf8_f)], None),
+        (["literal-search", "--max-hits", "10", "--max-per-file", "3", "--term", "NEEDLE", "--", str(empty_f), str(bin_f), str(utf8_f), str(ub_dir / "missing.py")], None),
+    ):
+        r = subprocess.run([str(ub_bin), *argv], input=stdin_b, capture_output=True)
+        assert r.returncode == 0, f"UBSan run failed for {argv} (rc={r.returncode}):\n{r.stderr.decode('utf-8', errors='replace')}"
+        err_txt = r.stderr.decode("utf-8", errors="replace")
+        assert "runtime error" not in err_txt.lower() and "sanitizer" not in err_txt.lower(), (
+            f"UBSan diagnostic triggered on {argv}:\n{err_txt}"
+        )
+    return f"{Path(cc).name} -std={built_std} -fsanitize=undefined,bounds"
+
+
+def _init_temp_git_repo(repo: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True)
+
+
+def _install_accel_logging_wrapper(dest_path: Path, real_bin: Path, log_path: Path) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"os.execv({str(real_bin)!r}, [{str(real_bin)!r}] + sys.argv[1:])\n",
+        encoding="utf-8",
+    )
+    dest_path.chmod(0o755)
+
+
+def test_code_index_accel_e2e(bin_path: Path, work_dir: Path) -> None:
+    verify_src = ROOT / "src" / "files" / "scripts" / "verify"
+    repo = work_dir / "ci_accel_repo"
+    repo.mkdir()
+    _init_temp_git_repo(repo)
+    vdir = repo / "scripts" / "verify"
+    vdir.mkdir(parents=True, exist_ok=True)
+    for fn in ("_smort_lib.py", "_smort_deps.py", "_smort_truth.py", "_smort_graph.py", "_smort_viz.py", "code-index"):
+        shutil.copy2(verify_src / fn, vdir / fn)
+    (vdir / "code-index").chmod(0o755)
+
+    log_path = work_dir / "ci_accel_calls.jsonl"
+    wrapper = repo / "verify" / "logs" / "smort-accel"
+    _install_accel_logging_wrapper(wrapper, bin_path, log_path)
+
+    gh_tok = "ghp" + "_" + "111122223333444455556666777788889999"
+    hi_sec = "k9M2pV7nQ4wR8zT1yU5bC3aD6fG0hJ2x"
+    env_sec = "mQ7vR2xK9pN4wL8zT1yU5bC3aD6fG0hJ"
+    outside_f = work_dir / "outside_secret.py"
+    outside_f.write_text('OUTSIDE = "xyzzymidtoken77441 prequuxneedlesuf"\n', encoding="utf-8")
+
+    (repo / ".gitignore").write_text("verify/logs/\nverify/code-index*\n.env\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "canary.py").write_text(
+        "def canary_fn():\n"
+        f'    token = "xyzzymidtoken77441 {gh_tok}"\n'
+        f'    api_key = "{hi_sec}"\n'
+        "    return token, api_key\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "multi.py").write_text(
+        "def multi_fn():\n"
+        '    return "xyzzymidtoken77441 with prequuxneedlesuf"\n',
+        encoding="utf-8",
+    )
+    (repo / ".env").write_text(
+        f'MIDTOKEN_KEY="xyzzymidtoken77441 prequuxneedlesuf {env_sec}"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "escape_link.py").symlink_to(outside_f)
+
+    subprocess.run(["git", "add", ".gitignore", "scripts", "src/canary.py", "src/multi.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "feat: seed accel code-index test"], cwd=repo, check=True)
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    r_build = subprocess.run(
+        [sys.executable, "-B", "scripts/verify/code-index", "build", "--quiet"],
+        cwd=repo, env=env, capture_output=True, text=True,
+    )
+    assert r_build.returncode == 0, f"code-index build failed:\n{r_build.stdout}\n{r_build.stderr}"
+
+    for query in ("midtoken", "midtoken quuxneedle"):
+        if log_path.exists():
+            log_path.unlink()
+        r_ftlc = subprocess.run(
+            [sys.executable, "-B", "scripts/verify/code-index", "search", query, "--accel", "ftlc", "--json"],
+            cwd=repo, env=env, capture_output=True, text=True,
+        )
+        r_off = subprocess.run(
+            [sys.executable, "-B", "scripts/verify/code-index", "search", query, "--accel", "off", "--json"],
+            cwd=repo, env=env, capture_output=True, text=True,
+        )
+        assert r_ftlc.returncode == 0, f"--accel ftlc failed for {query!r}:\n{r_ftlc.stdout}\n{r_ftlc.stderr}"
+        assert r_off.returncode == 0, f"--accel off failed for {query!r}:\n{r_off.stdout}\n{r_off.stderr}"
+
+        j_ftlc = json.loads(r_ftlc.stdout)
+        j_off = json.loads(r_off.stdout)
+        key_fields = lambda rows: [(r["rank"], r["file"], r["score"], r["kind"], r["title"], r["source"]) for r in rows]
+        assert key_fields(j_ftlc["results"]) == key_fields(j_off["results"]), (
+            f"Parity mismatch for query {query!r}:\n  ftlc={j_ftlc['results']}\n  off={j_off['results']}"
+        )
+        for rf, ro in zip(j_ftlc["results"], j_off["results"]):
+            assert rf["start_line"] <= rf["end_line"] and ro["start_line"] <= ro["end_line"]
+            assert "xyzzymidtoken77441" in rf["snippet"] and "xyzzymidtoken77441" in ro["snippet"]
+            if query == "midtoken quuxneedle" and rf["file"] == "src/multi.py":
+                assert "prequuxneedlesuf" in rf["snippet"] and "prequuxneedlesuf" in ro["snippet"]
+        # Verify smort-accel literal-search was genuinely invoked without .env or symlinks
+        assert log_path.is_file(), f"smort-accel was NOT invoked for query {query!r}"
+        calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert any(c and c[0] == "literal-search" for c in calls), f"No literal-search call recorded: {calls}"
+        for call in calls:
+            assert ".env" not in call and "src/escape_link.py" not in call, f"Forbidden path passed to smort-accel: {call}"
+
+        # Verify zero secret leakage & secret-path exclusion
+        for sec in (gh_tok, hi_sec, env_sec):
+            assert sec not in r_ftlc.stdout and sec not in r_ftlc.stderr, f"Secret leaked in code-index: {sec!r}"
+        files_returned = [r["file"] for r in j_ftlc["results"]]
+        assert ".env" not in files_returned and "src/escape_link.py" not in files_returned, files_returned
+        if query == "midtoken":
+            assert "[redacted]" in r_ftlc.stdout, f"Expected [redacted] in canary snippet:\n{r_ftlc.stdout}"
+
+    # Verify fail-safe fallback when smort-accel simulates an older binary without literal-search (rc=2) or invalid JSON
+    for stub_body in (
+        "#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n",
+        "#!/usr/bin/env python3\nprint('not-json')\n",
+    ):
+        wrapper.write_text(stub_body, encoding="utf-8")
+        wrapper.chmod(0o755)
+        r_fb = subprocess.run(
+            [sys.executable, "-B", "scripts/verify/code-index", "search", "midtoken", "--accel", "ftlc", "--json"],
+            cwd=repo, env=env, capture_output=True, text=True,
+        )
+        assert r_fb.returncode == 0 and any(r["file"] == "src/canary.py" for r in json.loads(r_fb.stdout)["results"]), (
+            f"code-index fail-safe fallback failed:\n{r_fb.stdout}\n{r_fb.stderr}"
+        )
+
+
+def test_fake_work_scan_accel_e2e(bin_path: Path, work_dir: Path) -> None:
+    verify_src = ROOT / "src" / "files" / "scripts" / "verify"
+    repo = work_dir / "fws_accel_repo"
+    repo.mkdir()
+    _init_temp_git_repo(repo)
+    vdir = repo / "scripts" / "verify"
+    vdir.mkdir(parents=True, exist_ok=True)
+    for fn in ("_smort_lib.py", "fake-work-scan"):
+        shutil.copy2(verify_src / fn, vdir / fn)
+    (vdir / "fake-work-scan").chmod(0o755)
+    (repo / ".gitignore").write_text("verify/logs/\n.env\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "chore: base"], cwd=repo, check=True)
+
+    log_path = work_dir / "fws_accel_calls.jsonl"
+    wrapper = repo / "verify" / "logs" / "smort-accel"
+    _install_accel_logging_wrapper(wrapper, bin_path, log_path)
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("SMORT_ACCEL", None)
+
+    def _run_fws(*extra: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        e = env.copy()
+        if extra_env:
+            e.update(extra_env)
+        return subprocess.run(
+            [sys.executable, "-B", "scripts/verify/fake-work-scan", "--base", "main", *extra],
+            cwd=repo, env=e, capture_output=True, text=True,
+        )
+
+    # 1. Clean branch parity (placeholders, 64-hex SHA256, URLs -> 0 findings in both modes)
+    subprocess.run(["git", "checkout", "-q", "-b", "smort/fws-clean", "main"], cwd=repo, check=True)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "clean.py").write_text(
+        'API_KEY = "example_placeholder_value_not_real"\n'
+        'SIGNING_KEY = "706f4a87a788d255243d7fd00997103c28fd8f690d088ef395087cc2950ada31"\n'
+        'AUTH_TOKEN = "https://api.service.internal/v2/AbCdEfGhIjKlMnOpQrStUvWxYz012345"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "feat: clean assignments"], cwd=repo, check=True)
+    r_cl_ftlc = _run_fws("--accel", "ftlc")
+    r_cl_off = _run_fws("--accel", "off")
+    assert r_cl_ftlc.returncode == 0 and r_cl_off.returncode == 0, (r_cl_ftlc.stdout, r_cl_off.stdout)
+    assert r_cl_ftlc.stdout == r_cl_off.stdout
+
+    # 2. Dirty branch parity across high-entropy (>=4.2), medium-entropy (3.8..4.2), parens, vendor prefix, and placeholders
+    subprocess.run(["git", "checkout", "-q", "-b", "smort/fws-dirty", "main"], cwd=repo, check=True)
+    (repo / "src").mkdir(exist_ok=True)
+    gh_tok = "ghp" + "_" + "A1b2C3d4E5f6" * 3
+    (repo / "src" / "secrets.py").write_text(
+        f'GH = "{gh_tok}"\n'
+        'API_SECRET = "k9Qm4xPz8vR2nL7wJ5tB1cF6hY3dN0sA"\n'
+        'AUTH_TOKEN = "AbCdEfGh98765432AbCdEf"\n'
+        'SECRET_KEY = "Ab9(Cd8)Ef7(Gh6)Ij5(Kl4)Mn3"\n'
+        'PASSWD = "dummy_k9Qm4xPz8vR2nL7wJ5tB1cF6hY3dN0"\n'
+        'SIGNING_KEY = "706f4a87a788d255243d7fd00997103c28fd8f690d088ef395087cc2950ada31"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "feat: dirty secret edge cases"], cwd=repo, check=True)
+
+    if log_path.exists():
+        log_path.unlink()
+    r_ftlc = _run_fws("--accel", "ftlc", "--no-history")
+    r_off = _run_fws("--accel", "off", "--no-history")
+    assert r_ftlc.returncode == 1 and r_off.returncode == 1, (r_ftlc.returncode, r_off.returncode)
+    assert r_ftlc.stdout == r_off.stdout, f"fake-work-scan parity mismatch!\nFTLC:\n{r_ftlc.stdout}\nOFF:\n{r_off.stdout}"
+    for expected_ln in ("src/secrets.py:1:", "src/secrets.py:2:", "src/secrets.py:3:", "src/secrets.py:4:"):
+        assert expected_ln in r_ftlc.stdout, f"Missing expected hit {expected_ln}:\n{r_ftlc.stdout}"
+    assert "src/secrets.py:5:" not in r_ftlc.stdout and "src/secrets.py:6:" not in r_ftlc.stdout, r_ftlc.stdout
+
+    # Confirm smort-accel entropy-scan was genuinely invoked
+    assert log_path.is_file(), "smort-accel was NOT invoked by fake-work-scan --accel ftlc"
+    calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(c and c[0] == "entropy-scan" for c in calls), f"No entropy-scan call recorded: {calls}"
+
+    # 3. Fail-safe fallback when smort-accel exits non-zero (older binary) or is absent (zero extra subprocesses)
+    wrapper.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    r_fb = _run_fws("--accel", "ftlc", "--no-history")
+    assert r_fb.returncode == 1 and r_fb.stdout == r_off.stdout, f"Fail-safe fallback mismatch:\n{r_fb.stdout}"
+
+    # Verify SMORT_ACCEL=off honors environment default and absent binary spawns zero smort-accel subprocesses
+    wrapper.unlink()
+    r_env_off = _run_fws("--no-history", extra_env={"SMORT_ACCEL": "off"})
+    assert r_env_off.returncode == 1 and r_env_off.stdout == r_off.stdout
+    probe_no_sub = (
+        "import importlib.machinery, importlib.util, io, json, os, subprocess, sys\n"
+        "from contextlib import redirect_stdout\n"
+        "sys.path.insert(0, 'scripts/verify')\n"
+        "orig_run = subprocess.run\n"
+        "cmds = []\n"
+        "def w(cmd, *a, **kw):\n"
+        "    cmds.append(list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)])\n"
+        "    return orig_run(cmd, *a, **kw)\n"
+        "subprocess.run = w\n"
+        "ld = importlib.machinery.SourceFileLoader('fws_p', 'scripts/verify/fake-work-scan')\n"
+        "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('fws_p', ld))\n"
+        "ld.exec_module(m)\n"
+        "sys.argv = ['fake-work-scan', '--base', 'main', '--no-history']\n"
+        "buf = io.StringIO()\n"
+        "rc = 0\n"
+        "try:\n"
+        "    with redirect_stdout(buf):\n"
+        "        m.main()\n"
+        "except SystemExit as exc:\n"
+        "    rc = int(exc.code or 0)\n"
+        "non_git = [c for c in cmds if not c or c[0] != 'git']\n"
+        "print(json.dumps({'rc': rc, 'non_git': non_git}))\n"
+    )
+    r_probe = subprocess.run([sys.executable, "-B", "-c", probe_no_sub], cwd=repo, env=env, capture_output=True, text=True)
+    assert r_probe.returncode == 0, f"Zero-subprocess probe failed:\n{r_probe.stderr}"
+    p_info = json.loads(r_probe.stdout.strip())
+    assert p_info == {"rc": 1, "non_git": []}, f"Unexpected subprocesses when smort-accel absent: {p_info}"
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="smort-accel-test-") as td:
         tmp = Path(td)
@@ -1142,6 +1617,21 @@ def main() -> int:
 
         test_entropy_scan_regressions(bin_path, tmp)
         print("[PASS] entropy-scan regressions (KEY=URL, email@host creds, user:@host, base64 ==, >256 B tokens, O(L) 50k '=' banner)")
+
+        test_entropy_scan_broad_mode(bin_path, tmp)
+        print("[PASS] entropy-scan broad mode (--min-entropy 3.79 --broad, parens/medium-entropy/hex64/URLs)")
+
+        test_literal_search(bin_path, tmp)
+        print("[PASS] literal-search (multi-term CI, scoring, --max-hits/--max-per-file, binary/8MiB/missing skip, secret redaction & boundary safety)")
+
+        ub_desc = test_ubsan_bounds_clean(tmp)
+        print(f"[PASS] UBSan+bounds clean ({ub_desc})")
+
+        test_code_index_accel_e2e(bin_path, tmp)
+        print("[PASS] code-index search --accel ftlc vs --accel off E2E parity (secret-path exclusion, redaction, fail-safe)")
+
+        test_fake_work_scan_accel_e2e(bin_path, tmp)
+        print("[PASS] fake-work-scan --accel ftlc vs --accel off E2E parity (exact findings, fail-safe, zero-subproc when absent)")
 
         test_build_smort_regressions(tmp)
         print("[PASS] build_smort.py regressions (atomic_write cleanup/modes, path traversal/symlinks, CRLF drift, fence collisions, roundtrip)")

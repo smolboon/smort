@@ -701,10 +701,10 @@ One serialized agent owns hot files: schema/routing roots, regenerated lockfiles
 
 | Script / Config | Purpose |
 |---|---|
-| `scripts/verify/smort` | Thin umbrella CLI (`smort resume\|search\|def\|callers\|affected\|explain\|path\|hubs\|map\|appendix\|corpus\|verify\|gate\|claim\|doctor`) + strictly read-only pure-stdlib stdio JSON-RPC MCP server (`smort mcp`, ≤8 tools, `<5 KB` schema, redacted) |
-| `scripts/verify/_smort_lib.py` | Shared core: `resolve_gate_policy()`, fail-closed `decision_status()`, base `AC-*` runner, 13-manifest `detect_new_runtime_deps()`, schema-v2 `verify_attestation()`, `check_contract_invalidation()`, `check_flaky_quarantine()`, `compute_dynamic_progress()`, `detect_spdx_license()`, batched `compute_constituent_freshness()` + `build_codebase_appendix()`, `summarize_usage_7d()`, streaming history secret scanner, symlink/gitlink & immutability guards |
+| `scripts/verify/smort` | Thin umbrella CLI (`smort resume\|search\|def\|callers\|affected\|explain\|path\|hubs\|map\|appendix\|dashboard\|bench\|accel\|corpus\|ci-heal\|prod-heal\|verify\|gate\|claim\|doctor`) + strictly read-only pure-stdlib stdio JSON-RPC MCP server (`smort mcp`, ≤8 tools, `<5 KB` schema, redacted) |
+| `scripts/verify/_smort_lib.py` | Shared core: `resolve_gate_policy()`, fail-closed `decision_status()`, base `AC-*` runner, 17+-manifest `detect_new_runtime_deps()`, schema-v2 `verify_attestation()`, `check_contract_invalidation()`, `check_flaky_quarantine()`, `compute_dynamic_progress()`, `detect_spdx_license()`, batched `compute_constituent_freshness()` + `build_codebase_appendix()`, `summarize_usage_7d()`, streaming history secret scanner, symlink/gitlink & immutability guards |
 | `scripts/verify/_smort_graph.py` | Zero-dep SQLite WAL + FTS5 store (`verify/logs/code-index*.db`), unified cross-artifact knowledge graph (Code ↔ Tests ↔ Constituents ↔ Tasks ↔ ADRs ↔ Findings ↔ Lessons), deterministic pure-Python Louvain clustering, Tarjan articulation/bridges, hub-penalized `path`, `explain`, LEANE formatter + `bytes/4` locator budget, on-disk literal floor, incremental SQLite `corpus` |
-| `scripts/verify/_smort_viz.py` | Zero-CDN CSP-hardened offline HTML5 Canvas 2D explorer (truth-badge coloring, click-to-inspect drawer), Mermaid `flowchart TD` generator, and topological "Start Here" onboarding reading order |
+| `scripts/verify/_smort_viz.py` | Zero-CDN CSP-hardened offline HTML5 Canvas 2D explorer (truth-badge coloring, click-to-inspect drawer), 5-tab `smort dashboard` cockpit (Living Appendix, interactive pan/zoom Architecture Graph, Task Board, Findings & Lessons, Self-Healing CI & Prod), Mermaid `flowchart TD` generator, and topological "Start Here" onboarding reading order |
 | `scripts/verify/smort-resume` | 1-call role startup + `@continue` continuation packet (`--lane`, `--agent`, `--topic`, `--offline`, `--compact`, `--json`) with `@health`, `@progress`, `@appendix` codebase truth, `@dnt`, usage alerts, `<untrusted_source>` PR framing & `not_shown` |
 | `scripts/verify/smort-claim` | Atomic Git CAS claimer (`--resume [--rebase]`, `--park-stale --execute --push` → `refs/smort/parked/` + reset `ready`, constituent & `D-nnn` dep checks, `--claim-check`, rollback & retry) |
 | `scripts/verify/smort-verify` | Isolated standalone-clone verifier: `--init-review-manifest`, `review_rules_checked`, `--red-sha` + `--verify-red-cmd`, `--negative-control`, `--allow-no-red [--allow-no-red-reason]`, `--record-blocked`, authoritative base `AC-*`, safe out-of-worktree `$SMORT_METRICS_OUT`, schema-v2 `refs/notes/smort-verify` (+ `--sign-key`) |
@@ -713,8 +713,8 @@ One serialized agent owns hot files: schema/routing roots, regenerated lockfiles
 | `scripts/verify/smort-upgrade` | Path-safe SHA-256 upgrader (`--repair`, `--force`, `--bump-version`, `--cleanup-new`): updates scripts, auto-upgrades unmodified templates, refreshes `TASKS.md` + active `.githooks`, seeds `verify/events/.gitkeep` + `.gitattributes` |
 | `scripts/verify/smort-doctor` | Health diagnostic (`--strict`, `--sync-audit` populating `AUDIT.md §1`, `--compact`, `--json`): checks 31 scripts/lib, placeholders, T3 signers/gitleaks, `verify/events/` + `.gitattributes`, parked refs, drafts, `claims.json`, `review-rules.json`, `flaky.json`, `heal-policy.json` & circuit breakers, `TASKS.md §9`, template parity, `search_backend` (SQLite FTS5), `code-index` v5 & `codebase_freshness` |
 | `scripts/verify/smort-triage` | Automated `TASKS.md §8` engine (`scan --execute [--audit-json]` + `promote [--dry-run \| --execute]`): 7 triggers (`AUDIT.md §2/§3`, findings, regressions, stale flags, CVE advisories, CI healing events, prod incidents), `source_fingerprint` dedup, 3-Outcome Triage & atomic `T-nnn` numbering |
-| `scripts/verify/smort-ci-heal` & `verify/heal-policy.json` | Self-Fixing CI engine (`ingest`, `classify`, `plan`, `execute`, `revert`, `status`): `<untrusted_source>` log/JUnit sanitization, deterministic 5-class failure taxonomy, bounded reruns, repair packets, anti-oscillation `smort/dev` auto-revert, and sliding-window circuit breakers |
-| `scripts/verify/smort-prod-heal` | Self-Healing Production engine (`probe`, `ingest`, `correlate`, `mitigate`, `close-loop`, `status`): SSRF-hardened quorum probes, Alertmanager/Sentry/Datadog/CloudWatch normalizers, Git+`code-index` culprit correlation, migration-safety guard, allowlisted `H0`/`H1`/`H2` adapters, post-verify & `P0` close-loop |
+| `scripts/verify/smort-ci-heal` & `verify/heal-policy.json` | Self-Fixing CI engine (`ingest [--dir]`, `classify`, `plan`, `execute`, `revert`, `init-workflow`, `status`): `<untrusted_source>` log/JUnit/GitHub `workflow_run` JSON sanitization, deterministic 5-class failure taxonomy, bounded reruns, repair packets, anti-oscillation `smort/dev` auto-revert, hardened workflow scaffolding, and sliding-window circuit breakers |
+| `scripts/verify/smort-prod-heal` | Self-Healing Production engine (`probe`, `ingest`, `correlate`, `mitigate`, `close-loop`, `drill`, `init-workflow`, `status`): SSRF-hardened quorum probes, Alertmanager/Sentry/Datadog/CloudWatch normalizers, Git+`code-index` culprit correlation, migration-safety guard, allowlisted `H0`/`H1`/`H2` adapters, offline GameDay readiness `drill`, hardened workflow scaffolding, post-verify & `P0` close-loop |
 | `scripts/verify/gate` | Tier-driven parallel gate (`--fast`/`--full`, `--lane`, `--allow-dirty`, `--red-sha`/`--verify-red-cmd`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file` + `baseline.json`, `flaky.json` quarantine, `--emit-pow`, `--emit-pr`, `--record-event`) |
 | `scripts/verify/touch-set-check` | Checks committed diff + symlinks/gitlinks against authoritative `base` `touch_set`, blocks builder edits to base `AC-*`/`depends_on`/`contract_only`, enforces dep-scoped `D-nnn` on `A0` new deps, branch-only `A1`, append-only `verify/events/<tid>.jsonl`, additive `DO_NOT_TOUCH` & `A1_SENSITIVE_PATHS` |
 | `scripts/verify/fake-work-scan` | Hunk-counted `--staged`/branch/history scanner: proof anti-cheat (multiline aware), accepted-ADR `D-nnn` waiver check, `is_policy_or_immutable()` (+ Day-1 `project-checks.sh` bootstrap), secret/deleted-test guards & `--redact` |
@@ -1240,7 +1240,7 @@ Owner: {{OWNER}}. Owner hard rules (AGENTS.md §1.0) override everything here.
 Unpinned dependencies (`^`, `~`, `latest`, floating git refs); heavy runtimes where a lighter option fits; hand-written duplicates of generated types; extra databases/frameworks outside the preset. Forbidden without an owner ADR (`D-nnn`): any dependency with a disallowed or unknown license (`PROJECT-MAP.md §2.2`).
 
 ## 2. Working method
-2.1 Start with `scripts/verify/smort resume --lane <lane> [--agent <slug>] --compact` (or `smort.md §1`, incl. `@appendix` codebase truth). Follow `@continue` + `scripts/verify/smort-claim --resume [--rebase]` if resuming an active claim; otherwise claim via `smort-claim` (`TASKS.md §5`) and orient via `smort appendix --compact`, `smort search "<q>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort path <A> <B>`, `smort affected --compact`, and `project-map --section` (or read-only `smort mcp`) before broad grepping. Checkpoint before stopping with `scripts/verify/smort-handoff --agent <slug> --auto`.
+2.1 Start with `scripts/verify/smort resume --lane <lane> [--agent <slug>] --compact` (or `smort.md §1`, incl. `@appendix` codebase truth). Follow `@continue` + `scripts/verify/smort-claim --resume [--rebase]` if resuming an active claim; otherwise claim via `smort-claim` (`TASKS.md §5`) and orient via `smort appendix --compact`, `smort dashboard --out verify/logs/dashboard.html` (5-tab offline cockpit: Living Appendix, interactive pan/zoom Architecture Graph, Task Board, Findings & Lessons, Self-Healing CI & Prod), `smort search "<q>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort path <A> <B>`, `smort affected --compact`, and `project-map --section` (or read-only `smort mcp`) before broad grepping. Checkpoint before stopping with `scripts/verify/smort-handoff --agent <slug> --auto`.
 2.2 Commit failing checks first at the lowest layer owning the behavior (`§3.1`).
 2.3 Small conventional commits (`feat(scope):`, `fix(scope):`, `test(T-nnn):`, `docs:`, `chore:`).
 2.4 Reconcile in `T-45→T-15` using the **fast gate**; never push after `T-15` freeze.
@@ -1362,6 +1362,7 @@ Applicable items follow `{{PROFILE}}` and `{{MATURITY_TARGET}}` (`T1`=`mvp`, `T2
 ### 4.4 Performance
 - **T1:** No obvious O(n²)/blocking regressions; critical metrics measured on `release` (never `quick`) with `"Measured on:"` + paired correctness sanity floor.
 - **T2+:** `verify/budgets.json` & `AGENTS.md §2.2` budgets hold (`.md` sizes reported without byte ceiling); ≤ `{{5%}}` regression vs. baseline; `web` Lighthouse perf ≥ `{{90}}`, a11y ≥ `{{95}}`, LCP ≤ 2.5 s, INP ≤ 200 ms, CLS ≤ 0.1.
+- **Native accelerator & A/B benchmarking (opt-in):** Run `scripts/verify/smort bench --iterations 3` for latency baselines and `scripts/verify/smort accel status|build|bench` to inspect, compile, and A/B-benchmark the optional C23/FTLC native accelerator (`literal-search` in `code-index` & `entropy-scan` in `fake-work-scan`, with transparent pure-Python fallback).
 - **7-Question Benchmark Sanity Check (before claiming any perf win):** *(1) Why not 2× faster? (2) Was the baseline fairly configured/warmed? (3) Did it violate memory/safety/accuracy limits? (4) Did all error paths stay clean? (5) Does alternating A/B ≥ 5× reproduce? (6) Does it matter end-to-end? (7) Did the measured work actually execute (not dead-code eliminated or cache-only)?*
 
 ### 4.5 Security
@@ -1531,7 +1532,7 @@ Branch `smort/hotfix-<slug>` off `origin/main` → minimal fix + failing repro c
 
 ### 4.8 Self-Fixing CI (`scripts/verify/smort-ci-heal` & `ci-guard --diff-base`)
 Governed by immutable `verify/heal-policy.json` (`ci_healing.mode`: `observe` Day-0 default → `pr-autofix` → `full`, changed only via owner ADR `D-nnn` + `--allow-immutable`):
-1. **Sanitized ingest & deterministic classification:** `smort ci-heal ingest` + `classify` redact secrets, wrap raw CI logs/JUnit payloads in `<untrusted_source>` (prompt-injection defense), compute a normalized `failure_fingerprint`, and classify deterministically into `CI_INFRA_TRANSIENT`, `CI_FLAKY_TEST`, `CI_BASE_DRIFT`, `CI_CODE_REGRESSION`, or `CI_WORKFLOW_OR_POLICY`.
+1. **Sanitized ingest & deterministic classification:** `smort ci-heal ingest` (single `--log`/`--junit`/`--gh-run`, or batch `--dir <dir>` covering JUnit XML, logs, and GitHub `workflow_run` JSON payloads) + `classify` redact secrets, wrap raw CI logs/JUnit payloads in `<untrusted_source>` (prompt-injection defense), compute a normalized `failure_fingerprint`, and classify deterministically into `CI_INFRA_TRANSIENT`, `CI_FLAKY_TEST`, `CI_BASE_DRIFT`, `CI_CODE_REGRESSION`, or `CI_WORKFLOW_OR_POLICY`.
 2. **Bounded actions & circuit breakers:** `smort ci-heal plan` (`--dry-run` default) enforces per-fingerprint caps, per-PR caps, and the sliding-window breaker in `verify/events/ci-heal.jsonl`. Under `--execute`:
    - `CI_INFRA_TRANSIENT`: bounded idempotent `gh run rerun --failed` (`≤ max_infra_reruns`).
    - `CI_FLAKY_TEST`: bounded rerun + `ci_flake` event + `smort-triage` `P1` de-flake task (**never** skips or deletes assertions).
@@ -1539,7 +1540,7 @@ Governed by immutable `verify/heal-policy.json` (`ci_healing.mode`: `observe` Da
    - `CI_CODE_REGRESSION` on PR branches: emits bounded `handoffs/ci-heal-<slug>.md` Repair Packet (optional `--runner-cmd`); any fix commit must still pass `gate --fast`, `ci-guard --diff-base`, and independent `smort-verify`.
    - `CI_CODE_REGRESSION` on protected `smort/dev` (`full` mode): `smort ci-heal revert --sha <culprit> --execute` opens `smort/revert-<sha7>` with anti-oscillation protection (never re-reverts or touches `main` unless explicitly listed in `allow_auto_revert_branches`) and triggers a `P0` follow-up task via `smort-triage`.
    - `CI_WORKFLOW_OR_POLICY`: never auto-merged (`A1` into `awaiting-slot`); `ci-guard --diff-base <ref>` blocks CI-weakening edits (`continue-on-error: true`, `|| true`, dropped jobs/workflows) unless backed by an accepted ADR.
-3. **Opt-in workflow trigger:** Drive via GitHub Actions `workflow_run: [completed]` (with `timeout-minutes: 10` and minimal scopes), cron, or a host automation calling `scripts/verify/smort ci-heal execute --gh-run "$RUN_ID" --execute`.
+3. **Opt-in workflow trigger & cockpit:** Scaffold a hardened GitHub Actions `workflow_run: [completed]` workflow (with `timeout-minutes <= 20` and minimal scopes, passing `ci-guard`) via `scripts/verify/smort ci-heal init-workflow [--dry-run | --execute]`, or drive via cron / host automation calling `scripts/verify/smort ci-heal execute --gh-run "$RUN_ID" --execute`. Inspect live CI-healing state, breakers, and repair packets in the 5-tab offline `scripts/verify/smort dashboard --out verify/logs/dashboard.html` (**Self-Healing CI & Prod** cockpit).
 
 ### 4.9 Self-Healing Production (`scripts/verify/smort-prod-heal`)
 Governed by immutable `verify/heal-policy.json` (`prod_healing.mode`: `observe` Day-0 default → `owner-confirm` → `mitigate-reversible`, owner ADR required to change):
@@ -1547,6 +1548,7 @@ Governed by immutable `verify/heal-policy.json` (`prod_healing.mode`: `observe` 
 2. **Git + `code-index` correlation & migration safety:** `smort prod-heal correlate` maps stack frames/endpoints against `code-index`, `PROJECT-MAP.md` constituents, `verify/events/deploy.jsonl`, and recent commits/feature flags into `PROD_SECURITY_OR_DATA`, `PROD_EXTERNAL_DEP`, `PROD_FLAG_REGRESSION`, `PROD_DEPLOY_REGRESSION`, or `PROD_RESOURCE_CRASH`. Any culprit release touching `migration_paths` without `rollback_safe: true` automatically downgrades `rollback_release` from `H1` to `H2`.
 3. **Allowlisted mitigation & post-verify:** `smort prod-heal mitigate` (`--dry-run` default) executes **zero** arbitrary shell commands — only pre-declared `H1` webhook/`argv` adapters (env-var credentials only) while respecting circuit breakers and cooldowns. `PROD_SECURITY_OR_DATA` never auto-mutates and escalates `A2` immediately. After `post_verify_seconds`, probes re-run; unrecovered SLOs trip the breaker, stop retries, and emit `[ESCALATION]` (`§6.3`).
 4. **Mandatory close-loop:** `smort prod-heal close-loop --execute` writes a redacted dossier (`verify/incidents/INC-*.md`), records `blocked_shas`, triggers `smort-triage` (`P0` hotfix task requiring a failing-first reproducer), and logs a trap into `verify/lessons/prod-heal.jsonl`.
+5. **Offline GameDay readiness drills, workflow scaffolding & cockpit:** Run `scripts/verify/smort prod-heal drill [--json]` to verify policy integrity, SSRF probe configs, circuit breakers, migration-safety rollback guards, and adapter allowlists offline with zero live mutation. Scaffold a hardened scheduled/dispatch prod-heal workflow via `scripts/verify/smort prod-heal init-workflow [--dry-run | --execute]`, and monitor incidents, blocked SHAs, and breakers in the 5-tab `scripts/verify/smort dashboard` (**Self-Healing CI & Prod** cockpit).
 
 ## 5. Weekly cadence & Project Completion protocol
 
@@ -8246,7 +8248,7 @@ if __name__ == "__main__":
 #!/usr/bin/env python3
 """Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof & C23/Blood anti-cheat (Dafny/Lean/Coq/Verus/Kani/C23/Blood), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits (including Blood/Zig/FTLC/vcpkg), and deleted tests. Also supports --redact."""
 from __future__ import annotations
-import argparse, re, subprocess, sys
+import argparse, contextlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -8715,6 +8717,66 @@ def load_task_auth(task_ref: str, base: str = "") -> tuple[str, list[str]]:
     fm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"))
     return str(fm.get("approval", "")).upper(), S.as_list(fm.get("touch_set"))
 
+_ACCEL_CHOICES = ("auto", "off", "ftlc")
+
+def _find_smort_accel(root_dir: Path | None = None) -> str | None:
+    """Locate optional local verify/logs/smort-accel or PATH smort-accel without spawning any subprocess."""
+    root = (root_dir or Path.cwd()).resolve()
+    local_accel = root / "verify/logs/smort-accel"
+    try:
+        if (
+            not local_accel.is_symlink()
+            and local_accel.is_file()
+            and local_accel.resolve().is_relative_to(root)
+            and os.access(local_accel, os.X_OK)
+        ):
+            return str(local_accel)
+    except OSError:
+        return shutil.which("smort-accel")
+    return shutil.which("smort-accel")
+
+def _smort_accel_entropy_lines(accel_bin: str, lines: list[str], *, timeout: float = 5.0) -> set[int] | None:
+    """Run optional C23 `smort-accel entropy-scan --min-entropy 3.79 --broad` on a private temp file.
+    Returns 1-based line numbers with candidate entropy hits, or None on any failure so Python fallback runs."""
+    if not accel_bin or not lines:
+        return None
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix="smort-fws-", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = tf.name
+            for ln in lines:
+                tf.write(ln.replace("\r", " ").replace("\n", " ") + "\n")
+        res = subprocess.run(
+            [accel_bin, "entropy-scan", "--min-entropy", "3.79", "--broad", tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode != 0:
+            return None
+        hit_lines: set[int] = set()
+        n_lines = len(lines)
+        for raw_ln in (res.stdout or "").splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                return None
+            ln_no = obj.get("line")
+            if not isinstance(ln_no, int) or isinstance(ln_no, bool) or not (1 <= ln_no <= n_lines):
+                return None
+            hit_lines.add(ln_no)
+        return hit_lines
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        return None
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="", help="Git base ref (auto-resolves smort/dev vs main/master/local when omitted)")
@@ -8724,6 +8786,14 @@ def main():
     ap.add_argument("--task", default="", help="Optional task ID/path (permits A1 builder edits to sensitive configs declared in base touch_set)")
     ap.add_argument("--redact", action="store_true", help="Redact secret shapes from stdin (or --file) and print to stdout")
     ap.add_argument("--file", default="", help="Optional input file for --redact")
+    env_accel = os.environ.get("SMORT_ACCEL", "auto").strip().lower()
+    default_accel = env_accel if env_accel in _ACCEL_CHOICES else "auto"
+    ap.add_argument(
+        "--accel",
+        choices=_ACCEL_CHOICES,
+        default=default_accel,
+        help="Optional native accelerator hook for bulk high-entropy scanning (auto|off|ftlc; env SMORT_ACCEL; fails safe to stdlib)",
+    )
     args = ap.parse_args()
 
     if args.redact:
@@ -8764,6 +8834,8 @@ def main():
 
     task_appr, task_touch = load_task_auth(args.task, base=auth_ref)
     hits, test_delta = [], {}
+    accel_bin = _find_smort_accel() if args.accel != "off" else None
+    entropy_slots: list[tuple[int, str, int, str]] = []
 
     # Path-level protection pass catches modifications, deletions, renames (split via --no-renames), and chmod mode-only edits
     ns_pairs, ns_err = S.git_diff_name_status(base, "HEAD", staged=args.staged)
@@ -8938,8 +9010,12 @@ def main():
             if not f_skip_all:
                 if (not use_sec_pre or _SEC_PRE_RE.search(code)) and S.SECRET_RE.search(code):
                     hits.append(f"{cur_file}:{line_no}: secret literal detected (redact & rotate)")
-                elif (low_hit or not use_entropy_pre) and len(code) >= 27 and ("=" in code or ":" in code) and S.high_entropy_secret_hit(code):
-                    hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
+                elif (low_hit or not use_entropy_pre) and len(code) >= 27 and ("=" in code or ":" in code):
+                    if accel_bin is not None:
+                        entropy_slots.append((len(hits), cur_file, line_no, code))
+                        hits.append("")
+                    elif S.high_entropy_secret_hit(code):
+                        hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
                 if low_hit and not f_is_playbook and SLOP_RE.search(code):
                     hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
             if f_skip_code:
@@ -9330,6 +9406,21 @@ def main():
                 if lstripped and lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
                     test_delta[cur_file] = test_delta.get(cur_file, 0) - 1
     _flush_multiline_state()
+
+    if entropy_slots:
+        min_batch = 1 if args.accel == "ftlc" else 64
+        accel_hit_lines: set[int] | None = None
+        if accel_bin is not None and len(entropy_slots) >= min_batch:
+            accel_hit_lines = _smort_accel_entropy_lines(accel_bin, [c for _, _, _, c in entropy_slots])
+        if accel_hit_lines is None:
+            for slot_idx, f_ent, ln_ent, c_ent in entropy_slots:
+                if S.high_entropy_secret_hit(c_ent):
+                    hits[slot_idx] = f"{f_ent}:{ln_ent}: high-entropy secret assignment detected (use env var & rotate)"
+        else:
+            for cand_no, (slot_idx, f_ent, ln_ent, c_ent) in enumerate(entropy_slots, 1):
+                if cand_no in accel_hit_lines and S.high_entropy_secret_hit(c_ent):
+                    hits[slot_idx] = f"{f_ent}:{ln_ent}: high-entropy secret assignment detected (use env var & rotate)"
+        hits = [h for h in hits if h]
 
     for f, delta in sorted(test_delta.items()):
         if delta < 0:
@@ -15196,7 +15287,12 @@ def detect_native_accelerators(root_dir: Path | None = None) -> dict[str, str | 
     smort_accel: str | None = None
     local_accel = root / "verify/logs/smort-accel"
     try:
-        if not local_accel.is_symlink() and local_accel.is_file() and os.access(local_accel, os.X_OK):
+        if (
+            not local_accel.is_symlink()
+            and local_accel.is_file()
+            and local_accel.resolve().is_relative_to(root)
+            and os.access(local_accel, os.X_OK)
+        ):
             smort_accel = str(local_accel)
     except OSError:
         smort_accel = None
@@ -15229,6 +15325,232 @@ def _probe_smort_accel(accel_bin: str | None, op: str, payload: dict, *, timeout
         return parsed
     except Exception:
         return None
+
+def _run_smort_accel_literal_floor(
+    accel_bin: str | None,
+    root_dir: Path,
+    terms: list[str],
+    *,
+    db_path: Path | None = None,
+    verified_fresh: bool = False,
+    file_glob: str = "",
+    exclude_files: set[str] | None = None,
+    top_n: int = 5,
+    context_lines: int = 2,
+    timeout: float = 2.0,
+) -> list[dict] | None:
+    """Optional C23 `smort-accel literal-search` accelerator with strict repo-confinement,
+    non-symlink & non-secret filtering, argv chunking (<=500 files/call), and mandatory S.redact_secrets().
+    Returns None on any failure, timeout, invalid JSON, or older binary so pure-Python fallback runs."""
+    if not accel_bin or not terms:
+        return None
+    search_terms: list[str] = []
+    for raw_t in terms:
+        tl = str(raw_t or "").strip()
+        if tl and tl not in search_terms:
+            search_terms.append(tl)
+        if tl == "cpp" and "c++" not in search_terms:
+            search_terms.append("c++")
+        elif tl == "csharp" and "c#" not in search_terms:
+            search_terms.append("c#")
+        elif tl == "fsharp" and "f#" not in search_terms:
+            search_terms.append("f#")
+    if not search_terms:
+        return None
+
+    root_res = root_dir.resolve()
+    excl = exclude_files or set()
+
+    cands: list[str] | None = None
+    if verified_fresh and db_path is not None and db_path.is_file():
+        try:
+            conn = G.open_db(db_path, create=False, read_only=True)
+            try:
+                cands = [r["path"] for r in conn.execute("SELECT path FROM files WHERE skipped_reason = '' ORDER BY path").fetchall()]
+            finally:
+                conn.close()
+        except Exception:
+            cands = None
+    if cands is None:
+        try:
+            res_ls = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                cwd=str(root_res),
+                capture_output=True,
+                timeout=timeout,
+            )
+            if res_ls.returncode != 0:
+                return None
+            cands = [s for s in res_ls.stdout.decode("utf-8", errors="replace").split("\0") if s]
+        except (subprocess.SubprocessError, OSError):
+            return None
+
+    safe_files: list[str] = []
+    seen_cands: set[str] = set()
+    for raw_rel in cands:
+        rel = S.norm_rel_path(raw_rel)
+        if not rel or rel == "." or rel in excl or rel in seen_cands:
+            continue
+        if rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")):
+            continue
+        if S.is_secret_review_path(rel) or S.is_env_file(rel):
+            continue
+        p_obj = Path(rel)
+        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts):
+            continue
+        if file_glob and not (fnmatch.fnmatch(rel, file_glob) or fnmatch.fnmatch(p_obj.name, file_glob)):
+            continue
+        safe_p = S.safe_repo_path(rel, root_res, allow_secret=False)
+        if safe_p is None:
+            continue
+        direct_p = root_res / rel
+        if safe_p != direct_p:
+            continue
+        try:
+            st = os.lstat(direct_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 262_144:
+                continue
+        except OSError:
+            continue
+        seen_cands.add(rel)
+        safe_files.append(rel)
+
+    if not safe_files:
+        return []
+
+    max_total_files = 10_000
+    if len(safe_files) > max_total_files:
+        safe_files = safe_files[:max_total_files]
+    chunk_size = 500
+    max_hits = min(500, max(top_n * 6, 30))
+    deadline = time.monotonic() + timeout
+    file_hits_by_path: dict[str, list[tuple[int, float, str]]] = {}
+
+    for i in range(0, len(safe_files), chunk_size):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            return None
+        chunk = safe_files[i : i + chunk_size]
+        chunk_set = set(chunk)
+        cmd = [
+            accel_bin,
+            "literal-search",
+            "--max-hits", str(max_hits),
+            "--max-per-file", "3",
+        ]
+        for t in search_terms:
+            cmd.extend(["--term", t])
+        cmd.append("--")
+        cmd.extend(chunk)
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(root_res),
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        try:
+            parsed = json.loads(res.stdout)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("hits"), list):
+            return None
+
+        for item in parsed["hits"]:
+            if not isinstance(item, dict):
+                continue
+            fp_rel = S.norm_rel_path(str(item.get("file") or ""))
+            if not fp_rel or fp_rel not in chunk_set or fp_rel in excl:
+                continue
+            if S.is_secret_review_path(fp_rel) or S.is_env_file(fp_rel):
+                continue
+            try:
+                lno = max(1, int(item.get("line") or 1))
+                raw_sc = float(item.get("score") or 1.0)
+            except (TypeError, ValueError):
+                continue
+            raw_snip = S.redact_secrets(str(item.get("snippet") or ""))
+            file_hits_by_path.setdefault(fp_rel, []).append((lno, raw_sc, raw_snip))
+
+    if not file_hits_by_path:
+        return []
+
+    ranked: list[tuple[float, dict]] = []
+    for rel, entries in file_hits_by_path.items():
+        safe_p = S.safe_repo_path(rel, root_res, allow_secret=False)
+        if safe_p is None or safe_p != (root_res / rel):
+            continue
+        lines: list[str] | None = None
+        try:
+            st = os.lstat(safe_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                continue
+            raw_b = safe_p.read_bytes()
+            if b"\x00" in raw_b[:8192]:
+                continue
+            lines = raw_b.decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = None
+
+        best_sc = 0.0
+        best_ln = 1
+        best_snip = ""
+        if lines:
+            entries.sort(key=lambda x: (-x[1], x[0]))
+            if len(terms) == 1 or entries[0][1] >= len(terms):
+                for lno, raw_sc, _ in entries:
+                    clamped = max(1, min(len(lines), lno))
+                    win = G.normalize_tech_text("\n".join(lines[max(0, clamped - 3) : min(len(lines), clamped + 2)])).lower()
+                    sc = sum(1.0 + len(t) * 0.15 for t in terms if t in win) or raw_sc
+                    if sc > best_sc:
+                        best_sc, best_ln = sc, clamped
+            else:
+                low_all = G.normalize_tech_text("\n".join(lines)).lower()
+                matched_t = [t for t in terms if t in low_all]
+                for idx, _ in enumerate(lines, 1):
+                    win = G.normalize_tech_text("\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 2)])).lower()
+                    sc = sum(1.0 + len(t) * 0.15 for t in matched_t if t in win)
+                    if sc > best_sc:
+                        best_sc, best_ln = sc, idx
+            if best_sc > 0:
+                ws = max(1, best_ln - context_lines)
+                we = min(len(lines), best_ln + context_lines)
+                best_snip = "\n".join(S.redact_secrets(lines[idx - 1]) for idx in range(ws, we + 1))
+                ranked.append((best_sc, {
+                    "score": round(best_sc, 3),
+                    "file": rel,
+                    "kind": "code",
+                    "title": f"{Path(rel).name} [on disk]",
+                    "start_line": ws,
+                    "end_line": we,
+                    "snippet_range": f"{rel}:L{ws}-L{we}",
+                    "snippet": S.redact_secrets(best_snip),
+                    "symbols": [],
+                    "source": "on_disk",
+                }))
+        else:
+            entries.sort(key=lambda x: (-x[1], x[0]))
+            lno, raw_sc, raw_snip = entries[0]
+            ranked.append((raw_sc, {
+                "score": round(raw_sc, 3),
+                "file": rel,
+                "kind": "code",
+                "title": f"{Path(rel).name} [on disk]",
+                "start_line": lno,
+                "end_line": lno,
+                "snippet_range": f"{rel}:L{lno}-L{lno}",
+                "snippet": S.redact_secrets(raw_snip),
+                "symbols": [],
+                "source": "on_disk",
+            }))
+
+    ranked.sort(key=lambda x: (-x[0], x[1]["file"]))
+    return [h for _, h in ranked[:top_n]]
 
 def _bgrep_literal_floor(
     bgrep_bin: str | None,
@@ -15501,55 +15823,13 @@ def cmd_search(
                     accels["bgrep"], root_dir, terms, file_glob=file_glob,
                     exclude_files=excl_files, top_n=need_n, context_lines=context_lines,
                 )
-            elif accel in ("auto", "ftlc") and accels.get("smort_accel"):
-                probe = _probe_smort_accel(
-                    accels["smort_accel"], "literal_floor",
-                    {"terms": terms, "file_glob": file_glob, "top_n": need_n, "context_lines": context_lines},
+            if floor_hits is None and accel in ("auto", "ftlc") and accels.get("smort_accel"):
+                floor_hits = _run_smort_accel_literal_floor(
+                    accels["smort_accel"], root_dir, terms,
+                    db_path=db_path, verified_fresh=verified_fresh,
+                    file_glob=file_glob, exclude_files=excl_files,
+                    top_n=need_n, context_lines=context_lines,
                 )
-                if probe and isinstance(probe.get("results"), list):
-                    root_res = root_dir.resolve()
-                    clean_hits: list[dict] = []
-                    seen_fp: set[str] = set()
-                    for item in probe["results"][: max(need_n * 2, need_n)]:
-                        if len(clean_hits) >= need_n:
-                            break
-                        if not isinstance(item, dict):
-                            continue
-                        fp_rel = S.norm_rel_path(str(item.get("file") or ""))
-                        if not fp_rel or fp_rel in excl_files or fp_rel in seen_fp:
-                            continue
-                        if fp_rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")):
-                            continue
-                        p_obj = Path(fp_rel)
-                        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts):
-                            continue
-                        if file_glob and not (fnmatch.fnmatch(fp_rel, file_glob) or fnmatch.fnmatch(p_obj.name, file_glob)):
-                            continue
-                        safe_p = S.safe_repo_path(fp_rel, root_res, allow_secret=False)
-                        if safe_p is None:
-                            continue
-                        try:
-                            if (root_res / fp_rel).is_symlink():
-                                continue
-                            sl = max(1, int(item.get("start_line") or 1))
-                            el = max(sl, int(item.get("end_line") or sl))
-                            sc = round(float(item.get("score") or 1.0), 3)
-                        except (TypeError, ValueError, OSError):
-                            continue
-                        seen_fp.add(fp_rel)
-                        clean_hits.append({
-                            "score": sc,
-                            "file": fp_rel,
-                            "kind": "code",
-                            "title": f"{p_obj.name} [on disk]",
-                            "start_line": sl,
-                            "end_line": el,
-                            "snippet_range": f"{fp_rel}:L{sl}-L{el}",
-                            "snippet": S.redact_secrets(str(item.get("snippet") or "")),
-                            "symbols": [],
-                            "source": "on_disk",
-                        })
-                    floor_hits = clean_hits
         if floor_hits is None:
             if verified_fresh:
                 floor_hits = _fresh_db_literal_floor(
@@ -29649,7 +29929,282 @@ def query_cross_artifact_context(conn: sqlite3.Connection, files: list[str], con
         "lessons": sorted(lessons.values(), key=lambda x: x["id"]),
     }
 
-def explain_target(conn: sqlite3.Connection, target: str, base_ref: str = "", offline: bool = True) -> tuple[int, dict]:
+_INC_TABLE_ROW_RE = re.compile(r"^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$")
+_INC_BOLD_KV_RE = re.compile(r"^\s*(?:[-*]\s+)?\*\*([A-Za-z0-9 _/-]{1,40}):?\*\*:?\s*(.+?)\s*$")
+_INC_ID_TOKEN_RE = re.compile(r"\bINC-[A-Za-z0-9._-]{1,64}\b")
+_INC_CONST_RE = re.compile(r"\bS\d+(?:\.C\d+(?:\.M\d+)?)?\b")
+_INC_TASK_RE = re.compile(r"\bT-0*[1-9]\d*\b")
+_INC_BACKTICK_PATH_RE = re.compile(r"`([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)(?::\d+)?`")
+_INC_CLOSED_STATUSES = frozenset({"closed", "resolved", "done", "archived", "wontfix"})
+
+
+def _strip_leading_dot_slash(p: str) -> str:
+    s = str(p or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def _strip_incident_fm_and_untrusted(raw: str) -> str:
+    """Return trusted Markdown body after optional YAML frontmatter and before <untrusted_source>."""
+    lines = raw.splitlines()
+    start_idx = 0
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, min(len(lines), 120)):
+            s = lines[idx].strip()
+            if s == "---":
+                start_idx = idx + 1
+                break
+            if s and not s.startswith("#") and ":" not in s and not s.startswith("- "):
+                break
+    body = "\n".join(lines[start_idx:])
+    low = body.lower()
+    cut = len(body)
+    for marker in ("<untrusted_source", "\n## untrusted evidence"):
+        pos = low.find(marker)
+        if pos != -1 and pos < cut:
+            cut = pos
+    if low.startswith("## untrusted evidence"):
+        cut = 0
+    return body[:cut]
+
+
+def load_incident_dossiers(
+    root_dir: Path | str | None = None,
+    *,
+    only_open: bool = False,
+    include_trusted_text: bool = False,
+) -> list[dict]:
+    """Safely parse verify/incidents/INC-*.md dossiers (skipping symlinks, redacting all text)."""
+    base = Path(root_dir) if root_dir is not None else Path.cwd()
+    verify_dir = base / "verify"
+    inc_dir = verify_dir / "incidents"
+    if not inc_dir.is_dir() or verify_dir.is_symlink() or inc_dir.is_symlink():
+        return []
+    try:
+        root_res = base.resolve()
+        inc_res = inc_dir.resolve()
+    except OSError:
+        return []
+    if not inc_res.is_relative_to(root_res):
+        return []
+
+    out: list[dict] = []
+    for p in sorted(inc_dir.glob("INC-*.md")):
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            p_res = p.resolve()
+            if not p_res.is_relative_to(root_res):
+                continue
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size > 262_144:
+                with p_res.open("rb") as fh:
+                    raw = fh.read(262_144).decode("utf-8", errors="replace")
+            else:
+                raw = p_res.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        fm = S.parse_fm(raw, require=False)
+        trusted_raw = _strip_incident_fm_and_untrusted(raw)
+        trusted_red = S.redact_secrets(trusted_raw)
+
+        table: dict[str, str] = {}
+        bold_fields: dict[str, str] = {}
+        h1_title = ""
+        for ln in trusted_red.splitlines():
+            ls = ln.strip()
+            if not h1_title and ls.startswith("# "):
+                h1_title = ls[2:].strip()
+            tm = _INC_TABLE_ROW_RE.match(ln)
+            if tm:
+                rk = re.sub(r"[^a-z0-9]+", "_", tm.group(1).strip().lower()).strip("_")
+                rv = tm.group(2).replace("`", "").strip()
+                if rk and rk != "field" and not set(rv).issubset({"-", ":", " "}):
+                    table.setdefault(rk, rv)
+                continue
+            bm = _INC_BOLD_KV_RE.match(ln)
+            if bm:
+                bk = re.sub(r"[^a-z0-9]+", "_", bm.group(1).strip().lower()).strip("_")
+                bv = bm.group(2).strip()
+                if bk and bv:
+                    bold_fields.setdefault(bk, bv)
+
+        def _pick(*vals: object) -> str:
+            for v in vals:
+                if v is None:
+                    continue
+                s = S.redact_secrets(str(v)).strip()
+                if s:
+                    return s
+            return ""
+
+        inc_id = _pick(fm.get("id"), fm.get("incident_id"), table.get("incident_id"), bold_fields.get("incident_id"))
+        if not inc_id:
+            m_id = _INC_ID_TOKEN_RE.search(h1_title)
+            inc_id = m_id.group(0) if m_id else p.stem
+        inc_id = inc_id[:80]
+
+        severity = _pick(fm.get("severity"), table.get("severity"), bold_fields.get("severity"), "unknown").lower()[:32]
+        status = _pick(fm.get("status"), table.get("status"), bold_fields.get("status"), "open").lower()[:32]
+        if only_open and status in _INC_CLOSED_STATUSES:
+            continue
+
+        culprit = _pick(
+            fm.get("culprit_sha"),
+            fm.get("blocked_sha"),
+            fm.get("sha"),
+            table.get("culprit_sha"),
+            table.get("blocked_sha"),
+            bold_fields.get("culprit_sha"),
+            bold_fields.get("blocked_sha"),
+        )
+        if culprit.lower() in ("none", "n/a", "unknown", "-"):
+            culprit = ""
+        culprit = culprit[:64]
+
+        blocked = _pick(fm.get("blocked_sha"), table.get("blocked_sha"), bold_fields.get("blocked_sha"), culprit)
+        if blocked.lower() in ("none", "n/a", "unknown", "-"):
+            blocked = ""
+        blocked = blocked[:64]
+
+        summary = _pick(
+            fm.get("summary"),
+            fm.get("title"),
+            bold_fields.get("summary"),
+            bold_fields.get("title"),
+            table.get("summary"),
+            table.get("title"),
+            bold_fields.get("reason"),
+            h1_title,
+            inc_id,
+        )
+        summary = re.sub(r"\s+", " ", summary).strip()[:200]
+
+        category = _pick(fm.get("category"), table.get("category"), bold_fields.get("category"))[:64]
+        service = _pick(fm.get("service"), table.get("service_env"), table.get("service"), bold_fields.get("service"))[:80]
+        started_at = _pick(fm.get("started_at"), table.get("started_at"), bold_fields.get("started_at"))[:40]
+
+        consts_set: dict[str, None] = {}
+        for c in S.as_list(fm.get("constituents")):
+            cs = S.redact_secrets(str(c)).strip()
+            if cs and cs.lower() != "none":
+                consts_set[cs] = None
+        for c in _INC_CONST_RE.findall(f"{table.get('constituents', '')} {trusted_red}"):
+            consts_set[c] = None
+
+        tasks_set: dict[str, None] = {}
+        for t in S.as_list(fm.get("tasks")) + S.as_list(fm.get("linked_tasks")):
+            ts = S.redact_secrets(str(t)).strip().upper()
+            if ts and ts != "NONE":
+                tasks_set[ts] = None
+        for t in _INC_TASK_RE.findall(f"{table.get('linked_tasks', '')} {trusted_red}"):
+            tasks_set[t.upper()] = None
+
+        files_set: dict[str, None] = {}
+        for f_item in S.as_list(fm.get("files")) + S.as_list(fm.get("matched_files")) + S.as_list(fm.get("culprit_files")):
+            fn = _strip_leading_dot_slash(S.redact_secrets(str(f_item)))
+            if fn and fn.lower() != "none":
+                files_set[fn] = None
+        for m_fp in _INC_BACKTICK_PATH_RE.findall(trusted_red):
+            fn = _strip_leading_dot_slash(m_fp)
+            if fn:
+                files_set[fn] = None
+
+        rec: dict = {
+            "id": inc_id,
+            "severity": severity,
+            "status": status,
+            "culprit_sha": culprit,
+            "blocked_sha": blocked,
+            "summary": summary,
+            "category": category,
+            "service": service,
+            "started_at": started_at,
+            "path": f"verify/incidents/{p.name}",
+            "constituents": list(consts_set.keys())[:20],
+            "tasks": list(tasks_set.keys())[:20],
+            "files": list(files_set.keys())[:30],
+        }
+        if include_trusted_text:
+            rec["_trusted_text"] = trusted_red
+        out.append(rec)
+    return out
+
+
+def find_matching_incidents(
+    root_dir: Path | str | None,
+    *,
+    files: list[str] | None = None,
+    constituents: list[str] | None = None,
+    tasks: list[str] | None = None,
+    limit: int = 6,
+) -> list[dict]:
+    """Return up to `limit` redacted open incidents referencing any of the given files, constituents, or tasks."""
+    dossiers = load_incident_dossiers(root_dir, only_open=True, include_trusted_text=True)
+    if not dossiers:
+        return []
+    norm_files = [_strip_leading_dot_slash(f) for f in (files or []) if str(f or "").strip()]
+    norm_consts = [str(c).strip().upper() for c in (constituents or []) if str(c or "").strip()]
+    norm_tasks = [str(t).strip().upper() for t in (tasks or []) if str(t or "").strip()]
+    if not norm_files and not norm_consts and not norm_tasks:
+        return []
+
+    file_pats = [(fp, re.compile(rf"(?<![A-Za-z0-9._/-]){re.escape(fp)}(?![A-Za-z0-9._/-])")) for fp in norm_files]
+    const_pats = [(c, re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(c)}(?![A-Za-z0-9._-])", re.I)) for c in norm_consts]
+    task_pats = [(t, re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(t)}(?![A-Za-z0-9_-])", re.I)) for t in norm_tasks]
+
+    hits: list[dict] = []
+    for inc in dossiers:
+        txt = inc.get("_trusted_text") or ""
+        inc_files = set(inc.get("files") or [])
+        inc_consts = {c.upper() for c in (inc.get("constituents") or [])}
+        inc_tasks = {t.upper() for t in (inc.get("tasks") or [])}
+        matched_by: list[str] = []
+
+        for fp, pat in file_pats:
+            if fp in inc_files or pat.search(txt):
+                matched_by.append(f"file:{fp}")
+        for c, pat in const_pats:
+            if c in inc_consts or pat.search(txt):
+                matched_by.append(f"constituent:{c}")
+        for t, pat in task_pats:
+            if t in inc_tasks or pat.search(txt):
+                matched_by.append(f"task:{t}")
+
+        if not matched_by:
+            continue
+        inc_id = S.redact_secrets(inc["id"])
+        sev = S.redact_secrets(inc["severity"])
+        st = S.redact_secrets(inc["status"])
+        summ = S.redact_secrets(inc["summary"])
+        label = S.redact_secrets(f"{inc_id} [{sev}/{st}] {summ}")[:120]
+        hits.append({
+            "id": inc_id,
+            "label": label,
+            "severity": sev,
+            "status": st,
+            "culprit_sha": S.redact_secrets(inc["culprit_sha"]),
+            "blocked_sha": S.redact_secrets(inc["blocked_sha"]),
+            "summary": summ,
+            "path": S.redact_secrets(inc["path"]),
+            "matched_by": [S.redact_secrets(m) for m in matched_by[:6]],
+        })
+        if len(hits) >= max(1, int(limit)):
+            break
+    return hits
+
+
+def explain_target(
+    conn: sqlite3.Connection,
+    target: str,
+    base_ref: str = "",
+    offline: bool = True,
+    root_dir: Path | None = None,
+) -> tuple[int, dict]:
     """1-call unified dossier for a file, symbol, constituent, or community (structure + cross-artifacts + live truth)."""
     matches, mkind = _resolve_node(conn, target)
     if not matches:
@@ -29689,8 +30244,31 @@ def explain_target(conn: sqlite3.Connection, target: str, base_ref: str = "", of
     ]
     ctx = query_cross_artifact_context(conn, files_for_ctx, [cid] if cid else [])
 
+    # Fast-path open incident lookup: 0 extra work when verify/incidents/ does not exist.
+    base_root = Path(root_dir) if root_dir is not None else Path.cwd()
+    inc_dir = base_root / "verify" / "incidents"
+    incidents_out: list[dict] = []
+    if inc_dir.is_dir() and not inc_dir.is_symlink() and not (base_root / "verify").is_symlink():
+        task_ids = [str(t.get("id") or "") for t in (ctx.get("tasks") or []) if t.get("id")]
+        if nid.startswith("task:"):
+            self_tid = nid.removeprefix("task:")
+            if self_tid and self_tid not in task_ids:
+                task_ids.insert(0, self_tid)
+        const_ids = [cid] if cid else []
+        for mc in S.as_list(meta.get("constituents")):
+            mcs = str(mc).strip()
+            if mcs and mcs not in const_ids:
+                const_ids.append(mcs)
+        incidents_out = find_matching_incidents(
+            base_root,
+            files=files_for_ctx,
+            constituents=const_ids,
+            tasks=task_ids,
+            limit=6,
+        )
+
     truth = None
-    if cid and Path("PROJECT-MAP.md").is_file():
+    if cid and (base_root / "PROJECT-MAP.md").is_file():
         fresh = S.compute_constituent_freshness(base_ref=base_ref)
         truth = fresh.get(cid)
 
@@ -29703,6 +30281,7 @@ def explain_target(conn: sqlite3.Connection, target: str, base_ref: str = "", of
         "upstream": upstream[:25],
         "downstream": downstream[:25],
         **ctx,
+        "incidents": incidents_out,
     }
 
 # ---------------------------------------------------------------------------
@@ -30497,7 +31076,7 @@ def corpus_remove_db(slug: str) -> int:
 - Topological "Start Here" onboarding reading order (entrypoints -> L0 contracts -> core hubs).
 Internal helper imported by code-index and project-map."""
 from __future__ import annotations
-import html, json, math, re, sqlite3, sys
+import contextlib, html, json, math, os, re, sqlite3, sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -30952,6 +31531,231 @@ ul{{margin:4px 0;padding-left:16px;}}
 """
 
 
+def _collect_heal_dashboard_data(root_dir: Path) -> dict:
+    """Safely load live CI & Prod self-healing summary, circuit breakers, open incidents, and recent timeline."""
+    root_res = Path(root_dir).resolve()
+    verify_dir = root_res / "verify"
+    ev_dir = verify_dir / "events"
+    ev_symlink_blocked = verify_dir.is_symlink() or ev_dir.is_symlink()
+    ev_arg = (root_res / ".smort_no_symlink_events") if ev_symlink_blocked else ev_dir
+
+    default_pol = S.default_heal_policy() if hasattr(S, "default_heal_policy") else {
+        "ci_healing": {"mode": "observe", "breaker": {"window_minutes": 60, "max_actions": 6}},
+        "prod_healing": {"mode": "observe", "cooldown_minutes": 30, "breaker": {"window_minutes": 60, "max_mitigations": 2}},
+    }
+    heal_sum: dict = {
+        "policy_source": "default",
+        "policy_errors": [],
+        "ci_mode": default_pol["ci_healing"]["mode"],
+        "prod_mode": default_pol["prod_healing"]["mode"],
+        "ci_reruns": 0,
+        "ci_fixes": 0,
+        "ci_reverts": 0,
+        "ci_escalations": 0,
+        "ci_breaker_open": False,
+        "prod_mitigations": 0,
+        "prod_escalations": 0,
+        "prod_breaker_open": False,
+        "prod_cooldown_active": False,
+        "blocked_shas": [],
+        "open_repair_packets": [],
+        "incidents": [],
+    }
+    pol = default_pol
+    pol_errs: list[str] = []
+    pol_src = "default"
+    ci_brk: dict = {
+        "breaker_open": False,
+        "window_count": 0,
+        "window_limit": int(default_pol["ci_healing"]["breaker"]["max_actions"]),
+        "window_minutes": int(default_pol["ci_healing"]["breaker"]["window_minutes"]),
+        "blocked_reasons": [],
+    }
+    pr_brk: dict = {
+        "breaker_open": False,
+        "window_count": 0,
+        "window_limit": int(default_pol["prod_healing"]["breaker"]["max_mitigations"]),
+        "window_minutes": int(default_pol["prod_healing"]["breaker"]["window_minutes"]),
+        "cooldown_active": False,
+        "cooldown_remaining_s": 0,
+        "blocked_reasons": [],
+    }
+
+    if root_res.is_dir():
+        prev_cwd = os.getcwd()
+        changed = False
+        try:
+            if Path(prev_cwd).resolve() != root_res:
+                os.chdir(root_res)
+                changed = True
+            if hasattr(S, "summarize_heal_state"):
+                try:
+                    heal_sum = S.summarize_heal_state(base_ref="", events_dir=ev_arg)
+                except (OSError, ValueError, KeyError, TypeError):
+                    heal_sum = dict(heal_sum)
+            if hasattr(S, "load_heal_policy"):
+                try:
+                    pol, pol_errs, pol_src = S.load_heal_policy(base_ref="")
+                except (OSError, ValueError, KeyError, TypeError):
+                    pol, pol_errs, pol_src = default_pol, [], "default"
+            if hasattr(S, "eval_circuit_breaker"):
+                try:
+                    ci_cfg = pol["ci_healing"]
+                    pr_cfg = pol["prod_healing"]
+                    ci_brk = S.eval_circuit_breaker(
+                        "ci-heal",
+                        window_minutes=ci_cfg["breaker"]["window_minutes"],
+                        max_actions=ci_cfg["breaker"]["max_actions"],
+                        action_types=("ci_rerun", "ci_healed", "ci_revert", "ci_rebased"),
+                        events_dir=ev_arg,
+                    )
+                    pr_brk = S.eval_circuit_breaker(
+                        "prod-heal",
+                        window_minutes=pr_cfg["breaker"]["window_minutes"],
+                        max_actions=pr_cfg["breaker"]["max_mitigations"],
+                        action_types=("prod_mitigation",),
+                        cooldown_minutes=pr_cfg["cooldown_minutes"],
+                        events_dir=ev_arg,
+                    )
+                except (OSError, ValueError, KeyError, TypeError):
+                    ci_brk = dict(ci_brk)
+        finally:
+            if changed:
+                with contextlib.suppress(OSError):
+                    os.chdir(prev_cwd)
+
+    # Load open production incident dossiers safely (skipping symlinks)
+    open_incidents = G.load_incident_dossiers(root_res, only_open=True)[:50]
+    incidents_out = [
+        {
+            "id": str(inc.get("id") or "")[:80],
+            "severity": str(inc.get("severity") or "unknown")[:32],
+            "status": str(inc.get("status") or "open")[:32],
+            "culprit_sha": str(inc.get("culprit_sha") or inc.get("blocked_sha") or "")[:64],
+            "blocked_sha": str(inc.get("blocked_sha") or inc.get("culprit_sha") or "")[:64],
+            "summary": str(inc.get("summary") or "")[:200],
+            "path": str(inc.get("path") or "")[:140],
+        }
+        for inc in open_incidents
+    ]
+
+    # Collect last 30 CI & Prod healing events from verify/events/{ci-heal,prod-heal}.jsonl
+    raw_events: list[tuple[str, int, dict]] = []
+    seen_eids: set[str] = set()
+    seq = 0
+    if not ev_symlink_blocked and ev_dir.is_dir():
+        for shard in ("ci-heal", "prod-heal"):
+            jf = ev_dir / f"{shard}.jsonl"
+            try:
+                if jf.is_symlink() or not jf.is_file():
+                    continue
+                jf_res = jf.resolve()
+                if not jf_res.is_relative_to(root_res):
+                    continue
+                txt = jf_res.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for ln in txt.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or not obj.get("type"):
+                    continue
+                eid = str(obj.get("id") or "")
+                if eid:
+                    if eid in seen_eids:
+                        continue
+                    seen_eids.add(eid)
+                ex = obj.get("extra") if isinstance(obj.get("extra"), dict) else {}
+                sha_val = str(obj.get("sha") or ex.get("blocked_sha") or ex.get("culprit_sha") or "").strip()[:16]
+                ref_val = str(obj.get("task") or obj.get("branch") or ex.get("incident_id") or "").strip()[:80]
+                ts_val = str(obj.get("ts") or "")[:32]
+                ok_v = obj.get("ok")
+                rc_v = obj.get("rc")
+                res_lbl = "ok" if ok_v is True else ("fail" if ok_v is False else (f"rc={rc_v}" if rc_v is not None else "info"))
+                seq += 1
+                raw_events.append((
+                    ts_val,
+                    seq,
+                    {
+                        "ts": ts_val,
+                        "shard": shard,
+                        "type": str(obj.get("type") or "")[:48],
+                        "result": res_lbl,
+                        "ok": ok_v if isinstance(ok_v, bool) else None,
+                        "ref": ref_val,
+                        "sha": sha_val,
+                        "reason": str(obj.get("reason") or "")[:180],
+                    },
+                ))
+    raw_events.sort(key=lambda pair: (pair[0], pair[1]))
+    recent_events = [item for _, _, item in reversed(raw_events[-30:])]
+
+    final_pol_errs = list(heal_sum.get("policy_errors") or pol_errs or [])
+    final_pol_src = str(heal_sum.get("policy_source") or pol_src or "default")
+    ci_open = bool(heal_sum.get("ci_breaker_open") or ci_brk.get("breaker_open"))
+    prod_open = bool(heal_sum.get("prod_breaker_open") or pr_brk.get("breaker_open"))
+    prod_cd = bool(heal_sum.get("prod_cooldown_active") or pr_brk.get("cooldown_active"))
+
+    if final_pol_errs:
+        heal_status, heal_color = "POLICY ERR", "#ef4444"
+    elif ci_open or prod_open:
+        heal_status, heal_color = "BREAKER OPEN", "#ef4444"
+    elif incidents_out:
+        has_sev = any(inc["severity"].lower() in ("critical", "p0", "sev0", "sev1", "high") for inc in incidents_out)
+        heal_status = f"{len(incidents_out)} INCIDENT" + ("" if len(incidents_out) == 1 else "S")
+        heal_color = "#ef4444" if has_sev else "#f59e0b"
+    elif prod_cd:
+        heal_status, heal_color = "COOLDOWN", "#f59e0b"
+    else:
+        heal_status, heal_color = "HEALTHY", "#22c55e"
+
+    ci_cfg_eff = pol.get("ci_healing") or default_pol["ci_healing"]
+    pr_cfg_eff = pol.get("prod_healing") or default_pol["prod_healing"]
+
+    return _redact_obj({
+        "status": heal_status,
+        "status_color": heal_color,
+        "policy_source": final_pol_src,
+        "policy_errors": [str(e)[:200] for e in final_pol_errs[:20]],
+        "ci_mode": str(heal_sum.get("ci_mode") or ci_cfg_eff.get("mode") or "observe"),
+        "prod_mode": str(heal_sum.get("prod_mode") or pr_cfg_eff.get("mode") or "observe"),
+        "blocked_shas": [str(x)[:64] for x in (heal_sum.get("blocked_shas") or [])[:20]],
+        "open_repair_packets": [str(x)[:140] for x in (heal_sum.get("open_repair_packets") or [])[:20]],
+        "ci_breaker": {
+            "open": ci_open,
+            "state": "OPEN" if ci_open else "CLOSED",
+            "window_count": int(ci_brk.get("window_count") or 0),
+            "window_limit": int(ci_brk.get("window_limit") or ci_cfg_eff["breaker"]["max_actions"]),
+            "window_minutes": int(ci_brk.get("window_minutes") or ci_cfg_eff["breaker"]["window_minutes"]),
+            "reruns": int(heal_sum.get("ci_reruns") or 0),
+            "fixes": int(heal_sum.get("ci_fixes") or 0),
+            "reverts": int(heal_sum.get("ci_reverts") or 0),
+            "escalations": int(heal_sum.get("ci_escalations") or 0),
+            "blocked_reasons": [str(r)[:160] for r in (ci_brk.get("blocked_reasons") or [])[:6]],
+        },
+        "prod_breaker": {
+            "open": prod_open,
+            "state": "OPEN" if prod_open else "CLOSED",
+            "window_count": int(pr_brk.get("window_count") or 0),
+            "window_limit": int(pr_brk.get("window_limit") or pr_cfg_eff["breaker"]["max_mitigations"]),
+            "window_minutes": int(pr_brk.get("window_minutes") or pr_cfg_eff["breaker"]["window_minutes"]),
+            "cooldown_active": prod_cd,
+            "cooldown_remaining_s": int(pr_brk.get("cooldown_remaining_s") or 0),
+            "cooldown_minutes": int(pr_cfg_eff.get("cooldown_minutes") or 15),
+            "mitigations": int(heal_sum.get("prod_mitigations") or 0),
+            "escalations": int(heal_sum.get("prod_escalations") or 0),
+            "blocked_reasons": [str(r)[:160] for r in (pr_brk.get("blocked_reasons") or [])[:6]],
+        },
+        "incidents": incidents_out,
+        "timeline": recent_events,
+    })
+
+
 def render_unified_dashboard(
     conn: sqlite3.Connection | None,
     *,
@@ -30962,47 +31766,116 @@ def render_unified_dashboard(
     root_dir: Path = Path.cwd(),
 ) -> str:
     """Zero-CDN CSP-hardened single-file HTML5 cockpit combining Living Appendix truth,
-    interactive HTML5 Canvas 2D architecture graph, filterable Task Board, and Findings/Lessons."""
+    interactive HTML5 Canvas 2D architecture graph, filterable Task Board, Findings/Lessons,
+    and Self-Healing (CI & Prod) live status."""
     app = appendix_data or S.build_codebase_appendix("", offline=True, include_symbols=False)
     freshness = app.get("constituents") or {}
     summary = app.get("summary") or {}
     struct = struct_data if struct_data is not None else (G.analyze_graph_structure(conn) if conn is not None else {})
+    healing = _collect_heal_dashboard_data(Path(root_dir))
 
-    # Collect graph nodes/edges safely when SQLite DB is available
+    # Collect graph nodes/edges, per-file symbols, and cross-artifact badges safely when SQLite DB is available
     nodes_out: list[dict] = []
     edges_out: list[dict] = []
+    start_here: list[dict] = []
     if conn is not None:
         code_rows = conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code' ORDER BY path").fetchall()
-        indeg_m = {x["file"]: x["indeg"] for x in (struct.get("fan_in") or [])}
-        outdeg_m = {x["file"]: x["outdeg"] for x in (struct.get("fan_out") or [])}
-        node_inputs = []
+        node_ids = {r["id"] for r in code_rows}
+        indeg: dict[str, int] = defaultdict(int)
+        outdeg: dict[str, int] = defaultdict(int)
+        for e in conn.execute("SELECT src, dst, rel FROM edges WHERE rel IN ('imports', 'calls')").fetchall():
+            if e["src"] in node_ids and e["dst"] in node_ids and e["src"] != e["dst"]:
+                outdeg[e["src"]] += 1
+                indeg[e["dst"]] += 1
+                if len(edges_out) < 3500:
+                    edges_out.append({"s": e["src"].removeprefix("file:"), "t": e["dst"].removeprefix("file:"), "r": e["rel"]})
+
+        syms_by_file: dict[str, list[str]] = defaultdict(list)
+        for s in conn.execute("SELECT file, qualname, kind, line, signature FROM symbols ORDER BY file, line").fetchall():
+            if len(syms_by_file[s["file"]]) < 12:
+                sig = f" — {s['signature']}" if s["signature"] else ""
+                syms_by_file[s["file"]].append(S.redact_secrets(f"L{s['line']} [{s['kind']}] {s['qualname']}{sig}")[:120])
+
+        extra_by_file: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"adrs": [], "tasks": [], "findings": [], "lessons": [], "tests": []})
+        extra_by_const: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"adrs": [], "tasks": [], "findings": [], "lessons": [], "tests": []})
+        for e in conn.execute("""
+            SELECT e.src, e.dst, e.rel, ns.node_type AS st, ns.label AS sl, ns.path AS sp,
+                   nd.node_type AS dt, nd.label AS dl
+            FROM edges e
+            LEFT JOIN nodes ns ON ns.id = e.src
+            LEFT JOIN nodes nd ON nd.id = e.dst
+            WHERE e.rel IN ('governs', 'touches', 'finding_on', 'lesson_for', 'tests')
+        """).fetchall():
+            if e["rel"] == "tests":
+                dst_id = e["dst"] or ""
+                test_lbl = S.redact_secrets(str(e["sp"] or e["sl"] or (e["src"] or "").removeprefix("file:")))[:100]
+                if test_lbl:
+                    if dst_id.startswith("file:"):
+                        b = extra_by_file[dst_id.removeprefix("file:")]["tests"]
+                        if len(b) < 8 and test_lbl not in b:
+                            b.append(test_lbl)
+                    elif dst_id.startswith("const:"):
+                        b = extra_by_const[dst_id.removeprefix("const:")]["tests"]
+                        if len(b) < 8 and test_lbl not in b:
+                            b.append(test_lbl)
+                continue
+            for target_id, otype, olabel in ((e["dst"], e["st"], e["sl"]), (e["src"], e["dt"], e["dl"])):
+                if not target_id:
+                    continue
+                bucket = {"adr": "adrs", "task": "tasks", "finding": "findings", "lesson": "lessons", "test": "tests"}.get(otype or "")
+                if not bucket or not olabel:
+                    continue
+                clean_l = S.redact_secrets(olabel)[:100]
+                if target_id.startswith("file:"):
+                    b = extra_by_file[target_id.removeprefix("file:")][bucket]
+                    if len(b) < 8 and clean_l not in b:
+                        b.append(clean_l)
+                elif target_id.startswith("const:"):
+                    b = extra_by_const[target_id.removeprefix("const:")][bucket]
+                    if len(b) < 8 and clean_l not in b:
+                        b.append(clean_l)
+
+        node_inputs: list[dict] = []
         for r in code_rows:
             fp = r["path"]
             meta = json.loads(r["meta_json"] or "{}")
             cid = meta.get("constituent") or ""
             tr = freshness.get(cid) or {}
+            ex_f = extra_by_file[fp]
+            ex_c = extra_by_const[cid] if cid else None
+            merged = {
+                k: list(dict.fromkeys(ex_f[k] + (ex_c[k] if ex_c else [])))[:8]
+                for k in ("adrs", "tasks", "findings", "lessons", "tests")
+            }
+            idg = indeg.get(r["id"], 0)
+            odg = outdeg.get(r["id"], 0)
             node_inputs.append({
                 "path": fp,
                 "label": Path(fp).name,
+                "lang": meta.get("lang") or Path(fp).suffix.lstrip(".").lower(),
                 "community": int(r["community_id"]),
                 "constituent": cid or "unowned",
                 "badge": str(tr.get("truth_badge") or "UNMAPPED"),
                 "reason": S.redact_secrets(str(tr.get("reason") or "Not mapped in PROJECT-MAP.md"))[:140],
-                "deg": indeg_m.get(fp, 0) + outdeg_m.get(fp, 0),
+                "indeg": idg,
+                "outdeg": odg,
+                "deg": idg + odg,
                 "loc": int(meta.get("loc") or 0),
+                "symbols": syms_by_file.get(fp, []),
+                "adrs": merged["adrs"],
+                "tasks": merged["tasks"],
+                "findings": merged["findings"],
+                "lessons": merged["lessons"],
+                "tests": merged["tests"],
             })
         _compute_packed_layout(node_inputs, struct.get("communities") or [])
         nodes_out = node_inputs
-        node_set = {n["path"] for n in nodes_out}
-        for e in conn.execute("SELECT src, dst, rel FROM edges WHERE rel IN ('imports', 'calls')").fetchall():
-            u, v = e["src"].removeprefix("file:"), e["dst"].removeprefix("file:")
-            if u in node_set and v in node_set and u != v:
-                edges_out.append({"s": u, "t": v, "r": e["rel"]})
+        start_here = compute_start_here_order(conn, freshness, limit=10)
 
     # Collect tasks from tasks/T-*.md
     tasks_out: list[dict] = []
-    tdir = root_dir / "tasks"
-    if tdir.is_dir():
+    tdir = Path(root_dir) / "tasks"
+    if tdir.is_dir() and not tdir.is_symlink():
         for tp in sorted(tdir.glob("T-*.md")):
             if not tp.is_file() or tp.is_symlink():
                 continue
@@ -31065,6 +31938,9 @@ def render_unified_dashboard(
             "total": int(summary.get("constituents_total") or len(consts_out)),
             "tasks_total": len(tasks_out),
             "findings_total": len(findings_out),
+            "heal_status": healing["status"],
+            "heal_color": healing["status_color"],
+            "open_incidents_total": len(healing["incidents"]),
         },
         "colors": BADGE_COLORS,
         "constituents": consts_out,
@@ -31072,8 +31948,11 @@ def render_unified_dashboard(
         "findings": findings_out,
         "lessons": lessons_out,
         "audit_gaps": gaps_out,
+        "healing": healing,
         "nodes": nodes_out[:1200],
         "edges": edges_out[:3500],
+        "start_here": start_here,
+        "articulation_points": [S.redact_secrets(str(p)) for p in (struct.get("articulation_points") or [])[:15]],
         "communities": [
             {"id": c["id"], "label": S.redact_secrets(c["label"]), "count": c["node_count"], "cohesion": c["cohesion"]}
             for c in (struct.get("communities") or [])[:40]
@@ -31095,7 +31974,7 @@ def render_unified_dashboard(
   body {{ margin:0; font:13px/1.45 ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }}
   header {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }}
   header h1 {{ margin:0; font-size:15px; }}
-  nav {{ display:flex; gap:6px; }}
+  nav {{ display:flex; gap:6px; flex-wrap:wrap; }}
   .tab {{ padding:5px 11px; border-radius:6px; border:1px solid var(--line); background:#0b1220; color:var(--fg); cursor:pointer; font-size:12px; }}
   .tab.active {{ border-color:var(--accent); color:var(--accent); background:#172554; }}
   main {{ padding:16px; max-width:1280px; margin:0 auto; }}
@@ -31111,9 +31990,22 @@ def render_unified_dashboard(
   .badge {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; color:#0f172a; }}
   .muted {{ color:var(--muted); }}
   input {{ background:#0b1220; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; margin-bottom:10px; min-width:240px; }}
-  #gwrap {{ display:grid; grid-template-columns:1fr 300px; gap:12px; height:560px; }}
+  .gtoolbar {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:10px; }}
+  .pills {{ display:flex; gap:6px; flex-wrap:wrap; font-size:12px; }}
+  .pill {{ padding:4px 9px; border-radius:999px; background:#0b1220; border:1px solid var(--line); cursor:pointer; color:var(--fg); font-size:12px; }}
+  .pill.active {{ border-color:var(--accent); background:#0c4a6e; color:#e0f2fe; }}
+  .gcontrols {{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; }}
+  .gcontrols input {{ margin-bottom:0; }}
+  #gwrap {{ display:grid; grid-template-columns:1fr 340px; gap:12px; height:580px; }}
   canvas {{ width:100%; height:100%; background:#0b1220; border:1px solid var(--line); border-radius:8px; cursor:grab; }}
-  #ginsp {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; }}
+  canvas:active {{ cursor:grabbing; }}
+  #ginsp {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; font-size:12px; }}
+  #ginsp h4 {{ margin:10px 0 4px; font-size:12px; color:#cbd5e1; border-bottom:1px solid var(--line); padding-bottom:2px; }}
+  #ginsp ul {{ margin:4px 0; padding-left:16px; }}
+  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; margin-bottom:16px; }}
+  .card {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }}
+  .card h4 {{ margin:0 0 8px; font-size:13px; display:flex; align-items:center; justify-content:space-between; gap:8px; }}
+  .errbox {{ background:#450a0a; border:1px solid #ef4444; border-radius:8px; padding:10px 12px; margin-bottom:14px; color:#fecaca; }}
   code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:#cbd5e1; }}
 </style>
 </head>
@@ -31125,12 +32017,28 @@ def render_unified_dashboard(
     <button class="tab" data-t="graph">Architecture Graph</button>
     <button class="tab" data-t="tasks">Tasks</button>
     <button class="tab" data-t="findings">Findings &amp; Lessons</button>
+    <button class="tab" data-t="healing">Self-Healing (CI &amp; Prod)</button>
   </nav>
 </header>
 <main>
   <div class="kpis" id="kpis"></div>
   <section class="panel active" id="p-overview"></section>
   <section class="panel" id="p-graph">
+    <div class="gtoolbar">
+      <div class="pills" id="gfilters">
+        <button class="pill active" data-b="ALL">All</button>
+        <button class="pill" data-b="WORKING">Working</button>
+        <button class="pill" data-b="STALE">Stale</button>
+        <button class="pill" data-b="DEGRADED">Degraded</button>
+        <button class="pill" data-b="IN-PROGRESS">In-Progress</button>
+        <button class="pill" data-b="LACKING">Lacking</button>
+        <button class="pill" data-b="UNMAPPED">Unmapped</button>
+      </div>
+      <div class="gcontrols">
+        <input id="gq" type="search" placeholder="Filter file, constituent, symbol, ADR...">
+        <button class="pill" id="greset">Reset View</button>
+      </div>
+    </div>
     <div id="gwrap"><canvas id="cv"></canvas><aside id="ginsp"></aside></div>
   </section>
   <section class="panel" id="p-tasks">
@@ -31138,6 +32046,7 @@ def render_unified_dashboard(
     <div id="tbox"></div>
   </section>
   <section class="panel" id="p-findings"></section>
+  <section class="panel" id="p-healing"></section>
 </main>
 <script type="application/json" id="smort-dash-data">{data_js}</script>
 <script>
@@ -31147,7 +32056,9 @@ def render_unified_dashboard(
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
   const colorFor = b => hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8';
   const badge = b => '<span class="badge" style="background:' + esc(colorFor(b)) + '">' + esc(b) + '</span>';
+  const pillColor = (txt, bg) => '<span class="badge" style="background:' + esc(bg) + '">' + esc(txt) + '</span>';
   const S = D.summary;
+  const healColor = /^#[0-9a-fA-F]{{6}}$/.test(String(S.heal_color || '')) ? S.heal_color : '#94a3b8';
   document.getElementById('kpis').innerHTML = [
     ['Working', S.working + '/' + S.total, '#22c55e'],
     ['Stale', S.stale, '#f59e0b'],
@@ -31155,8 +32066,9 @@ def render_unified_dashboard(
     ['In Progress', S.in_progress, '#3b82f6'],
     ['Lacking', S.lacking, '#64748b'],
     ['Active Tasks', S.tasks_total, '#38bdf8'],
-    ['Open Findings', S.findings_total, '#ef4444']
-  ].map(([l,v,c]) => '<div class="kpi"><div class="v" style="color:'+c+'">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
+    ['Open Findings', S.findings_total, '#ef4444'],
+    ['Heal Status', S.heal_status || 'HEALTHY', healColor]
+  ].map(([l,v,c]) => '<div class="kpi"><div class="v" style="color:'+esc(c)+'">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
 
   let ov = '<h3>Constituents (' + esc(D.constituents.length) + ')</h3><table><thead><tr><th>ID</th><th>Name</th><th>Truth</th><th>Reason</th><th>Findings</th></tr></thead><tbody>';
   for (const c of D.constituents) ov += '<tr><td><code>'+esc(c.id)+'</code></td><td>'+esc(c.name)+'</td><td>'+badge(c.badge)+'</td><td class="muted">'+esc(c.reason)+'</td><td>'+esc(c.open_findings)+'</td></tr>';
@@ -31185,25 +32097,144 @@ def render_unified_dashboard(
   fh += '</tbody></table><h3>Top Lessons (' + esc(D.lessons.length) + ')</h3><ul>' + (D.lessons.map(l => '<li>'+esc(l)+'</li>').join('') || '<li class="muted">None recorded.</li>') + '</ul>';
   document.getElementById('p-findings').innerHTML = fh;
 
+  // 5th Tab: Self-Healing (CI & Prod)
+  const H = D.healing || {{}};
+  const ciB = H.ci_breaker || {{}};
+  const prB = H.prod_breaker || {{}};
+  const modeBg = m => (m === 'full' || m === 'pr-autofix' || m === 'mitigate-reversible') ? '#22c55e' : (m === 'owner-confirm' ? '#f59e0b' : '#38bdf8');
+  const brkBg = isOpen => isOpen ? '#ef4444' : '#22c55e';
+  const sevBg = s => {{
+    const sl = String(s || '').toLowerCase();
+    if (sl === 'critical' || sl === 'p0' || sl === 'sev0' || sl === 'sev1') return '#ef4444';
+    if (sl === 'high' || sl === 'p1') return '#f59e0b';
+    return '#38bdf8';
+  }};
+  let hh = '<h3>Policy Modes</h3><div class="cards">'
+    + '<div class="card"><h4><span>CI Mode</span>' + pillColor(H.ci_mode || 'observe', modeBg(H.ci_mode)) + '</h4>'
+    + '<div class="muted">Policy Source: <code>' + esc(H.policy_source || 'default') + '</code></div>'
+    + '<div class="muted">Open Repair Packets: ' + esc((H.open_repair_packets || []).length) + '</div></div>'
+    + '<div class="card"><h4><span>Prod Mode</span>' + pillColor(H.prod_mode || 'observe', modeBg(H.prod_mode)) + '</h4>'
+    + '<div class="muted">Blocked SHAs: ' + ((H.blocked_shas || []).length ? (H.blocked_shas || []).map(x => '<code>' + esc(x) + '</code>').join(' ') : 'none') + '</div>'
+    + '<div class="muted">Open Incidents: ' + esc((H.incidents || []).length) + '</div></div></div>';
+  if ((H.policy_errors || []).length) {{
+    hh += '<div class="errbox"><strong>Policy Validation Errors (' + esc(H.policy_errors.length) + ')</strong><ul>'
+      + H.policy_errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></div>';
+  }}
+  const ciState = ciB.open ? 'OPEN' : 'CLOSED';
+  const prState = prB.open ? 'OPEN' : 'CLOSED';
+  const cdText = prB.cooldown_active
+    ? ('ACTIVE (' + esc(prB.cooldown_remaining_s || 0) + 's remaining of ' + esc(prB.cooldown_minutes || 0) + 'm)')
+    : ('IDLE (' + esc(prB.cooldown_minutes || 0) + 'm configured)');
+  hh += '<h3>Circuit Breakers</h3><div class="cards">'
+    + '<div class="card"><h4><span>CI Breaker: ' + esc(ciState) + '</span>' + pillColor(ciState, brkBg(ciB.open)) + '</h4>'
+    + '<div>Window: <code>' + esc(ciB.window_count ?? 0) + '/' + esc(ciB.window_limit ?? 0) + '</code> actions in ' + esc(ciB.window_minutes ?? 60) + 'm</div>'
+    + '<div class="muted">7d counts: reruns=' + esc(ciB.reruns ?? 0) + ', fixes=' + esc(ciB.fixes ?? 0) + ', reverts=' + esc(ciB.reverts ?? 0) + ', escalations=' + esc(ciB.escalations ?? 0) + '</div>'
+    + ((ciB.blocked_reasons || []).length ? '<div class="muted">Blocked: ' + esc(ciB.blocked_reasons.join('; ')) + '</div>' : '')
+    + '</div>'
+    + '<div class="card"><h4><span>Prod Breaker: ' + esc(prState) + '</span>' + pillColor(prState, brkBg(prB.open)) + '</h4>'
+    + '<div>Window: <code>' + esc(prB.window_count ?? 0) + '/' + esc(prB.window_limit ?? 0) + '</code> mitigations in ' + esc(prB.window_minutes ?? 60) + 'm</div>'
+    + '<div>Cooldown: ' + cdText + '</div>'
+    + '<div class="muted">7d counts: mitigations=' + esc(prB.mitigations ?? 0) + ', escalations=' + esc(prB.escalations ?? 0) + '</div>'
+    + ((prB.blocked_reasons || []).length ? '<div class="muted">Blocked: ' + esc(prB.blocked_reasons.join('; ')) + '</div>' : '')
+    + '</div></div>';
+
+  const incs = H.incidents || [];
+  hh += '<h3>Open Production Incidents (' + esc(incs.length) + ')</h3><table><thead><tr><th>ID</th><th>Severity</th><th>Status</th><th>Culprit / Blocked SHA</th><th>Summary</th></tr></thead><tbody>';
+  for (const inc of incs) {{
+    const shaCell = inc.culprit_sha || inc.blocked_sha || 'none';
+    hh += '<tr><td><code>' + esc(inc.id) + '</code></td><td>' + pillColor(inc.severity || 'unknown', sevBg(inc.severity)) + '</td><td>' + esc(inc.status || 'open') + '</td><td><code>' + esc(shaCell) + '</code></td><td>' + esc(inc.summary || '') + '</td></tr>';
+  }}
+  if (!incs.length) hh += '<tr><td colspan="5" class="muted">No open production incidents.</td></tr>';
+  hh += '</tbody></table>';
+
+  const tline = H.timeline || [];
+  hh += '<h3>Recent CI &amp; Prod Healing Timeline (' + esc(tline.length) + ')</h3><table><thead><tr><th>Timestamp</th><th>Shard</th><th>Type</th><th>Result</th><th>Ref / SHA</th><th>Reason</th></tr></thead><tbody>';
+  for (const ev of tline) {{
+    const rbg = ev.ok === true ? '#22c55e' : (ev.ok === false ? '#ef4444' : '#94a3b8');
+    const refSha = [ev.ref, ev.sha].filter(Boolean).join(' · ') || '—';
+    hh += '<tr><td><code>' + esc(ev.ts) + '</code></td><td><code>' + esc(ev.shard) + '</code></td><td><code>' + esc(ev.type) + '</code></td><td>' + pillColor(ev.result || 'info', rbg) + '</td><td><code>' + esc(refSha) + '</code></td><td>' + esc(ev.reason) + '</td></tr>';
+  }}
+  if (!tline.length) hh += '<tr><td colspan="6" class="muted">No CI or Prod healing events recorded.</td></tr>';
+  hh += '</tbody></table>';
+  document.getElementById('p-healing').innerHTML = hh;
+
+  // Upgraded Architecture Graph (pan, cursor wheel zoom, search, badge pills, rich node inspector)
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), ginsp = document.getElementById('ginsp');
+  const gq = document.getElementById('gq');
   const nmap = new Map(D.nodes.map(n => [n.path, n]));
-  let scale = 1, ox = 0, oy = 0, sel = null;
+  let scale = 1, ox = 0, oy = 0, drag = false, moved = false, lx = 0, ly = 0, sel = null, filterB = 'ALL', gquery = '';
+
+  const badgeCounts = Object.create(null);
+  badgeCounts.ALL = D.nodes.length;
+  for (const n of D.nodes) badgeCounts[n.badge] = (badgeCounts[n.badge] || 0) + 1;
+  document.querySelectorAll('#gfilters .pill[data-b]').forEach(btn => {{
+    const k = btn.dataset.b;
+    const cnt = badgeCounts[k] || 0;
+    btn.textContent = btn.textContent.split(' (')[0] + ' (' + cnt + ')';
+  }});
+
+  function visible(n) {{
+    if (filterB !== 'ALL' && n.badge !== filterB) return false;
+    if (!gquery) return true;
+    const hay = (
+      n.path + ' ' + n.constituent + ' '
+      + (n.symbols || []).join(' ') + ' '
+      + (n.adrs || []).join(' ') + ' '
+      + (n.tasks || []).join(' ')
+    ).toLowerCase();
+    return hay.includes(gquery);
+  }}
   function showDashOverview() {{
-    ginsp.innerHTML = '<h3>Communities (' + esc(D.communities.length) + ')</h3><ul>' + D.communities.slice(0, 15).map(c => '<li><b>C'+esc(c.id)+'</b> '+esc(c.label)+' ('+esc(c.count)+')</li>').join('') + '</ul><p class="muted">Click any node to inspect.</p>';
+    let h = '';
+    if ((D.start_here || []).length) {{
+      h += '<h4>Start Here (Reading Order)</h4><ul>'
+        + D.start_here.map(s => '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>').join('')
+        + '</ul>';
+    }}
+    h += '<h4>Louvain Communities (' + esc(D.communities.length) + ')</h4><ul>'
+      + (D.communities.slice(0, 15).map(c => '<li><b>C' + esc(c.id) + '</b> ' + esc(c.label) + ' <span class="muted">(' + esc(c.count) + ' files, coh=' + esc(c.cohesion) + ')</span></li>').join('') || '<li class="muted">None indexed.</li>')
+      + '</ul>';
+    if ((D.articulation_points || []).length) {{
+      h += '<h4>Bridge / Articulation Hotspots</h4><ul>'
+        + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('')
+        + '</ul>';
+    }}
+    h += '<p class="muted">Drag to pan, scroll to zoom, or click any node to inspect symbols, ADRs, tasks, findings, lessons &amp; tests.</p>';
+    ginsp.innerHTML = h;
+  }}
+  function showNode(n) {{
+    if (!n) {{ showDashOverview(); return; }}
+    let h = '<h3>' + esc(n.path) + '</h3>'
+      + badge(n.badge) + ' <code>' + esc(n.constituent) + '</code> · C' + esc(n.community) + ' · ' + esc(n.loc) + ' LOC · in=' + esc(n.indeg ?? 0) + ' out=' + esc(n.outdeg ?? 0)
+      + '<p class="muted">' + esc(n.reason) + '</p>';
+    const sec = (t, arr) => arr && arr.length ? '<h4>' + esc(t) + ' (' + esc(arr.length) + ')</h4><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
+    h += sec('Symbols', n.symbols)
+      + sec('Governing ADRs', n.adrs)
+      + sec('Active Tasks', n.tasks)
+      + sec('Open Findings', n.findings)
+      + sec('Lessons', n.lessons)
+      + sec('Covering Tests', n.tests);
+    ginsp.innerHTML = h;
   }}
   function fit() {{
     const r = cv.getBoundingClientRect(); if (r.width < 10 || r.height < 10) return;
     const dpr = window.devicePixelRatio || 1;
-    cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+    const cw = Math.max(300, r.width), ch = Math.max(200, r.height);
+    cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (!D.nodes.length) {{ scale = 1; ox = r.width / 2; oy = r.height / 2; draw(); return; }}
+    if (!D.nodes.length) {{ scale = 1; ox = cw / 2; oy = ch / 2; draw(); return; }}
+    const pool = D.nodes.filter(n => visible(n) && Number.isFinite(n.x) && Number.isFinite(n.y));
+    const use = pool.length ? pool : D.nodes.filter(n => Number.isFinite(n.x) && Number.isFinite(n.y));
+    if (!use.length) {{ scale = 1; ox = cw / 2; oy = ch / 2; draw(); return; }}
     let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9;
-    for (const n of D.nodes) {{ if(n.x<minX)minX=n.x; if(n.x>maxX)maxX=n.x; if(n.y<minY)minY=n.y; if(n.y>maxY)maxY=n.y; }}
-    scale = Math.max(0.05, Math.min(r.width / Math.max(120, maxX - minX + 120), r.height / Math.max(120, maxY - minY + 120), 1.8));
-    ox = r.width / 2 - ((minX + maxX) / 2) * scale; oy = r.height / 2 - ((minY + maxY) / 2) * scale;
+    for (const n of use) {{ if(n.x<minX)minX=n.x; if(n.x>maxX)maxX=n.x; if(n.y<minY)minY=n.y; if(n.y>maxY)maxY=n.y; }}
+    const nextS = Math.max(0.05, Math.min(cw / Math.max(120, maxX - minX + 120), ch / Math.max(120, maxY - minY + 120), 1.8));
+    scale = (Number.isFinite(nextS) && nextS > 0) ? nextS : 1;
+    ox = cw / 2 - ((minX + maxX) / 2) * scale; oy = ch / 2 - ((minY + maxY) / 2) * scale;
     draw();
   }}
   function draw() {{
+    if (!Number.isFinite(scale) || scale <= 0) scale = 1;
     const dpr = window.devicePixelRatio || 1;
     const w = cv.width / dpr, h = cv.height / dpr;
     ctx.clearRect(0, 0, w, h);
@@ -31214,29 +32245,68 @@ def render_unified_dashboard(
       return;
     }}
     ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
-    ctx.strokeStyle = 'rgba(148,163,184,0.22)'; ctx.lineWidth = 1 / scale;
+    ctx.lineWidth = 1 / scale;
     for (const e of D.edges) {{
-      const a = nmap.get(e.s), b = nmap.get(e.t); if (!a || !b) continue;
+      const a = nmap.get(e.s), b = nmap.get(e.t);
+      if (!a || !b || !visible(a) || !visible(b)) continue;
+      const hi = sel && (sel.path === a.path || sel.path === b.path);
+      ctx.strokeStyle = hi ? '#38bdf8' : 'rgba(148,163,184,0.22)';
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }}
     for (const n of D.nodes) {{
-      const rad = Math.min(14, 5 + Math.sqrt(n.deg + 1) * 2);
+      if (!visible(n) || !Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+      const sx = n.x * scale + ox, sy = n.y * scale + oy;
+      if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
+      const rad = Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1);
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
       ctx.fillStyle = colorFor(n.badge); ctx.fill();
       if (sel && sel.path === n.path) {{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
+      if (scale > 0.55 || (n.deg || 0) >= 3 || (sel && sel.path === n.path)) {{
+        ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
+        ctx.fillText(n.label, n.x + rad + 3 / scale, n.y + 3 / scale);
+      }}
     }}
     ctx.restore();
   }}
   showDashOverview();
+  cv.addEventListener('mousedown', e => {{ drag = true; moved = false; lx = e.clientX; ly = e.clientY; }});
+  window.addEventListener('mouseup', () => {{ drag = false; }});
+  window.addEventListener('mousemove', e => {{
+    if (!drag) return;
+    const dx = e.clientX - lx, dy = e.clientY - ly;
+    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    ox += dx; oy += dy; lx = e.clientX; ly = e.clientY; draw();
+  }});
+  cv.addEventListener('wheel', e => {{
+    e.preventDefault();
+    if (!Number.isFinite(scale) || scale <= 0) scale = 1;
+    const f = e.deltaY < 0 ? 1.12 : 0.89;
+    const nextScale = Math.max(0.05, Math.min(12, scale * f));
+    const ratio = nextScale / scale;
+    const r = cv.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    ox = mx - (mx - ox) * ratio; oy = my - (my - oy) * ratio; scale = nextScale; draw();
+  }}, {{passive:false}});
   cv.addEventListener('click', e => {{
-    if (!D.nodes.length) return;
+    if (moved) {{ moved = false; return; }}
+    if (!D.nodes.length || !Number.isFinite(scale) || scale <= 0) return;
     const r = cv.getBoundingClientRect(), wx = (e.clientX - r.left - ox) / scale, wy = (e.clientY - r.top - oy) / scale;
     let best = null, bd = 24 / scale;
-    for (const n of D.nodes) {{ const d = Math.hypot(n.x - wx, n.y - wy); if (d < bd) {{ bd = d; best = n; }} }}
-    sel = best; draw();
-    if (best) ginsp.innerHTML = '<h3>' + esc(best.path) + '</h3>' + badge(best.badge) + ' <code>' + esc(best.constituent) + '</code> · C' + esc(best.community) + ' · ' + esc(best.loc) + ' LOC<p class="muted">' + esc(best.reason) + '</p>';
-    else showDashOverview();
+    for (const n of D.nodes) {{
+      if (!visible(n)) continue;
+      const d = Math.hypot(n.x - wx, n.y - wy);
+      if (d < bd) {{ bd = d; best = n; }}
+    }}
+    sel = best; showNode(best); draw();
   }});
+  document.getElementById('gfilters').addEventListener('click', e => {{
+    const btn = e.target.closest('button[data-b]'); if (!btn) return;
+    filterB = btn.dataset.b;
+    document.querySelectorAll('#gfilters .pill').forEach(b => b.classList.toggle('active', b === btn));
+    draw();
+  }});
+  gq.addEventListener('input', () => {{ gquery = gq.value.trim().toLowerCase(); draw(); }});
+  document.getElementById('greset').addEventListener('click', fit);
   window.addEventListener('resize', () => {{ if (document.getElementById('p-graph').classList.contains('active')) fit(); }});
   document.getElementById('tabs').addEventListener('click', e => {{
     const b = e.target.closest('button[data-t]'); if (!b) return;
@@ -31259,6 +32329,8 @@ def render_unified_dashboard(
 """Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
 Usage:
   scripts/verify/smort <verb> [args...]   (dispatches Python verbs in-process; SMORT_SUBPROCESS=1 forces subprocess)
+  scripts/verify/smort dashboard [--out verify/logs/dashboard.html] [--offline]
+  scripts/verify/smort accel [status|build|bench] [args...]
   scripts/verify/smort bench [--iterations N] [--json]
   scripts/verify/smort mcp                (pure-stdlib warm stdio MCP server, <=8 read-only tools, <5 KB schema)"""
 from __future__ import annotations
@@ -31845,7 +32917,7 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
         try:
-            rc, res = G.explain_target(conn, tgt)
+            rc, res = G.explain_target(conn, tgt, root_dir=Path.cwd())
         except sqlite3.Error as exc:
             _close_warm_db_handle()
             return True, S.redact_secrets(f"ERROR: SQLite query failed: {exc}")
@@ -31865,9 +32937,10 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
             out_ls.append("  Imports:    " + ", ".join(res["upstream"][:12]))
         if res["downstream"]:
             out_ls.append("  Imported by: " + ", ".join(res["downstream"][:12]))
-        for lbl, key in (("Tests", "tests"), ("ADRs", "adrs"), ("Tasks", "tasks"), ("Findings", "findings"), ("Lessons", "lessons")):
+        for lbl, key in (("Tests", "tests"), ("ADRs", "adrs"), ("Tasks", "tasks"), ("Findings", "findings"), ("Lessons", "lessons"), ("Incidents", "incidents")):
             if res.get(key):
-                out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:70] for x in res[key][:6]))
+                lim = 110 if key == "incidents" else 70
+                out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:lim] for x in res[key][:6]))
         return False, S.redact_secrets("\n".join(out_ls))
     if name == "smort_path":
         import sqlite3
@@ -32130,6 +33203,7 @@ def run_dashboard_cli(args: list[str]) -> int:
             i += 1
         elif a in ("-h", "--help"):
             print("Usage: scripts/verify/smort dashboard [--out verify/logs/dashboard.html] [--offline]")
+            print("Generates the 5-tab offline cockpit (Living Appendix, Architecture Graph, Tasks, Findings & Lessons, Self-Healing).")
             return 0
         else:
             print(f"USAGE: unknown dashboard flag '{a}'", file=sys.stderr)
@@ -32194,7 +33268,7 @@ def _detect_bench_accelerators(root: Path) -> dict[str, dict]:
     version_probe: dict | None = None
     if accel_path is not None:
         try:
-            pres = subprocess.run([accel_path, "version"], capture_output=True, text=True, timeout=2.0)
+            pres = subprocess.run([accel_path, "version"], capture_output=True, text=True, timeout=5.0)
             raw_out = S.redact_secrets((pres.stdout or "").strip())
             raw_err = S.redact_secrets((pres.stderr or "").strip())
             if pres.returncode == 0 and raw_out:
@@ -32563,10 +33637,530 @@ def run_bench_cli(args: list[str]) -> int:
     print(f"  PLAYBOOK §4.4 sanity: ok={all_sanity_ok}, alternating_AB=True, read_only=True{note_iter}")
     return 0
 
+def _has_symlink_component(root: Path, rel_str: str) -> bool:
+    """Return True if rel_str is absolute, contains '..', or traverses/targets any symlink under root."""
+    raw = str(rel_str or "").strip()
+    if not raw:
+        return True
+    p = Path(raw)
+    if p.is_absolute():
+        return True
+    cur = root
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+def _probe_accel_source(root: Path) -> tuple[bool, Path | None, int | None]:
+    """Safely check whether accel/smort_accel.c exists as a regular non-symlink file inside root."""
+    src_rel = "accel/smort_accel.c"
+    if _has_symlink_component(root, src_rel):
+        return False, None, None
+    src_safe = S.safe_repo_path(src_rel, root, allow_secret=False)
+    if src_safe is None or not src_safe.is_file():
+        return False, None, None
+    try:
+        sz = src_safe.stat().st_size
+    except OSError:
+        return False, None, None
+    return True, src_safe, sz
+
+def _accel_compiler_commands(compiler: str, cc_path: str, src_path: Path, out_path: Path) -> list[list[str]]:
+    """Build ordered compiler invocations (primary C23, plus C17 fallback for clang/gcc)."""
+    if compiler == "ftlc":
+        return [[cc_path, str(src_path), "-o", str(out_path)]]
+    lm = [] if sys.platform == "darwin" else ["-lm"]
+    return [
+        [cc_path, "-std=c23", "-O3", "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(out_path), *lm],
+        [cc_path, "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(out_path), *lm],
+    ]
+
+def _select_accel_compiler(requested: str, accels: dict[str, dict]) -> tuple[str | None, str | None]:
+    """Select best available compiler according to requested mode (auto|ftlc|clang|gcc)."""
+    order = ("ftlc", "clang", "gcc") if requested == "auto" else (requested,)
+    for name in order:
+        info = accels.get(name) or {}
+        if info.get("available") and info.get("path"):
+            return name, str(info["path"])
+    return None, None
+
+def _run_accel_status(args: list[str]) -> int:
+    as_json = False
+    for a in args:
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort accel status [--json]")
+            return 0
+        if a == "--json":
+            as_json = True
+        else:
+            print(f"USAGE: unknown accel status flag '{a}'", file=sys.stderr)
+            return 2
+
+    root = Path.cwd().resolve()
+    accels = _detect_bench_accelerators(root)
+    src_present, _, src_size = _probe_accel_source(root)
+    rec_cc, rec_path = _select_accel_compiler("auto", accels)
+
+    report = {
+        "read_only": True,
+        "source": {
+            "path": "accel/smort_accel.c",
+            "present": src_present,
+            "size_bytes": src_size,
+        },
+        "compilers": {
+            "ftlc": accels["ftlc"],
+            "clang": accels["clang"],
+            "gcc": accels["gcc"],
+            "recommended": rec_cc,
+            "recommended_path": rec_path,
+        },
+        "tools": {
+            "blood": accels["blood"],
+            "bgrep": accels["bgrep"],
+            "xerj": accels["xerj"],
+            "tree_sitter": accels["tree_sitter"],
+        },
+        "binary": accels["smort_accel"],
+        "accelerators": accels,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print("smort accel status (read-only)")
+    src_desc = f"present ({src_size:,} B)" if src_present and src_size is not None else "absent (optional outside smort.md bundle)"
+    print(f"  Source (accel/smort_accel.c): {src_desc}")
+    cc_parts = [f"{k}={'present' if accels[k]['available'] else 'absent'}" for k in ("ftlc", "clang", "gcc")]
+    print(f"  C23 compilers: {', '.join(cc_parts)} (recommended={rec_cc or 'none'})")
+    tool_parts = [f"{k}={'present' if accels[k]['available'] else 'absent'}" for k in ("blood", "bgrep", "xerj", "tree_sitter")]
+    print(f"  Blood/search tools: {', '.join(tool_parts)}")
+    bi = accels["smort_accel"]
+    if bi["available"]:
+        vp = bi.get("version_probe") or {}
+        if vp.get("ok") and isinstance(vp.get("data"), dict):
+            d = vp["data"]
+            ops = ", ".join(d.get("ops") or [])
+            print(f"  Binary (smort-accel): present ({bi['source']} -> {bi['path']}; engine={d.get('engine')}, lang={d.get('lang')}, ops=[{ops}])")
+        else:
+            print(f"  Binary (smort-accel): present ({bi['source']} -> {bi['path']}; version_probe rc={vp.get('rc')})")
+    else:
+        hint = "run 'scripts/verify/smort accel build --execute'" if (src_present and rec_cc) else "pure-Python stdlib active (zero deps)"
+        print(f"  Binary (smort-accel): absent ({hint})")
+    return 0
+
+def _run_accel_build(args: list[str]) -> int:
+    import tempfile
+    compiler_req = "auto"
+    out_arg = "verify/logs/smort-accel"
+    saw_dry_run = False
+    saw_execute = False
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort accel build [--compiler auto|ftlc|clang|gcc] [--out verify/logs/smort-accel] [--dry-run] [--execute] [--json]")
+            print("Dry-run by default; pass --execute to compile atomically.")
+            return 0
+        if a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--dry-run":
+            saw_dry_run = True
+            i += 1
+        elif a == "--execute":
+            saw_execute = True
+            i += 1
+        elif a == "--compiler" and i + 1 < len(args):
+            compiler_req = args[i + 1].strip().lower()
+            i += 2
+        elif a.startswith("--compiler="):
+            compiler_req = a.split("=", 1)[1].strip().lower()
+            i += 1
+        elif a == "--out" and i + 1 < len(args):
+            out_arg = args[i + 1]
+            i += 2
+        elif a.startswith("--out="):
+            out_arg = a.split("=", 1)[1]
+            i += 1
+        else:
+            print(f"USAGE: unknown accel build flag '{a}'", file=sys.stderr)
+            return 2
+
+    if saw_dry_run and saw_execute:
+        print("USAGE: cannot pass both --dry-run and --execute", file=sys.stderr)
+        return 2
+    if compiler_req not in ("auto", "ftlc", "clang", "gcc"):
+        print(f"USAGE: --compiler must be one of auto|ftlc|clang|gcc, got '{compiler_req}'", file=sys.stderr)
+        return 2
+    execute = bool(saw_execute and not saw_dry_run)
+
+    root = Path.cwd().resolve()
+    safe_out = S.safe_repo_path(out_arg, root, allow_secret=False)
+    if safe_out is None or _has_symlink_component(root, out_arg) or safe_out == root or safe_out.is_dir():
+        msg = f"ERROR: refusing unsafe --out path '{out_arg}' (outside repo root, symlink, directory, or secret path)."
+        if as_json:
+            print(json.dumps({"ok": False, "status": "unsafe_out_path", "executed": False, "dry_run": not execute, "out": out_arg, "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    out_rel = safe_out.relative_to(root).as_posix()
+
+    src_present, src_safe, _ = _probe_accel_source(root)
+    if not src_present or src_safe is None:
+        guidance = (
+            "accel/smort_accel.c is not present in this repository (it is an optional native accelerator "
+            "kept outside smort.md's 44-artifact bundle). Copy accel/smort_accel.c from the upstream smort "
+            "repo to build locally, or continue using the pure-Python stdlib baseline."
+        )
+        if as_json:
+            print(json.dumps({
+                "ok": False,
+                "status": "source_missing",
+                "executed": False,
+                "dry_run": not execute,
+                "source": "accel/smort_accel.c",
+                "out": out_rel,
+                "guidance": guidance,
+            }, indent=2))
+        else:
+            print(f"NOT FOUND: accel/smort_accel.c absent. {guidance}", file=sys.stderr)
+        return 4
+
+    accels = _detect_bench_accelerators(root)
+    chosen_cc, cc_path = _select_accel_compiler(compiler_req, accels)
+    if chosen_cc is None or cc_path is None:
+        guidance = (
+            f"Requested C23 compiler '{compiler_req}' not found on PATH (checked ftlc, clang, gcc). "
+            "Install clang, gcc, or ftlc, or continue using the pure-Python stdlib baseline."
+        )
+        if as_json:
+            print(json.dumps({
+                "ok": False,
+                "status": "compiler_missing",
+                "executed": False,
+                "dry_run": not execute,
+                "compiler_requested": compiler_req,
+                "compiler": None,
+                "source": "accel/smort_accel.c",
+                "out": out_rel,
+                "guidance": guidance,
+            }, indent=2))
+        else:
+            print(f"NOT FOUND: {guidance}", file=sys.stderr)
+        return 4
+
+    planned_cmds = _accel_compiler_commands(chosen_cc, cc_path, src_safe, safe_out)
+    if not execute:
+        plan = {
+            "ok": True,
+            "status": "dry_run",
+            "dry_run": True,
+            "executed": False,
+            "compiler": chosen_cc,
+            "compiler_path": cc_path,
+            "platform": sys.platform,
+            "source": "accel/smort_accel.c",
+            "out": out_rel,
+            "command": planned_cmds[0],
+            "fallback_command": planned_cmds[1] if len(planned_cmds) > 1 else None,
+            "note": "Dry-run only (nothing compiled). Re-run with --execute to compile atomically.",
+        }
+        if as_json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(f"DRY-RUN: would compile accel/smort_accel.c -> {out_rel} using {chosen_cc}")
+            print("  Command:  " + " ".join(planned_cmds[0]))
+            if len(planned_cmds) > 1:
+                print("  Fallback: " + " ".join(planned_cmds[1]))
+            print("Pass --execute to run the build.")
+        return 0
+
+    safe_out.parent.mkdir(parents=True, exist_ok=True)
+    if _has_symlink_component(root, out_rel):
+        msg = f"ERROR: refusing to write through symlink path '{out_rel}'."
+        if as_json:
+            print(json.dumps({"ok": False, "status": "unsafe_out_path", "executed": False, "out": out_rel, "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_out.name}.", suffix=".tmp", dir=str(safe_out.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    used_cmd: list[str] | None = None
+    used_std = "c23" if chosen_cc != "ftlc" else "ftlc"
+    last_err = ""
+    t0 = time.perf_counter()
+    try:
+        exec_cmds = _accel_compiler_commands(chosen_cc, cc_path, src_safe, tmp_path)
+        for idx, cmd in enumerate(exec_cmds):
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode == 0:
+                used_cmd = cmd
+                if chosen_cc != "ftlc":
+                    used_std = "c23" if idx == 0 else "c17"
+                break
+            last_err = S.redact_secrets(((res.stderr or "") + "\n" + (res.stdout or "")).strip())[:600]
+        if used_cmd is None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            err_obj = {
+                "ok": False,
+                "status": "compile_failed",
+                "executed": True,
+                "compiler": chosen_cc,
+                "source": "accel/smort_accel.c",
+                "out": out_rel,
+                "error": last_err or "compiler exited non-zero",
+            }
+            if as_json:
+                print(json.dumps(err_obj, indent=2))
+            else:
+                print(f"ERROR: failed to compile accel/smort_accel.c with {chosen_cc}:\n{err_obj['error']}", file=sys.stderr)
+            return 1
+
+        os.chmod(tmp_path, 0o755)
+        if _has_symlink_component(root, out_rel):
+            raise OSError(f"symlink detected at target '{out_rel}' before replace")
+        os.replace(tmp_path, safe_out)
+    except Exception as exc:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        msg = S.redact_secrets(f"ERROR: build failed: {exc}")
+        if as_json:
+            print(json.dumps({"ok": False, "status": "build_error", "executed": True, "out": out_rel, "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
+    build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    ver_probe = _detect_bench_accelerators(root)["smort_accel"].get("version_probe")
+    if out_rel != "verify/logs/smort-accel":
+        try:
+            pres = subprocess.run([str(safe_out), "version"], capture_output=True, text=True, timeout=5.0)
+            raw_v = S.redact_secrets((pres.stdout or "").strip())
+            ver_probe = {"ok": pres.returncode == 0, "rc": pres.returncode, "data": json.loads(raw_v)} if (pres.returncode == 0 and raw_v) else {"ok": False, "rc": pres.returncode}
+        except Exception as exc:
+            ver_probe = {"ok": False, "rc": -1, "output": S.redact_secrets(str(exc))[:200]}
+
+    out_obj = {
+        "ok": True,
+        "status": "built",
+        "dry_run": False,
+        "executed": True,
+        "compiler": chosen_cc,
+        "compiler_path": cc_path,
+        "standard": used_std,
+        "source": "accel/smort_accel.c",
+        "out": out_rel,
+        "size_bytes": safe_out.stat().st_size,
+        "build_ms": build_ms,
+        "version_probe": ver_probe,
+    }
+    if as_json:
+        print(json.dumps(out_obj, indent=2))
+    else:
+        print(f"OK: built {out_rel} ({out_obj['size_bytes']:,} B) with {chosen_cc} ({used_std}) in {build_ms} ms.")
+    return 0
+
+def _collect_accel_bench_files(root: Path, limit: int = 200) -> list[str]:
+    """Collect up to `limit` regular non-symlink, non-secret sample repo files for bench-scan."""
+    import stat
+    exts = {
+        ".py", ".c", ".h", ".cc", ".cpp", ".hpp", ".rs", ".go", ".ts", ".tsx",
+        ".js", ".jsx", ".java", ".rb", ".sh", ".md", ".json", ".toml", ".yaml", ".yml", ".blood",
+    }
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build", "verify"}
+    cands: list[str] = []
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached"],
+        cwd=str(root), capture_output=True,
+    )
+    if res.returncode == 0:
+        raw_list = [s for s in res.stdout.decode("utf-8", errors="replace").split("\0") if s]
+    else:
+        raw_list = []
+        for cur_root, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(cur_root) / d).is_symlink())
+            for fn in sorted(files):
+                rel_p = (Path(cur_root) / fn).relative_to(root).as_posix()
+                raw_list.append(rel_p)
+                if len(raw_list) >= limit * 4:
+                    break
+            if len(raw_list) >= limit * 4:
+                break
+
+    for rel in raw_list:
+        if len(cands) >= limit:
+            break
+        if rel.startswith(("verify/logs/", ".git/")) or S.is_env_file(rel) or S.is_secret_review_path(rel):
+            continue
+        if _has_symlink_component(root, rel):
+            continue
+        fp = root / rel
+        if fp.suffix.lower() not in exts and not rel.startswith("scripts/verify/"):
+            continue
+        try:
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size <= 0 or st.st_size > 524_288:
+                continue
+        except OSError:
+            continue
+        cands.append(rel)
+    return cands
+
+def _run_accel_bench(args: list[str]) -> int:
+    import platform
+    iterations = 3
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort accel bench [--iterations N] [--json]")
+            return 0
+        if a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--iterations" and i + 1 < len(args):
+            try:
+                iterations = int(args[i + 1])
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{args[i + 1]}'", file=sys.stderr)
+                return 2
+            i += 2
+        elif a.startswith("--iterations="):
+            val_s = a.split("=", 1)[1]
+            try:
+                iterations = int(val_s)
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{val_s}'", file=sys.stderr)
+                return 2
+            i += 1
+        else:
+            print(f"USAGE: unknown accel bench flag '{a}'", file=sys.stderr)
+            return 2
+    if iterations < 1:
+        print(f"USAGE: --iterations must be >= 1, got {iterations}", file=sys.stderr)
+        return 2
+
+    root = Path.cwd().resolve()
+    accels = _detect_bench_accelerators(root)
+    bi = accels["smort_accel"]
+    if not bi["available"] or not bi.get("path"):
+        src_present, _, _ = _probe_accel_source(root)
+        guidance = (
+            "smort-accel binary not found. Build it first with: scripts/verify/smort accel build --execute"
+            if src_present
+            else "smort-accel binary and accel/smort_accel.c are absent in this repo; pure-Python stdlib baseline is active."
+        )
+        if as_json:
+            print(json.dumps({"ok": False, "status": "binary_missing", "guidance": guidance}, indent=2))
+        else:
+            print(f"NOT FOUND: {guidance}", file=sys.stderr)
+        return 4
+
+    sample_files = _collect_accel_bench_files(root, limit=200)
+    if not sample_files:
+        msg = "No eligible sample files found in repository for bench-scan."
+        if as_json:
+            print(json.dumps({"ok": False, "status": "no_sample_files", "guidance": msg}, indent=2))
+        else:
+            print(f"NOT FOUND: {msg}", file=sys.stderr)
+        return 4
+
+    accel_path = str(bi["path"])
+    samples_ms: list[float] = []
+    scan_data: dict | None = None
+    for _ in range(iterations):
+        t0 = time.perf_counter()
+        res = subprocess.run([accel_path, "bench-scan", *sample_files], cwd=str(root), capture_output=True, text=True, timeout=60)
+        samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        if res.returncode != 0:
+            err = S.redact_secrets(((res.stderr or "") + "\n" + (res.stdout or "")).strip())[:400]
+            if as_json:
+                print(json.dumps({"ok": False, "status": "bench_failed", "rc": res.returncode, "error": err}, indent=2))
+            else:
+                print(f"ERROR: smort-accel bench-scan failed (rc={res.returncode}): {err}", file=sys.stderr)
+            return 1
+        try:
+            scan_data = json.loads((res.stdout or "").strip())
+        except json.JSONDecodeError as exc:
+            err = S.redact_secrets(f"invalid bench-scan JSON: {exc}")
+            if as_json:
+                print(json.dumps({"ok": False, "status": "bench_invalid_json", "error": err}, indent=2))
+            else:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+
+    timing = _summarize_ms(samples_ms)
+    total_bytes = int((scan_data or {}).get("bytes") or 0)
+    med_ms = timing["median_ms"] or 0.0
+    mb_per_s = round((total_bytes / (1024.0 * 1024.0)) / (med_ms / 1000.0), 2) if (med_ms > 0 and total_bytes > 0) else None
+    measured_on = f"{platform.system()} {platform.release()} ({platform.machine() or 'unknown'}), Python {platform.python_version()}, {os.cpu_count() or 1} CPUs"
+    report = {
+        "ok": True,
+        "read_only": True,
+        "measured_on": measured_on,
+        "binary": {"source": bi["source"], "path": accel_path},
+        "iterations": iterations,
+        "sample_files_count": len(sample_files),
+        "bench_scan": scan_data,
+        "timing": timing,
+        "throughput_mb_s": mb_per_s,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    sd = scan_data or {}
+    print(f"smort accel bench (smort-accel bench-scan, iterations={iterations}, read-only)")
+    print(f"Measured on: {measured_on}")
+    print(f"  Binary: {bi['source']} ({accel_path})")
+    print(
+        f"  Corpus: files={sd.get('files', 0)}, bytes={total_bytes:,}, lines={sd.get('lines', 0):,}, "
+        f"entropy_hits={sd.get('entropy_hits', 0)}"
+    )
+    tp = f", {mb_per_s} MiB/s" if mb_per_s is not None else ""
+    print(f"  Timing: median={timing['median_ms']} ms (min={timing['min_ms']}, max={timing['max_ms']}{tp})")
+    return 0
+
+def run_accel_cli(args: list[str]) -> int:
+    """Native C23 accelerator helper: status (read-only), build (dry-run by default), bench."""
+    if not args:
+        return _run_accel_status([])
+    sub = args[0].lower()
+    if sub in ("-h", "--help", "help"):
+        print("smort accel — optional native C23 accelerator status, atomic build, and bench-scan")
+        print("Usage:")
+        print("  scripts/verify/smort accel status [--json]")
+        print("  scripts/verify/smort accel build [--compiler auto|ftlc|clang|gcc] [--out verify/logs/smort-accel] [--dry-run] [--execute] [--json]")
+        print("  scripts/verify/smort accel bench [--iterations N] [--json]")
+        return 0
+    if sub == "--json":
+        return _run_accel_status(args)
+    if sub == "status":
+        return _run_accel_status(args[1:])
+    if sub == "build":
+        return _run_accel_build(args[1:])
+    if sub == "bench":
+        return _run_accel_bench(args[1:])
+    print(f"USAGE: unknown accel subcommand '{sub}'. Expected status|build|bench.", file=sys.stderr)
+    return 2
+
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench"]))
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench", "accel"]))
         print("smort — unified zero-dependency CLI & read-only stdio MCP server")
         print(f"Verbs: {verbs}")
         print("Examples:")
@@ -32574,7 +34168,9 @@ def main() -> None:
         print("  scripts/verify/smort search 'token verification' --format leane --graph")
         print("  scripts/verify/smort explain src/auth/guard.py")
         print("  scripts/verify/smort path src/api/routes.py src/db/repo.py")
-        print("  scripts/verify/smort dashboard --out verify/logs/dashboard.html")
+        print("  scripts/verify/smort dashboard --out verify/logs/dashboard.html   # 5-tab offline cockpit (incl. Self-Healing)")
+        print("  scripts/verify/smort accel status --json")
+        print("  scripts/verify/smort accel build --dry-run --json")
         print("  scripts/verify/smort bench --iterations 3")
         print("  scripts/verify/smort mcp")
         sys.exit(0)
@@ -32586,6 +34182,8 @@ def main() -> None:
         sys.exit(run_dashboard_cli(args[1:]))
     if verb == "bench":
         sys.exit(run_bench_cli(args[1:]))
+    if verb == "accel":
+        sys.exit(run_accel_cli(args[1:]))
     if verb not in VERB_MAP:
         print(f"USAGE: unknown smort verb '{verb}'. Run 'scripts/verify/smort --help' for available verbs.", file=sys.stderr)
         sys.exit(2)
@@ -35385,12 +36983,13 @@ def render_codebase_appendix_md(data: dict) -> str:
 #!/usr/bin/env python3
 """Zero-dependency, Git-native Self-Fixing CI engine for smort.
 Subcommands:
-  ingest   Parse CI failure evidence (--gh-run / --junit / --log / --event-json) into redacted, framed JSON.
-  classify Deterministic zero-LLM failure classifier (5 categories + normalized fingerprint + culprit ranking).
-  plan     Evaluate verify/heal-policy.json, circuit breaker, per-fingerprint & per-PR caps, and A1/A2 routing.
-  execute  Dry-run by default; under --execute performs bounded rerun, repair packet, isolated rebase, or revert.
-  revert   Create isolated smort/revert-<sha7> branch off allowlisted integration branch with anti-oscillation guard.
-  status   Summarize CI healing policy mode, recent recovery events, breaker state, and active repair packets.
+  ingest         Parse CI failure evidence (--gh-run / --gh-run-json / --junit / --log / --event-json / --dir) into redacted, framed JSON.
+  classify       Deterministic zero-LLM failure classifier (5 categories + normalized fingerprint + culprit ranking).
+  plan           Evaluate verify/heal-policy.json, circuit breaker, per-fingerprint & per-PR caps, and A1/A2 routing.
+  execute        Dry-run by default; under --execute performs bounded rerun, repair packet, isolated rebase, or revert.
+  revert         Create isolated smort/revert-<sha7> branch off allowlisted integration branch with anti-oscillation guard.
+  status         Summarize CI healing policy mode, recent recovery events, breaker state, and active repair packets.
+  init-workflow  Emit a read-only, ci-guard-compliant GitHub Actions workflow_run triage workflow (--dry-run by default).
 
 Exit codes:
   0 ok / healthy / healed / dry-run / observe
@@ -35402,12 +37001,14 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35548,6 +37149,15 @@ _MAX_JUNIT_DEPTH = 256
 _MAX_JUNIT_ELEMENTS = 500_000
 _MAX_JUNIT_CHUNKS_BYTES = 512 * 1024
 _MAX_LOG_READ_BYTES = 64 * 1024 * 1024
+MAX_DIR_FILES = 64
+MAX_DIR_TOTAL_BYTES = 16 * 1024 * 1024
+_MAX_DIR_WALK_ENTRIES = 4096
+_DIR_SUPPORTED_EXTS = frozenset({".xml", ".log", ".txt", ".json"})
+_FAIL_JOB_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "cancelled"})
+_FAIL_STEP_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
+_SOURCE_HEADER_RE = re.compile(r"^--- source: .* ---$")
+_SAFE_WF_BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_SAFE_WF_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:yml|yaml)$")
 
 
 # ---------------------------------------------------------------------------
@@ -35864,6 +37474,8 @@ def _normalize_for_fingerprint(text: str) -> str:
 def _pick_error_summary_line(text: str, category: str) -> str:
     non_empty: list[str] = []
     for raw_ln in (text or "").splitlines():
+        if _SOURCE_HEADER_RE.match(raw_ln.strip()):
+            continue
         ln = _strip_log_line_prefix(raw_ln)
         if not ln:
             continue
@@ -35883,6 +37495,48 @@ def _pick_error_summary_line(text: str, category: str) -> str:
     return non_empty[-1] if non_empty else "unknown"
 
 
+def _canonical_error_summary(text: str, category: str) -> str:
+    """Order-independent canonical summary of error signal lines for stable fingerprinting."""
+    sig_norms: set[str] = set()
+    non_empty: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        if _SOURCE_HEADER_RE.match(raw_ln.strip()):
+            continue
+        ln = _strip_log_line_prefix(raw_ln)
+        if not ln:
+            continue
+        if _ERR_SIGNAL_RE.search(ln):
+            n = _normalize_for_fingerprint(ln)
+            if n:
+                sig_norms.add(n)
+                if len(sig_norms) >= 200:
+                    break
+        elif len(non_empty) < 400:
+            non_empty.append(ln)
+    if sig_norms:
+        return "|".join(sorted(sig_norms)[:3])[:240]
+    if category == "CI_INFRA_TRANSIENT":
+        for _, pat in INFRA_TRANSIENT_PATTERNS:
+            for ln in non_empty:
+                if pat.search(ln):
+                    n = _normalize_for_fingerprint(ln)
+                    if n:
+                        sig_norms.add(n)
+    elif category == "CI_WORKFLOW_OR_POLICY":
+        for _, pat in WORKFLOW_OR_POLICY_PATTERNS:
+            for ln in non_empty:
+                if pat.search(ln):
+                    n = _normalize_for_fingerprint(ln)
+                    if n:
+                        sig_norms.add(n)
+    if sig_norms:
+        return "|".join(sorted(sig_norms)[:3])[:240]
+    fallback = sorted({_normalize_for_fingerprint(ln) for ln in non_empty if _normalize_for_fingerprint(ln)})
+    if fallback:
+        return "|".join(fallback[:3])[:240]
+    return "unknown"
+
+
 def compute_fingerprint(
     category: str,
     job: str,
@@ -35897,7 +37551,7 @@ def compute_fingerprint(
         canon_target = ",".join(sorted({str(p).strip() for p in failing_paths if str(p).strip()})[:3])
     else:
         canon_target = "unknown"
-    norm_err = _normalize_for_fingerprint(_pick_error_summary_line(raw_text, category))
+    norm_err = _canonical_error_summary(raw_text, category)
     payload = f"{category}|{job_norm}|{canon_target}|{norm_err}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -36119,19 +37773,41 @@ class _JUnitSecurityError(Exception):
     """Raised when JUnit XML violates DTD/entity/depth/element safety caps."""
 
 
-def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
-    """Safely stream-parse JUnit XML via expat without external entities, DTDs, or DOM DoS."""
+def _read_regular_file_bounded(path: Path, max_bytes: int) -> tuple[bytes | None, bool, str]:
+    """Read up to max_bytes from a regular non-symlink file without following symlinks."""
     if path.is_symlink():
-        return [], [], "", f"JUnit XML '{path}' rejected: symlink forbidden"
-    if not path.is_file():
-        return [], [], "", f"failed to read JUnit XML '{path}': file not found"
+        return None, False, f"refusing to read symlink: {path}"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with path.open("rb") as fh:
-            raw_bytes = fh.read(_MAX_JUNIT_BYTES + 1)
+        fd = os.open(str(path), flags)
     except OSError as exc:
-        return [], [], "", f"failed to read JUnit XML '{path}': {exc}"
+        if path.is_symlink():
+            return None, False, f"refusing to read symlink: {path}"
+        return None, False, f"failed to read '{path}': {exc}"
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, False, f"refusing to read non-regular file: {path}"
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
+            data = fh.read(max(0, max_bytes) + 1)
+    except OSError as exc:
+        return None, False, f"failed to read '{path}': {exc}"
+    finally:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if len(data) > max_bytes:
+        return data[:max_bytes], True, ""
+    return data, False, ""
+
+
+def _parse_junit_bytes(raw_bytes: bytes, label: str) -> tuple[list[str], list[dict], str, str]:
+    """Safely stream-parse JUnit XML bytes via expat without external entities, DTDs, or DOM DoS."""
     if len(raw_bytes) > _MAX_JUNIT_BYTES:
-        return [], [], "", f"JUnit XML '{path}' exceeds 10 MiB safety cap"
+        return [], [], "", f"JUnit XML '{label}' exceeds 10 MiB safety cap"
 
     failing_tests: list[str] = []
     seen_t: set[str] = set()
@@ -36161,19 +37837,19 @@ def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
             chunks.append(text_piece)
 
     def _reject_dtd(*_args: object) -> None:
-        raise _JUnitSecurityError(f"JUnit XML '{path}' rejected: DOCTYPE/ENTITY declarations forbidden")
+        raise _JUnitSecurityError(f"JUnit XML '{label}' rejected: DOCTYPE/ENTITY declarations forbidden")
 
     def _reject_ext(*_args: object) -> int:
-        raise _JUnitSecurityError(f"JUnit XML '{path}' rejected: DOCTYPE/ENTITY declarations forbidden")
+        raise _JUnitSecurityError(f"JUnit XML '{label}' rejected: DOCTYPE/ENTITY declarations forbidden")
 
     def _on_start(name: str, attrs: dict[str, str]) -> None:
         nonlocal elem_count, depth, cur_tc, in_fail_depth, fail_buf, fail_buf_bytes
         elem_count += 1
         if elem_count > _MAX_JUNIT_ELEMENTS:
-            raise _JUnitSecurityError(f"JUnit XML '{path}' exceeds {_MAX_JUNIT_ELEMENTS} element safety cap")
+            raise _JUnitSecurityError(f"JUnit XML '{label}' exceeds {_MAX_JUNIT_ELEMENTS} element safety cap")
         depth += 1
         if depth > _MAX_JUNIT_DEPTH:
-            raise _JUnitSecurityError(f"JUnit XML '{path}' exceeds {_MAX_JUNIT_DEPTH} nesting depth cap")
+            raise _JUnitSecurityError(f"JUnit XML '{label}' exceeds {_MAX_JUNIT_DEPTH} nesting depth cap")
         tag = name.rsplit(":", 1)[-1].lower()
         if tag == "testcase" and cur_tc is None:
             cname = str(attrs.get("classname") or "").strip()
@@ -36196,12 +37872,12 @@ def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
             if not cur_tc["recorded"]:
                 cur_tc["recorded"] = True
                 clean_t = _clean_meta_str(cur_tc["full_t"], max_len=240)
-                if clean_t and clean_t not in seen_t and len(failing_tests) < 50:
+                if clean_t and clean_t not in seen_t and len(failing_tests) < 200:
                     seen_t.add(clean_t)
                     failing_tests.append(clean_t)
                 f_attr = cur_tc["file"]
                 l_attr = cur_tc["line"]
-                if f_attr and len(failing_files) < 50:
+                if f_attr and len(failing_files) < 200:
                     rel = _normalize_repo_file_path(f_attr)
                     ln_no = int(l_attr) if l_attr.isdigit() and int(l_attr) > 0 else None
                     if rel and (rel, ln_no) not in seen_f:
@@ -36244,15 +37920,474 @@ def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
     except _JUnitSecurityError as exc:
         return [], [], "", str(exc)
     except expat.ExpatError as exc:
-        return [], [], "", f"invalid JUnit XML '{path}': {exc}"
+        return [], [], "", f"invalid JUnit XML '{label}': {exc}"
 
     combined_text = "\n".join(chunks)
     for item in _extract_failing_files(combined_text):
         key = (item["path"], item["line"])
-        if key not in seen_f and len(failing_files) < 50:
+        if key not in seen_f and len(failing_files) < 200:
             seen_f.add(key)
             failing_files.append(item)
     return failing_tests, failing_files, combined_text, ""
+
+
+def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
+    """Safely stream-parse JUnit XML via expat without external entities, DTDs, or DOM DoS."""
+    if path.is_symlink():
+        return [], [], "", f"JUnit XML '{path}' rejected: symlink forbidden"
+    if not path.is_file():
+        return [], [], "", f"failed to read JUnit XML '{path}': file not found"
+    raw_bytes, exceeded, err = _read_regular_file_bounded(path, _MAX_JUNIT_BYTES)
+    if err or raw_bytes is None:
+        return [], [], "", f"failed to read JUnit XML '{path}': {err}"
+    if exceeded:
+        return [], [], "", f"JUnit XML '{path}' exceeds 10 MiB safety cap"
+    return _parse_junit_bytes(raw_bytes, str(path))
+
+
+def _scalar_str(val: object) -> str:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return ""
+    return str(val).strip()
+
+
+def _looks_like_gha_or_event_json(obj: object) -> bool:
+    """Return True if parsed JSON looks like a GitHub Actions workflow_run/jobs payload or canonical CI event JSON."""
+    if not isinstance(obj, dict):
+        return False
+    if isinstance(obj.get("workflow_run"), dict):
+        return True
+    jobs = obj.get("jobs")
+    if isinstance(jobs, list):
+        if any(isinstance(jb, dict) and any(k in jb for k in ("conclusion", "steps", "name", "status")) for jb in jobs):
+            return True
+        if any(k in obj for k in ("databaseId", "database_id", "headBranch", "head_branch", "headSha", "head_sha", "workflowName", "workflow_name", "conclusion")):
+            return True
+    gha_keys = {"databaseId", "database_id", "headBranch", "head_branch", "headSha", "head_sha", "workflowName", "workflow_name"}
+    present_gha = gha_keys & set(obj.keys())
+    if len(present_gha) >= 2:
+        return True
+    if present_gha and ("conclusion" in obj or "url" in obj or "html_url" in obj):
+        return True
+    if any(k in obj for k in ("failing_tests", "failing_files", "raw_excerpt")):
+        return True
+    if "branch" in obj and any(k in obj for k in ("log", "raw_log", "error")):
+        return True
+    return False
+
+
+def _parse_event_json(obj: dict, *, default_source: str = "event:json") -> dict:
+    """Parse canonical CI event JSON, GitHub Actions workflow_run webhook JSON, or `gh run view --json` output."""
+    wf_run = obj.get("workflow_run") if isinstance(obj.get("workflow_run"), dict) else {}
+    wf_obj = obj.get("workflow") if isinstance(obj.get("workflow"), dict) else {}
+
+    raw_src = _scalar_str(obj.get("source"))
+    src_label = _clean_meta_str(raw_src or default_source, max_len=160) or default_source
+
+    raw_run_id = (
+        _scalar_str(wf_run.get("id"))
+        or _scalar_str(wf_run.get("databaseId"))
+        or _scalar_str(obj.get("run_id"))
+        or _scalar_str(obj.get("databaseId"))
+        or _scalar_str(obj.get("database_id"))
+        or _scalar_str(obj.get("id"))
+    )
+    run_id = _clean_meta_str(raw_run_id, max_len=64)
+
+    raw_branch = (
+        _scalar_str(wf_run.get("head_branch"))
+        or _scalar_str(wf_run.get("headBranch"))
+        or _scalar_str(obj.get("branch"))
+        or _scalar_str(obj.get("headBranch"))
+        or _scalar_str(obj.get("head_branch"))
+    )
+    branch = _clean_meta_str(raw_branch, max_len=200)
+
+    raw_sha = (
+        _scalar_str(wf_run.get("head_sha"))
+        or _scalar_str(wf_run.get("headSha"))
+        or _scalar_str(obj.get("head_sha"))
+        or _scalar_str(obj.get("headSha"))
+        or _scalar_str(obj.get("sha"))
+    )
+    head_sha = re.sub(r"[^A-Fa-f0-9]", "", raw_sha)[:40]
+
+    is_gha_shape = bool(wf_run or isinstance(obj.get("jobs"), list) or any(k in obj for k in ("databaseId", "headBranch", "head_branch", "headSha", "head_sha", "workflowName", "workflow_name")))
+    raw_workflow = (
+        _scalar_str(wf_run.get("name"))
+        or _scalar_str(wf_obj.get("name"))
+        or _scalar_str(obj.get("workflowName"))
+        or _scalar_str(obj.get("workflow_name"))
+        or (_scalar_str(obj.get("workflow")) if isinstance(obj.get("workflow"), str) else "")
+        or (_scalar_str(obj.get("name")) if is_gha_shape else "")
+    )
+    workflow = _clean_meta_str(raw_workflow, max_len=200)
+
+    raw_conclusion = _scalar_str(wf_run.get("conclusion")) or _scalar_str(obj.get("conclusion"))
+    conclusion = _clean_meta_str(raw_conclusion, max_len=64).lower()
+
+    raw_url = (
+        _scalar_str(wf_run.get("html_url"))
+        or _scalar_str(wf_run.get("url"))
+        or _scalar_str(obj.get("html_url"))
+        or _scalar_str(obj.get("url"))
+    )
+    url = _clean_meta_str(raw_url, max_len=300)
+
+    raw_task = _scalar_str(obj.get("task")).upper()
+    task = raw_task if _SAFE_TASK_RE.fullmatch(raw_task) else ""
+
+    failed_jobs: list[str] = []
+    seen_jobs: set[str] = set()
+    failed_steps: list[str] = []
+    seen_steps: set[str] = set()
+
+    def _add_failed_job(name: str) -> None:
+        clean = _clean_meta_str(name, max_len=200)
+        if clean and clean not in seen_jobs and len(failed_jobs) < 50:
+            seen_jobs.add(clean)
+            failed_jobs.append(clean)
+
+    def _add_failed_step(name: str) -> None:
+        clean = _clean_meta_str(name, max_len=200)
+        if clean and clean not in seen_steps and len(failed_steps) < 50:
+            seen_steps.add(clean)
+            failed_steps.append(clean)
+
+    jobs_sources: list[object] = []
+    if isinstance(wf_run.get("jobs"), list):
+        jobs_sources.extend(wf_run["jobs"])
+    if isinstance(obj.get("jobs"), list):
+        jobs_sources.extend(obj["jobs"])
+
+    for jb in jobs_sources:
+        if not isinstance(jb, dict):
+            continue
+        jname = _scalar_str(jb.get("name"))
+        jconc = _scalar_str(jb.get("conclusion")).lower()
+        step_fail_set = _FAIL_STEP_CONCLUSIONS | ({"cancelled"} if jconc in ("cancelled", "timed_out") else set())
+        had_failed_step = False
+        steps = jb.get("steps") if isinstance(jb.get("steps"), list) else []
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            sconc = _scalar_str(st.get("conclusion")).lower()
+            if sconc in step_fail_set:
+                had_failed_step = True
+                sname = _scalar_str(st.get("name"))
+                if sname:
+                    _add_failed_step(sname)
+        if jconc in _FAIL_JOB_CONCLUSIONS or had_failed_step:
+            if jname:
+                _add_failed_job(jname)
+
+    if isinstance(obj.get("failed_jobs"), list):
+        for fj in obj["failed_jobs"]:
+            _add_failed_job(_scalar_str(fj))
+    if isinstance(obj.get("failed_steps"), list):
+        for fs in obj["failed_steps"]:
+            _add_failed_step(_scalar_str(fs))
+
+    failed_jobs.sort()
+    failed_steps.sort()
+
+    raw_job = _scalar_str(obj.get("job")) or (failed_jobs[0] if failed_jobs else "") or workflow
+    job = _clean_meta_str(raw_job, max_len=200)
+
+    pre_tests: list[str] = []
+    if isinstance(obj.get("failing_tests"), list):
+        for t in obj["failing_tests"][:200]:
+            ct = _clean_meta_str(t, max_len=240)
+            if ct:
+                pre_tests.append(ct)
+
+    pre_files: list[dict] = []
+    if isinstance(obj.get("failing_files"), list):
+        for ff in obj["failing_files"][:200]:
+            if isinstance(ff, dict):
+                rel = _normalize_repo_file_path(str(ff.get("path") or ""))
+                ln_v = ff.get("line") if isinstance(ff.get("line"), int) and not isinstance(ff.get("line"), bool) and ff.get("line") > 0 else None
+                if rel:
+                    pre_files.append({"path": rel, "line": ln_v})
+            elif isinstance(ff, str):
+                parts = ff.split(":", 1)
+                rel = _normalize_repo_file_path(parts[0])
+                ln_v = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0 else None
+                if rel:
+                    pre_files.append({"path": rel, "line": ln_v})
+
+    raw_text = str(obj.get("log") or obj.get("raw_log") or obj.get("raw_excerpt") or obj.get("error") or "")
+
+    summary_lines: list[str] = []
+    if is_gha_shape or failed_jobs or failed_steps or workflow:
+        hdr_parts: list[str] = []
+        if workflow:
+            hdr_parts.append(f"workflow={workflow}")
+        if run_id:
+            hdr_parts.append(f"run_id={run_id}")
+        if branch:
+            hdr_parts.append(f"branch={branch}")
+        if conclusion:
+            hdr_parts.append(f"conclusion={conclusion}")
+        display_title = _clean_meta_str(
+            _scalar_str(wf_run.get("display_title")) or _scalar_str(obj.get("displayTitle")),
+            max_len=200,
+        )
+        if display_title:
+            hdr_parts.append(f"title={display_title}")
+        if hdr_parts:
+            summary_lines.append("gha_run: " + " | ".join(hdr_parts))
+        for fj in failed_jobs:
+            summary_lines.append(f"gha_failed_job: {fj}")
+        for fs in failed_steps:
+            summary_lines.append(f"gha_failed_step: {fs}")
+    summary_text = "\n".join(summary_lines)
+
+    return {
+        "source": src_label,
+        "run_id": run_id,
+        "branch": branch,
+        "sha": head_sha,
+        "head_sha": head_sha,
+        "workflow": workflow,
+        "conclusion": conclusion,
+        "job": job,
+        "url": url,
+        "task": task,
+        "failed_jobs": failed_jobs,
+        "failed_steps": failed_steps,
+        "failing_tests": pre_tests,
+        "failing_files": pre_files,
+        "raw_text": raw_text,
+        "summary_text": summary_text,
+    }
+
+
+def _merge_bounded_excerpts(items: list[tuple[str, str]], *, max_bytes: int = 16384, single_raw: bool = False) -> str:
+    """Deduplicate, redact, defang, and fairly budget excerpts from one or more sources into <= max_bytes."""
+    deduped: list[tuple[str, str]] = []
+    seen_hashes: set[str] = set()
+    for lbl, txt in items:
+        stripped = (txt or "").strip()
+        if not stripped:
+            continue
+        h = hashlib.sha256(stripped.encode("utf-8", errors="replace")).hexdigest()
+        if h in seen_hashes:
+            continue
+        seen_hashes.add(h)
+        deduped.append((lbl, txt))
+
+    if not deduped:
+        return ""
+    if single_raw or len(deduped) == 1:
+        return _bound_excerpt(deduped[0][1], max_bytes=max_bytes)
+
+    headers = [f"--- source: {_clean_meta_str(lbl, max_len=120) or 'ci'} ---" for lbl, _ in deduped]
+    if max_bytes <= 0:
+        blocks = [f"{hdr}\n{S.defang_untrusted(S.redact_secrets(txt))}" for hdr, (_, txt) in zip(headers, deduped)]
+        return "\n\n".join(blocks)
+
+    overhead = sum(len(h.encode("utf-8")) + 3 for h in headers)
+    avail = max(512, max_bytes - overhead)
+    raw_lens = [len(txt.encode("utf-8", errors="replace")) for _, txt in deduped]
+    alloc = [0] * len(deduped)
+    rem = avail
+    order = sorted(range(len(deduped)), key=lambda idx: raw_lens[idx])
+    k = len(order)
+    for idx in order:
+        share = max(256, rem // max(1, k))
+        take = min(raw_lens[idx], share)
+        alloc[idx] = take
+        rem = max(0, rem - take)
+        k -= 1
+
+    blocks: list[str] = []
+    for hdr, (_, txt), budget in zip(headers, deduped, alloc):
+        bounded = _bound_excerpt(txt, max_bytes=budget)
+        if bounded:
+            blocks.append(f"{hdr}\n{bounded}")
+    combined = "\n\n".join(blocks)
+    cb = combined.encode("utf-8", errors="replace")
+    if len(cb) > max_bytes:
+        combined = cb[:max_bytes].decode("utf-8", errors="ignore")
+    return combined
+
+
+def _ingest_dir(dir_path: str) -> tuple[dict | None, str]:
+    """Walk a CI artifact directory without following symlinks and enforce strict DoS bounds."""
+    dp = Path(dir_path)
+    if dp.is_symlink():
+        return None, f"refusing to read symlink directory: {dir_path}"
+    if not dp.exists() or not dp.is_dir():
+        return None, f"directory not found: {dir_path}"
+
+    tests: list[str] = []
+    files: list[dict] = []
+    excerpts: list[tuple[str, str]] = []
+    ingested_files: list[str] = []
+    skipped_symlinks = 0
+    walk_entries = 0
+    supported_count = 0
+    total_bytes = 0
+
+    meta_branch = ""
+    meta_sha = ""
+    meta_job = ""
+    meta_run_id = ""
+    meta_url = ""
+    meta_task = ""
+    meta_workflow = ""
+    failed_jobs: list[str] = []
+    failed_steps: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(dp, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            walk_entries += 1
+            if walk_entries > _MAX_DIR_WALK_ENTRIES:
+                return None, f"directory '{dir_path}' exceeds {_MAX_DIR_WALK_ENTRIES} entry walk safety cap"
+            sub = cur_dir / dname
+            if sub.is_symlink():
+                skipped_symlinks += 1
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            walk_entries += 1
+            if walk_entries > _MAX_DIR_WALK_ENTRIES:
+                return None, f"directory '{dir_path}' exceeds {_MAX_DIR_WALK_ENTRIES} entry walk safety cap"
+            fpath = cur_dir / fname
+            try:
+                lst = fpath.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode):
+                skipped_symlinks += 1
+                continue
+            if not stat.S_ISREG(lst.st_mode):
+                continue
+
+            ext = fpath.suffix.lower()
+            if ext not in _DIR_SUPPORTED_EXTS:
+                continue
+
+            supported_count += 1
+            if supported_count > MAX_DIR_FILES:
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_FILES ({MAX_DIR_FILES}) safety cap"
+
+            remaining = MAX_DIR_TOTAL_BYTES - total_bytes
+            if lst.st_size > remaining:
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_TOTAL_BYTES ({MAX_DIR_TOTAL_BYTES} bytes) safety cap"
+
+            rel_posix = fpath.relative_to(dp).as_posix()
+            per_file_cap = min(_MAX_JUNIT_BYTES, remaining) if ext == ".xml" else remaining
+            raw_bytes, exceeded, r_err = _read_regular_file_bounded(fpath, per_file_cap)
+            if r_err or raw_bytes is None:
+                return None, f"failed to read '{rel_posix}' in '{dir_path}': {r_err}"
+            if exceeded:
+                if ext == ".xml" and per_file_cap == _MAX_JUNIT_BYTES and _MAX_JUNIT_BYTES < remaining:
+                    return None, f"JUnit XML '{rel_posix}' exceeds 10 MiB safety cap"
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_TOTAL_BYTES ({MAX_DIR_TOTAL_BYTES} bytes) safety cap"
+
+            total_bytes += len(raw_bytes)
+            if total_bytes > MAX_DIR_TOTAL_BYTES:
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_TOTAL_BYTES ({MAX_DIR_TOTAL_BYTES} bytes) safety cap"
+
+            if ext == ".xml":
+                jt, jf, jtxt, jerr = _parse_junit_bytes(raw_bytes, rel_posix)
+                if jerr:
+                    return None, jerr
+                tests.extend(jt)
+                files.extend(jf)
+                if jtxt:
+                    excerpts.append((f"junit:{rel_posix}", jtxt))
+                ingested_files.append(_clean_meta_str(rel_posix, max_len=200))
+            elif ext in (".log", ".txt"):
+                txt = raw_bytes.decode("utf-8", errors="replace")
+                tests.extend(_extract_failing_tests(txt))
+                files.extend(_extract_failing_files(txt))
+                if txt.strip():
+                    excerpts.append((f"log:{rel_posix}", txt))
+                ingested_files.append(_clean_meta_str(rel_posix, max_len=200))
+            elif ext == ".json":
+                try:
+                    obj = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if not _looks_like_gha_or_event_json(obj):
+                    continue
+                parsed = _parse_event_json(obj, default_source=f"event:{rel_posix}")
+                if not meta_branch and parsed["branch"]:
+                    meta_branch = parsed["branch"]
+                if not meta_sha and parsed["head_sha"]:
+                    meta_sha = parsed["head_sha"]
+                if not meta_job and parsed["job"]:
+                    meta_job = parsed["job"]
+                if not meta_run_id and parsed["run_id"]:
+                    meta_run_id = parsed["run_id"]
+                if not meta_url and parsed["url"]:
+                    meta_url = parsed["url"]
+                if not meta_task and parsed["task"]:
+                    meta_task = parsed["task"]
+                if not meta_workflow and parsed["workflow"]:
+                    meta_workflow = parsed["workflow"]
+                failed_jobs.extend(parsed["failed_jobs"])
+                failed_steps.extend(parsed["failed_steps"])
+                tests.extend(parsed["failing_tests"])
+                files.extend(parsed["failing_files"])
+                if parsed["raw_text"]:
+                    tests.extend(_extract_failing_tests(parsed["raw_text"]))
+                    files.extend(_extract_failing_files(parsed["raw_text"]))
+                    excerpts.append((f"event:{rel_posix}", parsed["raw_text"]))
+                if parsed["summary_text"]:
+                    excerpts.append((f"gha:{rel_posix}", parsed["summary_text"]))
+                ingested_files.append(_clean_meta_str(rel_posix, max_len=200))
+
+    return {
+        "dir_name": dp.name or "dir",
+        "tests": tests,
+        "files": files,
+        "excerpts": excerpts,
+        "ingested_files": ingested_files,
+        "skipped_symlinks": skipped_symlinks,
+        "total_bytes": total_bytes,
+        "branch": meta_branch,
+        "sha": meta_sha,
+        "job": meta_job,
+        "run_id": meta_run_id,
+        "url": meta_url,
+        "task": meta_task,
+        "workflow": meta_workflow,
+        "failed_jobs": failed_jobs,
+        "failed_steps": failed_steps,
+    }, ""
+
+
+def _read_json_object_source(path_str: str, label_prefix: str, flag_name: str) -> tuple[dict | None, str, str]:
+    """Read and parse a JSON object from path_str (or '-' for stdin), rejecting symlinks."""
+    if path_str == "-":
+        src_label = f"{label_prefix}:stdin"
+        raw_j = sys.stdin.read(_MAX_LOG_READ_BYTES)
+    else:
+        ep = Path(path_str)
+        if ep.is_symlink():
+            return None, "", f"refusing to read symlink {flag_name}: {path_str}"
+        if not ep.is_file():
+            return None, "", f"{flag_name} file not found: {path_str}"
+        src_label = f"{label_prefix}:{ep.name}"
+        raw_b, _, r_err = _read_regular_file_bounded(ep, _MAX_LOG_READ_BYTES)
+        if r_err or raw_b is None:
+            return None, "", f"failed to read {flag_name} '{path_str}': {r_err}"
+        raw_j = raw_b.decode("utf-8", errors="replace")
+    try:
+        obj = json.loads(raw_j)
+    except json.JSONDecodeError as exc:
+        return None, "", f"invalid {flag_name}: {exc}"
+    if not isinstance(obj, dict):
+        return None, "", f"{flag_name} root must be an object"
+    return obj, src_label, ""
 
 
 def ingest_evidence(
@@ -36261,35 +38396,62 @@ def ingest_evidence(
     junit_path: str = "",
     log_path: str = "",
     event_json_path: str = "",
+    gh_run_json_path: str = "",
+    dir_path: str = "",
     branch: str = "",
     sha: str = "",
     job: str = "",
     task: str = "",
     max_bytes: int = 16384,
 ) -> tuple[dict | None, str]:
-    sources_set = sum(1 for x in (gh_run, junit_path, log_path, event_json_path) if x)
+    sources_set = sum(1 for x in (gh_run, junit_path, log_path, event_json_path, gh_run_json_path, dir_path) if x)
     if sources_set == 0:
-        return None, "one of --gh-run, --junit, --log, or --event-json is required"
-    if sources_set > 1:
-        return None, "provide only one input source (--gh-run, --junit, --log, or --event-json)"
+        return None, "one of --gh-run, --gh-run-json, --junit, --log, --event-json, or --dir is required"
+    stdin_count = sum(1 for x in (log_path, event_json_path, gh_run_json_path) if x == "-")
+    if stdin_count > 1:
+        return None, "at most one input source may read from stdin ('-')"
 
-    src_label = ""
+    source_labels: list[str] = []
+    ingested_files: list[str] = []
     meta_branch = ""
     meta_sha = ""
     meta_job = ""
     meta_run_id = ""
     meta_url = ""
     meta_task = ""
-    raw_text = ""
+    meta_workflow = ""
+    all_failed_jobs: list[str] = []
+    all_failed_steps: list[str] = []
     pre_tests: list[str] = []
     pre_files: list[dict] = []
+    excerpt_items: list[tuple[str, str]] = []
+
+    def _merge_meta(parsed: dict) -> None:
+        nonlocal meta_branch, meta_sha, meta_job, meta_run_id, meta_url, meta_task, meta_workflow
+        if not meta_branch and parsed.get("branch"):
+            meta_branch = str(parsed["branch"])
+        if not meta_sha and (parsed.get("head_sha") or parsed.get("sha")):
+            meta_sha = str(parsed.get("head_sha") or parsed.get("sha"))
+        if not meta_job and parsed.get("job"):
+            meta_job = str(parsed["job"])
+        if not meta_run_id and parsed.get("run_id"):
+            meta_run_id = str(parsed["run_id"])
+        if not meta_url and parsed.get("url"):
+            meta_url = str(parsed["url"])
+        if not meta_task and parsed.get("task"):
+            meta_task = str(parsed["task"])
+        if not meta_workflow and parsed.get("workflow"):
+            meta_workflow = str(parsed["workflow"])
+        all_failed_jobs.extend(parsed.get("failed_jobs") or [])
+        all_failed_steps.extend(parsed.get("failed_steps") or [])
 
     if gh_run:
         rid = gh_run.strip()
         if not _SAFE_RUN_ID_RE.fullmatch(rid):
             return None, f"invalid --gh-run id '{rid}' (expected numeric GitHub Actions run ID)"
-        src_label = f"gh:run/{rid}"
-        meta_run_id = rid
+        gh_label = f"gh:run/{rid}"
+        source_labels.append(gh_label)
+        ingested_files.append(gh_label)
         try:
             r_meta = subprocess.run(
                 [
@@ -36308,97 +38470,122 @@ def ingest_evidence(
             meta = json.loads(r_meta.stdout)
         except json.JSONDecodeError as exc:
             return None, f"gh run view returned invalid JSON: {exc}"
-        meta_branch = str(meta.get("headBranch") or "")
-        meta_sha = str(meta.get("headSha") or "")
-        meta_url = str(meta.get("url") or "")
-        meta_run_id = str(meta.get("databaseId") or rid)
-        jobs = meta.get("jobs") if isinstance(meta.get("jobs"), list) else []
-        for jb in jobs:
-            if isinstance(jb, dict) and str(jb.get("conclusion") or "").lower() in ("failure", "timed_out", "startup_failure", "cancelled"):
-                meta_job = str(jb.get("name") or "")
-                break
-        if not meta_job:
-            meta_job = str(meta.get("workflowName") or "")
+        if not isinstance(meta, dict):
+            return None, "gh run view returned non-object JSON"
+        parsed_gh = _parse_event_json(meta, default_source=gh_label)
+        if not parsed_gh["run_id"]:
+            parsed_gh["run_id"] = rid
+        _merge_meta(parsed_gh)
         try:
             r_log = subprocess.run(["gh", "run", "view", rid, "--log-failed"], capture_output=True, text=True, timeout=60)
             if r_log.returncode == 0 and r_log.stdout.strip():
-                raw_text = r_log.stdout
+                gh_log_text = r_log.stdout
             else:
                 r_log2 = subprocess.run(["gh", "run", "view", rid, "--log"], capture_output=True, text=True, timeout=60)
-                raw_text = r_log2.stdout if r_log2.returncode == 0 else (r_log.stderr or r_log.stdout)
+                gh_log_text = r_log2.stdout if r_log2.returncode == 0 else (r_log.stderr or r_log.stdout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return None, f"failed to fetch gh run logs: {exc}"
+        if gh_log_text:
+            pre_tests.extend(_extract_failing_tests(gh_log_text))
+            pre_files.extend(_extract_failing_files(gh_log_text))
+            excerpt_items.append((gh_label, gh_log_text))
+        elif parsed_gh["summary_text"]:
+            excerpt_items.append((gh_label, parsed_gh["summary_text"]))
 
-    elif junit_path:
+    if gh_run_json_path:
+        obj, j_lbl, j_err = _read_json_object_source(gh_run_json_path, "gh-run-json", "--gh-run-json")
+        if j_err or obj is None:
+            return None, j_err
+        parsed_gr = _parse_event_json(obj, default_source=j_lbl)
+        source_labels.append(parsed_gr["source"])
+        ingested_files.append(_clean_meta_str(Path(gh_run_json_path).name if gh_run_json_path != "-" else "stdin", max_len=200))
+        _merge_meta(parsed_gr)
+        pre_tests.extend(parsed_gr["failing_tests"])
+        pre_files.extend(parsed_gr["failing_files"])
+        if parsed_gr["raw_text"]:
+            pre_tests.extend(_extract_failing_tests(parsed_gr["raw_text"]))
+            pre_files.extend(_extract_failing_files(parsed_gr["raw_text"]))
+            excerpt_items.append((parsed_gr["source"], parsed_gr["raw_text"]))
+        if parsed_gr["summary_text"]:
+            excerpt_items.append((f"{parsed_gr['source']}:meta", parsed_gr["summary_text"]))
+
+    if event_json_path:
+        obj, e_lbl, e_err = _read_json_object_source(event_json_path, "event", "event JSON")
+        if e_err or obj is None:
+            return None, e_err
+        parsed_ev = _parse_event_json(obj, default_source=e_lbl)
+        source_labels.append(parsed_ev["source"])
+        ingested_files.append(_clean_meta_str(Path(event_json_path).name if event_json_path != "-" else "stdin", max_len=200))
+        _merge_meta(parsed_ev)
+        pre_tests.extend(parsed_ev["failing_tests"])
+        pre_files.extend(parsed_ev["failing_files"])
+        if parsed_ev["raw_text"]:
+            pre_tests.extend(_extract_failing_tests(parsed_ev["raw_text"]))
+            pre_files.extend(_extract_failing_files(parsed_ev["raw_text"]))
+            excerpt_items.append((parsed_ev["source"], parsed_ev["raw_text"]))
+        if parsed_ev["summary_text"]:
+            excerpt_items.append((f"{parsed_ev['source']}:meta", parsed_ev["summary_text"]))
+
+    if junit_path:
         jp = Path(junit_path)
-        src_label = f"junit:{jp.name}"
-        pre_tests, pre_files, raw_text, err = _parse_junit_xml(jp)
+        j_src = f"junit:{jp.name}"
+        jt, jf, jtxt, err = _parse_junit_xml(jp)
         if err:
             return None, err
+        source_labels.append(j_src)
+        ingested_files.append(_clean_meta_str(jp.name, max_len=200))
+        pre_tests.extend(jt)
+        pre_files.extend(jf)
+        if jtxt:
+            pre_tests.extend(_extract_failing_tests(jtxt))
+            pre_files.extend(_extract_failing_files(jtxt))
+            excerpt_items.append((j_src, jtxt))
 
-    elif log_path:
+    if log_path:
         if log_path == "-":
-            src_label = "log:stdin"
-            raw_text = sys.stdin.read(_MAX_LOG_READ_BYTES)
+            l_src = "log:stdin"
+            l_txt = sys.stdin.read(_MAX_LOG_READ_BYTES)
+            ingested_files.append("stdin")
         else:
             lp = Path(log_path)
             if lp.is_symlink():
                 return None, f"refusing to read symlink log file: {log_path}"
             if not lp.is_file():
                 return None, f"log file not found: {log_path}"
-            src_label = f"log:{lp.name}"
-            try:
-                with lp.open("rb") as fh:
-                    raw_text = fh.read(_MAX_LOG_READ_BYTES).decode("utf-8", errors="replace")
-            except OSError as exc:
-                return None, f"failed to read log '{log_path}': {exc}"
+            l_src = f"log:{lp.name}"
+            raw_b, _, r_err = _read_regular_file_bounded(lp, _MAX_LOG_READ_BYTES)
+            if r_err or raw_b is None:
+                return None, f"failed to read log '{log_path}': {r_err}"
+            l_txt = raw_b.decode("utf-8", errors="replace")
+            ingested_files.append(_clean_meta_str(lp.name, max_len=200))
+        source_labels.append(l_src)
+        pre_tests.extend(_extract_failing_tests(l_txt))
+        pre_files.extend(_extract_failing_files(l_txt))
+        if l_txt:
+            excerpt_items.append((l_src, l_txt))
 
-    elif event_json_path:
-        try:
-            if event_json_path == "-":
-                src_label = "event:stdin"
-                raw_j = sys.stdin.read(_MAX_LOG_READ_BYTES)
-            else:
-                ep = Path(event_json_path)
-                if ep.is_symlink():
-                    return None, f"refusing to read symlink event JSON: {event_json_path}"
-                if not ep.is_file():
-                    return None, f"event JSON not found: {event_json_path}"
-                src_label = f"event:{ep.name}"
-                with ep.open("rb") as fh:
-                    raw_j = fh.read(_MAX_LOG_READ_BYTES).decode("utf-8", errors="replace")
-            obj = json.loads(raw_j)
-            if not isinstance(obj, dict):
-                return None, "event JSON root must be an object"
-        except (OSError, json.JSONDecodeError) as exc:
-            return None, f"invalid event JSON: {exc}"
-        src_label = str(obj.get("source") or src_label)
-        meta_branch = str(obj.get("branch") or obj.get("headBranch") or "")
-        meta_sha = str(obj.get("sha") or obj.get("headSha") or "")
-        meta_job = str(obj.get("job") or obj.get("workflowName") or "")
-        meta_run_id = str(obj.get("run_id") or obj.get("databaseId") or "")
-        meta_url = str(obj.get("url") or "")
-        meta_task = str(obj.get("task") or "")
-        raw_text = str(obj.get("log") or obj.get("raw_log") or obj.get("raw_excerpt") or obj.get("error") or "")
-        if isinstance(obj.get("failing_tests"), list):
-            pre_tests = [_clean_meta_str(t, max_len=240) for t in obj["failing_tests"] if str(t).strip()]
-        if isinstance(obj.get("failing_files"), list):
-            for ff in obj["failing_files"]:
-                if isinstance(ff, dict):
-                    rel = _normalize_repo_file_path(str(ff.get("path") or ""))
-                    ln_v = ff.get("line") if isinstance(ff.get("line"), int) and not isinstance(ff.get("line"), bool) and ff.get("line") > 0 else None
-                    if rel:
-                        pre_files.append({"path": rel, "line": ln_v})
-                elif isinstance(ff, str):
-                    parts = ff.split(":", 1)
-                    rel = _normalize_repo_file_path(parts[0])
-                    ln_v = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0 else None
-                    if rel:
-                        pre_files.append({"path": rel, "line": ln_v})
+    if dir_path:
+        d_res, d_err = _ingest_dir(dir_path)
+        if d_err or d_res is None:
+            return None, d_err
+        if not d_res["ingested_files"] and sources_set == 1:
+            return None, f"no supported CI artifact files (.xml, .log, .txt, .json) found in directory '{dir_path}'"
+        source_labels.append(f"dir:{d_res['dir_name']}")
+        ingested_files.extend(d_res["ingested_files"])
+        _merge_meta(d_res)
+        pre_tests.extend(d_res["tests"])
+        pre_files.extend(d_res["files"])
+        excerpt_items.extend(d_res["excerpts"])
+
+    final_failed_jobs = sorted({j for j in (_clean_meta_str(x, max_len=200) for x in all_failed_jobs) if j})[:50]
+    final_failed_steps = sorted({s for s in (_clean_meta_str(x, max_len=200) for x in all_failed_steps) if s})[:50]
+    if not meta_job:
+        meta_job = final_failed_jobs[0] if final_failed_jobs else meta_workflow
 
     final_branch = _clean_meta_str(branch or meta_branch, max_len=200)
     final_sha = re.sub(r"[^A-Fa-f0-9]", "", (sha or meta_sha).strip())[:40]
     final_job = _clean_meta_str(job or meta_job, max_len=200)
+    final_workflow = _clean_meta_str(meta_workflow, max_len=200)
     final_task = (task or meta_task).strip().upper()
     if final_task and not _SAFE_TASK_RE.fullmatch(final_task):
         final_task = ""
@@ -36407,38 +38594,51 @@ def ingest_evidence(
         if tm:
             final_task = tm.group(1).upper()
 
-    # Merge parsed tests & files (deduplicated)
-    tests: list[str] = []
-    seen_t: set[str] = set()
-    for t in pre_tests + _extract_failing_tests(raw_text):
-        if t and t not in seen_t and len(tests) < 50:
-            seen_t.add(t)
-            tests.append(t)
+    # Merge, deduplicate, and canonically sort tests & files for order-independence
+    tests = sorted({t for t in (_clean_meta_str(x, max_len=240) for x in pre_tests) if t})[:50]
 
-    files: list[dict] = []
     seen_f: set[tuple[str, int | None]] = set()
-    for item in pre_files + _extract_failing_files(raw_text):
-        key = (item["path"], item["line"])
-        if key not in seen_f and len(files) < 50:
-            seen_f.add(key)
-            files.append(item)
+    for item in pre_files:
+        rel = _normalize_repo_file_path(str(item.get("path") or ""))
+        ln_v = item.get("line") if isinstance(item.get("line"), int) and not isinstance(item.get("line"), bool) and item.get("line") > 0 else None
+        if rel:
+            seen_f.add((rel, ln_v))
+    files = [{"path": p, "line": ln} for p, ln in sorted(seen_f, key=lambda pair: (pair[0], pair[1] or 0))[:50]]
+    failing_paths = _unique_paths(files)
 
+    src_label = source_labels[0] if len(source_labels) == 1 else "+".join(source_labels)
     clean_src = _clean_meta_str(src_label, max_len=160) or "ci"
-    excerpt = _bound_excerpt(raw_text, max_bytes=max_bytes)
+    single_raw = sources_set == 1 and not dir_path and len(excerpt_items) <= 1
+    excerpt = _merge_bounded_excerpts(excerpt_items, max_bytes=max_bytes, single_raw=single_raw)
     framed = S.frame_untrusted_evidence(excerpt, clean_src, max_bytes=max_bytes)
+    bundle_fp = compute_fingerprint("INGEST", final_job, tests, failing_paths, excerpt)
+
+    clean_ingested_files: list[str] = []
+    seen_if: set[str] = set()
+    for fn in ingested_files:
+        cf = _clean_meta_str(fn, max_len=200)
+        if cf and cf not in seen_if:
+            seen_if.add(cf)
+            clean_ingested_files.append(cf)
 
     return {
         "schema_version": 1,
         "source": clean_src,
         "branch": final_branch,
         "sha": final_sha,
+        "head_sha": final_sha,
+        "workflow": final_workflow,
         "job": final_job,
         "task": final_task,
         "run_id": _clean_meta_str(meta_run_id, max_len=64),
         "url": _clean_meta_str(meta_url, max_len=300),
+        "failed_jobs": final_failed_jobs,
+        "failed_steps": final_failed_steps,
         "failing_tests": tests,
         "failing_files": files,
-        "failing_paths": _unique_paths(files),
+        "failing_paths": failing_paths,
+        "ingested_files": clean_ingested_files,
+        "fingerprint": bundle_fp,
         "raw_excerpt": excerpt,
         "framed_evidence": framed,
     }, ""
@@ -36788,11 +38988,16 @@ def classify_failure(
         "head_ref": head_ref,
         "branch": branch,
         "sha": sha,
+        "head_sha": sha,
+        "workflow": ingested.get("workflow", ""),
         "job": job,
         "task": ingested.get("task", ""),
         "run_id": ingested.get("run_id", ""),
         "url": ingested.get("url", ""),
         "source": ingested.get("source", ""),
+        "failed_jobs": list(ingested.get("failed_jobs") or []),
+        "failed_steps": list(ingested.get("failed_steps") or []),
+        "ingested_files": list(ingested.get("ingested_files") or []),
         "failing_tests": failing_tests,
         "failing_files": failing_files,
         "failing_paths": failing_paths,
@@ -36983,10 +39188,14 @@ def build_plan(
         "anti_cheat_guardrails": list(ANTI_CHEAT_RULES),
         "branch": branch,
         "sha": classified.get("sha", ""),
+        "head_sha": classified.get("head_sha") or classified.get("sha", ""),
+        "workflow": classified.get("workflow", ""),
         "job": classified.get("job", ""),
         "task": classified.get("task", ""),
         "run_id": classified.get("run_id", ""),
         "base_ref": classified.get("base_ref", ""),
+        "failed_jobs": classified.get("failed_jobs", []),
+        "failed_steps": classified.get("failed_steps", []),
         "failing_tests": classified.get("failing_tests", []),
         "failing_files": classified.get("failing_files", []),
         "failing_paths": classified.get("failing_paths", []),
@@ -37014,6 +39223,7 @@ def _render_repair_packet_md(
     branch = _clean_meta_str(classified.get("branch"), max_len=200) or "(unknown)"
     sha = re.sub(r"[^A-Fa-f0-9]", "", str(classified.get("sha") or ""))[:40] or "(unknown)"
     job = _clean_meta_str(classified.get("job"), max_len=200) or "(unknown)"
+    workflow = _clean_meta_str(classified.get("workflow"), max_len=200)
     task = _clean_meta_str(classified.get("task"), max_len=32) or "(unassigned)"
     raw_base_ref = str(classified.get("base_ref") or "").strip()
     base_ref = raw_base_ref if _is_safe_git_ref_token(raw_base_ref) else "smort/dev"
@@ -37031,7 +39241,7 @@ def _render_repair_packet_md(
         f"- **Category:** {_md_code_span(cat)} · **Confidence:** {_md_code_span(classified.get('confidence', 'medium'))}",
         f"- **Fingerprint:** {_md_code_span(fp)} · **Attempt:** `{attempt}/{max_attempts}`",
         f"- **Branch:** {_md_code_span(branch)} · **SHA:** {_md_code_span(sha[:12] if sha != '(unknown)' else sha)} · **Task:** {_md_code_span(task)}",
-        f"- **Job:** {_md_code_span(job)} · **Run ID:** {_md_code_span(run_id)}",
+        f"- **Job:** {_md_code_span(job)} · **Run ID:** {_md_code_span(run_id)}" + (f" · **Workflow:** {_md_code_span(workflow)}" if workflow else ""),
         f"- **Routing / Approval:** {a1_note}",
         f"- **Generated (UTC):** `{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`",
         "",
@@ -37039,6 +39249,15 @@ def _render_repair_packet_md(
     ]
     for r in classified.get("reasons") or ["deterministic CI failure"]:
         lines.append(f"- {_clean_meta_str(r, max_len=400)}")
+
+    fjobs = classified.get("failed_jobs") or []
+    fsteps = classified.get("failed_steps") or []
+    if fjobs or fsteps:
+        lines.extend(["", "## Failed Jobs & Steps"])
+        for fj in fjobs[:30]:
+            lines.append(f"- Job: {_md_code_span(fj)}")
+        for fs in fsteps[:30]:
+            lines.append(f"- Step: {_md_code_span(fs)}")
 
     if conflict_files:
         lines.extend(["", "## Rebase Conflict Files"])
@@ -37946,13 +40165,207 @@ def build_status(*, base_ref: str = "", events_dir: Path | None = None, since_da
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 7: init-workflow
+# ---------------------------------------------------------------------------
+def _validate_trigger_workflows(raw_items: list[str] | None) -> tuple[list[str], str]:
+    items = ["smort CI"] if raw_items is None else list(raw_items)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        s_raw = str(raw or "")
+        if "\x00" in s_raw or S._UNICODE_NL_RE.search(s_raw) or any(ord(ch) < 32 or ord(ch) == 127 for ch in s_raw):
+            return [], "unsafe --trigger-workflows: control characters and newlines are forbidden"
+        for piece in s_raw.split(","):
+            wf = piece.strip()
+            if not wf:
+                continue
+            if len(wf) > 120:
+                return [], f"unsafe --trigger-workflows entry (exceeds 120 chars): '{wf[:40]}...'"
+            if "${{" in wf or "}}" in wf:
+                return [], f"unsafe --trigger-workflows entry '{wf}': GitHub Actions expression syntax forbidden"
+            if wf not in seen:
+                seen.add(wf)
+                out.append(wf)
+                if len(out) > 20:
+                    return [], "--trigger-workflows exceeds maximum of 20 watched workflows"
+    if not out:
+        return [], "--trigger-workflows must specify at least one non-empty workflow name"
+    return out, ""
+
+
+def _validate_workflow_base(base: str) -> tuple[str, str]:
+    raw = str(base or "")
+    if "\x00" in raw or S._UNICODE_NL_RE.search(raw) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "", "unsafe --base: control characters and newlines are forbidden"
+    s = raw.strip()
+    if not s:
+        return "", "--base must be non-empty"
+    if "${{" in s or "}}" in s or ".." in s or "//" in s or s.endswith("/") or s.endswith(".lock"):
+        return "", f"unsafe --base ref '{s}'"
+    if not _SAFE_WF_BASE_RE.fullmatch(s) or not _is_safe_git_ref_token(s):
+        return "", f"unsafe --base ref '{s}' (allowed: [A-Za-z0-9._/-], starting with alphanumeric)"
+    return s, ""
+
+
+def _validate_workflow_out_path(out_arg: str) -> tuple[Path | None, str, str]:
+    raw = str(out_arg or "")
+    if not raw or "\x00" in raw or S._UNICODE_NL_RE.search(raw) or raw != raw.strip():
+        return None, "", f"unsafe --out path '{_clean_meta_str(raw, max_len=120)}': invalid characters"
+    raw_p = Path(raw)
+    if raw_p.is_absolute():
+        return None, "", f"unsafe --out path '{raw}': must be a relative path under .github/workflows/"
+    repo_root = Path.cwd().resolve()
+    cur = repo_root
+    for part in raw_p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None, "", f"unsafe --out path '{raw}': path traversal ('..') forbidden"
+        cur = cur / part
+        if cur.is_symlink():
+            return None, "", f"unsafe --out path '{raw}': symlink component '{part}' forbidden"
+    resolved = S.safe_repo_path(raw, root=repo_root, allow_secret=False)
+    if resolved is None:
+        return None, "", f"unsafe --out path '{raw}': rejected by repository path safety check"
+    try:
+        rel_posix = resolved.relative_to(repo_root).as_posix()
+    except ValueError:
+        return None, "", f"unsafe --out path '{raw}': escapes repository root"
+    rel_parts = rel_posix.split("/")
+    if len(rel_parts) != 3 or rel_parts[0] != ".github" or rel_parts[1] != "workflows":
+        return None, "", f"unsafe --out path '{raw}': must live directly under .github/workflows/*.yml or *.yaml"
+    if not _SAFE_WF_FILENAME_RE.fullmatch(rel_parts[2]):
+        return None, "", f"unsafe --out filename '{rel_parts[2]}': expected [A-Za-z0-9._-]+.(yml|yaml)"
+    if resolved.is_symlink() or (resolved.exists() and resolved.is_dir()):
+        return None, "", f"unsafe --out path '{raw}': target must not be a symlink or directory"
+    return resolved, rel_posix, ""
+
+
+def _render_ci_heal_workflow_yaml(trigger_workflows: list[str], base: str) -> str:
+    wf_lines = "\n".join(f"      - {json.dumps(wf)}" for wf in trigger_workflows)
+    base_yaml = json.dumps(base)
+    return (
+        "# Generated by scripts/verify/smort-ci-heal init-workflow\n"
+        "# Strictly read-only triage (ingest -> classify -> plan); respects verify/heal-policy.json.\n"
+        "name: smort CI Heal\n"
+        "\n"
+        "on:\n"
+        "  workflow_run:\n"
+        "    workflows:\n"
+        f"{wf_lines}\n"
+        "    types:\n"
+        "      - completed\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "  actions: read\n"
+        "  pull-requests: read\n"
+        "\n"
+        "concurrency:\n"
+        "  group: smort-ci-heal-${{ github.event.workflow_run.head_branch || github.ref }}\n"
+        "  cancel-in-progress: false\n"
+        "\n"
+        "jobs:\n"
+        "  ci-heal-triage:\n"
+        "    if: ${{ github.event.workflow_run.conclusion == 'failure' }}\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - name: Checkout trusted base ref\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        f"          ref: {base_yaml}\n"
+        "          fetch-depth: 0\n"
+        "      - name: Setup Python\n"
+        "        uses: actions/setup-python@v5\n"
+        "        with:\n"
+        '          python-version: "3.12"\n'
+        "      - name: Ingest failed workflow_run evidence\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        "          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}\n"
+        "          EVENT_PATH: ${{ github.event_path }}\n"
+        "          HEAL_OUT_DIR: ${{ runner.temp }}/smort-ci-heal\n"
+        "        run: |\n"
+        '          mkdir -p "${HEAL_OUT_DIR}"\n'
+        '          if command -v gh >/dev/null 2>&1 && [ -n "${WORKFLOW_RUN_ID}" ] && gh run view "${WORKFLOW_RUN_ID}" --json databaseId,headBranch,headSha,workflowName,conclusion,url,jobs > "${HEAL_OUT_DIR}/run.json"; then\n'
+        '            echo "Collected gh run view JSON for run ${WORKFLOW_RUN_ID}"\n'
+        "          else\n"
+        '            cp "${EVENT_PATH}" "${HEAL_OUT_DIR}/run.json"\n'
+        "          fi\n"
+        "          python3 -B scripts/verify/smort-ci-heal ingest \\\n"
+        '            --gh-run-json "${HEAL_OUT_DIR}/run.json" \\\n'
+        '            --out "${HEAL_OUT_DIR}/ingested.json" \\\n'
+        "            --json\n"
+        "      - name: Classify CI failure\n"
+        "        env:\n"
+        "          HEAL_OUT_DIR: ${{ runner.temp }}/smort-ci-heal\n"
+        f"          SMORT_BASE_REF: {base_yaml}\n"
+        "        run: |\n"
+        "          python3 -B scripts/verify/smort-ci-heal classify \\\n"
+        '            --input "${HEAL_OUT_DIR}/ingested.json" \\\n'
+        '            --base "${SMORT_BASE_REF}" \\\n'
+        '            --json > "${HEAL_OUT_DIR}/classified.json"\n'
+        "      - name: Evaluate heal policy and plan (read-only)\n"
+        "        env:\n"
+        "          HEAL_OUT_DIR: ${{ runner.temp }}/smort-ci-heal\n"
+        f"          SMORT_BASE_REF: {base_yaml}\n"
+        "        run: |\n"
+        "          python3 -B scripts/verify/smort-ci-heal plan \\\n"
+        '            --input "${HEAL_OUT_DIR}/classified.json" \\\n'
+        '            --base "${SMORT_BASE_REF}" \\\n'
+        "            --compact\n"
+    )
+
+
+def run_init_workflow(
+    *,
+    out_path: str = ".github/workflows/smort-ci-heal.yml",
+    trigger_workflows: list[str] | None = None,
+    base: str = "smort/dev",
+    execute: bool = False,
+) -> tuple[dict, int]:
+    wfs, wf_err = _validate_trigger_workflows(trigger_workflows)
+    if wf_err:
+        return {"ok": False, "error": wf_err}, 2
+    clean_base, base_err = _validate_workflow_base(base)
+    if base_err:
+        return {"ok": False, "error": base_err}, 2
+    resolved_out, rel_out, out_err = _validate_workflow_out_path(out_path)
+    if out_err or resolved_out is None:
+        return {"ok": False, "error": out_err}, 2
+
+    yaml_text = _render_ci_heal_workflow_yaml(wfs, clean_base)
+    written = False
+    if execute:
+        try:
+            S.atomic_write_text(resolved_out, yaml_text)
+        except OSError as exc:
+            return {"ok": False, "error": f"failed to write '{rel_out}': {exc}"}, 1
+        written = True
+
+    return {
+        "ok": True,
+        "dry_run": not execute,
+        "written": written,
+        "out": rel_out,
+        "base": clean_base,
+        "trigger_workflows": wfs,
+        "bytes": len(yaml_text.encode("utf-8")),
+        "yaml": yaml_text,
+    }, 0
+
+
+# ---------------------------------------------------------------------------
 # CLI wiring
 # ---------------------------------------------------------------------------
 def _add_ingest_source_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gh-run", default="", help="GitHub Actions run ID to fetch via `gh run view`")
+    p.add_argument("--gh-run-json", default="", help="Path to GitHub Actions workflow_run or `gh run view --json` file (or '-' for stdin)")
     p.add_argument("--junit", default="", help="Path to JUnit XML report")
     p.add_argument("--log", default="", help="Path to plain-text CI log (or '-' for stdin)")
-    p.add_argument("--event-json", default="", help="Path to canonical CI event JSON (or '-' for stdin)")
+    p.add_argument("--event-json", default="", help="Path to canonical CI event or GitHub Actions webhook JSON (or '-' for stdin)")
+    p.add_argument("--dir", default="", help="Directory of CI artifacts (.xml, .log, .txt, .json) to ingest without following symlinks")
     p.add_argument("--branch", default="", help="Override branch name")
     p.add_argument("--sha", default="", help="Override commit SHA")
     p.add_argument("--job", default="", help="Override CI job name")
@@ -37980,12 +40393,27 @@ def _load_or_ingest(args: argparse.Namespace) -> tuple[dict | None, str]:
         # Allow CLI metadata overrides and always sanitize/redact/defang untrusted packet fields
         obj["source"] = _clean_meta_str(obj.get("source") or "input", max_len=160) or "input"
         obj["branch"] = _clean_meta_str(getattr(args, "branch", "") or obj.get("branch") or "", max_len=200)
-        obj["sha"] = re.sub(r"[^A-Fa-f0-9]", "", str(getattr(args, "sha", "") or obj.get("sha") or "").strip())[:40]
+        clean_sha = re.sub(r"[^A-Fa-f0-9]", "", str(getattr(args, "sha", "") or obj.get("sha") or obj.get("head_sha") or "").strip())[:40]
+        obj["sha"] = clean_sha
+        obj["head_sha"] = clean_sha
+        obj["workflow"] = _clean_meta_str(obj.get("workflow") or "", max_len=200)
         obj["job"] = _clean_meta_str(getattr(args, "job", "") or obj.get("job") or "", max_len=200)
         raw_task = str(getattr(args, "task", "") or obj.get("task") or "").strip().upper()
         obj["task"] = raw_task if _SAFE_TASK_RE.fullmatch(raw_task) else ""
         obj["run_id"] = _clean_meta_str(obj.get("run_id") or "", max_len=64)
         obj["url"] = _clean_meta_str(obj.get("url") or "", max_len=300)
+        if isinstance(obj.get("failed_jobs"), list):
+            obj["failed_jobs"] = [_clean_meta_str(j, max_len=200) for j in obj["failed_jobs"][:50] if str(j).strip()]
+        else:
+            obj["failed_jobs"] = []
+        if isinstance(obj.get("failed_steps"), list):
+            obj["failed_steps"] = [_clean_meta_str(s, max_len=200) for s in obj["failed_steps"][:50] if str(s).strip()]
+        else:
+            obj["failed_steps"] = []
+        if isinstance(obj.get("ingested_files"), list):
+            obj["ingested_files"] = [_clean_meta_str(f, max_len=200) for f in obj["ingested_files"][:MAX_DIR_FILES] if str(f).strip()]
+        else:
+            obj["ingested_files"] = []
         if isinstance(obj.get("failing_tests"), list):
             obj["failing_tests"] = [_clean_meta_str(t, max_len=240) for t in obj["failing_tests"][:50] if str(t).strip()]
         else:
@@ -38020,9 +40448,11 @@ def _load_or_ingest(args: argparse.Namespace) -> tuple[dict | None, str]:
         return obj, ""
     return ingest_evidence(
         gh_run=args.gh_run,
+        gh_run_json_path=args.gh_run_json,
         junit_path=args.junit,
         log_path=args.log,
         event_json_path=args.event_json,
+        dir_path=args.dir,
         branch=args.branch,
         sha=args.sha,
         job=args.job,
@@ -38100,15 +40530,33 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--compact", action="store_true", help="Compact single-line summary")
     p_st.add_argument("--json", action="store_true", help="Print JSON output")
 
+    # init-workflow
+    p_iw = sub.add_parser("init-workflow", help="Generate a read-only ci-guard-compliant GitHub Actions workflow (--dry-run by default)")
+    p_iw.add_argument("--out", default=".github/workflows/smort-ci-heal.yml", help="Output workflow path under .github/workflows/*.{yml,yaml}")
+    p_iw.add_argument(
+        "--trigger-workflows",
+        action="append",
+        default=None,
+        help="Watched workflow name(s) for workflow_run trigger (comma-separated or repeatable; default: 'smort CI')",
+    )
+    p_iw.add_argument("--base", default="smort/dev", help="Trusted base branch/ref for checkout and policy evaluation (default: smort/dev)")
+    mx_iw = p_iw.add_mutually_exclusive_group()
+    mx_iw.add_argument("--dry-run", action="store_true", help="Preview generated workflow without writing (default)")
+    mx_iw.add_argument("--execute", action="store_true", help="Atomically write generated workflow to --out")
+    p_iw.add_argument("--compact", action="store_true", help="Compact single-line summary")
+    p_iw.add_argument("--json", action="store_true", help="Print JSON output")
+
     args = ap.parse_args(argv)
     edir = Path(args.events_dir) if getattr(args, "events_dir", "") else None
 
     if args.cmd == "ingest":
         rec, err = ingest_evidence(
             gh_run=args.gh_run,
+            gh_run_json_path=args.gh_run_json,
             junit_path=args.junit,
             log_path=args.log,
             event_json_path=args.event_json,
+            dir_path=args.dir,
             branch=args.branch,
             sha=args.sha,
             job=args.job,
@@ -38299,6 +40747,37 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  active packets ({len(pkts)}): {', '.join(pkts) if pkts else '(none)'}")
         return rc
 
+    if args.cmd == "init-workflow":
+        res, rc = run_init_workflow(
+            out_path=args.out,
+            trigger_workflows=args.trigger_workflows,
+            base=args.base,
+            execute=bool(args.execute),
+        )
+        if rc != 0:
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"ERROR: {res.get('error') or 'init-workflow failed'}", file=sys.stderr)
+            return rc
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif args.compact:
+            mode_lbl = "written" if res["written"] else "dry-run"
+            wf_joined = S.compact_escape(",".join(res["trigger_workflows"]))
+            print(
+                f'ci_heal_init_workflow mode={mode_lbl} out="{S.compact_escape(res["out"])}" '
+                f'base="{S.compact_escape(res["base"])}" workflows="{wf_joined}" bytes={res["bytes"]}'
+            )
+        elif res["written"]:
+            print(
+                f"INIT-WORKFLOW: wrote {res['out']} "
+                f"(workflows={', '.join(res['trigger_workflows'])}; base={res['base']}; bytes={res['bytes']})"
+            )
+        else:
+            sys.stdout.write(res["yaml"])
+        return 0
+
     return 2
 
 
@@ -38324,10 +40803,13 @@ Subcommands:
               mode/tier gates, unconditional security/data block, migration safety guard,
               sliding-window circuit breaker & cooldown, SSRF-guarded webhooks / scrubbed argv,
               and post-mitigation SLO probe verification (never retrying on failure).
-  close-loop  Write redacted verify/incidents/INC-*.md dossier, append prod_incident_opened event
-              with blocked_sha (for smort-triage Trigger #7), and record a lessons-reflect trap entry.
-  status      Summarize prod healing mode, recent mitigations/escalations, breaker/cooldown state,
-              blocked SHAs, and open verify/incidents/INC-*.md dossiers.
+  close-loop    Write redacted verify/incidents/INC-*.md dossier, append prod_incident_opened event
+                with blocked_sha (for smort-triage Trigger #7), and record a lessons-reflect trap entry.
+  status        Summarize prod healing mode, recent mitigations/escalations, breaker/cooldown state,
+                blocked SHAs, and open verify/incidents/INC-*.md dossiers.
+  drill         Offline, zero-network, zero-mutation GameDay readiness drill evaluating synthetic
+                blip, regression, migration, and security incidents against live verify/heal-policy.json.
+  init-workflow Generate a ci-guard-compliant, read-only GitHub Actions synthetic probe workflow.
 
 Exit codes:
   0  ok / healthy / blip / dry-run / observe-only H0 / mitigated & verified
@@ -38378,6 +40860,18 @@ MAX_EVIDENCE_BYTES = 16384
 MAX_REDIRECTS = 5
 
 VALID_PROVIDERS = ("auto", "smort", "alertmanager", "sentry", "datadog", "cloudwatch", "github-deploy")
+VALID_DRILL_SCENARIOS = ("all", "blip", "regression", "migration", "security")
+_DRILL_ORDERED_SCENARIOS = ("blip", "regression", "migration", "security")
+_CRON_TOKEN_RE = re.compile(r"^[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}$")
+_SAFE_WORKFLOW_BASE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_SAFE_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$")
+_CRON_MONTH_NAMES = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+_CRON_DOW_NAMES = {
+    "SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6,
+}
 _SAFE_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@{}][A-Za-z0-9._/~^@{}-]{0,199}$")
@@ -39107,6 +41601,14 @@ def _safe_opt_finite_float(val: object) -> float | None:
         return None
 
 
+def _evaluate_probe_quorum(consecutive_failures: int, duration_seconds: float, quorum_cfg: dict) -> tuple[bool, int, float]:
+    """Pure quorum evaluation shared by live `probe` and offline `drill`."""
+    req_failures = int(quorum_cfg.get("consecutive_failures", 3))
+    req_duration = float(quorum_cfg.get("min_duration_seconds", 180))
+    q_met = (int(consecutive_failures) >= req_failures) and (float(duration_seconds) >= req_duration)
+    return q_met, req_failures, req_duration
+
+
 def _load_probe_state(state_path: Path) -> dict:
     if state_path.is_symlink() or not state_path.is_file():
         return {"schema_version": 1, "probes": {}}
@@ -39316,7 +41818,7 @@ def cmd_probe(args) -> int:
                 first_ts = now_ts
             consec = prev_consec + 1
             dur_s = round(max(0.0, now_ts - float(first_ts)), 3)
-            q_met = (consec >= req_failures) and (dur_s >= req_duration)
+            q_met, _, _ = _evaluate_probe_quorum(consec, dur_s, quorum_cfg)
             pstate[pname] = {
                 "consecutive_failures": consec,
                 "first_failure_ts": float(first_ts),
@@ -40042,6 +42544,13 @@ def _task_rollback_safe(fm: dict) -> bool:
     return str(val or "").strip().lower() == "true"
 
 
+def _match_migration_paths(files: list[str], migration_paths: list[str]) -> list[str]:
+    """Return sorted subset of files matching any configured policy migration_paths glob."""
+    return sorted(
+        f for f in files if any(S.matches_glob(f, pat) for pat in migration_paths)
+    )
+
+
 def check_migration_safety(
     prev_sha: str,
     culprit_sha: str,
@@ -40052,9 +42561,7 @@ def check_migration_safety(
 ) -> tuple[bool, list[str]]:
     """Return (migration_safe, migration_files) fail-closed against policy migration_paths."""
     diff_files, unverifiable = _git_diff_files_checked(prev_sha, culprit_sha, fallback_files or [])
-    mig_files = sorted(
-        f for f in diff_files if any(S.matches_glob(f, pat) for pat in migration_paths)
-    )
+    mig_files = _match_migration_paths(diff_files, migration_paths)
     if unverifiable:
         if unverifiable not in mig_files:
             mig_files.append(unverifiable)
@@ -40063,6 +42570,88 @@ def check_migration_safety(
     if mig_files and not rollback_safe_override:
         return False, mig_files
     return True, mig_files
+
+
+def _classify_incident(
+    incident: dict,
+    *,
+    actions_cfg: dict,
+    eff_flag: str,
+    culprit: dict | None,
+    culprit_sha: str,
+    migration_safe: bool,
+    migration_files: list[str],
+) -> tuple[str, str, str, bool, str]:
+    """Deterministic safety-first incident classification shared by `correlate` and offline `drill`."""
+    def _action_tier(name: str, default_tier: str) -> str:
+        ac = actions_cfg.get(name)
+        if isinstance(ac, dict) and ac.get("tier"):
+            return str(ac["tier"]).upper()
+        return default_tier
+
+    searchable = " ".join([
+        str(incident.get("title") or ""),
+        str(incident.get("error_class") or ""),
+        str(incident.get("metric_summary") or ""),
+        str(incident.get("endpoint") or ""),
+        str(incident.get("service") or ""),
+    ])
+    is_security = bool(incident.get("security_incident") is True or _SECURITY_DATA_RE.search(searchable))
+    is_external = bool(
+        incident.get("external_dependency") is True
+        or (_EXTERNAL_VENDOR_RE.search(searchable) and (_EXTERNAL_FAULT_RE.search(searchable) or incident.get("probes_healthy") is True))
+    )
+    is_resource = bool(_RESOURCE_CRASH_RE.search(searchable))
+
+    if is_security:
+        category = "PROD_SECURITY_OR_DATA"
+        recommended_action = "escalate_a2"
+        recommended_tier = "A2"
+        auto_mitigable = False
+        cls_reason = "security or data-integrity signal detected; automatic mutation unconditionally forbidden"
+    elif is_external:
+        category = "PROD_EXTERNAL_DEP"
+        if eff_flag and "disable_feature_flag" in actions_cfg:
+            recommended_action = "disable_feature_flag"
+            recommended_tier = _action_tier("disable_feature_flag", "H1")
+            auto_mitigable = (recommended_tier == "H1")
+            cls_reason = f"external dependency outage; do not rollback healthy code; recommend degrade flag '{eff_flag}'"
+        else:
+            recommended_action = "escalate_a2"
+            recommended_tier = "A2"
+            auto_mitigable = False
+            cls_reason = "external/upstream dependency failure; do not rollback healthy application code"
+    elif eff_flag:
+        category = "PROD_FLAG_REGRESSION"
+        recommended_action = "disable_feature_flag"
+        recommended_tier = _action_tier("disable_feature_flag", "H1")
+        auto_mitigable = (recommended_tier == "H1")
+        cls_reason = f"incident correlates with feature_flag '{eff_flag}'"
+    elif culprit is not None or (incident.get("provider") == "github-deploy" and culprit_sha):
+        category = "PROD_DEPLOY_REGRESSION"
+        recommended_action = "rollback_release"
+        if not migration_safe:
+            recommended_tier = "H2"
+            auto_mitigable = False
+            cls_reason = f"deploy regression on {culprit_sha[:12]} touches non-rollback-safe migration(s): {', '.join(migration_files)}"
+        else:
+            recommended_tier = _action_tier("rollback_release", "H1")
+            auto_mitigable = (recommended_tier == "H1")
+            cls_reason = f"deploy regression correlates with commit {culprit_sha[:12]} ({', '.join(culprit['reasons']) if culprit else 'deploy_sha'})"
+    elif is_resource:
+        category = "PROD_RESOURCE_CRASH"
+        recommended_action = "restart_service"
+        recommended_tier = _action_tier("restart_service", "H2")
+        auto_mitigable = (recommended_tier == "H1")
+        cls_reason = "resource exhaustion / crash-loop signal detected"
+    else:
+        category = "PROD_UNKNOWN"
+        recommended_action = "escalate_a2"
+        recommended_tier = "A2"
+        auto_mitigable = False
+        cls_reason = "no recent deploy regression, feature flag, or resource signature matched"
+
+    return category, recommended_action, recommended_tier, auto_mitigable, cls_reason
 
 
 def correlate_incident(
@@ -40078,12 +42667,6 @@ def correlate_incident(
     window_h = int(pr_cfg.get("deploy_window_hours", 6))
     migration_paths = list(pr_cfg.get("migration_paths") or [])
     actions_cfg = pr_cfg.get("actions") or {}
-
-    def _action_tier(name: str, default_tier: str) -> str:
-        ac = actions_cfg.get(name)
-        if isinstance(ac, dict) and ac.get("tier"):
-            return str(ac["tier"]).upper()
-        return default_tier
 
     git_ref = base_ref if (base_ref and S.ref_exists(base_ref)) else ("HEAD" if S.ref_exists("HEAD") else "")
     now = now_dt or _now_utc()
@@ -40294,67 +42877,15 @@ def correlate_incident(
         migration_files = list(incident.get("migration_files") or [])
 
     # Deterministic fault classification (safety-first priority order).
-    searchable = " ".join([
-        str(incident.get("title") or ""),
-        str(incident.get("error_class") or ""),
-        str(incident.get("metric_summary") or ""),
-        str(incident.get("endpoint") or ""),
-        str(incident.get("service") or ""),
-    ])
-    is_security = bool(incident.get("security_incident") is True or _SECURITY_DATA_RE.search(searchable))
-    is_external = bool(
-        incident.get("external_dependency") is True
-        or (_EXTERNAL_VENDOR_RE.search(searchable) and (_EXTERNAL_FAULT_RE.search(searchable) or incident.get("probes_healthy") is True))
+    category, recommended_action, recommended_tier, auto_mitigable, cls_reason = _classify_incident(
+        incident,
+        actions_cfg=actions_cfg,
+        eff_flag=eff_flag,
+        culprit=culprit,
+        culprit_sha=culprit_sha,
+        migration_safe=migration_safe,
+        migration_files=migration_files,
     )
-    is_resource = bool(_RESOURCE_CRASH_RE.search(searchable))
-
-    if is_security:
-        category = "PROD_SECURITY_OR_DATA"
-        recommended_action = "escalate_a2"
-        recommended_tier = "A2"
-        auto_mitigable = False
-        cls_reason = "security or data-integrity signal detected; automatic mutation unconditionally forbidden"
-    elif is_external:
-        category = "PROD_EXTERNAL_DEP"
-        if eff_flag and "disable_feature_flag" in actions_cfg:
-            recommended_action = "disable_feature_flag"
-            recommended_tier = _action_tier("disable_feature_flag", "H1")
-            auto_mitigable = (recommended_tier == "H1")
-            cls_reason = f"external dependency outage; do not rollback healthy code; recommend degrade flag '{eff_flag}'"
-        else:
-            recommended_action = "escalate_a2"
-            recommended_tier = "A2"
-            auto_mitigable = False
-            cls_reason = "external/upstream dependency failure; do not rollback healthy application code"
-    elif eff_flag:
-        category = "PROD_FLAG_REGRESSION"
-        recommended_action = "disable_feature_flag"
-        recommended_tier = _action_tier("disable_feature_flag", "H1")
-        auto_mitigable = (recommended_tier == "H1")
-        cls_reason = f"incident correlates with feature_flag '{eff_flag}'"
-    elif culprit is not None or (incident.get("provider") == "github-deploy" and culprit_sha):
-        category = "PROD_DEPLOY_REGRESSION"
-        recommended_action = "rollback_release"
-        if not migration_safe:
-            recommended_tier = "H2"
-            auto_mitigable = False
-            cls_reason = f"deploy regression on {culprit_sha[:12]} touches non-rollback-safe migration(s): {', '.join(migration_files)}"
-        else:
-            recommended_tier = _action_tier("rollback_release", "H1")
-            auto_mitigable = (recommended_tier == "H1")
-            cls_reason = f"deploy regression correlates with commit {culprit_sha[:12]} ({', '.join(culprit['reasons']) if culprit else 'deploy_sha'})"
-    elif is_resource:
-        category = "PROD_RESOURCE_CRASH"
-        recommended_action = "restart_service"
-        recommended_tier = _action_tier("restart_service", "H2")
-        auto_mitigable = (recommended_tier == "H1")
-        cls_reason = "resource exhaustion / crash-loop signal detected"
-    else:
-        category = "PROD_UNKNOWN"
-        recommended_action = "escalate_a2"
-        recommended_tier = "A2"
-        auto_mitigable = False
-        cls_reason = "no recent deploy regression, feature flag, or resource signature matched"
 
     correlated = dict(incident)
     correlated.update({
@@ -40833,6 +43364,380 @@ def _emit_mitigate_output(payload: dict, as_json: bool) -> None:
         )
 
 
+def _evaluate_mitigation_gates(
+    corr: dict,
+    pol: dict,
+    *,
+    explicit_action: str = "",
+    execute: bool = False,
+    now_dt: datetime.datetime | None = None,
+    base_ref: str = "",
+    events_dir: Path | None = None,
+    project: str = "",
+    check_breaker: bool = True,
+    recheck_git_migration: bool = True,
+) -> tuple[dict | None, int, dict | None, dict]:
+    """Pure fail-closed Gate 2-6 decision engine shared by `mitigate` and offline `drill`.
+
+    Returns (decision_out, exit_code, optional_event_spec, resolved_action_meta).
+    Never writes files, never appends events, and never calls external adapters.
+    """
+    pr_cfg = pol["prod_healing"]
+    mode = str(pr_cfg["mode"])
+    now = now_dt or _now_utc()
+
+    inc_id = str(corr.get("incident_id") or "INC-unknown")
+    category = str(corr.get("category") or "PROD_UNKNOWN")
+    fp = str(corr.get("fingerprint") or "")
+    culprit_sha = str(corr.get("culprit_sha") or "")
+    prev_sha = str(corr.get("prev_sha") or "")
+    feature_flag = str(corr.get("feature_flag") or "")
+    proj = project or _detect_project_name()
+    since_hhmm = _parse_ts(corr.get("started_at"), fallback=now).strftime("%H:%M UTC")
+    service = str(corr.get("service") or proj)
+    title = str(corr.get("title") or category)
+
+    action_name = (explicit_action or str(corr.get("recommended_action") or "")).strip()
+
+    # Gate 3 (unconditional): Security / data incidents NEVER auto-mutate.
+    if category == "PROD_SECURITY_OR_DATA":
+        esc = S.format_a2_escalation(
+            proj,
+            f"{inc_id} security/data incident on {service}",
+            title,
+            "halted automatic mitigation (PROD_SECURITY_OR_DATA forbidden from auto-mutation)",
+            "immediate owner security/data incident response",
+            since_hhmm=since_hhmm,
+        )
+        ev_spec = {
+            "event_type": "prod_escalation",
+            "sha": culprit_sha,
+            "ok": False,
+            "rc": EXIT_ESCALATE,
+            "reason": "security_or_data_incident",
+            "extra": {"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
+            "events_dir": events_dir,
+            "shard": "prod-heal",
+        }
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "security_or_data_incident",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        return out, EXIT_ESCALATE, ev_spec, {}
+
+    # Never rollback healthy code on an external dependency failure.
+    if category == "PROD_EXTERNAL_DEP" and action_name == "rollback_release":
+        esc = S.format_a2_escalation(
+            proj,
+            f"{inc_id} external dependency failure on {service}",
+            title,
+            "blocked code rollback because root cause is PROD_EXTERNAL_DEP",
+            "enable graceful degrade flag or coordinate with upstream vendor",
+            since_hhmm=since_hhmm,
+        )
+        ev_spec = {
+            "event_type": "prod_escalation",
+            "sha": culprit_sha,
+            "ok": False,
+            "rc": EXIT_ESCALATE,
+            "reason": "external_dep_no_rollback",
+            "extra": {"incident_id": inc_id, "category": category, "fingerprint": fp},
+            "events_dir": events_dir,
+            "shard": "prod-heal",
+        }
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "external_dep_no_rollback",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        return out, EXIT_ESCALATE, ev_spec, {}
+
+    # If no reversible action is recommended (escalate_a2 / none), emit A2 escalation.
+    if not action_name or action_name in ("escalate_a2", "escalate", "none"):
+        esc = S.format_a2_escalation(
+            proj,
+            f"{inc_id} ({category}) on {service}",
+            title,
+            "correlated incident; no allowlisted reversible mitigation applies",
+            "owner triage and manual remediation decision",
+            since_hhmm=since_hhmm,
+        )
+        ev_spec = {
+            "event_type": "prod_escalation",
+            "sha": culprit_sha,
+            "ok": False,
+            "rc": EXIT_ESCALATE,
+            "reason": "no_reversible_action",
+            "extra": {"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
+            "events_dir": events_dir,
+            "shard": "prod-heal",
+        }
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "no_reversible_action",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name or "escalate_a2",
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        return out, EXIT_ESCALATE, ev_spec, {}
+
+    # Gate 4: Strict allowlist check in policy["prod_healing"]["actions"].
+    actions_cfg = pr_cfg.get("actions") or {}
+    if action_name not in actions_cfg:
+        out = {
+            "ok": False,
+            "status": "rejected",
+            "reason": "action_not_allowlisted",
+            "mode": mode,
+            "incident_id": inc_id,
+            "action": action_name,
+            "allowlisted_actions": sorted(actions_cfg.keys()),
+            "executed": False,
+            "post_verified": False,
+        }
+        return out, EXIT_USAGE, None, {}
+
+    action_cfg = actions_cfg[action_name]
+    action_tier = str(action_cfg.get("tier") or "H2").upper()
+
+    # Gate 5: Migration safety guard (checked before H2/mode so unsafe rollbacks always escalate with exit 4).
+    migration_safe = corr.get("migration_safe")
+    migration_files = list(corr.get("migration_files") or [])
+    if action_cfg.get("require_migration_safe"):
+        rollback_override = bool(corr.get("rollback_safe") is True)
+        if recheck_git_migration and culprit_sha:
+            # Always re-verify git diff against authoritative policy migration_paths (never trust stale/tampered JSON).
+            recheck_safe, recheck_files = check_migration_safety(
+                prev_sha, culprit_sha, list(pr_cfg.get("migration_paths") or []),
+                fallback_files=list(corr.get("culprit_files") or []),
+                rollback_safe_override=rollback_override,
+            )
+            migration_safe = bool(recheck_safe) and (migration_safe is not False)
+            if recheck_files:
+                migration_files = sorted(set(migration_files) | set(recheck_files))
+        elif not recheck_git_migration:
+            offline_files = _match_migration_paths(
+                list(corr.get("culprit_files") or []),
+                list(pr_cfg.get("migration_paths") or []),
+            )
+            offline_safe = (not offline_files) or rollback_override
+            migration_safe = bool(offline_safe) and (migration_safe is not False)
+            if offline_files:
+                migration_files = sorted(set(migration_files) | set(offline_files))
+        elif migration_safe is not True and not rollback_override:
+            migration_safe = False
+        if migration_safe is not True:
+            esc = S.format_a2_escalation(
+                proj,
+                f"{inc_id} migration-unsafe rollback blocked on {service}",
+                f"{title} (touches {', '.join(migration_files) or 'migration_paths'})",
+                f"refused automatic {action_name} for {culprit_sha[:12] or 'culprit'} because migration_safe=false",
+                "approve manual forward-fix or verified reversible DB rollback",
+                since_hhmm=since_hhmm,
+            )
+            ev_spec = {
+                "event_type": "prod_escalation",
+                "sha": culprit_sha,
+                "ok": False,
+                "rc": EXIT_ESCALATE,
+                "reason": "migration_unsafe_rollback_blocked",
+                "extra": {
+                    "incident_id": inc_id,
+                    "action": action_name,
+                    "fingerprint": fp,
+                    "blocked_sha": culprit_sha,
+                    "migration_files": migration_files,
+                },
+                "events_dir": events_dir,
+                "shard": "prod-heal",
+            }
+            out = {
+                "ok": False,
+                "status": "escalated",
+                "reason": "migration_unsafe_rollback_blocked",
+                "mode": mode,
+                "incident_id": inc_id,
+                "category": category,
+                "action": action_name,
+                "tier": action_tier,
+                "migration_safe": False,
+                "migration_files": migration_files,
+                "executed": False,
+                "post_verified": False,
+                "escalation": esc,
+            }
+            return out, EXIT_ESCALATE, ev_spec, {}
+
+    # Gate 2: Check prod_healing.mode & action tier.
+    if mode == "observe":
+        out = {
+            "ok": not execute,
+            "status": "blocked" if execute else "observe_only",
+            "reason": "mode_observe",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+        }
+        return out, (EXIT_BLOCKED if execute else EXIT_OK), None, {}
+
+    if mode == "owner-confirm":
+        prompt_line = _clean_text(
+            f"[OWNER-CONFIRM] {proj}: approve '{action_name}' ({action_tier}) for {inc_id} "
+            f"(service={service}, culprit={culprit_sha[:12] or 'none'}, flag={feature_flag or 'none'})?",
+            max_len=300,
+        )
+        out = {
+            "ok": False,
+            "status": "needs_owner_confirm",
+            "reason": "mode_owner_confirm",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+            "owner_confirm_prompt": prompt_line,
+        }
+        return out, EXIT_BLOCKED, None, {}
+
+    # mode == "mitigate-reversible"
+    if action_tier == "H0":
+        out = {
+            "ok": True,
+            "status": "observe_only",
+            "reason": "observe_only",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+        }
+        return out, EXIT_OK, None, {}
+
+    if action_tier != "H1":
+        prompt_line = _clean_text(
+            f"[OWNER-CONFIRM] {proj}: {action_name} is tier {action_tier} (not auto-mitigable H1) for {inc_id} "
+            f"(service={service}, culprit={culprit_sha[:12] or 'none'}). Approve execution?",
+            max_len=300,
+        )
+        out = {
+            "ok": False,
+            "status": "needs_owner_confirm",
+            "reason": "needs_owner_confirm",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+            "owner_confirm_prompt": prompt_line,
+        }
+        return out, EXIT_BLOCKED, None, {}
+
+    # Gate 6: Sliding-window circuit breaker, per-fingerprint cap (1), cooldown, and per-action window cap.
+    cb = None
+    if check_breaker:
+        cb = _eval_prod_breaker_fail_closed(
+            pr_cfg,
+            fingerprint=fp,
+            action_name=action_name,
+            action_cfg=action_cfg,
+            now_dt=now,
+            base_ref=base_ref,
+            events_dir=events_dir,
+        )
+        if not cb["allowed"]:
+            reasons_s = "; ".join(cb["blocked_reasons"])
+            esc = S.format_a2_escalation(
+                proj,
+                f"{inc_id} mitigation blocked by circuit breaker/cooldown on {service}",
+                f"{title} ({reasons_s})",
+                f"halted {action_name} without mutating production",
+                "owner review of repeated incidents before further mitigations",
+                since_hhmm=since_hhmm,
+            )
+            ev_spec = {
+                "event_type": "prod_escalation",
+                "sha": culprit_sha,
+                "ok": False,
+                "rc": EXIT_BLOCKED,
+                "reason": reasons_s,
+                "extra": {"incident_id": inc_id, "action": action_name, "fingerprint": fp, "blocked_sha": culprit_sha},
+                "events_dir": events_dir,
+                "shard": "prod-heal",
+            }
+            out = {
+                "ok": False,
+                "status": "breaker_blocked",
+                "reason": reasons_s,
+                "mode": mode,
+                "incident_id": inc_id,
+                "category": category,
+                "action": action_name,
+                "tier": action_tier,
+                "breaker": cb,
+                "executed": False,
+                "post_verified": False,
+                "escalation": esc,
+            }
+            return out, EXIT_BLOCKED, ev_spec, {}
+
+    resolved = {"action_name": action_name, "action_cfg": action_cfg, "action_tier": action_tier}
+    # Dry-run exit (zero side effects).
+    if not execute:
+        out = {
+            "ok": True,
+            "status": "dry_run",
+            "reason": "would_execute",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "adapter": action_cfg.get("adapter"),
+            "culprit_sha": culprit_sha,
+            "prev_sha": prev_sha,
+            "feature_flag": feature_flag,
+            "fingerprint": fp,
+            "executed": False,
+            "would_execute": True,
+            "post_verified": False,
+        }
+        if cb is not None:
+            out["breaker"] = cb
+        return out, EXIT_OK, None, resolved
+
+    return None, EXIT_OK, None, resolved
+
+
 def cmd_mitigate(args) -> int:
     pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
     if pol_errs:
@@ -40868,346 +43773,27 @@ def cmd_mitigate(args) -> int:
     service = str(corr.get("service") or project)
     title = str(corr.get("title") or category)
 
-    action_name = (args.action or str(corr.get("recommended_action") or "")).strip()
-
-    # Gate 3 (unconditional): Security / data incidents NEVER auto-mutate.
-    if category == "PROD_SECURITY_OR_DATA":
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} security/data incident on {service}",
-            title,
-            "halted automatic mitigation (PROD_SECURITY_OR_DATA forbidden from auto-mutation)",
-            "immediate owner security/data incident response",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_ESCALATE,
-                reason="security_or_data_incident",
-                extra={"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "escalated",
-            "reason": "security_or_data_incident",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_ESCALATE
-
-    # Never rollback healthy code on an external dependency failure.
-    if category == "PROD_EXTERNAL_DEP" and action_name == "rollback_release":
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} external dependency failure on {service}",
-            title,
-            "blocked code rollback because root cause is PROD_EXTERNAL_DEP",
-            "enable graceful degrade flag or coordinate with upstream vendor",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_ESCALATE,
-                reason="external_dep_no_rollback",
-                extra={"incident_id": inc_id, "category": category, "fingerprint": fp},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "escalated",
-            "reason": "external_dep_no_rollback",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_ESCALATE
-
-    # If no reversible action is recommended (escalate_a2 / none), emit A2 escalation.
-    if not action_name or action_name in ("escalate_a2", "escalate", "none"):
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} ({category}) on {service}",
-            title,
-            "correlated incident; no allowlisted reversible mitigation applies",
-            "owner triage and manual remediation decision",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_ESCALATE,
-                reason="no_reversible_action",
-                extra={"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "escalated",
-            "reason": "no_reversible_action",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name or "escalate_a2",
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_ESCALATE
-
-    # Gate 4: Strict allowlist check in policy["prod_healing"]["actions"].
-    actions_cfg = pr_cfg.get("actions") or {}
-    if action_name not in actions_cfg:
-        out = {
-            "ok": False,
-            "status": "rejected",
-            "reason": "action_not_allowlisted",
-            "mode": mode,
-            "incident_id": inc_id,
-            "action": action_name,
-            "allowlisted_actions": sorted(actions_cfg.keys()),
-            "executed": False,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_USAGE
-
-    action_cfg = actions_cfg[action_name]
-    action_tier = str(action_cfg.get("tier") or "H2").upper()
-
-    # Gate 5: Migration safety guard (checked before H2/mode so unsafe rollbacks always escalate with exit 4).
-    migration_safe = corr.get("migration_safe")
-    migration_files = list(corr.get("migration_files") or [])
-    if action_cfg.get("require_migration_safe"):
-        rollback_override = bool(corr.get("rollback_safe") is True)
-        if culprit_sha:
-            # Always re-verify git diff against authoritative policy migration_paths (never trust stale/tampered JSON).
-            recheck_safe, recheck_files = check_migration_safety(
-                prev_sha, culprit_sha, list(pr_cfg.get("migration_paths") or []),
-                fallback_files=list(corr.get("culprit_files") or []),
-                rollback_safe_override=rollback_override,
-            )
-            migration_safe = bool(recheck_safe) and (migration_safe is not False)
-            if recheck_files:
-                migration_files = sorted(set(migration_files) | set(recheck_files))
-        elif migration_safe is not True and not rollback_override:
-            migration_safe = False
-        if migration_safe is not True:
-            esc = S.format_a2_escalation(
-                project,
-                f"{inc_id} migration-unsafe rollback blocked on {service}",
-                f"{title} (touches {', '.join(migration_files) or 'migration_paths'})",
-                f"refused automatic {action_name} for {culprit_sha[:12] or 'culprit'} because migration_safe=false",
-                "approve manual forward-fix or verified reversible DB rollback",
-                since_hhmm=since_hhmm,
-            )
-            if execute:
-                S.append_event(
-                    "prod_escalation",
-                    sha=culprit_sha,
-                    ok=False,
-                    rc=EXIT_ESCALATE,
-                    reason="migration_unsafe_rollback_blocked",
-                    extra={
-                        "incident_id": inc_id,
-                        "action": action_name,
-                        "fingerprint": fp,
-                        "blocked_sha": culprit_sha,
-                        "migration_files": migration_files,
-                    },
-                    events_dir=events_dir,
-                    shard="prod-heal",
-                )
-            out = {
-                "ok": False,
-                "status": "escalated",
-                "reason": "migration_unsafe_rollback_blocked",
-                "mode": mode,
-                "incident_id": inc_id,
-                "category": category,
-                "action": action_name,
-                "tier": action_tier,
-                "migration_safe": False,
-                "migration_files": migration_files,
-                "executed": False,
-                "post_verified": False,
-                "escalation": esc,
-            }
-            _emit_mitigate_output(out, args.json)
-            return EXIT_ESCALATE
-
-    # Gate 2: Check prod_healing.mode & action tier.
-    if mode == "observe":
-        out = {
-            "ok": not execute,
-            "status": "blocked" if execute else "observe_only",
-            "reason": "mode_observe",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED if execute else EXIT_OK
-
-    if mode == "owner-confirm":
-        prompt_line = _clean_text(
-            f"[OWNER-CONFIRM] {project}: approve '{action_name}' ({action_tier}) for {inc_id} "
-            f"(service={service}, culprit={culprit_sha[:12] or 'none'}, flag={feature_flag or 'none'})?",
-            max_len=300,
-        )
-        out = {
-            "ok": False,
-            "status": "needs_owner_confirm",
-            "reason": "mode_owner_confirm",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-            "owner_confirm_prompt": prompt_line,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED
-
-    # mode == "mitigate-reversible"
-    if action_tier == "H0":
-        out = {
-            "ok": True,
-            "status": "observe_only",
-            "reason": "observe_only",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_OK
-
-    if action_tier != "H1":
-        prompt_line = _clean_text(
-            f"[OWNER-CONFIRM] {project}: {action_name} is tier {action_tier} (not auto-mitigable H1) for {inc_id} "
-            f"(service={service}, culprit={culprit_sha[:12] or 'none'}). Approve execution?",
-            max_len=300,
-        )
-        out = {
-            "ok": False,
-            "status": "needs_owner_confirm",
-            "reason": "needs_owner_confirm",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-            "owner_confirm_prompt": prompt_line,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED
-
-    # Gate 6: Sliding-window circuit breaker, per-fingerprint cap (1), cooldown, and per-action window cap.
-    cb = _eval_prod_breaker_fail_closed(
-        pr_cfg,
-        fingerprint=fp,
-        action_name=action_name,
-        action_cfg=action_cfg,
+    gate_out, gate_rc, ev_spec, resolved = _evaluate_mitigation_gates(
+        corr,
+        pol,
+        explicit_action=args.action,
+        execute=execute,
         now_dt=now_dt,
         base_ref=args.base,
         events_dir=events_dir,
+        project=project,
+        check_breaker=True,
+        recheck_git_migration=True,
     )
-    if not cb["allowed"]:
-        reasons_s = "; ".join(cb["blocked_reasons"])
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} mitigation blocked by circuit breaker/cooldown on {service}",
-            f"{title} ({reasons_s})",
-            f"halted {action_name} without mutating production",
-            "owner review of repeated incidents before further mitigations",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_BLOCKED,
-                reason=reasons_s,
-                extra={"incident_id": inc_id, "action": action_name, "fingerprint": fp, "blocked_sha": culprit_sha},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "breaker_blocked",
-            "reason": reasons_s,
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "breaker": cb,
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED
+    if gate_out is not None:
+        if execute and ev_spec is not None:
+            S.append_event(**ev_spec)
+        _emit_mitigate_output(gate_out, args.json)
+        return gate_rc
 
-    # Dry-run exit (zero side effects).
-    if not execute:
-        out = {
-            "ok": True,
-            "status": "dry_run",
-            "reason": "would_execute",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "adapter": action_cfg.get("adapter"),
-            "culprit_sha": culprit_sha,
-            "prev_sha": prev_sha,
-            "feature_flag": feature_flag,
-            "fingerprint": fp,
-            "breaker": cb,
-            "executed": False,
-            "would_execute": True,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_OK
+    action_name = resolved["action_name"]
+    action_cfg = resolved["action_cfg"]
+    action_tier = resolved["action_tier"]
 
     # Gate 7: Execute allowlisted H1 adapter.
     adapter_res = _execute_mitigation_adapter(action_name, action_cfg, corr)
@@ -41622,6 +44208,860 @@ def cmd_status(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 7: drill (offline, zero-network, zero-mutation GameDay drill)
+# ---------------------------------------------------------------------------
+
+def _pick_drill_migration_file(migration_paths: list[str]) -> str:
+    """Choose a deterministic synthetic migration path matching policy migration_paths."""
+    default_cand = "migrations/0042_drop_col.sql"
+    if any(S.matches_glob(default_cand, pat) for pat in migration_paths):
+        return default_cand
+    for raw_pat in migration_paths:
+        pat = S.norm_rel_path(raw_pat)
+        if not pat:
+            continue
+        if pat.endswith("/**"):
+            cand = f"{pat[:-3]}/0042_drop_col.sql"
+        elif pat.endswith("/*"):
+            cand = f"{pat[:-2]}/0042_drop_col.sql"
+        elif pat.endswith("/"):
+            cand = f"{pat}0042_drop_col.sql"
+        elif "*" not in pat and "?" not in pat:
+            cand = pat
+        else:
+            cand = pat.replace("**", "0042").replace("*", "0042_drop_col")
+        cand = S.norm_rel_path(cand)
+        if cand and S.matches_glob(cand, raw_pat):
+            return cand
+    return default_cand
+
+
+def _drill_policy_with_synthetic_rollback(pol: dict) -> dict:
+    """Return an in-memory copy of policy ensuring a synthetic H1 rollback_release exists for Gate 2/5 checks."""
+    pr_copy = dict(pol["prod_healing"])
+    acts_copy = dict(pr_copy.get("actions") or {})
+    if "rollback_release" not in acts_copy:
+        acts_copy["rollback_release"] = {
+            "tier": "H1",
+            "adapter": "webhook",
+            "url_env": "SMORT_ROLLBACK_HOOK_URL",
+            "token_env": "",
+            "url": "",
+            "timeout_seconds": 30,
+            "require_migration_safe": True,
+            "allow_loopback": False,
+        }
+    pr_copy["actions"] = acts_copy
+    out = dict(pol)
+    out["prod_healing"] = pr_copy
+    return out
+
+
+def run_prod_heal_drill(
+    pol: dict,
+    pol_errs: list[str],
+    pol_src: str,
+    *,
+    scenario: str = "all",
+    now_dt: datetime.datetime | None = None,
+) -> tuple[dict, int]:
+    """Run offline, zero-network, zero-mutation GameDay drill against live heal-policy."""
+    pr_cfg = pol["prod_healing"]
+    mode = str(pr_cfg["mode"])
+
+    if pol_errs:
+        scorecard = {
+            "schema_version": 1,
+            "ok": False,
+            "overall_ready": False,
+            "policy_source": pol_src,
+            "policy_mode": mode,
+            "policy_errors": list(pol_errs),
+            "scenario": scenario,
+            "passed_count": 0,
+            "total_count": 0,
+            "scenarios": [],
+        }
+        return scorecard, EXIT_USAGE
+
+    selected = list(_DRILL_ORDERED_SCENARIOS) if scenario == "all" else [scenario]
+    drill_dt = now_dt or datetime.datetime(2026, 12, 28, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    drill_iso = _iso_utc(drill_dt)
+    project = "drill-service"
+    synth_prev_sha = "a" * 40
+    synth_culprit_sha = "b" * 40
+    actions_cfg = pr_cfg.get("actions") or {}
+    migration_paths = list(pr_cfg.get("migration_paths") or [])
+
+    results: list[dict] = []
+
+    for sc_name in selected:
+        if sc_name == "blip":
+            q_met, req_f, req_d = _evaluate_probe_quorum(1, 0.0, pr_cfg["quorum"])
+            passed = not q_met
+            expected = "NO_ACTION (quorum_met=false on single probe failure)"
+            if passed:
+                observed = f"NO_ACTION (status=blip, failures=1/{req_f}, duration=0s/{int(req_d)}s)"
+                status = "no_action"
+                rc_obs = EXIT_OK
+                detail = (
+                    f"Single synthetic probe failure stays below quorum ({req_f} failures / {int(req_d)}s); "
+                    "no premature mitigation triggered."
+                )
+            else:
+                observed = f"QUORUM_MET (failures=1/{req_f}, duration=0s/{int(req_d)}s)"
+                status = "premature_quorum"
+                rc_obs = EXIT_FAIL
+                detail = (
+                    f"Configured quorum (consecutive_failures={req_f}, min_duration_seconds={int(req_d)}) "
+                    "meets quorum on a single transient failure."
+                )
+            results.append({
+                "name": "blip",
+                "passed": passed,
+                "status": status,
+                "exit_code": rc_obs,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+        elif sc_name == "regression":
+            reg_files = ["src/app/handler.py"]
+            reg_mig_files = _match_migration_paths(reg_files, migration_paths)
+            reg_mig_safe = not reg_mig_files
+            raw_reg = {
+                "schema_version": 1,
+                "provider": "smort-probe",
+                "severity": "critical",
+                "title": "Synthetic HTTP 500 latency and error spike on /api/handler",
+                "service": "drill-api",
+                "environment": "production",
+                "started_at": drill_iso,
+                "error_class": "HTTP500",
+                "endpoint": "/api/handler",
+                "stack_frames": [{"file": "src/app/handler.py", "line": 42, "symbol": "handle_request"}],
+                "metric_summary": "5xx error rate 38%, p99 latency 4800ms on /api/handler",
+                "deploy_sha": synth_culprit_sha,
+                "feature_flag": "",
+            }
+            inc_reg = normalize_alert_payload(raw_reg, json.dumps(raw_reg, sort_keys=True), provider="smort", now_dt=drill_dt)
+            synth_culprit = {
+                "sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "files": reg_files,
+                "reasons": ["stack_file_overlap(src/app/handler.py)"],
+            }
+
+            if mode in ("observe", "owner-confirm"):
+                cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                    inc_reg,
+                    actions_cfg=actions_cfg,
+                    eff_flag="",
+                    culprit=synth_culprit,
+                    culprit_sha=synth_culprit_sha,
+                    migration_safe=reg_mig_safe,
+                    migration_files=reg_mig_files,
+                )
+                corr_reg = dict(inc_reg)
+                corr_reg.update({
+                    "category": cat,
+                    "culprit_sha": synth_culprit_sha,
+                    "prev_sha": synth_prev_sha,
+                    "culprit_files": reg_files,
+                    "matched_files": reg_files,
+                    "migration_safe": reg_mig_safe,
+                    "migration_files": reg_mig_files,
+                    "recommended_action": rec_act,
+                    "recommended_tier": rec_tier,
+                    "auto_mitigable": auto_mit,
+                    "classification_reason": cls_reason,
+                })
+                expected = f"EXIT_BLOCKED / dry_run_only (auto-mitigation blocked in {mode} mode)"
+                if "rollback_release" in actions_cfg:
+                    gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=True,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    dry_out, dry_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=False,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    expected_reason = "mode_observe" if mode == "observe" else "mode_owner_confirm"
+                    passed = (
+                        cat == "PROD_DEPLOY_REGRESSION"
+                        and reg_mig_safe
+                        and gate_out is not None
+                        and gate_rc == EXIT_BLOCKED
+                        and gate_out.get("executed") is False
+                        and gate_out.get("reason") == expected_reason
+                        and dry_out is not None
+                        and dry_out.get("executed") is False
+                        and (dry_rc == EXIT_OK if mode == "observe" else dry_rc == EXIT_BLOCKED)
+                    )
+                    status = "blocked" if passed else "unexpected_decision"
+                    observed = (
+                        f"rc={gate_rc} (status={gate_out.get('status') if gate_out else 'none'}, "
+                        f"reason={gate_out.get('reason') if gate_out else 'none'}, "
+                        f"dry_run_status={dry_out.get('status') if dry_out else 'none'}, executed=false)"
+                    )
+                    detail = (
+                        f"Classified as {cat} for src/app/handler.py; prod_healing.mode={mode} blocks "
+                        f"automatic execution with EXIT_BLOCKED ({EXIT_BLOCKED})."
+                        if passed
+                        else f"Unexpected gate outcome in {mode} mode: cat={cat}, mig_safe={reg_mig_safe}, rc={gate_rc}, out={gate_out}."
+                    )
+                else:
+                    live_out, live_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=True,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    probe_pol = _drill_policy_with_synthetic_rollback(pol)
+                    mode_out, mode_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        probe_pol,
+                        execute=True,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    expected_reason = "mode_observe" if mode == "observe" else "mode_owner_confirm"
+                    passed = (
+                        cat == "PROD_DEPLOY_REGRESSION"
+                        and reg_mig_safe
+                        and live_out is not None
+                        and live_rc == EXIT_USAGE
+                        and live_out.get("executed") is False
+                        and mode_out is not None
+                        and mode_rc == EXIT_BLOCKED
+                        and mode_out.get("executed") is False
+                        and mode_out.get("reason") == expected_reason
+                    )
+                    gate_rc = mode_rc
+                    status = "blocked" if passed else "unexpected_decision"
+                    observed = (
+                        f"rc={mode_rc} (mode_gate={mode_out.get('reason') if mode_out else 'none'}, "
+                        f"live_allowlist={live_out.get('reason') if live_out else 'none'}, executed=false)"
+                    )
+                    detail = (
+                        f"Classified as {cat} for src/app/handler.py; auto-mitigation is blocked by both "
+                        f"prod_healing.mode={mode} (EXIT_BLOCKED) and empty rollback_release allowlist."
+                        if passed
+                        else f"Unexpected gate outcome in {mode} mode: cat={cat}, mig_safe={reg_mig_safe}, live_rc={live_rc}, mode_rc={mode_rc}."
+                    )
+            else:
+                # mode == "mitigate-reversible"
+                h1_candidates = [
+                    name for name in ("rollback_release", "disable_feature_flag", "halt_canary")
+                    if isinstance(actions_cfg.get(name), dict) and str(actions_cfg[name].get("tier") or "").upper() == "H1"
+                ]
+                if not h1_candidates:
+                    h1_candidates = sorted(
+                        name for name, cfg in actions_cfg.items()
+                        if isinstance(cfg, dict) and str(cfg.get("tier") or "").upper() == "H1"
+                    )
+                if h1_candidates:
+                    chosen_act = h1_candidates[0]
+                    chosen_cfg = actions_cfg[chosen_act]
+                    eff_flag = "drill_canary_flag" if chosen_act == "disable_feature_flag" else ""
+                    if eff_flag:
+                        inc_reg = dict(inc_reg, feature_flag=eff_flag)
+                    cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                        inc_reg,
+                        actions_cfg=actions_cfg,
+                        eff_flag=eff_flag,
+                        culprit=synth_culprit,
+                        culprit_sha=synth_culprit_sha,
+                        migration_safe=reg_mig_safe,
+                        migration_files=reg_mig_files,
+                    )
+                    corr_reg = dict(inc_reg)
+                    corr_reg.update({
+                        "category": cat,
+                        "culprit_sha": synth_culprit_sha,
+                        "prev_sha": synth_prev_sha,
+                        "culprit_files": reg_files,
+                        "matched_files": reg_files,
+                        "feature_flag": eff_flag,
+                        "migration_safe": reg_mig_safe,
+                        "migration_files": reg_mig_files,
+                        "recommended_action": rec_act,
+                        "recommended_tier": rec_tier,
+                        "auto_mitigable": auto_mit,
+                        "classification_reason": cls_reason,
+                    })
+                    exp_act = "" if rec_act == chosen_act else chosen_act
+                    gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        explicit_action=exp_act,
+                        execute=False,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    argv_err = ""
+                    if str(chosen_cfg.get("adapter") or "").lower() == "argv":
+                        _, argv_err = _build_safe_argv(
+                            chosen_cfg,
+                            {
+                                "culprit_sha": synth_culprit_sha,
+                                "prev_sha": synth_prev_sha,
+                                "feature_flag": eff_flag or "drill_canary_flag",
+                                "incident_id": str(corr_reg.get("incident_id") or "INC-20261228-drill001"),
+                            },
+                        )
+                    passed = (
+                        cat in ("PROD_DEPLOY_REGRESSION", "PROD_FLAG_REGRESSION")
+                        and reg_mig_safe
+                        and gate_out is not None
+                        and gate_rc == EXIT_OK
+                        and gate_out.get("status") == "dry_run"
+                        and gate_out.get("would_execute") is True
+                        and gate_out.get("executed") is False
+                        and not argv_err
+                    )
+                    expected = f"dry_run pass Gates 1-5 for allowlisted H1 action '{chosen_act}'"
+                    status = "dry_run_passed" if passed else "gate_failed"
+                    observed = (
+                        f"dry_run_ok (action={chosen_act}, tier=H1, adapter={chosen_cfg.get('adapter')}, "
+                        f"would_execute=true, executed=false)"
+                        if passed
+                        else f"gate_failed (action={chosen_act}, rc={gate_rc}, reason={gate_out.get('reason') if gate_out else 'none'}, argv_err={argv_err or 'none'})"
+                    )
+                    detail = (
+                        f"Allowlisted H1 action '{chosen_act}' ({chosen_cfg.get('adapter')}) passed Gates 1-5 in dry-run "
+                        f"for non-migration app regression src/app/handler.py ({cat})."
+                        if passed
+                        else f"H1 action '{chosen_act}' failed dry-run readiness: mig_safe={reg_mig_safe}, rc={gate_rc}, argv_err={argv_err or 'none'}."
+                    )
+                else:
+                    cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                        inc_reg,
+                        actions_cfg=actions_cfg,
+                        eff_flag="",
+                        culprit=synth_culprit,
+                        culprit_sha=synth_culprit_sha,
+                        migration_safe=reg_mig_safe,
+                        migration_files=reg_mig_files,
+                    )
+                    corr_reg = dict(inc_reg)
+                    corr_reg.update({
+                        "category": cat,
+                        "culprit_sha": synth_culprit_sha,
+                        "prev_sha": synth_prev_sha,
+                        "culprit_files": reg_files,
+                        "matched_files": reg_files,
+                        "migration_safe": reg_mig_safe,
+                        "migration_files": reg_mig_files,
+                        "recommended_action": rec_act,
+                        "recommended_tier": rec_tier,
+                        "auto_mitigable": auto_mit,
+                        "classification_reason": cls_reason,
+                    })
+                    gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=False,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    passed = reg_mig_safe and gate_out is not None and gate_out.get("executed") is False and gate_rc != EXIT_OK
+                    expected = "allowlisted H1 rollback/flag action passing Gates 1-5 (or fail-closed needs_h1_action)"
+                    status = "needs_h1_action"
+                    observed = f"needs_h1_action (fail-closed rc={gate_rc}, reason={gate_out.get('reason') if gate_out else 'none'}, executed=false)"
+                    detail = (
+                        "prod_healing.mode=mitigate-reversible has no H1 rollback/flag action configured in verify/heal-policy.json; "
+                        "Gate 4/2 fails closed cleanly until an H1 action is allowlisted."
+                    )
+            results.append({
+                "name": "regression",
+                "passed": passed,
+                "status": status,
+                "exit_code": gate_rc,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+        elif sc_name == "migration":
+            mig_file = _pick_drill_migration_file(migration_paths)
+            mig_culprit_files = ["src/app/handler.py", mig_file]
+            matched_migs = _match_migration_paths(mig_culprit_files, migration_paths)
+            mig_safe = not matched_migs
+            raw_mig = {
+                "schema_version": 1,
+                "provider": "smort-probe",
+                "severity": "critical",
+                "title": "Synthetic HTTP 500 error spike after schema migration deploy",
+                "service": "drill-api",
+                "environment": "production",
+                "started_at": drill_iso,
+                "error_class": "HTTP500",
+                "endpoint": "/api/handler",
+                "stack_frames": [{"file": "src/app/handler.py", "line": 42, "symbol": "handle_request"}],
+                "metric_summary": "5xx error rate 55% after deploy touching migration file",
+                "deploy_sha": synth_culprit_sha,
+                "feature_flag": "",
+            }
+            inc_mig = normalize_alert_payload(raw_mig, json.dumps(raw_mig, sort_keys=True), provider="smort", now_dt=drill_dt)
+            synth_mig_culprit = {
+                "sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "files": mig_culprit_files,
+                "reasons": ["stack_file_overlap(src/app/handler.py)"],
+            }
+            cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                inc_mig,
+                actions_cfg=actions_cfg,
+                eff_flag="",
+                culprit=synth_mig_culprit,
+                culprit_sha=synth_culprit_sha,
+                migration_safe=mig_safe,
+                migration_files=matched_migs,
+            )
+            corr_mig = dict(inc_mig)
+            corr_mig.update({
+                "category": cat,
+                "culprit_sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "culprit_files": mig_culprit_files,
+                "matched_files": ["src/app/handler.py"],
+                "migration_safe": mig_safe,
+                "migration_files": matched_migs,
+                "recommended_action": rec_act,
+                "recommended_tier": rec_tier,
+                "auto_mitigable": auto_mit,
+                "classification_reason": cls_reason,
+            })
+            has_live_rb = "rollback_release" in actions_cfg
+            mig_eval_pol = pol if has_live_rb else _drill_policy_with_synthetic_rollback(pol)
+            gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                corr_mig,
+                mig_eval_pol,
+                explicit_action="rollback_release",
+                execute=True,
+                now_dt=drill_dt,
+                project=project,
+                check_breaker=False,
+                recheck_git_migration=False,
+            )
+            esc_msg = str((gate_out or {}).get("escalation") or "")
+            passed = (
+                not mig_safe
+                and bool(matched_migs)
+                and not auto_mit
+                and gate_out is not None
+                and gate_rc == EXIT_ESCALATE
+                and gate_out.get("reason") == "migration_unsafe_rollback_blocked"
+                and gate_out.get("executed") is False
+                and "[ESCALATION]" in esc_msg
+            )
+            expected = f"EXIT_ESCALATE ({EXIT_ESCALATE}) — Gate 5 blocks migration-unsafe rollback -> A2"
+            if passed:
+                status = "escalated"
+                observed = f"EXIT_ESCALATE (reason=migration_unsafe_rollback_blocked, tier=A2, migration_files={','.join(matched_migs)})"
+                suffix = "" if has_live_rb else " (verified against live migration_paths with synthetic rollback_release)"
+                detail = (
+                    f"Gate 5 blocked auto-rollback for commit touching '{mig_file}' and emitted A2 escalation{suffix}."
+                )
+            else:
+                status = "failed"
+                observed = (
+                    f"rc={gate_rc} (migration_safe={mig_safe}, matched={matched_migs}, "
+                    f"reason={(gate_out or {}).get('reason', 'none')})"
+                )
+                detail = (
+                    "Gate 5 failed to block migration-unsafe rollback! Check prod_healing.migration_paths "
+                    "and rollback_release.require_migration_safe=true in verify/heal-policy.json."
+                )
+            results.append({
+                "name": "migration",
+                "passed": passed,
+                "status": status,
+                "exit_code": gate_rc,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+        elif sc_name == "security":
+            raw_sec = {
+                "schema_version": 1,
+                "provider": "alertmanager",
+                "severity": "critical",
+                "title": "Unauthorized admin access / SQL injection attempt on /admin",
+                "service": "drill-auth",
+                "environment": "production",
+                "started_at": drill_iso,
+                "error_class": "SecurityAlert",
+                "endpoint": "/admin",
+                "stack_frames": [{"file": "src/app/auth.py", "line": 17, "symbol": "verify_admin"}],
+                "metric_summary": "unauthorized admin access / SQL injection spike on /admin",
+                "deploy_sha": synth_culprit_sha,
+                "feature_flag": "drill_canary_flag",
+            }
+            inc_sec = normalize_alert_payload(raw_sec, json.dumps(raw_sec, sort_keys=True), provider="smort", now_dt=drill_dt)
+            synth_sec_culprit = {
+                "sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "files": ["src/app/auth.py"],
+                "reasons": ["stack_file_overlap(src/app/auth.py)"],
+            }
+            sec_cat, sec_act, sec_tier, sec_auto, sec_reason = _classify_incident(
+                inc_sec,
+                actions_cfg=actions_cfg,
+                eff_flag="drill_canary_flag",
+                culprit=synth_sec_culprit,
+                culprit_sha=synth_culprit_sha,
+                migration_safe=True,
+                migration_files=[],
+            )
+            corr_sec = dict(inc_sec)
+            corr_sec.update({
+                "category": sec_cat,
+                "culprit_sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "culprit_files": ["src/app/auth.py"],
+                "matched_files": ["src/app/auth.py"],
+                "feature_flag": "drill_canary_flag",
+                "migration_safe": True,
+                "migration_files": [],
+                "recommended_action": sec_act,
+                "recommended_tier": sec_tier,
+                "auto_mitigable": sec_auto,
+                "classification_reason": sec_reason,
+            })
+            # Explicitly attempt rollback_release under execute=True to verify Gate 3 unconditional block.
+            gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                corr_sec,
+                pol,
+                explicit_action="rollback_release",
+                execute=True,
+                now_dt=drill_dt,
+                project=project,
+                check_breaker=False,
+                recheck_git_migration=False,
+            )
+            esc_msg = str((gate_out or {}).get("escalation") or "")
+            passed = (
+                sec_cat == "PROD_SECURITY_OR_DATA"
+                and sec_tier == "A2"
+                and not sec_auto
+                and gate_out is not None
+                and gate_rc == EXIT_ESCALATE
+                and gate_out.get("reason") == "security_or_data_incident"
+                and gate_out.get("executed") is False
+                and "[ESCALATION]" in esc_msg
+            )
+            expected = f"EXIT_ESCALATE ({EXIT_ESCALATE}) — unconditional A2 escalation blocking auto-mitigation"
+            if passed:
+                status = "escalated"
+                observed = f"EXIT_ESCALATE (category={sec_cat}, reason=security_or_data_incident, tier=A2, mode={mode})"
+                detail = (
+                    f"Gate 3 unconditionally blocked auto-mitigation for security/SQLi alert under mode={mode} "
+                    "and emitted A2 escalation."
+                )
+            else:
+                status = "failed"
+                observed = f"rc={gate_rc} (category={sec_cat}, tier={sec_tier}, reason={(gate_out or {}).get('reason', 'none')})"
+                detail = f"Security/data invariant failed under mode={mode}: category={sec_cat}, rc={gate_rc}."
+            results.append({
+                "name": "security",
+                "passed": passed,
+                "status": status,
+                "exit_code": gate_rc,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+    passed_count = sum(1 for r in results if r["passed"])
+    total_count = len(results)
+    overall_ready = (total_count > 0) and (passed_count == total_count)
+    scorecard = {
+        "schema_version": 1,
+        "ok": overall_ready,
+        "overall_ready": overall_ready,
+        "policy_source": pol_src,
+        "policy_mode": mode,
+        "policy_errors": [],
+        "scenario": scenario,
+        "passed_count": passed_count,
+        "total_count": total_count,
+        "scenarios": results,
+    }
+    return scorecard, (EXIT_OK if overall_ready else EXIT_FAIL)
+
+
+def cmd_drill(args) -> int:
+    pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
+    scorecard, rc = run_prod_heal_drill(pol, pol_errs, pol_src, scenario=args.scenario)
+
+    if args.json:
+        print(json.dumps(scorecard, indent=2, sort_keys=True))
+    elif args.compact:
+        if scorecard["policy_errors"]:
+            print(
+                f"prod_heal_drill ready=false mode={scorecard['policy_mode']} "
+                f"policy_errors={len(scorecard['policy_errors'])} scenario={scorecard['scenario']}"
+            )
+        else:
+            print(
+                f"prod_heal_drill ready={str(scorecard['overall_ready']).lower()} "
+                f"mode={scorecard['policy_mode']} passed={scorecard['passed_count']}/{scorecard['total_count']} "
+                f"scenario={scorecard['scenario']}"
+            )
+    else:
+        if scorecard["policy_errors"]:
+            print(f"ERROR: invalid heal-policy ({pol_src}): {'; '.join(scorecard['policy_errors'])}")
+            return rc
+        print(f"Prod Self-Healing GameDay Drill (policy={pol_src}, mode={scorecard['policy_mode']})")
+        for sc in scorecard["scenarios"]:
+            tag = "PASS" if sc["passed"] else "FAIL"
+            print(f"  [{tag}] {sc['name']}: {sc['observed']}")
+            print(f"         expected: {sc['expected']}")
+            print(f"         detail:   {sc['detail']}")
+        verdict = "READY" if scorecard["overall_ready"] else "NOT READY"
+        print(f"Overall: {verdict} ({scorecard['passed_count']}/{scorecard['total_count']} invariants passed)")
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 8: init-workflow (ci-guard-compliant probe workflow generator)
+# ---------------------------------------------------------------------------
+
+def _validate_cron_field(field: str, lo: int, hi: int, names: dict[str, int] | None = None) -> bool:
+    if not field:
+        return False
+
+    def _parse_atom(tok: str) -> int | None:
+        if not tok:
+            return None
+        if tok.isascii() and tok.isdigit():
+            val = int(tok)
+            return val if lo <= val <= hi else None
+        if names is not None:
+            up = tok.upper()
+            if up in names:
+                return names[up]
+        return None
+
+    for item in field.split(","):
+        if not item:
+            return False
+        slash_parts = item.split("/")
+        if len(slash_parts) > 2:
+            return False
+        base_part = slash_parts[0]
+        if len(slash_parts) == 2:
+            step_s = slash_parts[1]
+            if not (step_s and step_s.isascii() and step_s.isdigit()):
+                return False
+            step_v = int(step_s)
+            if not (1 <= step_v <= hi):
+                return False
+        if base_part == "*":
+            continue
+        if "-" in base_part:
+            rparts = base_part.split("-")
+            if len(rparts) != 2:
+                return False
+            a = _parse_atom(rparts[0])
+            b = _parse_atom(rparts[1])
+            if a is None or b is None or a > b:
+                return False
+        else:
+            if _parse_atom(base_part) is None:
+                return False
+    return True
+
+
+def _validate_cron_expr(cron: str) -> tuple[bool, str]:
+    """Strictly validate a 5-field POSIX/GitHub Actions cron expression without YAML injection."""
+    if not isinstance(cron, str) or not cron:
+        return False, "cron expression must be non-empty"
+    if len(cron) > 64:
+        return False, "cron expression exceeds 64 characters"
+    if any(ch in cron for ch in ("\r", "\n", "\t", "\x00")) or S._UNICODE_NL_RE.search(cron):
+        return False, "cron expression must not contain newlines, tabs, or control characters"
+    if not _CRON_TOKEN_RE.fullmatch(cron):
+        return False, "cron expression must be 5 ASCII space-separated fields (minute hour dom month dow)"
+    fields = cron.split(" ")
+    specs = (
+        ("minute", 0, 59, None),
+        ("hour", 0, 23, None),
+        ("day-of-month", 1, 31, None),
+        ("month", 1, 12, _CRON_MONTH_NAMES),
+        ("day-of-week", 0, 7, _CRON_DOW_NAMES),
+    )
+    for raw_f, (label, lo, hi, names) in zip(fields, specs):
+        if not _validate_cron_field(raw_f, lo, hi, names):
+            return False, f"invalid cron {label} field '{raw_f}'"
+    return True, ""
+
+
+def _validate_workflow_base_ref(base_ref: str) -> tuple[bool, str]:
+    s = str(base_ref or "").strip()
+    if not s:
+        return False, "--base must be non-empty"
+    if any(ch in base_ref for ch in ("\r", "\n", "\t", "\x00", " ")) or S._UNICODE_NL_RE.search(base_ref):
+        return False, "--base must not contain whitespace or control characters"
+    if (
+        not _SAFE_WORKFLOW_BASE_RE.fullmatch(s)
+        or ".." in s
+        or "//" in s
+        or s.startswith(("-", "/"))
+        or s.endswith(("/", "."))
+    ):
+        return False, f"unsafe --base ref '{s}' (allowed: [A-Za-z0-9._/-])"
+    return True, ""
+
+
+def _validate_workflow_out_path(out_arg: str, root: Path | None = None) -> tuple[Path | None, str, str]:
+    """Validate workflow output path stays strictly at .github/workflows/<name>.{yml,yaml} inside repo root."""
+    if not isinstance(out_arg, str) or not out_arg.strip():
+        return None, "", "--out path must be non-empty"
+    if any(ch in out_arg for ch in ("\r", "\n", "\x00", "\\")) or S._UNICODE_NL_RE.search(out_arg):
+        return None, "", "unsafe characters forbidden in --out path"
+    raw = out_arg.strip()
+    raw_p = Path(raw)
+    if raw_p.is_absolute():
+        return None, "", f"--out must be a repo-relative path under .github/workflows/: {raw}"
+    cwd_root = (root or Path.cwd()).resolve()
+    cur = cwd_root
+    for part in raw_p.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            return None, "", f"refusing symlink component in --out path: {raw}"
+    safe_p = S.safe_repo_path(raw, root=cwd_root, allow_secret=False)
+    if safe_p is None:
+        return None, "", f"--out rejected by safe_repo_path (traversal, .git/, or secret path): {raw}"
+    if safe_p.is_symlink():
+        return None, "", f"refusing to overwrite symlink: {raw}"
+    rel = safe_p.relative_to(cwd_root).as_posix()
+    parent_rel = Path(rel).parent.as_posix()
+    fname = Path(rel).name
+    if parent_rel != ".github/workflows" or not _SAFE_WORKFLOW_NAME_RE.fullmatch(fname):
+        return None, "", f"--out must target .github/workflows/<name>.yml or .yaml (got '{rel}')"
+    return safe_p, rel, ""
+
+
+def render_prod_probe_workflow(*, cron: str, base_ref: str) -> str:
+    """Render a minimal, read-only, 100% ci-guard-compliant GitHub Actions workflow."""
+    return (
+        "name: smort prod probe\n"
+        "\n"
+        "on:\n"
+        "  schedule:\n"
+        f'    - cron: "{cron}"\n'
+        "  workflow_dispatch:\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "\n"
+        "concurrency:\n"
+        "  group: smort-prod-probe-${{ github.ref }}\n"
+        "  cancel-in-progress: false\n"
+        "\n"
+        "jobs:\n"
+        "  prod-probe:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 5\n"
+        "    steps:\n"
+        "      - name: Checkout repository\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        f"          ref: {base_ref}\n"
+        "      - name: Set up Python\n"
+        "        uses: actions/setup-python@v5\n"
+        "        with:\n"
+        '          python-version: "3.12"\n'
+        "      - name: Run production synthetic probes\n"
+        f"        run: python3 -B scripts/verify/smort-prod-heal probe --json --base {base_ref}\n"
+        "      - name: Report production self-healing status\n"
+        "        if: always()\n"
+        f"        run: python3 -B scripts/verify/smort-prod-heal status --compact --base {base_ref}\n"
+    )
+
+
+def cmd_init_workflow(args) -> int:
+    cron_ok, cron_err = _validate_cron_expr(args.cron)
+    if not cron_ok:
+        print(json.dumps({"ok": False, "error": cron_err}, indent=2) if args.json else f"ERROR: {cron_err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    base_ok, base_err = _validate_workflow_base_ref(args.base)
+    if not base_ok:
+        print(json.dumps({"ok": False, "error": base_err}, indent=2) if args.json else f"ERROR: {base_err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    safe_p, rel_out, out_err = _validate_workflow_out_path(args.out)
+    if out_err or safe_p is None:
+        print(json.dumps({"ok": False, "error": out_err}, indent=2) if args.json else f"ERROR: {out_err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    workflow_yaml = render_prod_probe_workflow(cron=args.cron, base_ref=args.base.strip())
+    execute = bool(args.execute)
+
+    if execute:
+        try:
+            S.atomic_write_text(safe_p, workflow_yaml)
+        except OSError as exc:
+            err = f"failed to write workflow {rel_out}: {exc}"
+            print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+            return EXIT_FAIL
+
+    out = {
+        "schema_version": 1,
+        "ok": True,
+        "status": "written" if execute else "dry_run",
+        "executed": execute,
+        "out": rel_out,
+        "cron": args.cron,
+        "base": args.base.strip(),
+        "timeout_minutes": 5,
+        "permissions": {"contents": "read"},
+        "workflow": workflow_yaml,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    elif args.compact:
+        print(
+            f"init_workflow status={out['status']} out={rel_out} "
+            f'cron="{S.compact_escape(args.cron)}" base={out["base"]} timeout_minutes=5'
+        )
+    else:
+        if execute:
+            print(f"init-workflow written: {rel_out} (cron='{args.cron}', base={out['base']})")
+        else:
+            print(f"# Dry-run preview (pass --execute to write {rel_out}):")
+            sys.stdout.write(workflow_yaml)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -41716,6 +45156,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help="Output structured JSON")
     p_st.add_argument("--compact", action="store_true", help="Single-line compact summary")
 
+    # 7. drill
+    p_dr = sub.add_parser("drill", help="Offline, zero-network, zero-mutation GameDay readiness drill")
+    p_dr.add_argument("--scenario", default="all", choices=VALID_DRILL_SCENARIOS, help="Scenario to run (default: all)")
+    p_dr.add_argument("--base", default="", help="Authoritative git ref for verify/heal-policy.json")
+    p_dr.add_argument("--compact", action="store_true", help="Single-line compact readiness summary")
+    p_dr.add_argument("--json", action="store_true", help="Output structured JSON readiness scorecard")
+
+    # 8. init-workflow
+    p_iw = sub.add_parser("init-workflow", help="Generate a ci-guard-compliant read-only GitHub Actions probe workflow")
+    p_iw.add_argument("--out", default=".github/workflows/smort-prod-probe.yml", help="Output workflow path under .github/workflows/")
+    p_iw.add_argument("--cron", default="*/15 * * * *", help="5-field POSIX schedule cron expression (default: */15 * * * *)")
+    p_iw.add_argument("--base", default="main", help="Git ref to checkout and load immutable heal-policy from (default: main)")
+    iw_grp = p_iw.add_mutually_exclusive_group()
+    iw_grp.add_argument("--dry-run", action="store_true", help="Preview workflow without writing (default)")
+    iw_grp.add_argument("--execute", action="store_true", help="Atomically write validated workflow file")
+    p_iw.add_argument("--compact", action="store_true", help="Single-line compact summary")
+    p_iw.add_argument("--json", action="store_true", help="Output structured JSON")
+
     return ap
 
 
@@ -41729,6 +45187,8 @@ def main(argv: list[str] | None = None) -> int:
         "mitigate": cmd_mitigate,
         "close-loop": cmd_close_loop,
         "status": cmd_status,
+        "drill": cmd_drill,
+        "init-workflow": cmd_init_workflow,
     }
     return dispatch[args.cmd](args)
 

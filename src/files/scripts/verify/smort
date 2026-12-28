@@ -2,6 +2,8 @@
 """Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
 Usage:
   scripts/verify/smort <verb> [args...]   (dispatches Python verbs in-process; SMORT_SUBPROCESS=1 forces subprocess)
+  scripts/verify/smort dashboard [--out verify/logs/dashboard.html] [--offline]
+  scripts/verify/smort accel [status|build|bench] [args...]
   scripts/verify/smort bench [--iterations N] [--json]
   scripts/verify/smort mcp                (pure-stdlib warm stdio MCP server, <=8 read-only tools, <5 KB schema)"""
 from __future__ import annotations
@@ -588,7 +590,7 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
         if dbp is None or conn is None:
             return True, "ERROR: code-index SQLite DB unavailable."
         try:
-            rc, res = G.explain_target(conn, tgt)
+            rc, res = G.explain_target(conn, tgt, root_dir=Path.cwd())
         except sqlite3.Error as exc:
             _close_warm_db_handle()
             return True, S.redact_secrets(f"ERROR: SQLite query failed: {exc}")
@@ -608,9 +610,10 @@ def _dispatch_mcp_tool(name: str, arguments: dict) -> tuple[bool, str]:
             out_ls.append("  Imports:    " + ", ".join(res["upstream"][:12]))
         if res["downstream"]:
             out_ls.append("  Imported by: " + ", ".join(res["downstream"][:12]))
-        for lbl, key in (("Tests", "tests"), ("ADRs", "adrs"), ("Tasks", "tasks"), ("Findings", "findings"), ("Lessons", "lessons")):
+        for lbl, key in (("Tests", "tests"), ("ADRs", "adrs"), ("Tasks", "tasks"), ("Findings", "findings"), ("Lessons", "lessons"), ("Incidents", "incidents")):
             if res.get(key):
-                out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:70] for x in res[key][:6]))
+                lim = 110 if key == "incidents" else 70
+                out_ls.append(f"  {lbl + ':':11s} " + ", ".join(x["label"][:lim] for x in res[key][:6]))
         return False, S.redact_secrets("\n".join(out_ls))
     if name == "smort_path":
         import sqlite3
@@ -873,6 +876,7 @@ def run_dashboard_cli(args: list[str]) -> int:
             i += 1
         elif a in ("-h", "--help"):
             print("Usage: scripts/verify/smort dashboard [--out verify/logs/dashboard.html] [--offline]")
+            print("Generates the 5-tab offline cockpit (Living Appendix, Architecture Graph, Tasks, Findings & Lessons, Self-Healing).")
             return 0
         else:
             print(f"USAGE: unknown dashboard flag '{a}'", file=sys.stderr)
@@ -937,7 +941,7 @@ def _detect_bench_accelerators(root: Path) -> dict[str, dict]:
     version_probe: dict | None = None
     if accel_path is not None:
         try:
-            pres = subprocess.run([accel_path, "version"], capture_output=True, text=True, timeout=2.0)
+            pres = subprocess.run([accel_path, "version"], capture_output=True, text=True, timeout=5.0)
             raw_out = S.redact_secrets((pres.stdout or "").strip())
             raw_err = S.redact_secrets((pres.stderr or "").strip())
             if pres.returncode == 0 and raw_out:
@@ -1306,10 +1310,530 @@ def run_bench_cli(args: list[str]) -> int:
     print(f"  PLAYBOOK §4.4 sanity: ok={all_sanity_ok}, alternating_AB=True, read_only=True{note_iter}")
     return 0
 
+def _has_symlink_component(root: Path, rel_str: str) -> bool:
+    """Return True if rel_str is absolute, contains '..', or traverses/targets any symlink under root."""
+    raw = str(rel_str or "").strip()
+    if not raw:
+        return True
+    p = Path(raw)
+    if p.is_absolute():
+        return True
+    cur = root
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+def _probe_accel_source(root: Path) -> tuple[bool, Path | None, int | None]:
+    """Safely check whether accel/smort_accel.c exists as a regular non-symlink file inside root."""
+    src_rel = "accel/smort_accel.c"
+    if _has_symlink_component(root, src_rel):
+        return False, None, None
+    src_safe = S.safe_repo_path(src_rel, root, allow_secret=False)
+    if src_safe is None or not src_safe.is_file():
+        return False, None, None
+    try:
+        sz = src_safe.stat().st_size
+    except OSError:
+        return False, None, None
+    return True, src_safe, sz
+
+def _accel_compiler_commands(compiler: str, cc_path: str, src_path: Path, out_path: Path) -> list[list[str]]:
+    """Build ordered compiler invocations (primary C23, plus C17 fallback for clang/gcc)."""
+    if compiler == "ftlc":
+        return [[cc_path, str(src_path), "-o", str(out_path)]]
+    lm = [] if sys.platform == "darwin" else ["-lm"]
+    return [
+        [cc_path, "-std=c23", "-O3", "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(out_path), *lm],
+        [cc_path, "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(out_path), *lm],
+    ]
+
+def _select_accel_compiler(requested: str, accels: dict[str, dict]) -> tuple[str | None, str | None]:
+    """Select best available compiler according to requested mode (auto|ftlc|clang|gcc)."""
+    order = ("ftlc", "clang", "gcc") if requested == "auto" else (requested,)
+    for name in order:
+        info = accels.get(name) or {}
+        if info.get("available") and info.get("path"):
+            return name, str(info["path"])
+    return None, None
+
+def _run_accel_status(args: list[str]) -> int:
+    as_json = False
+    for a in args:
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort accel status [--json]")
+            return 0
+        if a == "--json":
+            as_json = True
+        else:
+            print(f"USAGE: unknown accel status flag '{a}'", file=sys.stderr)
+            return 2
+
+    root = Path.cwd().resolve()
+    accels = _detect_bench_accelerators(root)
+    src_present, _, src_size = _probe_accel_source(root)
+    rec_cc, rec_path = _select_accel_compiler("auto", accels)
+
+    report = {
+        "read_only": True,
+        "source": {
+            "path": "accel/smort_accel.c",
+            "present": src_present,
+            "size_bytes": src_size,
+        },
+        "compilers": {
+            "ftlc": accels["ftlc"],
+            "clang": accels["clang"],
+            "gcc": accels["gcc"],
+            "recommended": rec_cc,
+            "recommended_path": rec_path,
+        },
+        "tools": {
+            "blood": accels["blood"],
+            "bgrep": accels["bgrep"],
+            "xerj": accels["xerj"],
+            "tree_sitter": accels["tree_sitter"],
+        },
+        "binary": accels["smort_accel"],
+        "accelerators": accels,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print("smort accel status (read-only)")
+    src_desc = f"present ({src_size:,} B)" if src_present and src_size is not None else "absent (optional outside smort.md bundle)"
+    print(f"  Source (accel/smort_accel.c): {src_desc}")
+    cc_parts = [f"{k}={'present' if accels[k]['available'] else 'absent'}" for k in ("ftlc", "clang", "gcc")]
+    print(f"  C23 compilers: {', '.join(cc_parts)} (recommended={rec_cc or 'none'})")
+    tool_parts = [f"{k}={'present' if accels[k]['available'] else 'absent'}" for k in ("blood", "bgrep", "xerj", "tree_sitter")]
+    print(f"  Blood/search tools: {', '.join(tool_parts)}")
+    bi = accels["smort_accel"]
+    if bi["available"]:
+        vp = bi.get("version_probe") or {}
+        if vp.get("ok") and isinstance(vp.get("data"), dict):
+            d = vp["data"]
+            ops = ", ".join(d.get("ops") or [])
+            print(f"  Binary (smort-accel): present ({bi['source']} -> {bi['path']}; engine={d.get('engine')}, lang={d.get('lang')}, ops=[{ops}])")
+        else:
+            print(f"  Binary (smort-accel): present ({bi['source']} -> {bi['path']}; version_probe rc={vp.get('rc')})")
+    else:
+        hint = "run 'scripts/verify/smort accel build --execute'" if (src_present and rec_cc) else "pure-Python stdlib active (zero deps)"
+        print(f"  Binary (smort-accel): absent ({hint})")
+    return 0
+
+def _run_accel_build(args: list[str]) -> int:
+    import tempfile
+    compiler_req = "auto"
+    out_arg = "verify/logs/smort-accel"
+    saw_dry_run = False
+    saw_execute = False
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort accel build [--compiler auto|ftlc|clang|gcc] [--out verify/logs/smort-accel] [--dry-run] [--execute] [--json]")
+            print("Dry-run by default; pass --execute to compile atomically.")
+            return 0
+        if a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--dry-run":
+            saw_dry_run = True
+            i += 1
+        elif a == "--execute":
+            saw_execute = True
+            i += 1
+        elif a == "--compiler" and i + 1 < len(args):
+            compiler_req = args[i + 1].strip().lower()
+            i += 2
+        elif a.startswith("--compiler="):
+            compiler_req = a.split("=", 1)[1].strip().lower()
+            i += 1
+        elif a == "--out" and i + 1 < len(args):
+            out_arg = args[i + 1]
+            i += 2
+        elif a.startswith("--out="):
+            out_arg = a.split("=", 1)[1]
+            i += 1
+        else:
+            print(f"USAGE: unknown accel build flag '{a}'", file=sys.stderr)
+            return 2
+
+    if saw_dry_run and saw_execute:
+        print("USAGE: cannot pass both --dry-run and --execute", file=sys.stderr)
+        return 2
+    if compiler_req not in ("auto", "ftlc", "clang", "gcc"):
+        print(f"USAGE: --compiler must be one of auto|ftlc|clang|gcc, got '{compiler_req}'", file=sys.stderr)
+        return 2
+    execute = bool(saw_execute and not saw_dry_run)
+
+    root = Path.cwd().resolve()
+    safe_out = S.safe_repo_path(out_arg, root, allow_secret=False)
+    if safe_out is None or _has_symlink_component(root, out_arg) or safe_out == root or safe_out.is_dir():
+        msg = f"ERROR: refusing unsafe --out path '{out_arg}' (outside repo root, symlink, directory, or secret path)."
+        if as_json:
+            print(json.dumps({"ok": False, "status": "unsafe_out_path", "executed": False, "dry_run": not execute, "out": out_arg, "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    out_rel = safe_out.relative_to(root).as_posix()
+
+    src_present, src_safe, _ = _probe_accel_source(root)
+    if not src_present or src_safe is None:
+        guidance = (
+            "accel/smort_accel.c is not present in this repository (it is an optional native accelerator "
+            "kept outside smort.md's 44-artifact bundle). Copy accel/smort_accel.c from the upstream smort "
+            "repo to build locally, or continue using the pure-Python stdlib baseline."
+        )
+        if as_json:
+            print(json.dumps({
+                "ok": False,
+                "status": "source_missing",
+                "executed": False,
+                "dry_run": not execute,
+                "source": "accel/smort_accel.c",
+                "out": out_rel,
+                "guidance": guidance,
+            }, indent=2))
+        else:
+            print(f"NOT FOUND: accel/smort_accel.c absent. {guidance}", file=sys.stderr)
+        return 4
+
+    accels = _detect_bench_accelerators(root)
+    chosen_cc, cc_path = _select_accel_compiler(compiler_req, accels)
+    if chosen_cc is None or cc_path is None:
+        guidance = (
+            f"Requested C23 compiler '{compiler_req}' not found on PATH (checked ftlc, clang, gcc). "
+            "Install clang, gcc, or ftlc, or continue using the pure-Python stdlib baseline."
+        )
+        if as_json:
+            print(json.dumps({
+                "ok": False,
+                "status": "compiler_missing",
+                "executed": False,
+                "dry_run": not execute,
+                "compiler_requested": compiler_req,
+                "compiler": None,
+                "source": "accel/smort_accel.c",
+                "out": out_rel,
+                "guidance": guidance,
+            }, indent=2))
+        else:
+            print(f"NOT FOUND: {guidance}", file=sys.stderr)
+        return 4
+
+    planned_cmds = _accel_compiler_commands(chosen_cc, cc_path, src_safe, safe_out)
+    if not execute:
+        plan = {
+            "ok": True,
+            "status": "dry_run",
+            "dry_run": True,
+            "executed": False,
+            "compiler": chosen_cc,
+            "compiler_path": cc_path,
+            "platform": sys.platform,
+            "source": "accel/smort_accel.c",
+            "out": out_rel,
+            "command": planned_cmds[0],
+            "fallback_command": planned_cmds[1] if len(planned_cmds) > 1 else None,
+            "note": "Dry-run only (nothing compiled). Re-run with --execute to compile atomically.",
+        }
+        if as_json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(f"DRY-RUN: would compile accel/smort_accel.c -> {out_rel} using {chosen_cc}")
+            print("  Command:  " + " ".join(planned_cmds[0]))
+            if len(planned_cmds) > 1:
+                print("  Fallback: " + " ".join(planned_cmds[1]))
+            print("Pass --execute to run the build.")
+        return 0
+
+    safe_out.parent.mkdir(parents=True, exist_ok=True)
+    if _has_symlink_component(root, out_rel):
+        msg = f"ERROR: refusing to write through symlink path '{out_rel}'."
+        if as_json:
+            print(json.dumps({"ok": False, "status": "unsafe_out_path", "executed": False, "out": out_rel, "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_out.name}.", suffix=".tmp", dir=str(safe_out.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    used_cmd: list[str] | None = None
+    used_std = "c23" if chosen_cc != "ftlc" else "ftlc"
+    last_err = ""
+    t0 = time.perf_counter()
+    try:
+        exec_cmds = _accel_compiler_commands(chosen_cc, cc_path, src_safe, tmp_path)
+        for idx, cmd in enumerate(exec_cmds):
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode == 0:
+                used_cmd = cmd
+                if chosen_cc != "ftlc":
+                    used_std = "c23" if idx == 0 else "c17"
+                break
+            last_err = S.redact_secrets(((res.stderr or "") + "\n" + (res.stdout or "")).strip())[:600]
+        if used_cmd is None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            err_obj = {
+                "ok": False,
+                "status": "compile_failed",
+                "executed": True,
+                "compiler": chosen_cc,
+                "source": "accel/smort_accel.c",
+                "out": out_rel,
+                "error": last_err or "compiler exited non-zero",
+            }
+            if as_json:
+                print(json.dumps(err_obj, indent=2))
+            else:
+                print(f"ERROR: failed to compile accel/smort_accel.c with {chosen_cc}:\n{err_obj['error']}", file=sys.stderr)
+            return 1
+
+        os.chmod(tmp_path, 0o755)
+        if _has_symlink_component(root, out_rel):
+            raise OSError(f"symlink detected at target '{out_rel}' before replace")
+        os.replace(tmp_path, safe_out)
+    except Exception as exc:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        msg = S.redact_secrets(f"ERROR: build failed: {exc}")
+        if as_json:
+            print(json.dumps({"ok": False, "status": "build_error", "executed": True, "out": out_rel, "error": msg}, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
+    build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    ver_probe = _detect_bench_accelerators(root)["smort_accel"].get("version_probe")
+    if out_rel != "verify/logs/smort-accel":
+        try:
+            pres = subprocess.run([str(safe_out), "version"], capture_output=True, text=True, timeout=5.0)
+            raw_v = S.redact_secrets((pres.stdout or "").strip())
+            ver_probe = {"ok": pres.returncode == 0, "rc": pres.returncode, "data": json.loads(raw_v)} if (pres.returncode == 0 and raw_v) else {"ok": False, "rc": pres.returncode}
+        except Exception as exc:
+            ver_probe = {"ok": False, "rc": -1, "output": S.redact_secrets(str(exc))[:200]}
+
+    out_obj = {
+        "ok": True,
+        "status": "built",
+        "dry_run": False,
+        "executed": True,
+        "compiler": chosen_cc,
+        "compiler_path": cc_path,
+        "standard": used_std,
+        "source": "accel/smort_accel.c",
+        "out": out_rel,
+        "size_bytes": safe_out.stat().st_size,
+        "build_ms": build_ms,
+        "version_probe": ver_probe,
+    }
+    if as_json:
+        print(json.dumps(out_obj, indent=2))
+    else:
+        print(f"OK: built {out_rel} ({out_obj['size_bytes']:,} B) with {chosen_cc} ({used_std}) in {build_ms} ms.")
+    return 0
+
+def _collect_accel_bench_files(root: Path, limit: int = 200) -> list[str]:
+    """Collect up to `limit` regular non-symlink, non-secret sample repo files for bench-scan."""
+    import stat
+    exts = {
+        ".py", ".c", ".h", ".cc", ".cpp", ".hpp", ".rs", ".go", ".ts", ".tsx",
+        ".js", ".jsx", ".java", ".rb", ".sh", ".md", ".json", ".toml", ".yaml", ".yml", ".blood",
+    }
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build", "verify"}
+    cands: list[str] = []
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached"],
+        cwd=str(root), capture_output=True,
+    )
+    if res.returncode == 0:
+        raw_list = [s for s in res.stdout.decode("utf-8", errors="replace").split("\0") if s]
+    else:
+        raw_list = []
+        for cur_root, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(cur_root) / d).is_symlink())
+            for fn in sorted(files):
+                rel_p = (Path(cur_root) / fn).relative_to(root).as_posix()
+                raw_list.append(rel_p)
+                if len(raw_list) >= limit * 4:
+                    break
+            if len(raw_list) >= limit * 4:
+                break
+
+    for rel in raw_list:
+        if len(cands) >= limit:
+            break
+        if rel.startswith(("verify/logs/", ".git/")) or S.is_env_file(rel) or S.is_secret_review_path(rel):
+            continue
+        if _has_symlink_component(root, rel):
+            continue
+        fp = root / rel
+        if fp.suffix.lower() not in exts and not rel.startswith("scripts/verify/"):
+            continue
+        try:
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size <= 0 or st.st_size > 524_288:
+                continue
+        except OSError:
+            continue
+        cands.append(rel)
+    return cands
+
+def _run_accel_bench(args: list[str]) -> int:
+    import platform
+    iterations = 3
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort accel bench [--iterations N] [--json]")
+            return 0
+        if a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--iterations" and i + 1 < len(args):
+            try:
+                iterations = int(args[i + 1])
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{args[i + 1]}'", file=sys.stderr)
+                return 2
+            i += 2
+        elif a.startswith("--iterations="):
+            val_s = a.split("=", 1)[1]
+            try:
+                iterations = int(val_s)
+            except ValueError:
+                print(f"USAGE: --iterations must be an integer >= 1, got '{val_s}'", file=sys.stderr)
+                return 2
+            i += 1
+        else:
+            print(f"USAGE: unknown accel bench flag '{a}'", file=sys.stderr)
+            return 2
+    if iterations < 1:
+        print(f"USAGE: --iterations must be >= 1, got {iterations}", file=sys.stderr)
+        return 2
+
+    root = Path.cwd().resolve()
+    accels = _detect_bench_accelerators(root)
+    bi = accels["smort_accel"]
+    if not bi["available"] or not bi.get("path"):
+        src_present, _, _ = _probe_accel_source(root)
+        guidance = (
+            "smort-accel binary not found. Build it first with: scripts/verify/smort accel build --execute"
+            if src_present
+            else "smort-accel binary and accel/smort_accel.c are absent in this repo; pure-Python stdlib baseline is active."
+        )
+        if as_json:
+            print(json.dumps({"ok": False, "status": "binary_missing", "guidance": guidance}, indent=2))
+        else:
+            print(f"NOT FOUND: {guidance}", file=sys.stderr)
+        return 4
+
+    sample_files = _collect_accel_bench_files(root, limit=200)
+    if not sample_files:
+        msg = "No eligible sample files found in repository for bench-scan."
+        if as_json:
+            print(json.dumps({"ok": False, "status": "no_sample_files", "guidance": msg}, indent=2))
+        else:
+            print(f"NOT FOUND: {msg}", file=sys.stderr)
+        return 4
+
+    accel_path = str(bi["path"])
+    samples_ms: list[float] = []
+    scan_data: dict | None = None
+    for _ in range(iterations):
+        t0 = time.perf_counter()
+        res = subprocess.run([accel_path, "bench-scan", *sample_files], cwd=str(root), capture_output=True, text=True, timeout=60)
+        samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        if res.returncode != 0:
+            err = S.redact_secrets(((res.stderr or "") + "\n" + (res.stdout or "")).strip())[:400]
+            if as_json:
+                print(json.dumps({"ok": False, "status": "bench_failed", "rc": res.returncode, "error": err}, indent=2))
+            else:
+                print(f"ERROR: smort-accel bench-scan failed (rc={res.returncode}): {err}", file=sys.stderr)
+            return 1
+        try:
+            scan_data = json.loads((res.stdout or "").strip())
+        except json.JSONDecodeError as exc:
+            err = S.redact_secrets(f"invalid bench-scan JSON: {exc}")
+            if as_json:
+                print(json.dumps({"ok": False, "status": "bench_invalid_json", "error": err}, indent=2))
+            else:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+
+    timing = _summarize_ms(samples_ms)
+    total_bytes = int((scan_data or {}).get("bytes") or 0)
+    med_ms = timing["median_ms"] or 0.0
+    mb_per_s = round((total_bytes / (1024.0 * 1024.0)) / (med_ms / 1000.0), 2) if (med_ms > 0 and total_bytes > 0) else None
+    measured_on = f"{platform.system()} {platform.release()} ({platform.machine() or 'unknown'}), Python {platform.python_version()}, {os.cpu_count() or 1} CPUs"
+    report = {
+        "ok": True,
+        "read_only": True,
+        "measured_on": measured_on,
+        "binary": {"source": bi["source"], "path": accel_path},
+        "iterations": iterations,
+        "sample_files_count": len(sample_files),
+        "bench_scan": scan_data,
+        "timing": timing,
+        "throughput_mb_s": mb_per_s,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    sd = scan_data or {}
+    print(f"smort accel bench (smort-accel bench-scan, iterations={iterations}, read-only)")
+    print(f"Measured on: {measured_on}")
+    print(f"  Binary: {bi['source']} ({accel_path})")
+    print(
+        f"  Corpus: files={sd.get('files', 0)}, bytes={total_bytes:,}, lines={sd.get('lines', 0):,}, "
+        f"entropy_hits={sd.get('entropy_hits', 0)}"
+    )
+    tp = f", {mb_per_s} MiB/s" if mb_per_s is not None else ""
+    print(f"  Timing: median={timing['median_ms']} ms (min={timing['min_ms']}, max={timing['max_ms']}{tp})")
+    return 0
+
+def run_accel_cli(args: list[str]) -> int:
+    """Native C23 accelerator helper: status (read-only), build (dry-run by default), bench."""
+    if not args:
+        return _run_accel_status([])
+    sub = args[0].lower()
+    if sub in ("-h", "--help", "help"):
+        print("smort accel — optional native C23 accelerator status, atomic build, and bench-scan")
+        print("Usage:")
+        print("  scripts/verify/smort accel status [--json]")
+        print("  scripts/verify/smort accel build [--compiler auto|ftlc|clang|gcc] [--out verify/logs/smort-accel] [--dry-run] [--execute] [--json]")
+        print("  scripts/verify/smort accel bench [--iterations N] [--json]")
+        return 0
+    if sub == "--json":
+        return _run_accel_status(args)
+    if sub == "status":
+        return _run_accel_status(args[1:])
+    if sub == "build":
+        return _run_accel_build(args[1:])
+    if sub == "bench":
+        return _run_accel_bench(args[1:])
+    print(f"USAGE: unknown accel subcommand '{sub}'. Expected status|build|bench.", file=sys.stderr)
+    return 2
+
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench"]))
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench", "accel"]))
         print("smort — unified zero-dependency CLI & read-only stdio MCP server")
         print(f"Verbs: {verbs}")
         print("Examples:")
@@ -1317,7 +1841,9 @@ def main() -> None:
         print("  scripts/verify/smort search 'token verification' --format leane --graph")
         print("  scripts/verify/smort explain src/auth/guard.py")
         print("  scripts/verify/smort path src/api/routes.py src/db/repo.py")
-        print("  scripts/verify/smort dashboard --out verify/logs/dashboard.html")
+        print("  scripts/verify/smort dashboard --out verify/logs/dashboard.html   # 5-tab offline cockpit (incl. Self-Healing)")
+        print("  scripts/verify/smort accel status --json")
+        print("  scripts/verify/smort accel build --dry-run --json")
         print("  scripts/verify/smort bench --iterations 3")
         print("  scripts/verify/smort mcp")
         sys.exit(0)
@@ -1329,6 +1855,8 @@ def main() -> None:
         sys.exit(run_dashboard_cli(args[1:]))
     if verb == "bench":
         sys.exit(run_bench_cli(args[1:]))
+    if verb == "accel":
+        sys.exit(run_accel_cli(args[1:]))
     if verb not in VERB_MAP:
         print(f"USAGE: unknown smort verb '{verb}'. Run 'scripts/verify/smort --help' for available verbs.", file=sys.stderr)
         sys.exit(2)

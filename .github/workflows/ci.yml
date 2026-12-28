@@ -24,7 +24,7 @@ jobs:
           python-version: "3.12"
       - name: Verify compiled smort.md matches canonical src/ tree
         run: python3 -B scripts/build_smort.py --check
-      - name: Run 30-suite smort v13 verification harness
+      - name: Run 32-suite smort v13 verification harness
         run: python3 -B tests/verify_smort.py
       - name: Dogfood extracted ci-guard and claim-check against this repo
         run: |
@@ -56,3 +56,47 @@ jobs:
                   check=True,
               )
           PY
+
+  focused-tests:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run all focused test suites and C23 native accelerator tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          suites=(tests/test_*.py)
+          if [ "${#suites[@]}" -eq 0 ]; then
+            echo "ERROR: no focused test suites found matching tests/test_*.py" >&2
+            exit 1
+          fi
+          while IFS= read -r t; do
+            echo "=== Running $t ==="
+            python3 -B "$t"
+          done < <(printf '%s\n' "${suites[@]}" | LC_ALL=C sort)
+      - name: Run ci-guard and claim-check self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B src/files/scripts/verify/ci-guard --self-test
+          python3 -B src/files/scripts/verify/claim-check --self-test
+      - name: Verify zero __pycache__ directories under src/files/scripts/verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          found="$(find src/files/scripts/verify -type d -name '__pycache__')"
+          if [ -n "$found" ]; then
+            echo "ERROR: unexpected __pycache__ directories under src/files/scripts/verify:" >&2
+            echo "$found" >&2
+            exit 1
+          fi
+          echo "OK: zero __pycache__ directories under src/files/scripts/verify"

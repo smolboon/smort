@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Zero-dependency, Git-native Self-Fixing CI engine for smort.
 Subcommands:
-  ingest   Parse CI failure evidence (--gh-run / --junit / --log / --event-json) into redacted, framed JSON.
-  classify Deterministic zero-LLM failure classifier (5 categories + normalized fingerprint + culprit ranking).
-  plan     Evaluate verify/heal-policy.json, circuit breaker, per-fingerprint & per-PR caps, and A1/A2 routing.
-  execute  Dry-run by default; under --execute performs bounded rerun, repair packet, isolated rebase, or revert.
-  revert   Create isolated smort/revert-<sha7> branch off allowlisted integration branch with anti-oscillation guard.
-  status   Summarize CI healing policy mode, recent recovery events, breaker state, and active repair packets.
+  ingest         Parse CI failure evidence (--gh-run / --gh-run-json / --junit / --log / --event-json / --dir) into redacted, framed JSON.
+  classify       Deterministic zero-LLM failure classifier (5 categories + normalized fingerprint + culprit ranking).
+  plan           Evaluate verify/heal-policy.json, circuit breaker, per-fingerprint & per-PR caps, and A1/A2 routing.
+  execute        Dry-run by default; under --execute performs bounded rerun, repair packet, isolated rebase, or revert.
+  revert         Create isolated smort/revert-<sha7> branch off allowlisted integration branch with anti-oscillation guard.
+  status         Summarize CI healing policy mode, recent recovery events, breaker state, and active repair packets.
+  init-workflow  Emit a read-only, ci-guard-compliant GitHub Actions workflow_run triage workflow (--dry-run by default).
 
 Exit codes:
   0 ok / healthy / healed / dry-run / observe
@@ -18,12 +19,14 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -164,6 +167,15 @@ _MAX_JUNIT_DEPTH = 256
 _MAX_JUNIT_ELEMENTS = 500_000
 _MAX_JUNIT_CHUNKS_BYTES = 512 * 1024
 _MAX_LOG_READ_BYTES = 64 * 1024 * 1024
+MAX_DIR_FILES = 64
+MAX_DIR_TOTAL_BYTES = 16 * 1024 * 1024
+_MAX_DIR_WALK_ENTRIES = 4096
+_DIR_SUPPORTED_EXTS = frozenset({".xml", ".log", ".txt", ".json"})
+_FAIL_JOB_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "cancelled"})
+_FAIL_STEP_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
+_SOURCE_HEADER_RE = re.compile(r"^--- source: .* ---$")
+_SAFE_WF_BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_SAFE_WF_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:yml|yaml)$")
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +492,8 @@ def _normalize_for_fingerprint(text: str) -> str:
 def _pick_error_summary_line(text: str, category: str) -> str:
     non_empty: list[str] = []
     for raw_ln in (text or "").splitlines():
+        if _SOURCE_HEADER_RE.match(raw_ln.strip()):
+            continue
         ln = _strip_log_line_prefix(raw_ln)
         if not ln:
             continue
@@ -499,6 +513,48 @@ def _pick_error_summary_line(text: str, category: str) -> str:
     return non_empty[-1] if non_empty else "unknown"
 
 
+def _canonical_error_summary(text: str, category: str) -> str:
+    """Order-independent canonical summary of error signal lines for stable fingerprinting."""
+    sig_norms: set[str] = set()
+    non_empty: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        if _SOURCE_HEADER_RE.match(raw_ln.strip()):
+            continue
+        ln = _strip_log_line_prefix(raw_ln)
+        if not ln:
+            continue
+        if _ERR_SIGNAL_RE.search(ln):
+            n = _normalize_for_fingerprint(ln)
+            if n:
+                sig_norms.add(n)
+                if len(sig_norms) >= 200:
+                    break
+        elif len(non_empty) < 400:
+            non_empty.append(ln)
+    if sig_norms:
+        return "|".join(sorted(sig_norms)[:3])[:240]
+    if category == "CI_INFRA_TRANSIENT":
+        for _, pat in INFRA_TRANSIENT_PATTERNS:
+            for ln in non_empty:
+                if pat.search(ln):
+                    n = _normalize_for_fingerprint(ln)
+                    if n:
+                        sig_norms.add(n)
+    elif category == "CI_WORKFLOW_OR_POLICY":
+        for _, pat in WORKFLOW_OR_POLICY_PATTERNS:
+            for ln in non_empty:
+                if pat.search(ln):
+                    n = _normalize_for_fingerprint(ln)
+                    if n:
+                        sig_norms.add(n)
+    if sig_norms:
+        return "|".join(sorted(sig_norms)[:3])[:240]
+    fallback = sorted({_normalize_for_fingerprint(ln) for ln in non_empty if _normalize_for_fingerprint(ln)})
+    if fallback:
+        return "|".join(fallback[:3])[:240]
+    return "unknown"
+
+
 def compute_fingerprint(
     category: str,
     job: str,
@@ -513,7 +569,7 @@ def compute_fingerprint(
         canon_target = ",".join(sorted({str(p).strip() for p in failing_paths if str(p).strip()})[:3])
     else:
         canon_target = "unknown"
-    norm_err = _normalize_for_fingerprint(_pick_error_summary_line(raw_text, category))
+    norm_err = _canonical_error_summary(raw_text, category)
     payload = f"{category}|{job_norm}|{canon_target}|{norm_err}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -735,19 +791,41 @@ class _JUnitSecurityError(Exception):
     """Raised when JUnit XML violates DTD/entity/depth/element safety caps."""
 
 
-def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
-    """Safely stream-parse JUnit XML via expat without external entities, DTDs, or DOM DoS."""
+def _read_regular_file_bounded(path: Path, max_bytes: int) -> tuple[bytes | None, bool, str]:
+    """Read up to max_bytes from a regular non-symlink file without following symlinks."""
     if path.is_symlink():
-        return [], [], "", f"JUnit XML '{path}' rejected: symlink forbidden"
-    if not path.is_file():
-        return [], [], "", f"failed to read JUnit XML '{path}': file not found"
+        return None, False, f"refusing to read symlink: {path}"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with path.open("rb") as fh:
-            raw_bytes = fh.read(_MAX_JUNIT_BYTES + 1)
+        fd = os.open(str(path), flags)
     except OSError as exc:
-        return [], [], "", f"failed to read JUnit XML '{path}': {exc}"
+        if path.is_symlink():
+            return None, False, f"refusing to read symlink: {path}"
+        return None, False, f"failed to read '{path}': {exc}"
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, False, f"refusing to read non-regular file: {path}"
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
+            data = fh.read(max(0, max_bytes) + 1)
+    except OSError as exc:
+        return None, False, f"failed to read '{path}': {exc}"
+    finally:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if len(data) > max_bytes:
+        return data[:max_bytes], True, ""
+    return data, False, ""
+
+
+def _parse_junit_bytes(raw_bytes: bytes, label: str) -> tuple[list[str], list[dict], str, str]:
+    """Safely stream-parse JUnit XML bytes via expat without external entities, DTDs, or DOM DoS."""
     if len(raw_bytes) > _MAX_JUNIT_BYTES:
-        return [], [], "", f"JUnit XML '{path}' exceeds 10 MiB safety cap"
+        return [], [], "", f"JUnit XML '{label}' exceeds 10 MiB safety cap"
 
     failing_tests: list[str] = []
     seen_t: set[str] = set()
@@ -777,19 +855,19 @@ def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
             chunks.append(text_piece)
 
     def _reject_dtd(*_args: object) -> None:
-        raise _JUnitSecurityError(f"JUnit XML '{path}' rejected: DOCTYPE/ENTITY declarations forbidden")
+        raise _JUnitSecurityError(f"JUnit XML '{label}' rejected: DOCTYPE/ENTITY declarations forbidden")
 
     def _reject_ext(*_args: object) -> int:
-        raise _JUnitSecurityError(f"JUnit XML '{path}' rejected: DOCTYPE/ENTITY declarations forbidden")
+        raise _JUnitSecurityError(f"JUnit XML '{label}' rejected: DOCTYPE/ENTITY declarations forbidden")
 
     def _on_start(name: str, attrs: dict[str, str]) -> None:
         nonlocal elem_count, depth, cur_tc, in_fail_depth, fail_buf, fail_buf_bytes
         elem_count += 1
         if elem_count > _MAX_JUNIT_ELEMENTS:
-            raise _JUnitSecurityError(f"JUnit XML '{path}' exceeds {_MAX_JUNIT_ELEMENTS} element safety cap")
+            raise _JUnitSecurityError(f"JUnit XML '{label}' exceeds {_MAX_JUNIT_ELEMENTS} element safety cap")
         depth += 1
         if depth > _MAX_JUNIT_DEPTH:
-            raise _JUnitSecurityError(f"JUnit XML '{path}' exceeds {_MAX_JUNIT_DEPTH} nesting depth cap")
+            raise _JUnitSecurityError(f"JUnit XML '{label}' exceeds {_MAX_JUNIT_DEPTH} nesting depth cap")
         tag = name.rsplit(":", 1)[-1].lower()
         if tag == "testcase" and cur_tc is None:
             cname = str(attrs.get("classname") or "").strip()
@@ -812,12 +890,12 @@ def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
             if not cur_tc["recorded"]:
                 cur_tc["recorded"] = True
                 clean_t = _clean_meta_str(cur_tc["full_t"], max_len=240)
-                if clean_t and clean_t not in seen_t and len(failing_tests) < 50:
+                if clean_t and clean_t not in seen_t and len(failing_tests) < 200:
                     seen_t.add(clean_t)
                     failing_tests.append(clean_t)
                 f_attr = cur_tc["file"]
                 l_attr = cur_tc["line"]
-                if f_attr and len(failing_files) < 50:
+                if f_attr and len(failing_files) < 200:
                     rel = _normalize_repo_file_path(f_attr)
                     ln_no = int(l_attr) if l_attr.isdigit() and int(l_attr) > 0 else None
                     if rel and (rel, ln_no) not in seen_f:
@@ -860,15 +938,474 @@ def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
     except _JUnitSecurityError as exc:
         return [], [], "", str(exc)
     except expat.ExpatError as exc:
-        return [], [], "", f"invalid JUnit XML '{path}': {exc}"
+        return [], [], "", f"invalid JUnit XML '{label}': {exc}"
 
     combined_text = "\n".join(chunks)
     for item in _extract_failing_files(combined_text):
         key = (item["path"], item["line"])
-        if key not in seen_f and len(failing_files) < 50:
+        if key not in seen_f and len(failing_files) < 200:
             seen_f.add(key)
             failing_files.append(item)
     return failing_tests, failing_files, combined_text, ""
+
+
+def _parse_junit_xml(path: Path) -> tuple[list[str], list[dict], str, str]:
+    """Safely stream-parse JUnit XML via expat without external entities, DTDs, or DOM DoS."""
+    if path.is_symlink():
+        return [], [], "", f"JUnit XML '{path}' rejected: symlink forbidden"
+    if not path.is_file():
+        return [], [], "", f"failed to read JUnit XML '{path}': file not found"
+    raw_bytes, exceeded, err = _read_regular_file_bounded(path, _MAX_JUNIT_BYTES)
+    if err or raw_bytes is None:
+        return [], [], "", f"failed to read JUnit XML '{path}': {err}"
+    if exceeded:
+        return [], [], "", f"JUnit XML '{path}' exceeds 10 MiB safety cap"
+    return _parse_junit_bytes(raw_bytes, str(path))
+
+
+def _scalar_str(val: object) -> str:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return ""
+    return str(val).strip()
+
+
+def _looks_like_gha_or_event_json(obj: object) -> bool:
+    """Return True if parsed JSON looks like a GitHub Actions workflow_run/jobs payload or canonical CI event JSON."""
+    if not isinstance(obj, dict):
+        return False
+    if isinstance(obj.get("workflow_run"), dict):
+        return True
+    jobs = obj.get("jobs")
+    if isinstance(jobs, list):
+        if any(isinstance(jb, dict) and any(k in jb for k in ("conclusion", "steps", "name", "status")) for jb in jobs):
+            return True
+        if any(k in obj for k in ("databaseId", "database_id", "headBranch", "head_branch", "headSha", "head_sha", "workflowName", "workflow_name", "conclusion")):
+            return True
+    gha_keys = {"databaseId", "database_id", "headBranch", "head_branch", "headSha", "head_sha", "workflowName", "workflow_name"}
+    present_gha = gha_keys & set(obj.keys())
+    if len(present_gha) >= 2:
+        return True
+    if present_gha and ("conclusion" in obj or "url" in obj or "html_url" in obj):
+        return True
+    if any(k in obj for k in ("failing_tests", "failing_files", "raw_excerpt")):
+        return True
+    if "branch" in obj and any(k in obj for k in ("log", "raw_log", "error")):
+        return True
+    return False
+
+
+def _parse_event_json(obj: dict, *, default_source: str = "event:json") -> dict:
+    """Parse canonical CI event JSON, GitHub Actions workflow_run webhook JSON, or `gh run view --json` output."""
+    wf_run = obj.get("workflow_run") if isinstance(obj.get("workflow_run"), dict) else {}
+    wf_obj = obj.get("workflow") if isinstance(obj.get("workflow"), dict) else {}
+
+    raw_src = _scalar_str(obj.get("source"))
+    src_label = _clean_meta_str(raw_src or default_source, max_len=160) or default_source
+
+    raw_run_id = (
+        _scalar_str(wf_run.get("id"))
+        or _scalar_str(wf_run.get("databaseId"))
+        or _scalar_str(obj.get("run_id"))
+        or _scalar_str(obj.get("databaseId"))
+        or _scalar_str(obj.get("database_id"))
+        or _scalar_str(obj.get("id"))
+    )
+    run_id = _clean_meta_str(raw_run_id, max_len=64)
+
+    raw_branch = (
+        _scalar_str(wf_run.get("head_branch"))
+        or _scalar_str(wf_run.get("headBranch"))
+        or _scalar_str(obj.get("branch"))
+        or _scalar_str(obj.get("headBranch"))
+        or _scalar_str(obj.get("head_branch"))
+    )
+    branch = _clean_meta_str(raw_branch, max_len=200)
+
+    raw_sha = (
+        _scalar_str(wf_run.get("head_sha"))
+        or _scalar_str(wf_run.get("headSha"))
+        or _scalar_str(obj.get("head_sha"))
+        or _scalar_str(obj.get("headSha"))
+        or _scalar_str(obj.get("sha"))
+    )
+    head_sha = re.sub(r"[^A-Fa-f0-9]", "", raw_sha)[:40]
+
+    is_gha_shape = bool(wf_run or isinstance(obj.get("jobs"), list) or any(k in obj for k in ("databaseId", "headBranch", "head_branch", "headSha", "head_sha", "workflowName", "workflow_name")))
+    raw_workflow = (
+        _scalar_str(wf_run.get("name"))
+        or _scalar_str(wf_obj.get("name"))
+        or _scalar_str(obj.get("workflowName"))
+        or _scalar_str(obj.get("workflow_name"))
+        or (_scalar_str(obj.get("workflow")) if isinstance(obj.get("workflow"), str) else "")
+        or (_scalar_str(obj.get("name")) if is_gha_shape else "")
+    )
+    workflow = _clean_meta_str(raw_workflow, max_len=200)
+
+    raw_conclusion = _scalar_str(wf_run.get("conclusion")) or _scalar_str(obj.get("conclusion"))
+    conclusion = _clean_meta_str(raw_conclusion, max_len=64).lower()
+
+    raw_url = (
+        _scalar_str(wf_run.get("html_url"))
+        or _scalar_str(wf_run.get("url"))
+        or _scalar_str(obj.get("html_url"))
+        or _scalar_str(obj.get("url"))
+    )
+    url = _clean_meta_str(raw_url, max_len=300)
+
+    raw_task = _scalar_str(obj.get("task")).upper()
+    task = raw_task if _SAFE_TASK_RE.fullmatch(raw_task) else ""
+
+    failed_jobs: list[str] = []
+    seen_jobs: set[str] = set()
+    failed_steps: list[str] = []
+    seen_steps: set[str] = set()
+
+    def _add_failed_job(name: str) -> None:
+        clean = _clean_meta_str(name, max_len=200)
+        if clean and clean not in seen_jobs and len(failed_jobs) < 50:
+            seen_jobs.add(clean)
+            failed_jobs.append(clean)
+
+    def _add_failed_step(name: str) -> None:
+        clean = _clean_meta_str(name, max_len=200)
+        if clean and clean not in seen_steps and len(failed_steps) < 50:
+            seen_steps.add(clean)
+            failed_steps.append(clean)
+
+    jobs_sources: list[object] = []
+    if isinstance(wf_run.get("jobs"), list):
+        jobs_sources.extend(wf_run["jobs"])
+    if isinstance(obj.get("jobs"), list):
+        jobs_sources.extend(obj["jobs"])
+
+    for jb in jobs_sources:
+        if not isinstance(jb, dict):
+            continue
+        jname = _scalar_str(jb.get("name"))
+        jconc = _scalar_str(jb.get("conclusion")).lower()
+        step_fail_set = _FAIL_STEP_CONCLUSIONS | ({"cancelled"} if jconc in ("cancelled", "timed_out") else set())
+        had_failed_step = False
+        steps = jb.get("steps") if isinstance(jb.get("steps"), list) else []
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            sconc = _scalar_str(st.get("conclusion")).lower()
+            if sconc in step_fail_set:
+                had_failed_step = True
+                sname = _scalar_str(st.get("name"))
+                if sname:
+                    _add_failed_step(sname)
+        if jconc in _FAIL_JOB_CONCLUSIONS or had_failed_step:
+            if jname:
+                _add_failed_job(jname)
+
+    if isinstance(obj.get("failed_jobs"), list):
+        for fj in obj["failed_jobs"]:
+            _add_failed_job(_scalar_str(fj))
+    if isinstance(obj.get("failed_steps"), list):
+        for fs in obj["failed_steps"]:
+            _add_failed_step(_scalar_str(fs))
+
+    failed_jobs.sort()
+    failed_steps.sort()
+
+    raw_job = _scalar_str(obj.get("job")) or (failed_jobs[0] if failed_jobs else "") or workflow
+    job = _clean_meta_str(raw_job, max_len=200)
+
+    pre_tests: list[str] = []
+    if isinstance(obj.get("failing_tests"), list):
+        for t in obj["failing_tests"][:200]:
+            ct = _clean_meta_str(t, max_len=240)
+            if ct:
+                pre_tests.append(ct)
+
+    pre_files: list[dict] = []
+    if isinstance(obj.get("failing_files"), list):
+        for ff in obj["failing_files"][:200]:
+            if isinstance(ff, dict):
+                rel = _normalize_repo_file_path(str(ff.get("path") or ""))
+                ln_v = ff.get("line") if isinstance(ff.get("line"), int) and not isinstance(ff.get("line"), bool) and ff.get("line") > 0 else None
+                if rel:
+                    pre_files.append({"path": rel, "line": ln_v})
+            elif isinstance(ff, str):
+                parts = ff.split(":", 1)
+                rel = _normalize_repo_file_path(parts[0])
+                ln_v = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0 else None
+                if rel:
+                    pre_files.append({"path": rel, "line": ln_v})
+
+    raw_text = str(obj.get("log") or obj.get("raw_log") or obj.get("raw_excerpt") or obj.get("error") or "")
+
+    summary_lines: list[str] = []
+    if is_gha_shape or failed_jobs or failed_steps or workflow:
+        hdr_parts: list[str] = []
+        if workflow:
+            hdr_parts.append(f"workflow={workflow}")
+        if run_id:
+            hdr_parts.append(f"run_id={run_id}")
+        if branch:
+            hdr_parts.append(f"branch={branch}")
+        if conclusion:
+            hdr_parts.append(f"conclusion={conclusion}")
+        display_title = _clean_meta_str(
+            _scalar_str(wf_run.get("display_title")) or _scalar_str(obj.get("displayTitle")),
+            max_len=200,
+        )
+        if display_title:
+            hdr_parts.append(f"title={display_title}")
+        if hdr_parts:
+            summary_lines.append("gha_run: " + " | ".join(hdr_parts))
+        for fj in failed_jobs:
+            summary_lines.append(f"gha_failed_job: {fj}")
+        for fs in failed_steps:
+            summary_lines.append(f"gha_failed_step: {fs}")
+    summary_text = "\n".join(summary_lines)
+
+    return {
+        "source": src_label,
+        "run_id": run_id,
+        "branch": branch,
+        "sha": head_sha,
+        "head_sha": head_sha,
+        "workflow": workflow,
+        "conclusion": conclusion,
+        "job": job,
+        "url": url,
+        "task": task,
+        "failed_jobs": failed_jobs,
+        "failed_steps": failed_steps,
+        "failing_tests": pre_tests,
+        "failing_files": pre_files,
+        "raw_text": raw_text,
+        "summary_text": summary_text,
+    }
+
+
+def _merge_bounded_excerpts(items: list[tuple[str, str]], *, max_bytes: int = 16384, single_raw: bool = False) -> str:
+    """Deduplicate, redact, defang, and fairly budget excerpts from one or more sources into <= max_bytes."""
+    deduped: list[tuple[str, str]] = []
+    seen_hashes: set[str] = set()
+    for lbl, txt in items:
+        stripped = (txt or "").strip()
+        if not stripped:
+            continue
+        h = hashlib.sha256(stripped.encode("utf-8", errors="replace")).hexdigest()
+        if h in seen_hashes:
+            continue
+        seen_hashes.add(h)
+        deduped.append((lbl, txt))
+
+    if not deduped:
+        return ""
+    if single_raw or len(deduped) == 1:
+        return _bound_excerpt(deduped[0][1], max_bytes=max_bytes)
+
+    headers = [f"--- source: {_clean_meta_str(lbl, max_len=120) or 'ci'} ---" for lbl, _ in deduped]
+    if max_bytes <= 0:
+        blocks = [f"{hdr}\n{S.defang_untrusted(S.redact_secrets(txt))}" for hdr, (_, txt) in zip(headers, deduped)]
+        return "\n\n".join(blocks)
+
+    overhead = sum(len(h.encode("utf-8")) + 3 for h in headers)
+    avail = max(512, max_bytes - overhead)
+    raw_lens = [len(txt.encode("utf-8", errors="replace")) for _, txt in deduped]
+    alloc = [0] * len(deduped)
+    rem = avail
+    order = sorted(range(len(deduped)), key=lambda idx: raw_lens[idx])
+    k = len(order)
+    for idx in order:
+        share = max(256, rem // max(1, k))
+        take = min(raw_lens[idx], share)
+        alloc[idx] = take
+        rem = max(0, rem - take)
+        k -= 1
+
+    blocks: list[str] = []
+    for hdr, (_, txt), budget in zip(headers, deduped, alloc):
+        bounded = _bound_excerpt(txt, max_bytes=budget)
+        if bounded:
+            blocks.append(f"{hdr}\n{bounded}")
+    combined = "\n\n".join(blocks)
+    cb = combined.encode("utf-8", errors="replace")
+    if len(cb) > max_bytes:
+        combined = cb[:max_bytes].decode("utf-8", errors="ignore")
+    return combined
+
+
+def _ingest_dir(dir_path: str) -> tuple[dict | None, str]:
+    """Walk a CI artifact directory without following symlinks and enforce strict DoS bounds."""
+    dp = Path(dir_path)
+    if dp.is_symlink():
+        return None, f"refusing to read symlink directory: {dir_path}"
+    if not dp.exists() or not dp.is_dir():
+        return None, f"directory not found: {dir_path}"
+
+    tests: list[str] = []
+    files: list[dict] = []
+    excerpts: list[tuple[str, str]] = []
+    ingested_files: list[str] = []
+    skipped_symlinks = 0
+    walk_entries = 0
+    supported_count = 0
+    total_bytes = 0
+
+    meta_branch = ""
+    meta_sha = ""
+    meta_job = ""
+    meta_run_id = ""
+    meta_url = ""
+    meta_task = ""
+    meta_workflow = ""
+    failed_jobs: list[str] = []
+    failed_steps: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(dp, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            walk_entries += 1
+            if walk_entries > _MAX_DIR_WALK_ENTRIES:
+                return None, f"directory '{dir_path}' exceeds {_MAX_DIR_WALK_ENTRIES} entry walk safety cap"
+            sub = cur_dir / dname
+            if sub.is_symlink():
+                skipped_symlinks += 1
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            walk_entries += 1
+            if walk_entries > _MAX_DIR_WALK_ENTRIES:
+                return None, f"directory '{dir_path}' exceeds {_MAX_DIR_WALK_ENTRIES} entry walk safety cap"
+            fpath = cur_dir / fname
+            try:
+                lst = fpath.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode):
+                skipped_symlinks += 1
+                continue
+            if not stat.S_ISREG(lst.st_mode):
+                continue
+
+            ext = fpath.suffix.lower()
+            if ext not in _DIR_SUPPORTED_EXTS:
+                continue
+
+            supported_count += 1
+            if supported_count > MAX_DIR_FILES:
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_FILES ({MAX_DIR_FILES}) safety cap"
+
+            remaining = MAX_DIR_TOTAL_BYTES - total_bytes
+            if lst.st_size > remaining:
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_TOTAL_BYTES ({MAX_DIR_TOTAL_BYTES} bytes) safety cap"
+
+            rel_posix = fpath.relative_to(dp).as_posix()
+            per_file_cap = min(_MAX_JUNIT_BYTES, remaining) if ext == ".xml" else remaining
+            raw_bytes, exceeded, r_err = _read_regular_file_bounded(fpath, per_file_cap)
+            if r_err or raw_bytes is None:
+                return None, f"failed to read '{rel_posix}' in '{dir_path}': {r_err}"
+            if exceeded:
+                if ext == ".xml" and per_file_cap == _MAX_JUNIT_BYTES and _MAX_JUNIT_BYTES < remaining:
+                    return None, f"JUnit XML '{rel_posix}' exceeds 10 MiB safety cap"
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_TOTAL_BYTES ({MAX_DIR_TOTAL_BYTES} bytes) safety cap"
+
+            total_bytes += len(raw_bytes)
+            if total_bytes > MAX_DIR_TOTAL_BYTES:
+                return None, f"directory '{dir_path}' exceeds MAX_DIR_TOTAL_BYTES ({MAX_DIR_TOTAL_BYTES} bytes) safety cap"
+
+            if ext == ".xml":
+                jt, jf, jtxt, jerr = _parse_junit_bytes(raw_bytes, rel_posix)
+                if jerr:
+                    return None, jerr
+                tests.extend(jt)
+                files.extend(jf)
+                if jtxt:
+                    excerpts.append((f"junit:{rel_posix}", jtxt))
+                ingested_files.append(_clean_meta_str(rel_posix, max_len=200))
+            elif ext in (".log", ".txt"):
+                txt = raw_bytes.decode("utf-8", errors="replace")
+                tests.extend(_extract_failing_tests(txt))
+                files.extend(_extract_failing_files(txt))
+                if txt.strip():
+                    excerpts.append((f"log:{rel_posix}", txt))
+                ingested_files.append(_clean_meta_str(rel_posix, max_len=200))
+            elif ext == ".json":
+                try:
+                    obj = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if not _looks_like_gha_or_event_json(obj):
+                    continue
+                parsed = _parse_event_json(obj, default_source=f"event:{rel_posix}")
+                if not meta_branch and parsed["branch"]:
+                    meta_branch = parsed["branch"]
+                if not meta_sha and parsed["head_sha"]:
+                    meta_sha = parsed["head_sha"]
+                if not meta_job and parsed["job"]:
+                    meta_job = parsed["job"]
+                if not meta_run_id and parsed["run_id"]:
+                    meta_run_id = parsed["run_id"]
+                if not meta_url and parsed["url"]:
+                    meta_url = parsed["url"]
+                if not meta_task and parsed["task"]:
+                    meta_task = parsed["task"]
+                if not meta_workflow and parsed["workflow"]:
+                    meta_workflow = parsed["workflow"]
+                failed_jobs.extend(parsed["failed_jobs"])
+                failed_steps.extend(parsed["failed_steps"])
+                tests.extend(parsed["failing_tests"])
+                files.extend(parsed["failing_files"])
+                if parsed["raw_text"]:
+                    tests.extend(_extract_failing_tests(parsed["raw_text"]))
+                    files.extend(_extract_failing_files(parsed["raw_text"]))
+                    excerpts.append((f"event:{rel_posix}", parsed["raw_text"]))
+                if parsed["summary_text"]:
+                    excerpts.append((f"gha:{rel_posix}", parsed["summary_text"]))
+                ingested_files.append(_clean_meta_str(rel_posix, max_len=200))
+
+    return {
+        "dir_name": dp.name or "dir",
+        "tests": tests,
+        "files": files,
+        "excerpts": excerpts,
+        "ingested_files": ingested_files,
+        "skipped_symlinks": skipped_symlinks,
+        "total_bytes": total_bytes,
+        "branch": meta_branch,
+        "sha": meta_sha,
+        "job": meta_job,
+        "run_id": meta_run_id,
+        "url": meta_url,
+        "task": meta_task,
+        "workflow": meta_workflow,
+        "failed_jobs": failed_jobs,
+        "failed_steps": failed_steps,
+    }, ""
+
+
+def _read_json_object_source(path_str: str, label_prefix: str, flag_name: str) -> tuple[dict | None, str, str]:
+    """Read and parse a JSON object from path_str (or '-' for stdin), rejecting symlinks."""
+    if path_str == "-":
+        src_label = f"{label_prefix}:stdin"
+        raw_j = sys.stdin.read(_MAX_LOG_READ_BYTES)
+    else:
+        ep = Path(path_str)
+        if ep.is_symlink():
+            return None, "", f"refusing to read symlink {flag_name}: {path_str}"
+        if not ep.is_file():
+            return None, "", f"{flag_name} file not found: {path_str}"
+        src_label = f"{label_prefix}:{ep.name}"
+        raw_b, _, r_err = _read_regular_file_bounded(ep, _MAX_LOG_READ_BYTES)
+        if r_err or raw_b is None:
+            return None, "", f"failed to read {flag_name} '{path_str}': {r_err}"
+        raw_j = raw_b.decode("utf-8", errors="replace")
+    try:
+        obj = json.loads(raw_j)
+    except json.JSONDecodeError as exc:
+        return None, "", f"invalid {flag_name}: {exc}"
+    if not isinstance(obj, dict):
+        return None, "", f"{flag_name} root must be an object"
+    return obj, src_label, ""
 
 
 def ingest_evidence(
@@ -877,35 +1414,62 @@ def ingest_evidence(
     junit_path: str = "",
     log_path: str = "",
     event_json_path: str = "",
+    gh_run_json_path: str = "",
+    dir_path: str = "",
     branch: str = "",
     sha: str = "",
     job: str = "",
     task: str = "",
     max_bytes: int = 16384,
 ) -> tuple[dict | None, str]:
-    sources_set = sum(1 for x in (gh_run, junit_path, log_path, event_json_path) if x)
+    sources_set = sum(1 for x in (gh_run, junit_path, log_path, event_json_path, gh_run_json_path, dir_path) if x)
     if sources_set == 0:
-        return None, "one of --gh-run, --junit, --log, or --event-json is required"
-    if sources_set > 1:
-        return None, "provide only one input source (--gh-run, --junit, --log, or --event-json)"
+        return None, "one of --gh-run, --gh-run-json, --junit, --log, --event-json, or --dir is required"
+    stdin_count = sum(1 for x in (log_path, event_json_path, gh_run_json_path) if x == "-")
+    if stdin_count > 1:
+        return None, "at most one input source may read from stdin ('-')"
 
-    src_label = ""
+    source_labels: list[str] = []
+    ingested_files: list[str] = []
     meta_branch = ""
     meta_sha = ""
     meta_job = ""
     meta_run_id = ""
     meta_url = ""
     meta_task = ""
-    raw_text = ""
+    meta_workflow = ""
+    all_failed_jobs: list[str] = []
+    all_failed_steps: list[str] = []
     pre_tests: list[str] = []
     pre_files: list[dict] = []
+    excerpt_items: list[tuple[str, str]] = []
+
+    def _merge_meta(parsed: dict) -> None:
+        nonlocal meta_branch, meta_sha, meta_job, meta_run_id, meta_url, meta_task, meta_workflow
+        if not meta_branch and parsed.get("branch"):
+            meta_branch = str(parsed["branch"])
+        if not meta_sha and (parsed.get("head_sha") or parsed.get("sha")):
+            meta_sha = str(parsed.get("head_sha") or parsed.get("sha"))
+        if not meta_job and parsed.get("job"):
+            meta_job = str(parsed["job"])
+        if not meta_run_id and parsed.get("run_id"):
+            meta_run_id = str(parsed["run_id"])
+        if not meta_url and parsed.get("url"):
+            meta_url = str(parsed["url"])
+        if not meta_task and parsed.get("task"):
+            meta_task = str(parsed["task"])
+        if not meta_workflow and parsed.get("workflow"):
+            meta_workflow = str(parsed["workflow"])
+        all_failed_jobs.extend(parsed.get("failed_jobs") or [])
+        all_failed_steps.extend(parsed.get("failed_steps") or [])
 
     if gh_run:
         rid = gh_run.strip()
         if not _SAFE_RUN_ID_RE.fullmatch(rid):
             return None, f"invalid --gh-run id '{rid}' (expected numeric GitHub Actions run ID)"
-        src_label = f"gh:run/{rid}"
-        meta_run_id = rid
+        gh_label = f"gh:run/{rid}"
+        source_labels.append(gh_label)
+        ingested_files.append(gh_label)
         try:
             r_meta = subprocess.run(
                 [
@@ -924,97 +1488,122 @@ def ingest_evidence(
             meta = json.loads(r_meta.stdout)
         except json.JSONDecodeError as exc:
             return None, f"gh run view returned invalid JSON: {exc}"
-        meta_branch = str(meta.get("headBranch") or "")
-        meta_sha = str(meta.get("headSha") or "")
-        meta_url = str(meta.get("url") or "")
-        meta_run_id = str(meta.get("databaseId") or rid)
-        jobs = meta.get("jobs") if isinstance(meta.get("jobs"), list) else []
-        for jb in jobs:
-            if isinstance(jb, dict) and str(jb.get("conclusion") or "").lower() in ("failure", "timed_out", "startup_failure", "cancelled"):
-                meta_job = str(jb.get("name") or "")
-                break
-        if not meta_job:
-            meta_job = str(meta.get("workflowName") or "")
+        if not isinstance(meta, dict):
+            return None, "gh run view returned non-object JSON"
+        parsed_gh = _parse_event_json(meta, default_source=gh_label)
+        if not parsed_gh["run_id"]:
+            parsed_gh["run_id"] = rid
+        _merge_meta(parsed_gh)
         try:
             r_log = subprocess.run(["gh", "run", "view", rid, "--log-failed"], capture_output=True, text=True, timeout=60)
             if r_log.returncode == 0 and r_log.stdout.strip():
-                raw_text = r_log.stdout
+                gh_log_text = r_log.stdout
             else:
                 r_log2 = subprocess.run(["gh", "run", "view", rid, "--log"], capture_output=True, text=True, timeout=60)
-                raw_text = r_log2.stdout if r_log2.returncode == 0 else (r_log.stderr or r_log.stdout)
+                gh_log_text = r_log2.stdout if r_log2.returncode == 0 else (r_log.stderr or r_log.stdout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return None, f"failed to fetch gh run logs: {exc}"
+        if gh_log_text:
+            pre_tests.extend(_extract_failing_tests(gh_log_text))
+            pre_files.extend(_extract_failing_files(gh_log_text))
+            excerpt_items.append((gh_label, gh_log_text))
+        elif parsed_gh["summary_text"]:
+            excerpt_items.append((gh_label, parsed_gh["summary_text"]))
 
-    elif junit_path:
+    if gh_run_json_path:
+        obj, j_lbl, j_err = _read_json_object_source(gh_run_json_path, "gh-run-json", "--gh-run-json")
+        if j_err or obj is None:
+            return None, j_err
+        parsed_gr = _parse_event_json(obj, default_source=j_lbl)
+        source_labels.append(parsed_gr["source"])
+        ingested_files.append(_clean_meta_str(Path(gh_run_json_path).name if gh_run_json_path != "-" else "stdin", max_len=200))
+        _merge_meta(parsed_gr)
+        pre_tests.extend(parsed_gr["failing_tests"])
+        pre_files.extend(parsed_gr["failing_files"])
+        if parsed_gr["raw_text"]:
+            pre_tests.extend(_extract_failing_tests(parsed_gr["raw_text"]))
+            pre_files.extend(_extract_failing_files(parsed_gr["raw_text"]))
+            excerpt_items.append((parsed_gr["source"], parsed_gr["raw_text"]))
+        if parsed_gr["summary_text"]:
+            excerpt_items.append((f"{parsed_gr['source']}:meta", parsed_gr["summary_text"]))
+
+    if event_json_path:
+        obj, e_lbl, e_err = _read_json_object_source(event_json_path, "event", "event JSON")
+        if e_err or obj is None:
+            return None, e_err
+        parsed_ev = _parse_event_json(obj, default_source=e_lbl)
+        source_labels.append(parsed_ev["source"])
+        ingested_files.append(_clean_meta_str(Path(event_json_path).name if event_json_path != "-" else "stdin", max_len=200))
+        _merge_meta(parsed_ev)
+        pre_tests.extend(parsed_ev["failing_tests"])
+        pre_files.extend(parsed_ev["failing_files"])
+        if parsed_ev["raw_text"]:
+            pre_tests.extend(_extract_failing_tests(parsed_ev["raw_text"]))
+            pre_files.extend(_extract_failing_files(parsed_ev["raw_text"]))
+            excerpt_items.append((parsed_ev["source"], parsed_ev["raw_text"]))
+        if parsed_ev["summary_text"]:
+            excerpt_items.append((f"{parsed_ev['source']}:meta", parsed_ev["summary_text"]))
+
+    if junit_path:
         jp = Path(junit_path)
-        src_label = f"junit:{jp.name}"
-        pre_tests, pre_files, raw_text, err = _parse_junit_xml(jp)
+        j_src = f"junit:{jp.name}"
+        jt, jf, jtxt, err = _parse_junit_xml(jp)
         if err:
             return None, err
+        source_labels.append(j_src)
+        ingested_files.append(_clean_meta_str(jp.name, max_len=200))
+        pre_tests.extend(jt)
+        pre_files.extend(jf)
+        if jtxt:
+            pre_tests.extend(_extract_failing_tests(jtxt))
+            pre_files.extend(_extract_failing_files(jtxt))
+            excerpt_items.append((j_src, jtxt))
 
-    elif log_path:
+    if log_path:
         if log_path == "-":
-            src_label = "log:stdin"
-            raw_text = sys.stdin.read(_MAX_LOG_READ_BYTES)
+            l_src = "log:stdin"
+            l_txt = sys.stdin.read(_MAX_LOG_READ_BYTES)
+            ingested_files.append("stdin")
         else:
             lp = Path(log_path)
             if lp.is_symlink():
                 return None, f"refusing to read symlink log file: {log_path}"
             if not lp.is_file():
                 return None, f"log file not found: {log_path}"
-            src_label = f"log:{lp.name}"
-            try:
-                with lp.open("rb") as fh:
-                    raw_text = fh.read(_MAX_LOG_READ_BYTES).decode("utf-8", errors="replace")
-            except OSError as exc:
-                return None, f"failed to read log '{log_path}': {exc}"
+            l_src = f"log:{lp.name}"
+            raw_b, _, r_err = _read_regular_file_bounded(lp, _MAX_LOG_READ_BYTES)
+            if r_err or raw_b is None:
+                return None, f"failed to read log '{log_path}': {r_err}"
+            l_txt = raw_b.decode("utf-8", errors="replace")
+            ingested_files.append(_clean_meta_str(lp.name, max_len=200))
+        source_labels.append(l_src)
+        pre_tests.extend(_extract_failing_tests(l_txt))
+        pre_files.extend(_extract_failing_files(l_txt))
+        if l_txt:
+            excerpt_items.append((l_src, l_txt))
 
-    elif event_json_path:
-        try:
-            if event_json_path == "-":
-                src_label = "event:stdin"
-                raw_j = sys.stdin.read(_MAX_LOG_READ_BYTES)
-            else:
-                ep = Path(event_json_path)
-                if ep.is_symlink():
-                    return None, f"refusing to read symlink event JSON: {event_json_path}"
-                if not ep.is_file():
-                    return None, f"event JSON not found: {event_json_path}"
-                src_label = f"event:{ep.name}"
-                with ep.open("rb") as fh:
-                    raw_j = fh.read(_MAX_LOG_READ_BYTES).decode("utf-8", errors="replace")
-            obj = json.loads(raw_j)
-            if not isinstance(obj, dict):
-                return None, "event JSON root must be an object"
-        except (OSError, json.JSONDecodeError) as exc:
-            return None, f"invalid event JSON: {exc}"
-        src_label = str(obj.get("source") or src_label)
-        meta_branch = str(obj.get("branch") or obj.get("headBranch") or "")
-        meta_sha = str(obj.get("sha") or obj.get("headSha") or "")
-        meta_job = str(obj.get("job") or obj.get("workflowName") or "")
-        meta_run_id = str(obj.get("run_id") or obj.get("databaseId") or "")
-        meta_url = str(obj.get("url") or "")
-        meta_task = str(obj.get("task") or "")
-        raw_text = str(obj.get("log") or obj.get("raw_log") or obj.get("raw_excerpt") or obj.get("error") or "")
-        if isinstance(obj.get("failing_tests"), list):
-            pre_tests = [_clean_meta_str(t, max_len=240) for t in obj["failing_tests"] if str(t).strip()]
-        if isinstance(obj.get("failing_files"), list):
-            for ff in obj["failing_files"]:
-                if isinstance(ff, dict):
-                    rel = _normalize_repo_file_path(str(ff.get("path") or ""))
-                    ln_v = ff.get("line") if isinstance(ff.get("line"), int) and not isinstance(ff.get("line"), bool) and ff.get("line") > 0 else None
-                    if rel:
-                        pre_files.append({"path": rel, "line": ln_v})
-                elif isinstance(ff, str):
-                    parts = ff.split(":", 1)
-                    rel = _normalize_repo_file_path(parts[0])
-                    ln_v = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0 else None
-                    if rel:
-                        pre_files.append({"path": rel, "line": ln_v})
+    if dir_path:
+        d_res, d_err = _ingest_dir(dir_path)
+        if d_err or d_res is None:
+            return None, d_err
+        if not d_res["ingested_files"] and sources_set == 1:
+            return None, f"no supported CI artifact files (.xml, .log, .txt, .json) found in directory '{dir_path}'"
+        source_labels.append(f"dir:{d_res['dir_name']}")
+        ingested_files.extend(d_res["ingested_files"])
+        _merge_meta(d_res)
+        pre_tests.extend(d_res["tests"])
+        pre_files.extend(d_res["files"])
+        excerpt_items.extend(d_res["excerpts"])
+
+    final_failed_jobs = sorted({j for j in (_clean_meta_str(x, max_len=200) for x in all_failed_jobs) if j})[:50]
+    final_failed_steps = sorted({s for s in (_clean_meta_str(x, max_len=200) for x in all_failed_steps) if s})[:50]
+    if not meta_job:
+        meta_job = final_failed_jobs[0] if final_failed_jobs else meta_workflow
 
     final_branch = _clean_meta_str(branch or meta_branch, max_len=200)
     final_sha = re.sub(r"[^A-Fa-f0-9]", "", (sha or meta_sha).strip())[:40]
     final_job = _clean_meta_str(job or meta_job, max_len=200)
+    final_workflow = _clean_meta_str(meta_workflow, max_len=200)
     final_task = (task or meta_task).strip().upper()
     if final_task and not _SAFE_TASK_RE.fullmatch(final_task):
         final_task = ""
@@ -1023,38 +1612,51 @@ def ingest_evidence(
         if tm:
             final_task = tm.group(1).upper()
 
-    # Merge parsed tests & files (deduplicated)
-    tests: list[str] = []
-    seen_t: set[str] = set()
-    for t in pre_tests + _extract_failing_tests(raw_text):
-        if t and t not in seen_t and len(tests) < 50:
-            seen_t.add(t)
-            tests.append(t)
+    # Merge, deduplicate, and canonically sort tests & files for order-independence
+    tests = sorted({t for t in (_clean_meta_str(x, max_len=240) for x in pre_tests) if t})[:50]
 
-    files: list[dict] = []
     seen_f: set[tuple[str, int | None]] = set()
-    for item in pre_files + _extract_failing_files(raw_text):
-        key = (item["path"], item["line"])
-        if key not in seen_f and len(files) < 50:
-            seen_f.add(key)
-            files.append(item)
+    for item in pre_files:
+        rel = _normalize_repo_file_path(str(item.get("path") or ""))
+        ln_v = item.get("line") if isinstance(item.get("line"), int) and not isinstance(item.get("line"), bool) and item.get("line") > 0 else None
+        if rel:
+            seen_f.add((rel, ln_v))
+    files = [{"path": p, "line": ln} for p, ln in sorted(seen_f, key=lambda pair: (pair[0], pair[1] or 0))[:50]]
+    failing_paths = _unique_paths(files)
 
+    src_label = source_labels[0] if len(source_labels) == 1 else "+".join(source_labels)
     clean_src = _clean_meta_str(src_label, max_len=160) or "ci"
-    excerpt = _bound_excerpt(raw_text, max_bytes=max_bytes)
+    single_raw = sources_set == 1 and not dir_path and len(excerpt_items) <= 1
+    excerpt = _merge_bounded_excerpts(excerpt_items, max_bytes=max_bytes, single_raw=single_raw)
     framed = S.frame_untrusted_evidence(excerpt, clean_src, max_bytes=max_bytes)
+    bundle_fp = compute_fingerprint("INGEST", final_job, tests, failing_paths, excerpt)
+
+    clean_ingested_files: list[str] = []
+    seen_if: set[str] = set()
+    for fn in ingested_files:
+        cf = _clean_meta_str(fn, max_len=200)
+        if cf and cf not in seen_if:
+            seen_if.add(cf)
+            clean_ingested_files.append(cf)
 
     return {
         "schema_version": 1,
         "source": clean_src,
         "branch": final_branch,
         "sha": final_sha,
+        "head_sha": final_sha,
+        "workflow": final_workflow,
         "job": final_job,
         "task": final_task,
         "run_id": _clean_meta_str(meta_run_id, max_len=64),
         "url": _clean_meta_str(meta_url, max_len=300),
+        "failed_jobs": final_failed_jobs,
+        "failed_steps": final_failed_steps,
         "failing_tests": tests,
         "failing_files": files,
-        "failing_paths": _unique_paths(files),
+        "failing_paths": failing_paths,
+        "ingested_files": clean_ingested_files,
+        "fingerprint": bundle_fp,
         "raw_excerpt": excerpt,
         "framed_evidence": framed,
     }, ""
@@ -1404,11 +2006,16 @@ def classify_failure(
         "head_ref": head_ref,
         "branch": branch,
         "sha": sha,
+        "head_sha": sha,
+        "workflow": ingested.get("workflow", ""),
         "job": job,
         "task": ingested.get("task", ""),
         "run_id": ingested.get("run_id", ""),
         "url": ingested.get("url", ""),
         "source": ingested.get("source", ""),
+        "failed_jobs": list(ingested.get("failed_jobs") or []),
+        "failed_steps": list(ingested.get("failed_steps") or []),
+        "ingested_files": list(ingested.get("ingested_files") or []),
         "failing_tests": failing_tests,
         "failing_files": failing_files,
         "failing_paths": failing_paths,
@@ -1599,10 +2206,14 @@ def build_plan(
         "anti_cheat_guardrails": list(ANTI_CHEAT_RULES),
         "branch": branch,
         "sha": classified.get("sha", ""),
+        "head_sha": classified.get("head_sha") or classified.get("sha", ""),
+        "workflow": classified.get("workflow", ""),
         "job": classified.get("job", ""),
         "task": classified.get("task", ""),
         "run_id": classified.get("run_id", ""),
         "base_ref": classified.get("base_ref", ""),
+        "failed_jobs": classified.get("failed_jobs", []),
+        "failed_steps": classified.get("failed_steps", []),
         "failing_tests": classified.get("failing_tests", []),
         "failing_files": classified.get("failing_files", []),
         "failing_paths": classified.get("failing_paths", []),
@@ -1630,6 +2241,7 @@ def _render_repair_packet_md(
     branch = _clean_meta_str(classified.get("branch"), max_len=200) or "(unknown)"
     sha = re.sub(r"[^A-Fa-f0-9]", "", str(classified.get("sha") or ""))[:40] or "(unknown)"
     job = _clean_meta_str(classified.get("job"), max_len=200) or "(unknown)"
+    workflow = _clean_meta_str(classified.get("workflow"), max_len=200)
     task = _clean_meta_str(classified.get("task"), max_len=32) or "(unassigned)"
     raw_base_ref = str(classified.get("base_ref") or "").strip()
     base_ref = raw_base_ref if _is_safe_git_ref_token(raw_base_ref) else "smort/dev"
@@ -1647,7 +2259,7 @@ def _render_repair_packet_md(
         f"- **Category:** {_md_code_span(cat)} · **Confidence:** {_md_code_span(classified.get('confidence', 'medium'))}",
         f"- **Fingerprint:** {_md_code_span(fp)} · **Attempt:** `{attempt}/{max_attempts}`",
         f"- **Branch:** {_md_code_span(branch)} · **SHA:** {_md_code_span(sha[:12] if sha != '(unknown)' else sha)} · **Task:** {_md_code_span(task)}",
-        f"- **Job:** {_md_code_span(job)} · **Run ID:** {_md_code_span(run_id)}",
+        f"- **Job:** {_md_code_span(job)} · **Run ID:** {_md_code_span(run_id)}" + (f" · **Workflow:** {_md_code_span(workflow)}" if workflow else ""),
         f"- **Routing / Approval:** {a1_note}",
         f"- **Generated (UTC):** `{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`",
         "",
@@ -1655,6 +2267,15 @@ def _render_repair_packet_md(
     ]
     for r in classified.get("reasons") or ["deterministic CI failure"]:
         lines.append(f"- {_clean_meta_str(r, max_len=400)}")
+
+    fjobs = classified.get("failed_jobs") or []
+    fsteps = classified.get("failed_steps") or []
+    if fjobs or fsteps:
+        lines.extend(["", "## Failed Jobs & Steps"])
+        for fj in fjobs[:30]:
+            lines.append(f"- Job: {_md_code_span(fj)}")
+        for fs in fsteps[:30]:
+            lines.append(f"- Step: {_md_code_span(fs)}")
 
     if conflict_files:
         lines.extend(["", "## Rebase Conflict Files"])
@@ -2562,13 +3183,207 @@ def build_status(*, base_ref: str = "", events_dir: Path | None = None, since_da
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 7: init-workflow
+# ---------------------------------------------------------------------------
+def _validate_trigger_workflows(raw_items: list[str] | None) -> tuple[list[str], str]:
+    items = ["smort CI"] if raw_items is None else list(raw_items)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        s_raw = str(raw or "")
+        if "\x00" in s_raw or S._UNICODE_NL_RE.search(s_raw) or any(ord(ch) < 32 or ord(ch) == 127 for ch in s_raw):
+            return [], "unsafe --trigger-workflows: control characters and newlines are forbidden"
+        for piece in s_raw.split(","):
+            wf = piece.strip()
+            if not wf:
+                continue
+            if len(wf) > 120:
+                return [], f"unsafe --trigger-workflows entry (exceeds 120 chars): '{wf[:40]}...'"
+            if "${{" in wf or "}}" in wf:
+                return [], f"unsafe --trigger-workflows entry '{wf}': GitHub Actions expression syntax forbidden"
+            if wf not in seen:
+                seen.add(wf)
+                out.append(wf)
+                if len(out) > 20:
+                    return [], "--trigger-workflows exceeds maximum of 20 watched workflows"
+    if not out:
+        return [], "--trigger-workflows must specify at least one non-empty workflow name"
+    return out, ""
+
+
+def _validate_workflow_base(base: str) -> tuple[str, str]:
+    raw = str(base or "")
+    if "\x00" in raw or S._UNICODE_NL_RE.search(raw) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "", "unsafe --base: control characters and newlines are forbidden"
+    s = raw.strip()
+    if not s:
+        return "", "--base must be non-empty"
+    if "${{" in s or "}}" in s or ".." in s or "//" in s or s.endswith("/") or s.endswith(".lock"):
+        return "", f"unsafe --base ref '{s}'"
+    if not _SAFE_WF_BASE_RE.fullmatch(s) or not _is_safe_git_ref_token(s):
+        return "", f"unsafe --base ref '{s}' (allowed: [A-Za-z0-9._/-], starting with alphanumeric)"
+    return s, ""
+
+
+def _validate_workflow_out_path(out_arg: str) -> tuple[Path | None, str, str]:
+    raw = str(out_arg or "")
+    if not raw or "\x00" in raw or S._UNICODE_NL_RE.search(raw) or raw != raw.strip():
+        return None, "", f"unsafe --out path '{_clean_meta_str(raw, max_len=120)}': invalid characters"
+    raw_p = Path(raw)
+    if raw_p.is_absolute():
+        return None, "", f"unsafe --out path '{raw}': must be a relative path under .github/workflows/"
+    repo_root = Path.cwd().resolve()
+    cur = repo_root
+    for part in raw_p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None, "", f"unsafe --out path '{raw}': path traversal ('..') forbidden"
+        cur = cur / part
+        if cur.is_symlink():
+            return None, "", f"unsafe --out path '{raw}': symlink component '{part}' forbidden"
+    resolved = S.safe_repo_path(raw, root=repo_root, allow_secret=False)
+    if resolved is None:
+        return None, "", f"unsafe --out path '{raw}': rejected by repository path safety check"
+    try:
+        rel_posix = resolved.relative_to(repo_root).as_posix()
+    except ValueError:
+        return None, "", f"unsafe --out path '{raw}': escapes repository root"
+    rel_parts = rel_posix.split("/")
+    if len(rel_parts) != 3 or rel_parts[0] != ".github" or rel_parts[1] != "workflows":
+        return None, "", f"unsafe --out path '{raw}': must live directly under .github/workflows/*.yml or *.yaml"
+    if not _SAFE_WF_FILENAME_RE.fullmatch(rel_parts[2]):
+        return None, "", f"unsafe --out filename '{rel_parts[2]}': expected [A-Za-z0-9._-]+.(yml|yaml)"
+    if resolved.is_symlink() or (resolved.exists() and resolved.is_dir()):
+        return None, "", f"unsafe --out path '{raw}': target must not be a symlink or directory"
+    return resolved, rel_posix, ""
+
+
+def _render_ci_heal_workflow_yaml(trigger_workflows: list[str], base: str) -> str:
+    wf_lines = "\n".join(f"      - {json.dumps(wf)}" for wf in trigger_workflows)
+    base_yaml = json.dumps(base)
+    return (
+        "# Generated by scripts/verify/smort-ci-heal init-workflow\n"
+        "# Strictly read-only triage (ingest -> classify -> plan); respects verify/heal-policy.json.\n"
+        "name: smort CI Heal\n"
+        "\n"
+        "on:\n"
+        "  workflow_run:\n"
+        "    workflows:\n"
+        f"{wf_lines}\n"
+        "    types:\n"
+        "      - completed\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "  actions: read\n"
+        "  pull-requests: read\n"
+        "\n"
+        "concurrency:\n"
+        "  group: smort-ci-heal-${{ github.event.workflow_run.head_branch || github.ref }}\n"
+        "  cancel-in-progress: false\n"
+        "\n"
+        "jobs:\n"
+        "  ci-heal-triage:\n"
+        "    if: ${{ github.event.workflow_run.conclusion == 'failure' }}\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - name: Checkout trusted base ref\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        f"          ref: {base_yaml}\n"
+        "          fetch-depth: 0\n"
+        "      - name: Setup Python\n"
+        "        uses: actions/setup-python@v5\n"
+        "        with:\n"
+        '          python-version: "3.12"\n'
+        "      - name: Ingest failed workflow_run evidence\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        "          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}\n"
+        "          EVENT_PATH: ${{ github.event_path }}\n"
+        "          HEAL_OUT_DIR: ${{ runner.temp }}/smort-ci-heal\n"
+        "        run: |\n"
+        '          mkdir -p "${HEAL_OUT_DIR}"\n'
+        '          if command -v gh >/dev/null 2>&1 && [ -n "${WORKFLOW_RUN_ID}" ] && gh run view "${WORKFLOW_RUN_ID}" --json databaseId,headBranch,headSha,workflowName,conclusion,url,jobs > "${HEAL_OUT_DIR}/run.json"; then\n'
+        '            echo "Collected gh run view JSON for run ${WORKFLOW_RUN_ID}"\n'
+        "          else\n"
+        '            cp "${EVENT_PATH}" "${HEAL_OUT_DIR}/run.json"\n'
+        "          fi\n"
+        "          python3 -B scripts/verify/smort-ci-heal ingest \\\n"
+        '            --gh-run-json "${HEAL_OUT_DIR}/run.json" \\\n'
+        '            --out "${HEAL_OUT_DIR}/ingested.json" \\\n'
+        "            --json\n"
+        "      - name: Classify CI failure\n"
+        "        env:\n"
+        "          HEAL_OUT_DIR: ${{ runner.temp }}/smort-ci-heal\n"
+        f"          SMORT_BASE_REF: {base_yaml}\n"
+        "        run: |\n"
+        "          python3 -B scripts/verify/smort-ci-heal classify \\\n"
+        '            --input "${HEAL_OUT_DIR}/ingested.json" \\\n'
+        '            --base "${SMORT_BASE_REF}" \\\n'
+        '            --json > "${HEAL_OUT_DIR}/classified.json"\n'
+        "      - name: Evaluate heal policy and plan (read-only)\n"
+        "        env:\n"
+        "          HEAL_OUT_DIR: ${{ runner.temp }}/smort-ci-heal\n"
+        f"          SMORT_BASE_REF: {base_yaml}\n"
+        "        run: |\n"
+        "          python3 -B scripts/verify/smort-ci-heal plan \\\n"
+        '            --input "${HEAL_OUT_DIR}/classified.json" \\\n'
+        '            --base "${SMORT_BASE_REF}" \\\n'
+        "            --compact\n"
+    )
+
+
+def run_init_workflow(
+    *,
+    out_path: str = ".github/workflows/smort-ci-heal.yml",
+    trigger_workflows: list[str] | None = None,
+    base: str = "smort/dev",
+    execute: bool = False,
+) -> tuple[dict, int]:
+    wfs, wf_err = _validate_trigger_workflows(trigger_workflows)
+    if wf_err:
+        return {"ok": False, "error": wf_err}, 2
+    clean_base, base_err = _validate_workflow_base(base)
+    if base_err:
+        return {"ok": False, "error": base_err}, 2
+    resolved_out, rel_out, out_err = _validate_workflow_out_path(out_path)
+    if out_err or resolved_out is None:
+        return {"ok": False, "error": out_err}, 2
+
+    yaml_text = _render_ci_heal_workflow_yaml(wfs, clean_base)
+    written = False
+    if execute:
+        try:
+            S.atomic_write_text(resolved_out, yaml_text)
+        except OSError as exc:
+            return {"ok": False, "error": f"failed to write '{rel_out}': {exc}"}, 1
+        written = True
+
+    return {
+        "ok": True,
+        "dry_run": not execute,
+        "written": written,
+        "out": rel_out,
+        "base": clean_base,
+        "trigger_workflows": wfs,
+        "bytes": len(yaml_text.encode("utf-8")),
+        "yaml": yaml_text,
+    }, 0
+
+
+# ---------------------------------------------------------------------------
 # CLI wiring
 # ---------------------------------------------------------------------------
 def _add_ingest_source_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gh-run", default="", help="GitHub Actions run ID to fetch via `gh run view`")
+    p.add_argument("--gh-run-json", default="", help="Path to GitHub Actions workflow_run or `gh run view --json` file (or '-' for stdin)")
     p.add_argument("--junit", default="", help="Path to JUnit XML report")
     p.add_argument("--log", default="", help="Path to plain-text CI log (or '-' for stdin)")
-    p.add_argument("--event-json", default="", help="Path to canonical CI event JSON (or '-' for stdin)")
+    p.add_argument("--event-json", default="", help="Path to canonical CI event or GitHub Actions webhook JSON (or '-' for stdin)")
+    p.add_argument("--dir", default="", help="Directory of CI artifacts (.xml, .log, .txt, .json) to ingest without following symlinks")
     p.add_argument("--branch", default="", help="Override branch name")
     p.add_argument("--sha", default="", help="Override commit SHA")
     p.add_argument("--job", default="", help="Override CI job name")
@@ -2596,12 +3411,27 @@ def _load_or_ingest(args: argparse.Namespace) -> tuple[dict | None, str]:
         # Allow CLI metadata overrides and always sanitize/redact/defang untrusted packet fields
         obj["source"] = _clean_meta_str(obj.get("source") or "input", max_len=160) or "input"
         obj["branch"] = _clean_meta_str(getattr(args, "branch", "") or obj.get("branch") or "", max_len=200)
-        obj["sha"] = re.sub(r"[^A-Fa-f0-9]", "", str(getattr(args, "sha", "") or obj.get("sha") or "").strip())[:40]
+        clean_sha = re.sub(r"[^A-Fa-f0-9]", "", str(getattr(args, "sha", "") or obj.get("sha") or obj.get("head_sha") or "").strip())[:40]
+        obj["sha"] = clean_sha
+        obj["head_sha"] = clean_sha
+        obj["workflow"] = _clean_meta_str(obj.get("workflow") or "", max_len=200)
         obj["job"] = _clean_meta_str(getattr(args, "job", "") or obj.get("job") or "", max_len=200)
         raw_task = str(getattr(args, "task", "") or obj.get("task") or "").strip().upper()
         obj["task"] = raw_task if _SAFE_TASK_RE.fullmatch(raw_task) else ""
         obj["run_id"] = _clean_meta_str(obj.get("run_id") or "", max_len=64)
         obj["url"] = _clean_meta_str(obj.get("url") or "", max_len=300)
+        if isinstance(obj.get("failed_jobs"), list):
+            obj["failed_jobs"] = [_clean_meta_str(j, max_len=200) for j in obj["failed_jobs"][:50] if str(j).strip()]
+        else:
+            obj["failed_jobs"] = []
+        if isinstance(obj.get("failed_steps"), list):
+            obj["failed_steps"] = [_clean_meta_str(s, max_len=200) for s in obj["failed_steps"][:50] if str(s).strip()]
+        else:
+            obj["failed_steps"] = []
+        if isinstance(obj.get("ingested_files"), list):
+            obj["ingested_files"] = [_clean_meta_str(f, max_len=200) for f in obj["ingested_files"][:MAX_DIR_FILES] if str(f).strip()]
+        else:
+            obj["ingested_files"] = []
         if isinstance(obj.get("failing_tests"), list):
             obj["failing_tests"] = [_clean_meta_str(t, max_len=240) for t in obj["failing_tests"][:50] if str(t).strip()]
         else:
@@ -2636,9 +3466,11 @@ def _load_or_ingest(args: argparse.Namespace) -> tuple[dict | None, str]:
         return obj, ""
     return ingest_evidence(
         gh_run=args.gh_run,
+        gh_run_json_path=args.gh_run_json,
         junit_path=args.junit,
         log_path=args.log,
         event_json_path=args.event_json,
+        dir_path=args.dir,
         branch=args.branch,
         sha=args.sha,
         job=args.job,
@@ -2716,15 +3548,33 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--compact", action="store_true", help="Compact single-line summary")
     p_st.add_argument("--json", action="store_true", help="Print JSON output")
 
+    # init-workflow
+    p_iw = sub.add_parser("init-workflow", help="Generate a read-only ci-guard-compliant GitHub Actions workflow (--dry-run by default)")
+    p_iw.add_argument("--out", default=".github/workflows/smort-ci-heal.yml", help="Output workflow path under .github/workflows/*.{yml,yaml}")
+    p_iw.add_argument(
+        "--trigger-workflows",
+        action="append",
+        default=None,
+        help="Watched workflow name(s) for workflow_run trigger (comma-separated or repeatable; default: 'smort CI')",
+    )
+    p_iw.add_argument("--base", default="smort/dev", help="Trusted base branch/ref for checkout and policy evaluation (default: smort/dev)")
+    mx_iw = p_iw.add_mutually_exclusive_group()
+    mx_iw.add_argument("--dry-run", action="store_true", help="Preview generated workflow without writing (default)")
+    mx_iw.add_argument("--execute", action="store_true", help="Atomically write generated workflow to --out")
+    p_iw.add_argument("--compact", action="store_true", help="Compact single-line summary")
+    p_iw.add_argument("--json", action="store_true", help="Print JSON output")
+
     args = ap.parse_args(argv)
     edir = Path(args.events_dir) if getattr(args, "events_dir", "") else None
 
     if args.cmd == "ingest":
         rec, err = ingest_evidence(
             gh_run=args.gh_run,
+            gh_run_json_path=args.gh_run_json,
             junit_path=args.junit,
             log_path=args.log,
             event_json_path=args.event_json,
+            dir_path=args.dir,
             branch=args.branch,
             sha=args.sha,
             job=args.job,
@@ -2914,6 +3764,37 @@ def main(argv: list[str] | None = None) -> int:
             pkts = st["open_repair_packets"]
             print(f"  active packets ({len(pkts)}): {', '.join(pkts) if pkts else '(none)'}")
         return rc
+
+    if args.cmd == "init-workflow":
+        res, rc = run_init_workflow(
+            out_path=args.out,
+            trigger_workflows=args.trigger_workflows,
+            base=args.base,
+            execute=bool(args.execute),
+        )
+        if rc != 0:
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"ERROR: {res.get('error') or 'init-workflow failed'}", file=sys.stderr)
+            return rc
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif args.compact:
+            mode_lbl = "written" if res["written"] else "dry-run"
+            wf_joined = S.compact_escape(",".join(res["trigger_workflows"]))
+            print(
+                f'ci_heal_init_workflow mode={mode_lbl} out="{S.compact_escape(res["out"])}" '
+                f'base="{S.compact_escape(res["base"])}" workflows="{wf_joined}" bytes={res["bytes"]}'
+            )
+        elif res["written"]:
+            print(
+                f"INIT-WORKFLOW: wrote {res['out']} "
+                f"(workflows={', '.join(res['trigger_workflows'])}; base={res['base']}; bytes={res['bytes']})"
+            )
+        else:
+            sys.stdout.write(res["yaml"])
+        return 0
 
     return 2
 

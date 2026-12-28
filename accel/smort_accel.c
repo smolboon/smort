@@ -15,6 +15,7 @@
  *   sha256 <file...>        Streaming FIPS 180-4 SHA-256 (64 KB chunks, constant memory)
  *   entropy-scan <file...>  Detect high-entropy secret-like tokens without echoing secrets
  *   bench-scan <file...>    Single-pass SHA-256 + comment-strip + entropy-scan summary JSON
+ *   literal-search ...      Fast single-pass case-insensitive literal search with secret redaction
  */
 
 #include <ctype.h>
@@ -28,6 +29,31 @@
 #define SMORT_CHUNK_SIZE 65536u
 #define SMORT_ENTROPY_MIN_LEN 20u
 #define SMORT_ENTROPY_THRESHOLD 4.2
+#define SMORT_LITERAL_MAX_FILE_BYTES (8u * 1024u * 1024u)
+#define SMORT_LITERAL_NUL_CHECK_BYTES 8192u
+#define SMORT_LITERAL_DEFAULT_MAX_HITS 50u
+#define SMORT_LITERAL_CAP_MAX_HITS 500u
+#define SMORT_LITERAL_DEFAULT_MAX_PER_FILE 3u
+#define SMORT_LITERAL_SNIPPET_MAX 200u
+
+static const uint8_t ASCII_LOWER_LUT[256] = {
+    0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+    0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+    0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,
+    0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,
+    0x40,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x5b,0x5c,0x5d,0x5e,0x5f,
+    0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x7b,0x7c,0x7d,0x7e,0x7f,
+    0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+    0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,
+    0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,
+    0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,
+    0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf,
+    0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,
+    0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,
+    0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff
+};
 
 /* =========================================================================
  * Portable ASCII helpers (no POSIX strcasecmp / strdup; locale-independent)
@@ -1338,9 +1364,9 @@ static double shannon_entropy(const uint8_t *s, size_t len) {
     return h;
 }
 
-static bool check_candidate_token(const uint8_t *tok, size_t len,
-                                  const char *file_path, uint64_t line_no,
-                                  bool emit_json) {
+static bool check_candidate_token_ex(const uint8_t *tok, size_t len,
+                                     const char *file_path, uint64_t line_no,
+                                     bool emit_json, double min_entropy) {
     /* Trim trailing sentence punctuation '.' or ':' while keeping '=' padding and internal '.' (JWT). */
     while (len > 0u && (tok[len - 1u] == '.' || tok[len - 1u] == ':')) {
         len--;
@@ -1409,7 +1435,7 @@ static bool check_candidate_token(const uint8_t *tok, size_t len,
     }
 
     double ent = shannon_entropy(tok, len);
-    if (ent < SMORT_ENTROPY_THRESHOLD) {
+    if (ent < min_entropy) {
         return false;
     }
     if (emit_json) {
@@ -1419,6 +1445,12 @@ static bool check_candidate_token(const uint8_t *tok, size_t len,
                 (unsigned long long)line_no, ent, (unsigned long long)len);
     }
     return true;
+}
+
+static bool check_candidate_token(const uint8_t *tok, size_t len,
+                                  const char *file_path, uint64_t line_no,
+                                  bool emit_json) {
+    return check_candidate_token_ex(tok, len, file_path, line_no, emit_json, SMORT_ENTROPY_THRESHOLD);
 }
 
 static size_t find_url_scheme_sep(const uint8_t *w, size_t len) {
@@ -1438,9 +1470,9 @@ static size_t find_url_scheme_sep(const uint8_t *w, size_t len) {
     return len;
 }
 
-static uint64_t scan_url_word(const uint8_t *w, size_t len, size_t sep,
-                              const char *file_path, uint64_t line_no,
-                              bool emit_json) {
+static uint64_t scan_url_word_ex(const uint8_t *w, size_t len, size_t sep,
+                                 const char *file_path, uint64_t line_no,
+                                 bool emit_json, double min_entropy) {
     size_t auth_start = sep + 3u;
     size_t auth_end = auth_start;
     while (auth_end < len && w[auth_end] != '/' && w[auth_end] != '?' && w[auth_end] != '#') {
@@ -1466,26 +1498,26 @@ static uint64_t scan_url_word(const uint8_t *w, size_t len, size_t sep,
         }
     }
     if (colon_pos == at_pos) {
-        return check_candidate_token(w + auth_start, at_pos - auth_start,
-                                     file_path, line_no, emit_json) ? 1u : 0u;
+        return check_candidate_token_ex(w + auth_start, at_pos - auth_start,
+                                        file_path, line_no, emit_json, min_entropy) ? 1u : 0u;
     }
     uint64_t hits = 0u;
     if (colon_pos > auth_start &&
-        check_candidate_token(w + auth_start, colon_pos - auth_start,
-                              file_path, line_no, emit_json)) {
+        check_candidate_token_ex(w + auth_start, colon_pos - auth_start,
+                                 file_path, line_no, emit_json, min_entropy)) {
         hits++;
     }
     if (at_pos > colon_pos + 1u &&
-        check_candidate_token(w + colon_pos + 1u, at_pos - (colon_pos + 1u),
-                              file_path, line_no, emit_json)) {
+        check_candidate_token_ex(w + colon_pos + 1u, at_pos - (colon_pos + 1u),
+                                 file_path, line_no, emit_json, min_entropy)) {
         hits++;
     }
     return hits;
 }
 
-static uint64_t scan_word_for_entropy(const uint8_t *w, size_t len,
-                                      const char *file_path, uint64_t line_no,
-                                      bool emit_json) {
+static uint64_t scan_word_for_entropy_ex(const uint8_t *w, size_t len,
+                                         const char *file_path, uint64_t line_no,
+                                         bool emit_json, double min_entropy) {
     if (len < SMORT_ENTROPY_MIN_LEN) {
         return 0u;
     }
@@ -1493,7 +1525,7 @@ static uint64_t scan_word_for_entropy(const uint8_t *w, size_t len,
     /* Check URLs: skip URLs without credentials; inspect credential part if user:pass@host present. */
     size_t sep = find_url_scheme_sep(w, len);
     if (sep < len) {
-        return scan_url_word(w, len, sep, file_path, line_no, emit_json);
+        return scan_url_word_ex(w, len, sep, file_path, line_no, emit_json, min_entropy);
     }
 
     /* Also handle unspaced assignment prefixes like KEY=https://... or key:postgres://user:pw@host. */
@@ -1512,15 +1544,15 @@ static uint64_t scan_word_for_entropy(const uint8_t *w, size_t len,
             size_t rhs_len = len - (pos + 1u);
             size_t rhs_sep = find_url_scheme_sep(rhs, rhs_len);
             if (rhs_sep < rhs_len) {
-                uint64_t lhs_hit = check_candidate_token(w, pos, file_path, line_no, emit_json) ? 1u : 0u;
-                return lhs_hit + scan_url_word(rhs, rhs_len, rhs_sep, file_path, line_no, emit_json);
+                uint64_t lhs_hit = check_candidate_token_ex(w, pos, file_path, line_no, emit_json, min_entropy) ? 1u : 0u;
+                return lhs_hit + scan_url_word_ex(rhs, rhs_len, rhs_sep, file_path, line_no, emit_json, min_entropy);
             }
         }
     }
 
     /* Fast path: no ':' and no '=' anywhere in word -> check single token directly. */
     if (eq_ptr == NULL && colon_ptr == NULL) {
-        return check_candidate_token(w, len, file_path, line_no, emit_json) ? 1u : 0u;
+        return check_candidate_token_ex(w, len, file_path, line_no, emit_json, min_entropy) ? 1u : 0u;
     }
 
     /* Precompute trailing '=' boundary once in O(trailing_eq) so splitting is strictly O(len). */
@@ -1536,8 +1568,8 @@ static uint64_t scan_word_for_entropy(const uint8_t *w, size_t len,
         bool is_split = (k == len) || (w[k] == ':') || (w[k] == '=' && k < non_eq_end);
         if (is_split) {
             if (k > seg_start) {
-                if (check_candidate_token(w + seg_start, k - seg_start,
-                                          file_path, line_no, emit_json)) {
+                if (check_candidate_token_ex(w + seg_start, k - seg_start,
+                                             file_path, line_no, emit_json, min_entropy)) {
                     hits++;
                 }
             }
@@ -1547,8 +1579,9 @@ static uint64_t scan_word_for_entropy(const uint8_t *w, size_t len,
     return hits;
 }
 
-static uint64_t entropy_scan_buf(const uint8_t *buf, size_t len,
-                                 const char *file_path, bool emit_json) {
+static uint64_t entropy_scan_buf_ex(const uint8_t *buf, size_t len,
+                                    const char *file_path, bool emit_json,
+                                    double min_entropy) {
     uint64_t hits = 0u;
     uint64_t line_no = 1u;
     size_t i = 0u;
@@ -1564,11 +1597,614 @@ static uint64_t entropy_scan_buf(const uint8_t *buf, size_t len,
             i++;
         }
         if (i - start >= SMORT_ENTROPY_MIN_LEN) {
-            hits += scan_word_for_entropy(buf + start, i - start,
-                                          file_path, line_no, emit_json);
+            hits += scan_word_for_entropy_ex(buf + start, i - start,
+                                             file_path, line_no, emit_json, min_entropy);
         }
     }
     return hits;
+}
+
+static uint64_t entropy_scan_buf(const uint8_t *buf, size_t len,
+                                 const char *file_path, bool emit_json) {
+    return entropy_scan_buf_ex(buf, len, file_path, emit_json, SMORT_ENTROPY_THRESHOLD);
+}
+
+/* Broad delimiter table matching _smort_lib.SECRET_ASSIGN_RE value exclusions: [\s"'`#,;{}\[\]] */
+static const uint8_t BROAD_DELIM_LUT[256] = {
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x00..0x0F */
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x10..0x1F */
+    1,0,1,1,0,0,0,1, 0,0,0,0,1,0,0,0, /* 0x20 ' ', '"'(34), '#'(35), '\''(39), ','(44) */
+    0,0,0,0,0,0,0,0, 0,0,0,1,0,0,0,0, /* 0x30 ';'(59) */
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, /* 0x40..0x4F */
+    0,0,0,0,0,0,0,0, 0,0,0,1,0,1,0,0, /* 0x50 '['(91), ']'(93) */
+    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, /* 0x60 '`'(96) */
+    0,0,0,0,0,0,0,0, 0,0,0,1,0,1,0,0, /* 0x70 '{'(123), '}'(125) */
+    /* 0x80..0xFF default-initialized to 0 */
+};
+
+static bool check_broad_token(const uint8_t *tok, size_t len, double min_entropy, double *out_ent) {
+    if (len < SMORT_ENTROPY_MIN_LEN) {
+        return false;
+    }
+    if (tok[0] == '/') {
+        return false;
+    }
+    if (len >= 7u && memcmp(tok, "http://", 7u) == 0) {
+        return false;
+    }
+    if (len >= 8u && memcmp(tok, "https://", 8u) == 0) {
+        return false;
+    }
+    bool all_low_hex64 = (len == 64u);
+    unsigned int cls_mask = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t c = tok[i];
+        if (c >= 0x80u) {
+            /* Conservative pass-through for non-ASCII bytes (e.g. Unicode whitespace) so Python verifies exact match. */
+            *out_ent = min_entropy;
+            return true;
+        }
+        if (c >= 'a' && c <= 'z') {
+            cls_mask |= 1u;
+            if (c > 'f') {
+                all_low_hex64 = false;
+            }
+        } else if (c >= 'A' && c <= 'Z') {
+            cls_mask |= 2u;
+            all_low_hex64 = false;
+        } else if (c >= '0' && c <= '9') {
+            cls_mask |= 4u;
+        } else {
+            cls_mask |= 8u;
+            all_low_hex64 = false;
+        }
+    }
+    if (all_low_hex64) {
+        return false;
+    }
+    if ((cls_mask & (cls_mask - 1u)) == 0u) {
+        return false;
+    }
+    double ent = shannon_entropy(tok, len);
+    if (ent < min_entropy) {
+        return false;
+    }
+    *out_ent = ent;
+    return true;
+}
+
+static uint64_t entropy_scan_buf_broad(const uint8_t *buf, size_t len,
+                                       const char *file_path, bool emit_json,
+                                       double min_entropy) {
+    uint64_t hits = 0u;
+    uint64_t line_no = 1u;
+    size_t pos = 0u;
+    while (pos < len) {
+        const uint8_t *nl_ptr = (const uint8_t *)memchr(buf + pos, '\n', len - pos);
+        size_t line_end = (nl_ptr != NULL) ? (size_t)(nl_ptr - buf) : len;
+        size_t i = pos;
+        bool line_hit = false;
+        while (i < line_end && !line_hit) {
+            while (i < line_end && BROAD_DELIM_LUT[buf[i]]) {
+                i++;
+            }
+            size_t start = i;
+            while (i < line_end && !BROAD_DELIM_LUT[buf[i]]) {
+                i++;
+            }
+            size_t wlen = i - start;
+            if (wlen < SMORT_ENTROPY_MIN_LEN) {
+                continue;
+            }
+            const uint8_t *w = buf + start;
+            double ent = 0.0;
+            size_t hit_len = wlen;
+            if (check_broad_token(w, wlen, min_entropy, &ent)) {
+                line_hit = true;
+            } else {
+                size_t sep_count = 0u;
+                for (size_t k = 0u; k + SMORT_ENTROPY_MIN_LEN < wlen; k++) {
+                    if (w[k] == '=' || w[k] == ':') {
+                        sep_count++;
+                        if (sep_count > 32u) {
+                            /* Strict O(L) bound: conservatively defer dense separator lines to Python verifier. */
+                            ent = min_entropy;
+                            hit_len = wlen;
+                            line_hit = true;
+                            break;
+                        }
+                        if (check_broad_token(w + k + 1u, wlen - (k + 1u), min_entropy, &ent)) {
+                            hit_len = wlen - (k + 1u);
+                            line_hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (line_hit) {
+                hits++;
+                if (emit_json) {
+                    fputs("{\"file\":", stdout);
+                    json_write_escaped(stdout, file_path);
+                    fprintf(stdout, ",\"line\":%llu,\"entropy\":%.2f,\"len\":%llu}\n",
+                            (unsigned long long)line_no, ent, (unsigned long long)hit_len);
+                }
+            }
+        }
+        if (nl_ptr == NULL) {
+            break;
+        }
+        pos = line_end + 1u;
+        line_no++;
+    }
+    return hits;
+}
+
+/* =========================================================================
+ * Literal Search (single-pass case-insensitive + mandatory secret redaction)
+ * ========================================================================= */
+
+typedef struct {
+    uint8_t *low;
+    size_t len;
+} literal_term;
+
+typedef struct {
+    const char *file;
+    size_t file_idx;
+    uint64_t line;
+    uint32_t score;
+    char snippet[SMORT_LITERAL_SNIPPET_MAX + 8u];
+} literal_hit;
+
+static bool parse_positive_size(const char *s, size_t *out) {
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    size_t val = 0u;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (!ascii_is_digit(*p)) {
+            return false;
+        }
+        size_t digit = (size_t)(*p - (unsigned char)'0');
+        if (val > (SIZE_MAX - digit) / 10u) {
+            val = SIZE_MAX;
+        } else {
+            val = val * 10u + digit;
+        }
+    }
+    if (val == 0u) {
+        return false;
+    }
+    *out = val;
+    return true;
+}
+
+static bool has_prefix_cs(const uint8_t *s, size_t len, const char *pref, size_t plen) {
+    return len >= plen && memcmp(s, pref, plen) == 0;
+}
+
+static bool is_known_vendor_secret(const uint8_t *tok, size_t len) {
+    while (len > 0u && (tok[len - 1u] == '.' || tok[len - 1u] == ':')) {
+        len--;
+    }
+    while (len > 0u && tok[0] == ':') {
+        tok++;
+        len--;
+    }
+    if (len < 15u) {
+        return false;
+    }
+    if (len >= 20u && (has_prefix_cs(tok, len, "ghp_", 4u) ||
+                       has_prefix_cs(tok, len, "gho_", 4u) ||
+                       has_prefix_cs(tok, len, "ghu_", 4u) ||
+                       has_prefix_cs(tok, len, "ghs_", 4u) ||
+                       has_prefix_cs(tok, len, "ghr_", 4u) ||
+                       has_prefix_cs(tok, len, "github_pat_", 11u))) {
+        return true;
+    }
+    if (len == 20u && (has_prefix_cs(tok, len, "AKIA", 4u) || has_prefix_cs(tok, len, "ASIA", 4u))) {
+        bool ok = true;
+        for (size_t i = 4u; i < 20u; i++) {
+            if (!((tok[i] >= 'A' && tok[i] <= 'Z') || (tok[i] >= '0' && tok[i] <= '9'))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    if (len >= 15u && has_prefix_cs(tok, len, "xox", 3u) && tok[4] == '-' &&
+        (tok[3] == 'a' || tok[3] == 'b' || tok[3] == 'e' || tok[3] == 'o' ||
+         tok[3] == 'p' || tok[3] == 'r' || tok[3] == 's')) {
+        return true;
+    }
+    if (len >= 16u && (has_prefix_cs(tok, len, "sk_live_", 8u) ||
+                       has_prefix_cs(tok, len, "sk_test_", 8u) ||
+                       has_prefix_cs(tok, len, "rk_live_", 8u) ||
+                       has_prefix_cs(tok, len, "rk_test_", 8u))) {
+        return true;
+    }
+    if (len >= 23u && has_prefix_cs(tok, len, "sk-", 3u)) {
+        for (size_t i = 3u; i < len; i++) {
+            if (ascii_is_digit(tok[i])) {
+                return true;
+            }
+        }
+    }
+    if (len >= 39u && has_prefix_cs(tok, len, "AIza", 4u)) {
+        return true;
+    }
+    if (len >= 30u && (has_prefix_cs(tok, len, "npm_", 4u) ||
+                       has_prefix_cs(tok, len, "pypi-", 5u) ||
+                       has_prefix_cs(tok, len, "hf_", 3u) ||
+                       has_prefix_cs(tok, len, "SG.", 3u))) {
+        return true;
+    }
+    if (len >= 24u && has_prefix_cs(tok, len, "eyJ", 3u)) {
+        size_t dots = 0u;
+        for (size_t i = 3u; i < len; i++) {
+            if (tok[i] == '.') {
+                dots++;
+            }
+        }
+        if (dots >= 2u) {
+            return true;
+        }
+    }
+    if (len >= 30u && contains_ci(tok, len, "hooks.slack.com/services/", 25u)) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_secret_key_name(const uint8_t *tok, size_t len) {
+    if (len < 5u) {
+        return false;
+    }
+    static const struct { const char *kw; size_t len; } KWS[] = {
+        {"secret", 6u}, {"token", 5u}, {"password", 8u}, {"passwd", 6u},
+        {"api_key", 7u}, {"api-key", 7u}, {"apikey", 6u},
+        {"access_key", 10u}, {"access-key", 10u},
+        {"private_key", 11u}, {"private-key", 11u},
+        {"signing_key", 11u}, {"signing-key", 11u},
+        {"master_key", 10u}, {"master-key", 10u},
+        {"encryption_key", 14u}, {"encryption-key", 14u},
+        {"auth_key", 8u}, {"auth-key", 8u},
+        {"bearer", 6u}
+    };
+    for (size_t i = 0u; i < sizeof(KWS) / sizeof(KWS[0]); i++) {
+        if (contains_ci(tok, len, KWS[i].kw, KWS[i].len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_suspicious_token(const uint8_t *tok, size_t len, bool after_secret_key) {
+    if (len == 0u) {
+        return false;
+    }
+    if (is_known_vendor_secret(tok, len)) {
+        return true;
+    }
+    if (check_candidate_token(tok, len, "", 0u, false)) {
+        return true;
+    }
+    if (!after_secret_key) {
+        return false;
+    }
+    while (len > 0u && (tok[len - 1u] == '.' || tok[len - 1u] == ':')) {
+        len--;
+    }
+    while (len > 0u && tok[0] == ':') {
+        tok++;
+        len--;
+    }
+    if (len < 8u) {
+        return false;
+    }
+    if (tok[0] == '/' ||
+        (len >= 7u && memcmp(tok, "http://", 7u) == 0) ||
+        (len >= 8u && memcmp(tok, "https://", 8u) == 0)) {
+        return false;
+    }
+    if (is_placeholder_token(tok, NULL, len)) {
+        return false;
+    }
+    bool all_low_hex64 = (len == 64u);
+    unsigned int cls_mask = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t c = tok[i];
+        if (c >= 'a' && c <= 'z') {
+            cls_mask |= 1u;
+            if (c > 'f') {
+                all_low_hex64 = false;
+            }
+        } else if (c >= 'A' && c <= 'Z') {
+            cls_mask |= 2u;
+            all_low_hex64 = false;
+        } else if (c >= '0' && c <= '9') {
+            cls_mask |= 4u;
+        } else {
+            cls_mask |= 8u;
+            all_low_hex64 = false;
+        }
+    }
+    if (all_low_hex64) {
+        return false;
+    }
+    unsigned int cls_count = ((cls_mask & 1u) ? 1u : 0u) +
+                             ((cls_mask & 2u) ? 1u : 0u) +
+                             ((cls_mask & 4u) ? 1u : 0u) +
+                             ((cls_mask & 8u) ? 1u : 0u);
+    if (cls_count < 2u) {
+        return false;
+    }
+    double ent = shannon_entropy(tok, len);
+    if (len >= 20u && ent >= 3.8) {
+        return true;
+    }
+    if (cls_count >= 3u && ent >= 3.0) {
+        return true;
+    }
+    if ((cls_mask & 4u) != 0u && ent >= 3.4) {
+        return true;
+    }
+    return false;
+}
+
+static bool snip_append_raw(char *out, size_t *out_len, size_t max_out,
+                            const uint8_t *src, size_t slen, bool *truncated) {
+    for (size_t i = 0u; i < slen; i++) {
+        if (*out_len >= max_out) {
+            *truncated = true;
+            return false;
+        }
+        uint8_t c = src[i];
+        if (c == '\r' || c == '\n' || c == '\0') {
+            c = ' ';
+        }
+        out[(*out_len)++] = (char)c;
+    }
+    return true;
+}
+
+static bool snip_append_redacted(char *out, size_t *out_len, size_t max_out, bool *truncated) {
+    static const uint8_t TAG[] = "[REDACTED]";
+    const size_t tlen = 10u;
+    if (*out_len + tlen > max_out) {
+        *truncated = true;
+        return false;
+    }
+    memcpy(out + *out_len, TAG, tlen);
+    *out_len += tlen;
+    return true;
+}
+
+static bool redact_url_into_snip(const uint8_t *w, size_t wlen, size_t sep,
+                                 char *out, size_t *out_len, size_t max_out,
+                                 bool *truncated) {
+    if (is_known_vendor_secret(w, wlen)) {
+        return snip_append_redacted(out, out_len, max_out, truncated);
+    }
+    size_t auth_start = sep + 3u;
+    size_t auth_end = auth_start;
+    while (auth_end < wlen && w[auth_end] != '/' && w[auth_end] != '?' && w[auth_end] != '#') {
+        auth_end++;
+    }
+    size_t at_pos = auth_end;
+    for (size_t k = auth_end; k > auth_start; k--) {
+        if (w[k - 1u] == '@') {
+            at_pos = k - 1u;
+            break;
+        }
+    }
+    if (at_pos < auth_end) {
+        if (!snip_append_raw(out, out_len, max_out, w, auth_start, truncated)) {
+            return false;
+        }
+        if (!snip_append_redacted(out, out_len, max_out, truncated)) {
+            return false;
+        }
+        return snip_append_raw(out, out_len, max_out, w + at_pos, wlen - at_pos, truncated);
+    }
+    return snip_append_raw(out, out_len, max_out, w, wlen, truncated);
+}
+
+static void redact_snippet_line(const uint8_t *line, size_t line_len,
+                                char out[SMORT_LITERAL_SNIPPET_MAX + 8u]) {
+    while (line_len > 0u &&
+           (line[0] == ' ' || line[0] == '\t' || line[0] == '\r' || line[0] == '\n')) {
+        line++;
+        line_len--;
+    }
+    while (line_len > 0u &&
+           (line[line_len - 1u] == ' ' || line[line_len - 1u] == '\t' ||
+            line[line_len - 1u] == '\r' || line[line_len - 1u] == '\n')) {
+        line_len--;
+    }
+    if (line_len == 0u) {
+        out[0] = '\0';
+        return;
+    }
+    if (contains_ci(line, line_len, "private key", 11u)) {
+        memcpy(out, "[REDACTED]", 11u);
+        return;
+    }
+
+    size_t out_len = 0u;
+    bool truncated = false;
+    bool after_secret_key = false;
+    size_t i = 0u;
+
+    while (i < line_len && out_len < SMORT_LITERAL_SNIPPET_MAX) {
+        while (i < line_len && WORD_DELIM_LUT[line[i]]) {
+            uint8_t d = line[i++];
+            if (d == ',' || d == ';' || d == ')' || d == '}' || d == '\r' || d == '\n') {
+                after_secret_key = false;
+            }
+            if (!snip_append_raw(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, &d, 1u, &truncated)) {
+                break;
+            }
+        }
+        if (i >= line_len || out_len >= SMORT_LITERAL_SNIPPET_MAX) {
+            if (i < line_len) {
+                truncated = true;
+            }
+            break;
+        }
+
+        size_t start = i;
+        while (i < line_len && !WORD_DELIM_LUT[line[i]]) {
+            i++;
+        }
+        const uint8_t *w = line + start;
+        size_t wlen = i - start;
+
+        size_t url_sep = find_url_scheme_sep(w, wlen);
+        if (url_sep < wlen) {
+            (void)redact_url_into_snip(w, wlen, url_sep, out, &out_len, SMORT_LITERAL_SNIPPET_MAX, &truncated);
+            after_secret_key = false;
+            continue;
+        }
+
+        if (wlen == 1u && (w[0] == '=' || w[0] == ':')) {
+            (void)snip_append_raw(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, w, 1u, &truncated);
+            continue;
+        }
+
+        const uint8_t *eq_ptr = (const uint8_t *)memchr(w, '=', wlen);
+        const uint8_t *colon_ptr = (const uint8_t *)memchr(w, ':', wlen);
+        const uint8_t *first_sep = NULL;
+        if (eq_ptr != NULL && (colon_ptr == NULL || eq_ptr < colon_ptr)) {
+            first_sep = eq_ptr;
+        } else if (colon_ptr != NULL) {
+            first_sep = colon_ptr;
+        }
+
+        if (first_sep != NULL) {
+            size_t pos = (size_t)(first_sep - w);
+            if (pos > 0u && pos + 1u < wlen) {
+                const uint8_t *rhs = w + pos + 1u;
+                size_t rhs_len = wlen - (pos + 1u);
+                bool lhs_is_key = is_secret_key_name(w, pos);
+                if (is_suspicious_token(w, pos, false)) {
+                    if (!snip_append_redacted(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, &truncated)) {
+                        break;
+                    }
+                } else if (!snip_append_raw(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, w, pos, &truncated)) {
+                    break;
+                }
+                if (!snip_append_raw(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, w + pos, 1u, &truncated)) {
+                    break;
+                }
+                size_t rhs_url_sep = find_url_scheme_sep(rhs, rhs_len);
+                if (rhs_url_sep < rhs_len) {
+                    (void)redact_url_into_snip(rhs, rhs_len, rhs_url_sep, out, &out_len, SMORT_LITERAL_SNIPPET_MAX, &truncated);
+                } else if (is_suspicious_token(rhs, rhs_len, lhs_is_key || after_secret_key)) {
+                    (void)snip_append_redacted(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, &truncated);
+                } else {
+                    size_t non_eq_end = rhs_len;
+                    while (non_eq_end > 0u && rhs[non_eq_end - 1u] == '=') {
+                        non_eq_end--;
+                    }
+                    size_t seg_start = 0u;
+                    for (size_t k = 0u; k <= rhs_len && out_len < SMORT_LITERAL_SNIPPET_MAX; k++) {
+                        bool is_split = (k == rhs_len) || (rhs[k] == ':') || (rhs[k] == '=' && k < non_eq_end);
+                        if (is_split) {
+                            if (k > seg_start) {
+                                if (is_suspicious_token(rhs + seg_start, k - seg_start, lhs_is_key)) {
+                                    if (!snip_append_redacted(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, &truncated)) {
+                                        break;
+                                    }
+                                } else if (!snip_append_raw(out, &out_len, SMORT_LITERAL_SNIPPET_MAX,
+                                                            rhs + seg_start, k - seg_start, &truncated)) {
+                                    break;
+                                }
+                            }
+                            if (k < rhs_len) {
+                                if (!snip_append_raw(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, rhs + k, 1u, &truncated)) {
+                                    break;
+                                }
+                            }
+                            seg_start = k + 1u;
+                        }
+                    }
+                }
+                after_secret_key = false;
+                continue;
+            }
+        }
+
+        if (is_suspicious_token(w, wlen, after_secret_key)) {
+            (void)snip_append_redacted(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, &truncated);
+            after_secret_key = false;
+        } else {
+            size_t base_len = wlen;
+            while (base_len > 0u && (w[base_len - 1u] == ':' || w[base_len - 1u] == '=')) {
+                base_len--;
+            }
+            after_secret_key = is_secret_key_name(w, base_len);
+            (void)snip_append_raw(out, &out_len, SMORT_LITERAL_SNIPPET_MAX, w, wlen, &truncated);
+        }
+    }
+
+    if (truncated && out_len > 0u) {
+        /* Avoid cutting inside a multi-byte UTF-8 sequence. */
+        size_t k = out_len;
+        while (k > 0u && (((uint8_t)out[k - 1u] & 0xc0u) == 0x80u)) {
+            k--;
+        }
+        if (k > 0u) {
+            uint8_t lead = (uint8_t)out[k - 1u];
+            size_t expected = 1u;
+            if ((lead & 0x80u) == 0u) {
+                expected = 1u;
+            } else if ((lead & 0xe0u) == 0xc0u) {
+                expected = 2u;
+            } else if ((lead & 0xf0u) == 0xe0u) {
+                expected = 3u;
+            } else if ((lead & 0xf8u) == 0xf0u) {
+                expected = 4u;
+            }
+            if (out_len - (k - 1u) < expected) {
+                out_len = k - 1u;
+            }
+        }
+    }
+    out[out_len] = '\0';
+}
+
+static bool literal_hit_better(const literal_hit *a, const literal_hit *b) {
+    if (a->score != b->score) {
+        return a->score > b->score;
+    }
+    if (a->file_idx != b->file_idx) {
+        return a->file_idx < b->file_idx;
+    }
+    return a->line < b->line;
+}
+
+static void insert_sorted_hit(literal_hit *arr, size_t *len, size_t cap, const literal_hit *cand) {
+    if (cap == 0u) {
+        return;
+    }
+    if (*len == cap && !literal_hit_better(cand, &arr[*len - 1u])) {
+        return;
+    }
+    size_t pos = *len;
+    if (pos == cap) {
+        pos = cap - 1u;
+    } else {
+        (*len)++;
+    }
+    while (pos > 0u && literal_hit_better(cand, &arr[pos - 1u])) {
+        arr[pos] = arr[pos - 1u];
+        pos--;
+    }
+    arr[pos] = *cand;
 }
 
 /* =========================================================================
@@ -1632,6 +2268,56 @@ static bool read_file_into_buf(const char *path, byte_buf *b) {
     return ok;
 }
 
+static bool read_file_for_literal_search(const char *path, byte_buf *b, bool *skipped) {
+    *skipped = false;
+    b->len = 0u;
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        *skipped = true;
+        return true;
+    }
+    (void)setvbuf(fp, NULL, _IONBF, 0u);
+
+    for (;;) {
+        size_t remaining_allowed = (SMORT_LITERAL_MAX_FILE_BYTES + 1u) - b->len;
+        size_t to_read = (remaining_allowed < SMORT_CHUNK_SIZE) ? remaining_allowed : SMORT_CHUNK_SIZE;
+        if (!byte_buf_reserve(b, b->len + to_read)) {
+            fclose(fp);
+            return false;
+        }
+        size_t prev_len = b->len;
+        size_t n = fread(b->data + prev_len, 1u, to_read, fp);
+        b->len += n;
+
+        if (prev_len < SMORT_LITERAL_NUL_CHECK_BYTES && b->len > prev_len) {
+            size_t check_end = (b->len < SMORT_LITERAL_NUL_CHECK_BYTES) ? b->len : SMORT_LITERAL_NUL_CHECK_BYTES;
+            if (memchr(b->data + prev_len, '\0', check_end - prev_len) != NULL) {
+                fclose(fp);
+                b->len = 0u;
+                *skipped = true;
+                return true;
+            }
+        }
+        if (b->len > SMORT_LITERAL_MAX_FILE_BYTES) {
+            fclose(fp);
+            b->len = 0u;
+            *skipped = true;
+            return true;
+        }
+        if (n < to_read) {
+            if (ferror(fp)) {
+                fclose(fp);
+                b->len = 0u;
+                *skipped = true;
+                return true;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return true;
+}
+
 /* =========================================================================
  * Subcommand entrypoints
  * ========================================================================= */
@@ -1645,7 +2331,7 @@ static int finish_stdout(int rc) {
 }
 
 static int cmd_version(void) {
-    puts("{\"engine\":\"smort-accel\",\"lang\":\"c23\",\"ops\":[\"version\",\"strip-comments\",\"sha256\",\"entropy-scan\",\"bench-scan\"]}");
+    puts("{\"engine\":\"smort-accel\",\"lang\":\"c23\",\"ops\":[\"version\",\"strip-comments\",\"sha256\",\"entropy-scan\",\"bench-scan\",\"literal-search\"]}");
     return finish_stdout(0);
 }
 
@@ -1713,23 +2399,307 @@ static int cmd_sha256(int argc, char **argv) {
 }
 
 static int cmd_entropy_scan(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: smort-accel entropy-scan <file...>\n");
+    double min_entropy = SMORT_ENTROPY_THRESHOLD;
+    bool broad = false;
+    int file_start = 2;
+
+    while (file_start < argc) {
+        if (strcmp(argv[file_start], "--") == 0) {
+            file_start++;
+            break;
+        }
+        if (strcmp(argv[file_start], "--min-entropy") == 0) {
+            if (file_start + 1 >= argc) {
+                fprintf(stderr, "Usage: smort-accel entropy-scan [--min-entropy <F>] [--broad] <file...>\n");
+                return 2;
+            }
+            const char *val_str = argv[++file_start];
+            char *endp = NULL;
+            double v = strtod(val_str, &endp);
+            if (endp == val_str || *endp != '\0' || !isfinite(v) || v <= 0.0 || v > 8.0) {
+                fprintf(stderr, "smort-accel: invalid --min-entropy '%s'\n", val_str);
+                return 2;
+            }
+            min_entropy = v;
+            file_start++;
+        } else if (strcmp(argv[file_start], "--broad") == 0) {
+            broad = true;
+            file_start++;
+        } else {
+            break;
+        }
+    }
+
+    if (file_start >= argc) {
+        fprintf(stderr, "Usage: smort-accel entropy-scan [--min-entropy <F>] [--broad] <file...>\n");
         return 2;
     }
     byte_buf buf = {NULL, 0u, 0u};
     int rc = 0;
 
-    for (int i = 2; i < argc; i++) {
+    for (int i = file_start; i < argc; i++) {
         if (!read_file_into_buf(argv[i], &buf)) {
             rc = 1;
             continue;
         }
-        (void)entropy_scan_buf(buf.data, buf.len, argv[i], true);
+        if (buf.len == 0u) {
+            continue;
+        }
+        if (broad) {
+            (void)entropy_scan_buf_broad(buf.data, buf.len, argv[i], true, min_entropy);
+        } else {
+            (void)entropy_scan_buf_ex(buf.data, buf.len, argv[i], true, min_entropy);
+        }
     }
 
     free(buf.data);
     return finish_stdout(rc);
+}
+
+static int cmd_literal_search(int argc, char **argv) {
+    size_t max_hits = SMORT_LITERAL_DEFAULT_MAX_HITS;
+    size_t max_per_file = SMORT_LITERAL_DEFAULT_MAX_PER_FILE;
+    bool saw_sep = false;
+    int file_start = argc;
+
+    literal_term *terms = NULL;
+    size_t n_terms = 0u;
+    size_t terms_cap = 0u;
+
+    int rc = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            saw_sep = true;
+            file_start = i + 1;
+            break;
+        }
+        if (strcmp(argv[i], "--max-hits") == 0) {
+            if (i + 1 >= argc || !parse_positive_size(argv[++i], &max_hits)) {
+                fprintf(stderr, "smort-accel: invalid --max-hits\n");
+                rc = 2;
+                goto cleanup_terms;
+            }
+            if (max_hits > SMORT_LITERAL_CAP_MAX_HITS) {
+                max_hits = SMORT_LITERAL_CAP_MAX_HITS;
+            }
+        } else if (strcmp(argv[i], "--max-per-file") == 0) {
+            if (i + 1 >= argc || !parse_positive_size(argv[++i], &max_per_file)) {
+                fprintf(stderr, "smort-accel: invalid --max-per-file\n");
+                rc = 2;
+                goto cleanup_terms;
+            }
+            if (max_per_file > SMORT_LITERAL_CAP_MAX_HITS) {
+                max_per_file = SMORT_LITERAL_CAP_MAX_HITS;
+            }
+        } else if (strcmp(argv[i], "--term") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "smort-accel: missing value for --term\n");
+                rc = 2;
+                goto cleanup_terms;
+            }
+            const char *raw_t = argv[++i];
+            size_t tlen = strlen(raw_t);
+            if (tlen == 0u) {
+                continue;
+            }
+            uint8_t *low_t = (uint8_t *)malloc(tlen);
+            if (low_t == NULL) {
+                fprintf(stderr, "smort-accel: out of memory\n");
+                rc = 1;
+                goto cleanup_terms;
+            }
+            for (size_t k = 0u; k < tlen; k++) {
+                low_t[k] = ASCII_LOWER_LUT[(uint8_t)raw_t[k]];
+            }
+            /* Deduplicate case-insensitively so distinct matched-term scoring stays accurate. */
+            bool dup = false;
+            for (size_t e = 0u; e < n_terms; e++) {
+                if (terms[e].len == tlen && memcmp(terms[e].low, low_t, tlen) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                free(low_t);
+                continue;
+            }
+            if (n_terms == terms_cap) {
+                size_t next_cap = (terms_cap == 0u) ? 8u : terms_cap * 2u;
+                literal_term *nt = (literal_term *)realloc(terms, next_cap * sizeof(literal_term));
+                if (nt == NULL) {
+                    free(low_t);
+                    fprintf(stderr, "smort-accel: out of memory\n");
+                    rc = 1;
+                    goto cleanup_terms;
+                }
+                terms = nt;
+                terms_cap = next_cap;
+            }
+            terms[n_terms].low = low_t;
+            terms[n_terms].len = tlen;
+            n_terms++;
+        } else {
+            fprintf(stderr, "smort-accel: unknown literal-search option '%s'\n", argv[i]);
+            rc = 2;
+            goto cleanup_terms;
+        }
+    }
+
+    if (!saw_sep || n_terms == 0u) {
+        fprintf(stderr, "Usage: smort-accel literal-search [--max-hits N] [--max-per-file M] --term <t1> [--term <t2> ...] -- <file1> [file2 ...]\n");
+        rc = 2;
+        goto cleanup_terms;
+    }
+
+    size_t eff_per_file = (max_per_file < max_hits) ? max_per_file : max_hits;
+    literal_hit *global_hits = (literal_hit *)calloc(max_hits, sizeof(literal_hit));
+    literal_hit *file_hits = (literal_hit *)calloc(eff_per_file, sizeof(literal_hit));
+    size_t *matched_term_idx = (size_t *)malloc(n_terms * sizeof(size_t));
+    if (global_hits == NULL || file_hits == NULL || matched_term_idx == NULL) {
+        fprintf(stderr, "smort-accel: out of memory\n");
+        free(global_hits);
+        free(file_hits);
+        free(matched_term_idx);
+        rc = 1;
+        goto cleanup_terms;
+    }
+
+    size_t global_len = 0u;
+    byte_buf raw = {NULL, 0u, 0u};
+    byte_buf low = {NULL, 0u, 0u};
+
+    for (int f = file_start; f < argc; f++) {
+        /* Exact early stop: global buffer full with maximum possible distinct-term score. */
+        if (global_len == max_hits && global_hits[global_len - 1u].score >= (uint32_t)n_terms) {
+            break;
+        }
+
+        bool skipped = false;
+        if (!read_file_for_literal_search(argv[f], &raw, &skipped)) {
+            fprintf(stderr, "smort-accel: out of memory\n");
+            rc = 1;
+            break;
+        }
+        if (skipped || raw.len == 0u) {
+            continue;
+        }
+        if (!byte_buf_reserve(&low, raw.len)) {
+            fprintf(stderr, "smort-accel: out of memory\n");
+            rc = 1;
+            break;
+        }
+        const uint8_t *rptr = raw.data;
+        uint8_t *lptr = low.data;
+        size_t flen = raw.len;
+        for (size_t k = 0u; k < flen; k++) {
+            lptr[k] = ASCII_LOWER_LUT[rptr[k]];
+        }
+
+        /* Whole-file SIMD memchr pre-screen: skip non-matching files without splitting lines. */
+        size_t n_file_terms = 0u;
+        size_t min_tlen = SIZE_MAX;
+        for (size_t t = 0u; t < n_terms; t++) {
+            if (contains_lower(lptr, flen, (const char *)terms[t].low, terms[t].len)) {
+                matched_term_idx[n_file_terms++] = t;
+                if (terms[t].len < min_tlen) {
+                    min_tlen = terms[t].len;
+                }
+            }
+        }
+        if (n_file_terms == 0u) {
+            continue;
+        }
+        /* Exact file-level prune: later file cannot displace full global_hits with higher/equal score. */
+        if (global_len == max_hits && (uint32_t)n_file_terms <= global_hits[global_len - 1u].score) {
+            continue;
+        }
+
+        size_t file_hits_len = 0u;
+        size_t file_idx = (size_t)(f - file_start);
+        uint64_t line_no = 1u;
+        size_t pos = 0u;
+
+        while (pos < flen) {
+            const uint8_t *nl_ptr = (const uint8_t *)memchr(lptr + pos, '\n', flen - pos);
+            size_t line_end = (nl_ptr != NULL) ? (size_t)(nl_ptr - lptr) : flen;
+            size_t content_end = line_end;
+            if (content_end > pos && lptr[content_end - 1u] == '\r') {
+                content_end--;
+            }
+            size_t line_len = content_end - pos;
+            if (line_len >= min_tlen) {
+                uint32_t score = 0u;
+                for (size_t mt = 0u; mt < n_file_terms; mt++) {
+                    const literal_term *lt = &terms[matched_term_idx[mt]];
+                    if (line_len >= lt->len &&
+                        contains_lower(lptr + pos, line_len, (const char *)lt->low, lt->len)) {
+                        score++;
+                    }
+                }
+                if (score > 0u) {
+                    bool worth_keeping = (file_hits_len < eff_per_file) ||
+                                         (score > file_hits[file_hits_len - 1u].score);
+                    if (worth_keeping && global_len == max_hits &&
+                        score <= global_hits[global_len - 1u].score) {
+                        worth_keeping = false;
+                    }
+                    if (worth_keeping) {
+                        literal_hit cand;
+                        cand.file = argv[f];
+                        cand.file_idx = file_idx;
+                        cand.line = line_no;
+                        cand.score = score;
+                        redact_snippet_line(rptr + pos, line_len, cand.snippet);
+                        insert_sorted_hit(file_hits, &file_hits_len, eff_per_file, &cand);
+                        if (file_hits_len == eff_per_file &&
+                            file_hits[file_hits_len - 1u].score >= (uint32_t)n_file_terms) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (nl_ptr == NULL) {
+                break;
+            }
+            pos = line_end + 1u;
+            line_no++;
+        }
+
+        for (size_t h = 0u; h < file_hits_len; h++) {
+            insert_sorted_hit(global_hits, &global_len, max_hits, &file_hits[h]);
+        }
+    }
+
+    if (rc == 0) {
+        fputs("{\"hits\":[", stdout);
+        for (size_t h = 0u; h < global_len; h++) {
+            if (h > 0u) {
+                fputc(',', stdout);
+            }
+            fputs("{\"file\":", stdout);
+            json_write_escaped(stdout, global_hits[h].file);
+            fprintf(stdout, ",\"line\":%llu,\"score\":%u,\"snippet\":",
+                    (unsigned long long)global_hits[h].line,
+                    (unsigned int)global_hits[h].score);
+            json_write_escaped(stdout, global_hits[h].snippet);
+            fputc('}', stdout);
+        }
+        fputs("]}\n", stdout);
+        rc = finish_stdout(0);
+    }
+
+    free(raw.data);
+    free(low.data);
+    free(global_hits);
+    free(file_hits);
+    free(matched_term_idx);
+
+cleanup_terms:
+    for (size_t t = 0u; t < n_terms; t++) {
+        free(terms[t].low);
+    }
+    free(terms);
+    return rc;
 }
 
 static uint64_t count_newlines_memchr(const uint8_t *data, size_t len) {
@@ -1833,7 +2803,8 @@ static void print_usage(void) {
             "  strip-comments <ext>    Strip comments from stdin to stdout\n"
             "  sha256 <file...>        Compute FIPS 180-4 SHA-256 digests\n"
             "  entropy-scan <file...>  Scan for high-entropy secret tokens\n"
-            "  bench-scan <file...>    Single-pass SHA-256 + strip + entropy summary\n");
+            "  bench-scan <file...>    Single-pass SHA-256 + strip + entropy summary\n"
+            "  literal-search ...      Case-insensitive multi-term search with secret redaction\n");
 }
 
 int main(int argc, char **argv) {
@@ -1856,6 +2827,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "bench-scan") == 0) {
         return cmd_bench_scan(argc, argv);
+    }
+    if (strcmp(cmd, "literal-search") == 0) {
+        return cmd_literal_search(argc, argv);
     }
     fprintf(stderr, "smort-accel: unknown command '%s'\n", cmd);
     print_usage();

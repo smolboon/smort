@@ -5,7 +5,7 @@
 - Topological "Start Here" onboarding reading order (entrypoints -> L0 contracts -> core hubs).
 Internal helper imported by code-index and project-map."""
 from __future__ import annotations
-import html, json, math, re, sqlite3, sys
+import contextlib, html, json, math, os, re, sqlite3, sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -460,6 +460,231 @@ ul{{margin:4px 0;padding-left:16px;}}
 """
 
 
+def _collect_heal_dashboard_data(root_dir: Path) -> dict:
+    """Safely load live CI & Prod self-healing summary, circuit breakers, open incidents, and recent timeline."""
+    root_res = Path(root_dir).resolve()
+    verify_dir = root_res / "verify"
+    ev_dir = verify_dir / "events"
+    ev_symlink_blocked = verify_dir.is_symlink() or ev_dir.is_symlink()
+    ev_arg = (root_res / ".smort_no_symlink_events") if ev_symlink_blocked else ev_dir
+
+    default_pol = S.default_heal_policy() if hasattr(S, "default_heal_policy") else {
+        "ci_healing": {"mode": "observe", "breaker": {"window_minutes": 60, "max_actions": 6}},
+        "prod_healing": {"mode": "observe", "cooldown_minutes": 30, "breaker": {"window_minutes": 60, "max_mitigations": 2}},
+    }
+    heal_sum: dict = {
+        "policy_source": "default",
+        "policy_errors": [],
+        "ci_mode": default_pol["ci_healing"]["mode"],
+        "prod_mode": default_pol["prod_healing"]["mode"],
+        "ci_reruns": 0,
+        "ci_fixes": 0,
+        "ci_reverts": 0,
+        "ci_escalations": 0,
+        "ci_breaker_open": False,
+        "prod_mitigations": 0,
+        "prod_escalations": 0,
+        "prod_breaker_open": False,
+        "prod_cooldown_active": False,
+        "blocked_shas": [],
+        "open_repair_packets": [],
+        "incidents": [],
+    }
+    pol = default_pol
+    pol_errs: list[str] = []
+    pol_src = "default"
+    ci_brk: dict = {
+        "breaker_open": False,
+        "window_count": 0,
+        "window_limit": int(default_pol["ci_healing"]["breaker"]["max_actions"]),
+        "window_minutes": int(default_pol["ci_healing"]["breaker"]["window_minutes"]),
+        "blocked_reasons": [],
+    }
+    pr_brk: dict = {
+        "breaker_open": False,
+        "window_count": 0,
+        "window_limit": int(default_pol["prod_healing"]["breaker"]["max_mitigations"]),
+        "window_minutes": int(default_pol["prod_healing"]["breaker"]["window_minutes"]),
+        "cooldown_active": False,
+        "cooldown_remaining_s": 0,
+        "blocked_reasons": [],
+    }
+
+    if root_res.is_dir():
+        prev_cwd = os.getcwd()
+        changed = False
+        try:
+            if Path(prev_cwd).resolve() != root_res:
+                os.chdir(root_res)
+                changed = True
+            if hasattr(S, "summarize_heal_state"):
+                try:
+                    heal_sum = S.summarize_heal_state(base_ref="", events_dir=ev_arg)
+                except (OSError, ValueError, KeyError, TypeError):
+                    heal_sum = dict(heal_sum)
+            if hasattr(S, "load_heal_policy"):
+                try:
+                    pol, pol_errs, pol_src = S.load_heal_policy(base_ref="")
+                except (OSError, ValueError, KeyError, TypeError):
+                    pol, pol_errs, pol_src = default_pol, [], "default"
+            if hasattr(S, "eval_circuit_breaker"):
+                try:
+                    ci_cfg = pol["ci_healing"]
+                    pr_cfg = pol["prod_healing"]
+                    ci_brk = S.eval_circuit_breaker(
+                        "ci-heal",
+                        window_minutes=ci_cfg["breaker"]["window_minutes"],
+                        max_actions=ci_cfg["breaker"]["max_actions"],
+                        action_types=("ci_rerun", "ci_healed", "ci_revert", "ci_rebased"),
+                        events_dir=ev_arg,
+                    )
+                    pr_brk = S.eval_circuit_breaker(
+                        "prod-heal",
+                        window_minutes=pr_cfg["breaker"]["window_minutes"],
+                        max_actions=pr_cfg["breaker"]["max_mitigations"],
+                        action_types=("prod_mitigation",),
+                        cooldown_minutes=pr_cfg["cooldown_minutes"],
+                        events_dir=ev_arg,
+                    )
+                except (OSError, ValueError, KeyError, TypeError):
+                    ci_brk = dict(ci_brk)
+        finally:
+            if changed:
+                with contextlib.suppress(OSError):
+                    os.chdir(prev_cwd)
+
+    # Load open production incident dossiers safely (skipping symlinks)
+    open_incidents = G.load_incident_dossiers(root_res, only_open=True)[:50]
+    incidents_out = [
+        {
+            "id": str(inc.get("id") or "")[:80],
+            "severity": str(inc.get("severity") or "unknown")[:32],
+            "status": str(inc.get("status") or "open")[:32],
+            "culprit_sha": str(inc.get("culprit_sha") or inc.get("blocked_sha") or "")[:64],
+            "blocked_sha": str(inc.get("blocked_sha") or inc.get("culprit_sha") or "")[:64],
+            "summary": str(inc.get("summary") or "")[:200],
+            "path": str(inc.get("path") or "")[:140],
+        }
+        for inc in open_incidents
+    ]
+
+    # Collect last 30 CI & Prod healing events from verify/events/{ci-heal,prod-heal}.jsonl
+    raw_events: list[tuple[str, int, dict]] = []
+    seen_eids: set[str] = set()
+    seq = 0
+    if not ev_symlink_blocked and ev_dir.is_dir():
+        for shard in ("ci-heal", "prod-heal"):
+            jf = ev_dir / f"{shard}.jsonl"
+            try:
+                if jf.is_symlink() or not jf.is_file():
+                    continue
+                jf_res = jf.resolve()
+                if not jf_res.is_relative_to(root_res):
+                    continue
+                txt = jf_res.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for ln in txt.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or not obj.get("type"):
+                    continue
+                eid = str(obj.get("id") or "")
+                if eid:
+                    if eid in seen_eids:
+                        continue
+                    seen_eids.add(eid)
+                ex = obj.get("extra") if isinstance(obj.get("extra"), dict) else {}
+                sha_val = str(obj.get("sha") or ex.get("blocked_sha") or ex.get("culprit_sha") or "").strip()[:16]
+                ref_val = str(obj.get("task") or obj.get("branch") or ex.get("incident_id") or "").strip()[:80]
+                ts_val = str(obj.get("ts") or "")[:32]
+                ok_v = obj.get("ok")
+                rc_v = obj.get("rc")
+                res_lbl = "ok" if ok_v is True else ("fail" if ok_v is False else (f"rc={rc_v}" if rc_v is not None else "info"))
+                seq += 1
+                raw_events.append((
+                    ts_val,
+                    seq,
+                    {
+                        "ts": ts_val,
+                        "shard": shard,
+                        "type": str(obj.get("type") or "")[:48],
+                        "result": res_lbl,
+                        "ok": ok_v if isinstance(ok_v, bool) else None,
+                        "ref": ref_val,
+                        "sha": sha_val,
+                        "reason": str(obj.get("reason") or "")[:180],
+                    },
+                ))
+    raw_events.sort(key=lambda pair: (pair[0], pair[1]))
+    recent_events = [item for _, _, item in reversed(raw_events[-30:])]
+
+    final_pol_errs = list(heal_sum.get("policy_errors") or pol_errs or [])
+    final_pol_src = str(heal_sum.get("policy_source") or pol_src or "default")
+    ci_open = bool(heal_sum.get("ci_breaker_open") or ci_brk.get("breaker_open"))
+    prod_open = bool(heal_sum.get("prod_breaker_open") or pr_brk.get("breaker_open"))
+    prod_cd = bool(heal_sum.get("prod_cooldown_active") or pr_brk.get("cooldown_active"))
+
+    if final_pol_errs:
+        heal_status, heal_color = "POLICY ERR", "#ef4444"
+    elif ci_open or prod_open:
+        heal_status, heal_color = "BREAKER OPEN", "#ef4444"
+    elif incidents_out:
+        has_sev = any(inc["severity"].lower() in ("critical", "p0", "sev0", "sev1", "high") for inc in incidents_out)
+        heal_status = f"{len(incidents_out)} INCIDENT" + ("" if len(incidents_out) == 1 else "S")
+        heal_color = "#ef4444" if has_sev else "#f59e0b"
+    elif prod_cd:
+        heal_status, heal_color = "COOLDOWN", "#f59e0b"
+    else:
+        heal_status, heal_color = "HEALTHY", "#22c55e"
+
+    ci_cfg_eff = pol.get("ci_healing") or default_pol["ci_healing"]
+    pr_cfg_eff = pol.get("prod_healing") or default_pol["prod_healing"]
+
+    return _redact_obj({
+        "status": heal_status,
+        "status_color": heal_color,
+        "policy_source": final_pol_src,
+        "policy_errors": [str(e)[:200] for e in final_pol_errs[:20]],
+        "ci_mode": str(heal_sum.get("ci_mode") or ci_cfg_eff.get("mode") or "observe"),
+        "prod_mode": str(heal_sum.get("prod_mode") or pr_cfg_eff.get("mode") or "observe"),
+        "blocked_shas": [str(x)[:64] for x in (heal_sum.get("blocked_shas") or [])[:20]],
+        "open_repair_packets": [str(x)[:140] for x in (heal_sum.get("open_repair_packets") or [])[:20]],
+        "ci_breaker": {
+            "open": ci_open,
+            "state": "OPEN" if ci_open else "CLOSED",
+            "window_count": int(ci_brk.get("window_count") or 0),
+            "window_limit": int(ci_brk.get("window_limit") or ci_cfg_eff["breaker"]["max_actions"]),
+            "window_minutes": int(ci_brk.get("window_minutes") or ci_cfg_eff["breaker"]["window_minutes"]),
+            "reruns": int(heal_sum.get("ci_reruns") or 0),
+            "fixes": int(heal_sum.get("ci_fixes") or 0),
+            "reverts": int(heal_sum.get("ci_reverts") or 0),
+            "escalations": int(heal_sum.get("ci_escalations") or 0),
+            "blocked_reasons": [str(r)[:160] for r in (ci_brk.get("blocked_reasons") or [])[:6]],
+        },
+        "prod_breaker": {
+            "open": prod_open,
+            "state": "OPEN" if prod_open else "CLOSED",
+            "window_count": int(pr_brk.get("window_count") or 0),
+            "window_limit": int(pr_brk.get("window_limit") or pr_cfg_eff["breaker"]["max_mitigations"]),
+            "window_minutes": int(pr_brk.get("window_minutes") or pr_cfg_eff["breaker"]["window_minutes"]),
+            "cooldown_active": prod_cd,
+            "cooldown_remaining_s": int(pr_brk.get("cooldown_remaining_s") or 0),
+            "cooldown_minutes": int(pr_cfg_eff.get("cooldown_minutes") or 15),
+            "mitigations": int(heal_sum.get("prod_mitigations") or 0),
+            "escalations": int(heal_sum.get("prod_escalations") or 0),
+            "blocked_reasons": [str(r)[:160] for r in (pr_brk.get("blocked_reasons") or [])[:6]],
+        },
+        "incidents": incidents_out,
+        "timeline": recent_events,
+    })
+
+
 def render_unified_dashboard(
     conn: sqlite3.Connection | None,
     *,
@@ -470,47 +695,116 @@ def render_unified_dashboard(
     root_dir: Path = Path.cwd(),
 ) -> str:
     """Zero-CDN CSP-hardened single-file HTML5 cockpit combining Living Appendix truth,
-    interactive HTML5 Canvas 2D architecture graph, filterable Task Board, and Findings/Lessons."""
+    interactive HTML5 Canvas 2D architecture graph, filterable Task Board, Findings/Lessons,
+    and Self-Healing (CI & Prod) live status."""
     app = appendix_data or S.build_codebase_appendix("", offline=True, include_symbols=False)
     freshness = app.get("constituents") or {}
     summary = app.get("summary") or {}
     struct = struct_data if struct_data is not None else (G.analyze_graph_structure(conn) if conn is not None else {})
+    healing = _collect_heal_dashboard_data(Path(root_dir))
 
-    # Collect graph nodes/edges safely when SQLite DB is available
+    # Collect graph nodes/edges, per-file symbols, and cross-artifact badges safely when SQLite DB is available
     nodes_out: list[dict] = []
     edges_out: list[dict] = []
+    start_here: list[dict] = []
     if conn is not None:
         code_rows = conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code' ORDER BY path").fetchall()
-        indeg_m = {x["file"]: x["indeg"] for x in (struct.get("fan_in") or [])}
-        outdeg_m = {x["file"]: x["outdeg"] for x in (struct.get("fan_out") or [])}
-        node_inputs = []
+        node_ids = {r["id"] for r in code_rows}
+        indeg: dict[str, int] = defaultdict(int)
+        outdeg: dict[str, int] = defaultdict(int)
+        for e in conn.execute("SELECT src, dst, rel FROM edges WHERE rel IN ('imports', 'calls')").fetchall():
+            if e["src"] in node_ids and e["dst"] in node_ids and e["src"] != e["dst"]:
+                outdeg[e["src"]] += 1
+                indeg[e["dst"]] += 1
+                if len(edges_out) < 3500:
+                    edges_out.append({"s": e["src"].removeprefix("file:"), "t": e["dst"].removeprefix("file:"), "r": e["rel"]})
+
+        syms_by_file: dict[str, list[str]] = defaultdict(list)
+        for s in conn.execute("SELECT file, qualname, kind, line, signature FROM symbols ORDER BY file, line").fetchall():
+            if len(syms_by_file[s["file"]]) < 12:
+                sig = f" — {s['signature']}" if s["signature"] else ""
+                syms_by_file[s["file"]].append(S.redact_secrets(f"L{s['line']} [{s['kind']}] {s['qualname']}{sig}")[:120])
+
+        extra_by_file: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"adrs": [], "tasks": [], "findings": [], "lessons": [], "tests": []})
+        extra_by_const: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"adrs": [], "tasks": [], "findings": [], "lessons": [], "tests": []})
+        for e in conn.execute("""
+            SELECT e.src, e.dst, e.rel, ns.node_type AS st, ns.label AS sl, ns.path AS sp,
+                   nd.node_type AS dt, nd.label AS dl
+            FROM edges e
+            LEFT JOIN nodes ns ON ns.id = e.src
+            LEFT JOIN nodes nd ON nd.id = e.dst
+            WHERE e.rel IN ('governs', 'touches', 'finding_on', 'lesson_for', 'tests')
+        """).fetchall():
+            if e["rel"] == "tests":
+                dst_id = e["dst"] or ""
+                test_lbl = S.redact_secrets(str(e["sp"] or e["sl"] or (e["src"] or "").removeprefix("file:")))[:100]
+                if test_lbl:
+                    if dst_id.startswith("file:"):
+                        b = extra_by_file[dst_id.removeprefix("file:")]["tests"]
+                        if len(b) < 8 and test_lbl not in b:
+                            b.append(test_lbl)
+                    elif dst_id.startswith("const:"):
+                        b = extra_by_const[dst_id.removeprefix("const:")]["tests"]
+                        if len(b) < 8 and test_lbl not in b:
+                            b.append(test_lbl)
+                continue
+            for target_id, otype, olabel in ((e["dst"], e["st"], e["sl"]), (e["src"], e["dt"], e["dl"])):
+                if not target_id:
+                    continue
+                bucket = {"adr": "adrs", "task": "tasks", "finding": "findings", "lesson": "lessons", "test": "tests"}.get(otype or "")
+                if not bucket or not olabel:
+                    continue
+                clean_l = S.redact_secrets(olabel)[:100]
+                if target_id.startswith("file:"):
+                    b = extra_by_file[target_id.removeprefix("file:")][bucket]
+                    if len(b) < 8 and clean_l not in b:
+                        b.append(clean_l)
+                elif target_id.startswith("const:"):
+                    b = extra_by_const[target_id.removeprefix("const:")][bucket]
+                    if len(b) < 8 and clean_l not in b:
+                        b.append(clean_l)
+
+        node_inputs: list[dict] = []
         for r in code_rows:
             fp = r["path"]
             meta = json.loads(r["meta_json"] or "{}")
             cid = meta.get("constituent") or ""
             tr = freshness.get(cid) or {}
+            ex_f = extra_by_file[fp]
+            ex_c = extra_by_const[cid] if cid else None
+            merged = {
+                k: list(dict.fromkeys(ex_f[k] + (ex_c[k] if ex_c else [])))[:8]
+                for k in ("adrs", "tasks", "findings", "lessons", "tests")
+            }
+            idg = indeg.get(r["id"], 0)
+            odg = outdeg.get(r["id"], 0)
             node_inputs.append({
                 "path": fp,
                 "label": Path(fp).name,
+                "lang": meta.get("lang") or Path(fp).suffix.lstrip(".").lower(),
                 "community": int(r["community_id"]),
                 "constituent": cid or "unowned",
                 "badge": str(tr.get("truth_badge") or "UNMAPPED"),
                 "reason": S.redact_secrets(str(tr.get("reason") or "Not mapped in PROJECT-MAP.md"))[:140],
-                "deg": indeg_m.get(fp, 0) + outdeg_m.get(fp, 0),
+                "indeg": idg,
+                "outdeg": odg,
+                "deg": idg + odg,
                 "loc": int(meta.get("loc") or 0),
+                "symbols": syms_by_file.get(fp, []),
+                "adrs": merged["adrs"],
+                "tasks": merged["tasks"],
+                "findings": merged["findings"],
+                "lessons": merged["lessons"],
+                "tests": merged["tests"],
             })
         _compute_packed_layout(node_inputs, struct.get("communities") or [])
         nodes_out = node_inputs
-        node_set = {n["path"] for n in nodes_out}
-        for e in conn.execute("SELECT src, dst, rel FROM edges WHERE rel IN ('imports', 'calls')").fetchall():
-            u, v = e["src"].removeprefix("file:"), e["dst"].removeprefix("file:")
-            if u in node_set and v in node_set and u != v:
-                edges_out.append({"s": u, "t": v, "r": e["rel"]})
+        start_here = compute_start_here_order(conn, freshness, limit=10)
 
     # Collect tasks from tasks/T-*.md
     tasks_out: list[dict] = []
-    tdir = root_dir / "tasks"
-    if tdir.is_dir():
+    tdir = Path(root_dir) / "tasks"
+    if tdir.is_dir() and not tdir.is_symlink():
         for tp in sorted(tdir.glob("T-*.md")):
             if not tp.is_file() or tp.is_symlink():
                 continue
@@ -573,6 +867,9 @@ def render_unified_dashboard(
             "total": int(summary.get("constituents_total") or len(consts_out)),
             "tasks_total": len(tasks_out),
             "findings_total": len(findings_out),
+            "heal_status": healing["status"],
+            "heal_color": healing["status_color"],
+            "open_incidents_total": len(healing["incidents"]),
         },
         "colors": BADGE_COLORS,
         "constituents": consts_out,
@@ -580,8 +877,11 @@ def render_unified_dashboard(
         "findings": findings_out,
         "lessons": lessons_out,
         "audit_gaps": gaps_out,
+        "healing": healing,
         "nodes": nodes_out[:1200],
         "edges": edges_out[:3500],
+        "start_here": start_here,
+        "articulation_points": [S.redact_secrets(str(p)) for p in (struct.get("articulation_points") or [])[:15]],
         "communities": [
             {"id": c["id"], "label": S.redact_secrets(c["label"]), "count": c["node_count"], "cohesion": c["cohesion"]}
             for c in (struct.get("communities") or [])[:40]
@@ -603,7 +903,7 @@ def render_unified_dashboard(
   body {{ margin:0; font:13px/1.45 ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }}
   header {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }}
   header h1 {{ margin:0; font-size:15px; }}
-  nav {{ display:flex; gap:6px; }}
+  nav {{ display:flex; gap:6px; flex-wrap:wrap; }}
   .tab {{ padding:5px 11px; border-radius:6px; border:1px solid var(--line); background:#0b1220; color:var(--fg); cursor:pointer; font-size:12px; }}
   .tab.active {{ border-color:var(--accent); color:var(--accent); background:#172554; }}
   main {{ padding:16px; max-width:1280px; margin:0 auto; }}
@@ -619,9 +919,22 @@ def render_unified_dashboard(
   .badge {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; color:#0f172a; }}
   .muted {{ color:var(--muted); }}
   input {{ background:#0b1220; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; margin-bottom:10px; min-width:240px; }}
-  #gwrap {{ display:grid; grid-template-columns:1fr 300px; gap:12px; height:560px; }}
+  .gtoolbar {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:10px; }}
+  .pills {{ display:flex; gap:6px; flex-wrap:wrap; font-size:12px; }}
+  .pill {{ padding:4px 9px; border-radius:999px; background:#0b1220; border:1px solid var(--line); cursor:pointer; color:var(--fg); font-size:12px; }}
+  .pill.active {{ border-color:var(--accent); background:#0c4a6e; color:#e0f2fe; }}
+  .gcontrols {{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; }}
+  .gcontrols input {{ margin-bottom:0; }}
+  #gwrap {{ display:grid; grid-template-columns:1fr 340px; gap:12px; height:580px; }}
   canvas {{ width:100%; height:100%; background:#0b1220; border:1px solid var(--line); border-radius:8px; cursor:grab; }}
-  #ginsp {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; }}
+  canvas:active {{ cursor:grabbing; }}
+  #ginsp {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; font-size:12px; }}
+  #ginsp h4 {{ margin:10px 0 4px; font-size:12px; color:#cbd5e1; border-bottom:1px solid var(--line); padding-bottom:2px; }}
+  #ginsp ul {{ margin:4px 0; padding-left:16px; }}
+  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; margin-bottom:16px; }}
+  .card {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }}
+  .card h4 {{ margin:0 0 8px; font-size:13px; display:flex; align-items:center; justify-content:space-between; gap:8px; }}
+  .errbox {{ background:#450a0a; border:1px solid #ef4444; border-radius:8px; padding:10px 12px; margin-bottom:14px; color:#fecaca; }}
   code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:#cbd5e1; }}
 </style>
 </head>
@@ -633,12 +946,28 @@ def render_unified_dashboard(
     <button class="tab" data-t="graph">Architecture Graph</button>
     <button class="tab" data-t="tasks">Tasks</button>
     <button class="tab" data-t="findings">Findings &amp; Lessons</button>
+    <button class="tab" data-t="healing">Self-Healing (CI &amp; Prod)</button>
   </nav>
 </header>
 <main>
   <div class="kpis" id="kpis"></div>
   <section class="panel active" id="p-overview"></section>
   <section class="panel" id="p-graph">
+    <div class="gtoolbar">
+      <div class="pills" id="gfilters">
+        <button class="pill active" data-b="ALL">All</button>
+        <button class="pill" data-b="WORKING">Working</button>
+        <button class="pill" data-b="STALE">Stale</button>
+        <button class="pill" data-b="DEGRADED">Degraded</button>
+        <button class="pill" data-b="IN-PROGRESS">In-Progress</button>
+        <button class="pill" data-b="LACKING">Lacking</button>
+        <button class="pill" data-b="UNMAPPED">Unmapped</button>
+      </div>
+      <div class="gcontrols">
+        <input id="gq" type="search" placeholder="Filter file, constituent, symbol, ADR...">
+        <button class="pill" id="greset">Reset View</button>
+      </div>
+    </div>
     <div id="gwrap"><canvas id="cv"></canvas><aside id="ginsp"></aside></div>
   </section>
   <section class="panel" id="p-tasks">
@@ -646,6 +975,7 @@ def render_unified_dashboard(
     <div id="tbox"></div>
   </section>
   <section class="panel" id="p-findings"></section>
+  <section class="panel" id="p-healing"></section>
 </main>
 <script type="application/json" id="smort-dash-data">{data_js}</script>
 <script>
@@ -655,7 +985,9 @@ def render_unified_dashboard(
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
   const colorFor = b => hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8';
   const badge = b => '<span class="badge" style="background:' + esc(colorFor(b)) + '">' + esc(b) + '</span>';
+  const pillColor = (txt, bg) => '<span class="badge" style="background:' + esc(bg) + '">' + esc(txt) + '</span>';
   const S = D.summary;
+  const healColor = /^#[0-9a-fA-F]{{6}}$/.test(String(S.heal_color || '')) ? S.heal_color : '#94a3b8';
   document.getElementById('kpis').innerHTML = [
     ['Working', S.working + '/' + S.total, '#22c55e'],
     ['Stale', S.stale, '#f59e0b'],
@@ -663,8 +995,9 @@ def render_unified_dashboard(
     ['In Progress', S.in_progress, '#3b82f6'],
     ['Lacking', S.lacking, '#64748b'],
     ['Active Tasks', S.tasks_total, '#38bdf8'],
-    ['Open Findings', S.findings_total, '#ef4444']
-  ].map(([l,v,c]) => '<div class="kpi"><div class="v" style="color:'+c+'">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
+    ['Open Findings', S.findings_total, '#ef4444'],
+    ['Heal Status', S.heal_status || 'HEALTHY', healColor]
+  ].map(([l,v,c]) => '<div class="kpi"><div class="v" style="color:'+esc(c)+'">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
 
   let ov = '<h3>Constituents (' + esc(D.constituents.length) + ')</h3><table><thead><tr><th>ID</th><th>Name</th><th>Truth</th><th>Reason</th><th>Findings</th></tr></thead><tbody>';
   for (const c of D.constituents) ov += '<tr><td><code>'+esc(c.id)+'</code></td><td>'+esc(c.name)+'</td><td>'+badge(c.badge)+'</td><td class="muted">'+esc(c.reason)+'</td><td>'+esc(c.open_findings)+'</td></tr>';
@@ -693,25 +1026,144 @@ def render_unified_dashboard(
   fh += '</tbody></table><h3>Top Lessons (' + esc(D.lessons.length) + ')</h3><ul>' + (D.lessons.map(l => '<li>'+esc(l)+'</li>').join('') || '<li class="muted">None recorded.</li>') + '</ul>';
   document.getElementById('p-findings').innerHTML = fh;
 
+  // 5th Tab: Self-Healing (CI & Prod)
+  const H = D.healing || {{}};
+  const ciB = H.ci_breaker || {{}};
+  const prB = H.prod_breaker || {{}};
+  const modeBg = m => (m === 'full' || m === 'pr-autofix' || m === 'mitigate-reversible') ? '#22c55e' : (m === 'owner-confirm' ? '#f59e0b' : '#38bdf8');
+  const brkBg = isOpen => isOpen ? '#ef4444' : '#22c55e';
+  const sevBg = s => {{
+    const sl = String(s || '').toLowerCase();
+    if (sl === 'critical' || sl === 'p0' || sl === 'sev0' || sl === 'sev1') return '#ef4444';
+    if (sl === 'high' || sl === 'p1') return '#f59e0b';
+    return '#38bdf8';
+  }};
+  let hh = '<h3>Policy Modes</h3><div class="cards">'
+    + '<div class="card"><h4><span>CI Mode</span>' + pillColor(H.ci_mode || 'observe', modeBg(H.ci_mode)) + '</h4>'
+    + '<div class="muted">Policy Source: <code>' + esc(H.policy_source || 'default') + '</code></div>'
+    + '<div class="muted">Open Repair Packets: ' + esc((H.open_repair_packets || []).length) + '</div></div>'
+    + '<div class="card"><h4><span>Prod Mode</span>' + pillColor(H.prod_mode || 'observe', modeBg(H.prod_mode)) + '</h4>'
+    + '<div class="muted">Blocked SHAs: ' + ((H.blocked_shas || []).length ? (H.blocked_shas || []).map(x => '<code>' + esc(x) + '</code>').join(' ') : 'none') + '</div>'
+    + '<div class="muted">Open Incidents: ' + esc((H.incidents || []).length) + '</div></div></div>';
+  if ((H.policy_errors || []).length) {{
+    hh += '<div class="errbox"><strong>Policy Validation Errors (' + esc(H.policy_errors.length) + ')</strong><ul>'
+      + H.policy_errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></div>';
+  }}
+  const ciState = ciB.open ? 'OPEN' : 'CLOSED';
+  const prState = prB.open ? 'OPEN' : 'CLOSED';
+  const cdText = prB.cooldown_active
+    ? ('ACTIVE (' + esc(prB.cooldown_remaining_s || 0) + 's remaining of ' + esc(prB.cooldown_minutes || 0) + 'm)')
+    : ('IDLE (' + esc(prB.cooldown_minutes || 0) + 'm configured)');
+  hh += '<h3>Circuit Breakers</h3><div class="cards">'
+    + '<div class="card"><h4><span>CI Breaker: ' + esc(ciState) + '</span>' + pillColor(ciState, brkBg(ciB.open)) + '</h4>'
+    + '<div>Window: <code>' + esc(ciB.window_count ?? 0) + '/' + esc(ciB.window_limit ?? 0) + '</code> actions in ' + esc(ciB.window_minutes ?? 60) + 'm</div>'
+    + '<div class="muted">7d counts: reruns=' + esc(ciB.reruns ?? 0) + ', fixes=' + esc(ciB.fixes ?? 0) + ', reverts=' + esc(ciB.reverts ?? 0) + ', escalations=' + esc(ciB.escalations ?? 0) + '</div>'
+    + ((ciB.blocked_reasons || []).length ? '<div class="muted">Blocked: ' + esc(ciB.blocked_reasons.join('; ')) + '</div>' : '')
+    + '</div>'
+    + '<div class="card"><h4><span>Prod Breaker: ' + esc(prState) + '</span>' + pillColor(prState, brkBg(prB.open)) + '</h4>'
+    + '<div>Window: <code>' + esc(prB.window_count ?? 0) + '/' + esc(prB.window_limit ?? 0) + '</code> mitigations in ' + esc(prB.window_minutes ?? 60) + 'm</div>'
+    + '<div>Cooldown: ' + cdText + '</div>'
+    + '<div class="muted">7d counts: mitigations=' + esc(prB.mitigations ?? 0) + ', escalations=' + esc(prB.escalations ?? 0) + '</div>'
+    + ((prB.blocked_reasons || []).length ? '<div class="muted">Blocked: ' + esc(prB.blocked_reasons.join('; ')) + '</div>' : '')
+    + '</div></div>';
+
+  const incs = H.incidents || [];
+  hh += '<h3>Open Production Incidents (' + esc(incs.length) + ')</h3><table><thead><tr><th>ID</th><th>Severity</th><th>Status</th><th>Culprit / Blocked SHA</th><th>Summary</th></tr></thead><tbody>';
+  for (const inc of incs) {{
+    const shaCell = inc.culprit_sha || inc.blocked_sha || 'none';
+    hh += '<tr><td><code>' + esc(inc.id) + '</code></td><td>' + pillColor(inc.severity || 'unknown', sevBg(inc.severity)) + '</td><td>' + esc(inc.status || 'open') + '</td><td><code>' + esc(shaCell) + '</code></td><td>' + esc(inc.summary || '') + '</td></tr>';
+  }}
+  if (!incs.length) hh += '<tr><td colspan="5" class="muted">No open production incidents.</td></tr>';
+  hh += '</tbody></table>';
+
+  const tline = H.timeline || [];
+  hh += '<h3>Recent CI &amp; Prod Healing Timeline (' + esc(tline.length) + ')</h3><table><thead><tr><th>Timestamp</th><th>Shard</th><th>Type</th><th>Result</th><th>Ref / SHA</th><th>Reason</th></tr></thead><tbody>';
+  for (const ev of tline) {{
+    const rbg = ev.ok === true ? '#22c55e' : (ev.ok === false ? '#ef4444' : '#94a3b8');
+    const refSha = [ev.ref, ev.sha].filter(Boolean).join(' · ') || '—';
+    hh += '<tr><td><code>' + esc(ev.ts) + '</code></td><td><code>' + esc(ev.shard) + '</code></td><td><code>' + esc(ev.type) + '</code></td><td>' + pillColor(ev.result || 'info', rbg) + '</td><td><code>' + esc(refSha) + '</code></td><td>' + esc(ev.reason) + '</td></tr>';
+  }}
+  if (!tline.length) hh += '<tr><td colspan="6" class="muted">No CI or Prod healing events recorded.</td></tr>';
+  hh += '</tbody></table>';
+  document.getElementById('p-healing').innerHTML = hh;
+
+  // Upgraded Architecture Graph (pan, cursor wheel zoom, search, badge pills, rich node inspector)
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), ginsp = document.getElementById('ginsp');
+  const gq = document.getElementById('gq');
   const nmap = new Map(D.nodes.map(n => [n.path, n]));
-  let scale = 1, ox = 0, oy = 0, sel = null;
+  let scale = 1, ox = 0, oy = 0, drag = false, moved = false, lx = 0, ly = 0, sel = null, filterB = 'ALL', gquery = '';
+
+  const badgeCounts = Object.create(null);
+  badgeCounts.ALL = D.nodes.length;
+  for (const n of D.nodes) badgeCounts[n.badge] = (badgeCounts[n.badge] || 0) + 1;
+  document.querySelectorAll('#gfilters .pill[data-b]').forEach(btn => {{
+    const k = btn.dataset.b;
+    const cnt = badgeCounts[k] || 0;
+    btn.textContent = btn.textContent.split(' (')[0] + ' (' + cnt + ')';
+  }});
+
+  function visible(n) {{
+    if (filterB !== 'ALL' && n.badge !== filterB) return false;
+    if (!gquery) return true;
+    const hay = (
+      n.path + ' ' + n.constituent + ' '
+      + (n.symbols || []).join(' ') + ' '
+      + (n.adrs || []).join(' ') + ' '
+      + (n.tasks || []).join(' ')
+    ).toLowerCase();
+    return hay.includes(gquery);
+  }}
   function showDashOverview() {{
-    ginsp.innerHTML = '<h3>Communities (' + esc(D.communities.length) + ')</h3><ul>' + D.communities.slice(0, 15).map(c => '<li><b>C'+esc(c.id)+'</b> '+esc(c.label)+' ('+esc(c.count)+')</li>').join('') + '</ul><p class="muted">Click any node to inspect.</p>';
+    let h = '';
+    if ((D.start_here || []).length) {{
+      h += '<h4>Start Here (Reading Order)</h4><ul>'
+        + D.start_here.map(s => '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>').join('')
+        + '</ul>';
+    }}
+    h += '<h4>Louvain Communities (' + esc(D.communities.length) + ')</h4><ul>'
+      + (D.communities.slice(0, 15).map(c => '<li><b>C' + esc(c.id) + '</b> ' + esc(c.label) + ' <span class="muted">(' + esc(c.count) + ' files, coh=' + esc(c.cohesion) + ')</span></li>').join('') || '<li class="muted">None indexed.</li>')
+      + '</ul>';
+    if ((D.articulation_points || []).length) {{
+      h += '<h4>Bridge / Articulation Hotspots</h4><ul>'
+        + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('')
+        + '</ul>';
+    }}
+    h += '<p class="muted">Drag to pan, scroll to zoom, or click any node to inspect symbols, ADRs, tasks, findings, lessons &amp; tests.</p>';
+    ginsp.innerHTML = h;
+  }}
+  function showNode(n) {{
+    if (!n) {{ showDashOverview(); return; }}
+    let h = '<h3>' + esc(n.path) + '</h3>'
+      + badge(n.badge) + ' <code>' + esc(n.constituent) + '</code> · C' + esc(n.community) + ' · ' + esc(n.loc) + ' LOC · in=' + esc(n.indeg ?? 0) + ' out=' + esc(n.outdeg ?? 0)
+      + '<p class="muted">' + esc(n.reason) + '</p>';
+    const sec = (t, arr) => arr && arr.length ? '<h4>' + esc(t) + ' (' + esc(arr.length) + ')</h4><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
+    h += sec('Symbols', n.symbols)
+      + sec('Governing ADRs', n.adrs)
+      + sec('Active Tasks', n.tasks)
+      + sec('Open Findings', n.findings)
+      + sec('Lessons', n.lessons)
+      + sec('Covering Tests', n.tests);
+    ginsp.innerHTML = h;
   }}
   function fit() {{
     const r = cv.getBoundingClientRect(); if (r.width < 10 || r.height < 10) return;
     const dpr = window.devicePixelRatio || 1;
-    cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+    const cw = Math.max(300, r.width), ch = Math.max(200, r.height);
+    cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (!D.nodes.length) {{ scale = 1; ox = r.width / 2; oy = r.height / 2; draw(); return; }}
+    if (!D.nodes.length) {{ scale = 1; ox = cw / 2; oy = ch / 2; draw(); return; }}
+    const pool = D.nodes.filter(n => visible(n) && Number.isFinite(n.x) && Number.isFinite(n.y));
+    const use = pool.length ? pool : D.nodes.filter(n => Number.isFinite(n.x) && Number.isFinite(n.y));
+    if (!use.length) {{ scale = 1; ox = cw / 2; oy = ch / 2; draw(); return; }}
     let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9;
-    for (const n of D.nodes) {{ if(n.x<minX)minX=n.x; if(n.x>maxX)maxX=n.x; if(n.y<minY)minY=n.y; if(n.y>maxY)maxY=n.y; }}
-    scale = Math.max(0.05, Math.min(r.width / Math.max(120, maxX - minX + 120), r.height / Math.max(120, maxY - minY + 120), 1.8));
-    ox = r.width / 2 - ((minX + maxX) / 2) * scale; oy = r.height / 2 - ((minY + maxY) / 2) * scale;
+    for (const n of use) {{ if(n.x<minX)minX=n.x; if(n.x>maxX)maxX=n.x; if(n.y<minY)minY=n.y; if(n.y>maxY)maxY=n.y; }}
+    const nextS = Math.max(0.05, Math.min(cw / Math.max(120, maxX - minX + 120), ch / Math.max(120, maxY - minY + 120), 1.8));
+    scale = (Number.isFinite(nextS) && nextS > 0) ? nextS : 1;
+    ox = cw / 2 - ((minX + maxX) / 2) * scale; oy = ch / 2 - ((minY + maxY) / 2) * scale;
     draw();
   }}
   function draw() {{
+    if (!Number.isFinite(scale) || scale <= 0) scale = 1;
     const dpr = window.devicePixelRatio || 1;
     const w = cv.width / dpr, h = cv.height / dpr;
     ctx.clearRect(0, 0, w, h);
@@ -722,29 +1174,68 @@ def render_unified_dashboard(
       return;
     }}
     ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
-    ctx.strokeStyle = 'rgba(148,163,184,0.22)'; ctx.lineWidth = 1 / scale;
+    ctx.lineWidth = 1 / scale;
     for (const e of D.edges) {{
-      const a = nmap.get(e.s), b = nmap.get(e.t); if (!a || !b) continue;
+      const a = nmap.get(e.s), b = nmap.get(e.t);
+      if (!a || !b || !visible(a) || !visible(b)) continue;
+      const hi = sel && (sel.path === a.path || sel.path === b.path);
+      ctx.strokeStyle = hi ? '#38bdf8' : 'rgba(148,163,184,0.22)';
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }}
     for (const n of D.nodes) {{
-      const rad = Math.min(14, 5 + Math.sqrt(n.deg + 1) * 2);
+      if (!visible(n) || !Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+      const sx = n.x * scale + ox, sy = n.y * scale + oy;
+      if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
+      const rad = Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1);
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
       ctx.fillStyle = colorFor(n.badge); ctx.fill();
       if (sel && sel.path === n.path) {{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
+      if (scale > 0.55 || (n.deg || 0) >= 3 || (sel && sel.path === n.path)) {{
+        ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
+        ctx.fillText(n.label, n.x + rad + 3 / scale, n.y + 3 / scale);
+      }}
     }}
     ctx.restore();
   }}
   showDashOverview();
+  cv.addEventListener('mousedown', e => {{ drag = true; moved = false; lx = e.clientX; ly = e.clientY; }});
+  window.addEventListener('mouseup', () => {{ drag = false; }});
+  window.addEventListener('mousemove', e => {{
+    if (!drag) return;
+    const dx = e.clientX - lx, dy = e.clientY - ly;
+    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    ox += dx; oy += dy; lx = e.clientX; ly = e.clientY; draw();
+  }});
+  cv.addEventListener('wheel', e => {{
+    e.preventDefault();
+    if (!Number.isFinite(scale) || scale <= 0) scale = 1;
+    const f = e.deltaY < 0 ? 1.12 : 0.89;
+    const nextScale = Math.max(0.05, Math.min(12, scale * f));
+    const ratio = nextScale / scale;
+    const r = cv.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    ox = mx - (mx - ox) * ratio; oy = my - (my - oy) * ratio; scale = nextScale; draw();
+  }}, {{passive:false}});
   cv.addEventListener('click', e => {{
-    if (!D.nodes.length) return;
+    if (moved) {{ moved = false; return; }}
+    if (!D.nodes.length || !Number.isFinite(scale) || scale <= 0) return;
     const r = cv.getBoundingClientRect(), wx = (e.clientX - r.left - ox) / scale, wy = (e.clientY - r.top - oy) / scale;
     let best = null, bd = 24 / scale;
-    for (const n of D.nodes) {{ const d = Math.hypot(n.x - wx, n.y - wy); if (d < bd) {{ bd = d; best = n; }} }}
-    sel = best; draw();
-    if (best) ginsp.innerHTML = '<h3>' + esc(best.path) + '</h3>' + badge(best.badge) + ' <code>' + esc(best.constituent) + '</code> · C' + esc(best.community) + ' · ' + esc(best.loc) + ' LOC<p class="muted">' + esc(best.reason) + '</p>';
-    else showDashOverview();
+    for (const n of D.nodes) {{
+      if (!visible(n)) continue;
+      const d = Math.hypot(n.x - wx, n.y - wy);
+      if (d < bd) {{ bd = d; best = n; }}
+    }}
+    sel = best; showNode(best); draw();
   }});
+  document.getElementById('gfilters').addEventListener('click', e => {{
+    const btn = e.target.closest('button[data-b]'); if (!btn) return;
+    filterB = btn.dataset.b;
+    document.querySelectorAll('#gfilters .pill').forEach(b => b.classList.toggle('active', b === btn));
+    draw();
+  }});
+  gq.addEventListener('input', () => {{ gquery = gq.value.trim().toLowerCase(); draw(); }});
+  document.getElementById('greset').addEventListener('click', fit);
   window.addEventListener('resize', () => {{ if (document.getElementById('p-graph').classList.contains('active')) fit(); }});
   document.getElementById('tabs').addEventListener('click', e => {{
     const b = e.target.closest('button[data-t]'); if (!b) return;

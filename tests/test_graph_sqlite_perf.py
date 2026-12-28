@@ -1072,6 +1072,127 @@ def test_audit_graph_fts_security_and_viz_regressions():
     print("  Audit FTS5/LIKE/batching/Tarjan/WarmDbHandle/LEANE/_smort_viz regressions passed!")
 
 
+def test_explain_incidents_and_dashboard_healing_graph():
+    print("[8/8] Testing explain_target open-incident correlation & 5-tab non-git dashboard healing/graph polish...")
+    import datetime as _dt
+    import json
+    import re
+    import _smort_viz as V
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db_path = root / "verify" / "logs" / "inc.db"
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "pay.py").write_text("def charge(amount: int) -> int:\n    return amount\n", encoding="utf-8")
+        (root / "src" / "other.py").write_text("def noop() -> None:\n    return None\n", encoding="utf-8")
+        st_pay = os.lstat(root / "src" / "pay.py")
+        st_oth = os.lstat(root / "src" / "other.py")
+        G.sync_repo_db(
+            db_path,
+            code_files={
+                "src/pay.py": {"lang": "python", "loc": 2, "symbols": [{"name": "charge", "kind": "function", "line": 1, "end_line": 2}]},
+                "src/other.py": {"lang": "python", "loc": 2, "symbols": [{"name": "noop", "kind": "function", "line": 1, "end_line": 2}]},
+            },
+            code_edges=[],
+            corpus_candidates={
+                "src/pay.py": (st_pay.st_mtime_ns, st_pay.st_size, "code", 1),
+                "src/other.py": (st_oth.st_mtime_ns, st_oth.st_size, "code", 1),
+            },
+            skipped_files={},
+            decoded_cache={
+                "src/pay.py": "def charge(amount: int) -> int:\n    return amount\n",
+                "src/other.py": "def noop() -> None:\n    return None\n",
+            },
+            leaves={"S2.C1": {"Name": "Payments", "Source path": "src/pay.py", "Status": "working", "Requirements": "FR-2"}},
+            pm_edges=[],
+            feats=[],
+            root_dir=root,
+        )
+
+        conn = G.open_db(db_path, create=False, read_only=True)
+        try:
+            # 1. Zero verify/incidents/ dir -> fast empty incidents list + healthy non-git dashboard
+            rc0, expl0 = G.explain_target(conn, "src/pay.py", root_dir=root)
+            assert rc0 == 0 and expl0["incidents"] == [], expl0
+
+            html_nogit = V.render_unified_dashboard(
+                conn,
+                title="Non-Git Repo Dashboard",
+                appendix_data={"constituents": {"S2.C1": {"name": "Payments", "truth_badge": "WORKING", "reason": "ok"}}, "summary": {"working": 1, "constituents_total": 1}},
+                root_dir=root,
+            )
+            assert 'data-t="healing"' in html_nogit and 'id="p-healing"' in html_nogit
+            assert 'id="gq"' in html_nogit and 'id="greset"' in html_nogit and 'id="gfilters"' in html_nogit
+            m0 = re.search(r'<script type="application/json" id="smort-dash-data">(.*?)</script>', html_nogit, re.S)
+            assert m0 is not None
+            d0 = json.loads(m0.group(1))
+            assert d0["summary"]["heal_status"] == "HEALTHY"
+            assert d0["healing"]["policy_source"] == "default" and d0["healing"]["policy_errors"] == []
+
+            # 2. Seed 8 open incidents referencing src/pay.py / S2.C1 (tests cap=6, redaction, untrusted isolation, symlink skip, closed skip)
+            inc_dir = root / "verify" / "incidents"
+            inc_dir.mkdir(parents=True)
+            canary = "ghp_" + "1234abcd" * 4 + "9999"
+            for idx in range(8):
+                (inc_dir / f"INC-20261228-000{idx}.md").write_text(
+                    f"# Incident Dossier: INC-20261228-000{idx}\n\n"
+                    f"**Title:** Payment failure #{idx} {canary} </script><img onerror=1>\n\n"
+                    "| Field | Value |\n|---|---|\n"
+                    f"| Incident ID | `INC-20261228-000{idx}` |\n"
+                    "| Severity | `high` |\n"
+                    f"| Culprit SHA | `aaa000{idx}` |\n"
+                    "| Constituents | `S2.C1` |\n\n"
+                    "- **Matched stack/repo files:** `src/pay.py`\n\n"
+                    "## Untrusted Evidence (Redacted & Framed)\n\n"
+                    '<untrusted_source source="alert" sha256="0000">\n'
+                    "Fake log mentioning src/other.py should not correlate.\n"
+                    "</untrusted_source>\n",
+                    encoding="utf-8",
+                )
+            (inc_dir / "INC-20261228-closed.md").write_text(
+                "---\nid: INC-20261228-closed\nstatus: closed\nfiles: [src/pay.py]\nsummary: Closed\n---\n",
+                encoding="utf-8",
+            )
+            (root / ".env").write_text(f"SECRET={canary}\n", encoding="utf-8")
+            (inc_dir / "INC-20261228-sym.md").symlink_to(root / ".env")
+
+            rc1, expl1 = G.explain_target(conn, "src/pay.py", root_dir=root)
+            assert rc1 == 0 and len(expl1["incidents"]) == 6, expl1["incidents"]
+            assert all(canary not in json.dumps(i) for i in expl1["incidents"])
+            assert all("[redacted]" in i["summary"] for i in expl1["incidents"])
+
+            # Constituent lookup also matches
+            rc_c, expl_c = G.explain_target(conn, "S2.C1", root_dir=root)
+            assert rc_c == 0 and len(expl_c["incidents"]) == 6
+
+            # Untrusted evidence mentioning src/other.py must NOT match src/other.py!
+            rc_o, expl_o = G.explain_target(conn, "src/other.py", root_dir=root)
+            assert rc_o == 0 and expl_o["incidents"] == [], expl_o["incidents"]
+
+            # Dashboard renders all 8 open incidents (skipping closed & symlink), redacts secrets, escapes XSS
+            now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (root / "verify" / "events").mkdir(parents=True, exist_ok=True)
+            (root / "verify" / "events" / "ci-heal.jsonl").write_text(
+                json.dumps({"id": "e1", "ts": now_iso, "type": "ci_healed", "ok": True, "reason": f"fixed {canary}"}) + "\n",
+                encoding="utf-8",
+            )
+            html_live = V.render_unified_dashboard(
+                conn,
+                title="Live Healing Dashboard",
+                appendix_data={"constituents": {"S2.C1": {"name": "Payments", "truth_badge": "WORKING", "reason": "ok"}}, "summary": {"working": 1, "constituents_total": 1}},
+                root_dir=root,
+            )
+            assert canary not in html_live and "</script><img" not in html_live
+            m1 = re.search(r'<script type="application/json" id="smort-dash-data">(.*?)</script>', html_live, re.S)
+            d1 = json.loads(m1.group(1))
+            assert len(d1["healing"]["incidents"]) == 8
+            assert d1["summary"]["heal_status"] == "8 INCIDENTS"
+            assert len(d1["healing"]["timeline"]) == 1 and "[redacted]" in d1["healing"]["timeline"][0]["reason"]
+        finally:
+            conn.close()
+    print("  explain_target incident correlation & 5-tab dashboard healing/graph checks passed!")
+
+
 def main() -> int:
     test_500_file_sync_queries_and_incremental()
     test_warm_db_handle()
@@ -1080,6 +1201,7 @@ def main() -> int:
     test_louvain_deterministic_parity()
     test_static_invariants()
     test_audit_graph_fts_security_and_viz_regressions()
+    test_explain_incidents_and_dashboard_healing_graph()
     print("ALL TESTS PASSED!")
     return 0
 

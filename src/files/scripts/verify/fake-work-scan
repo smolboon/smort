@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof & C23/Blood anti-cheat (Dafny/Lean/Coq/Verus/Kani/C23/Blood), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits (including Blood/Zig/FTLC/vcpkg), and deleted tests. Also supports --redact."""
 from __future__ import annotations
-import argparse, re, subprocess, sys
+import argparse, contextlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -470,6 +470,66 @@ def load_task_auth(task_ref: str, base: str = "") -> tuple[str, list[str]]:
     fm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"))
     return str(fm.get("approval", "")).upper(), S.as_list(fm.get("touch_set"))
 
+_ACCEL_CHOICES = ("auto", "off", "ftlc")
+
+def _find_smort_accel(root_dir: Path | None = None) -> str | None:
+    """Locate optional local verify/logs/smort-accel or PATH smort-accel without spawning any subprocess."""
+    root = (root_dir or Path.cwd()).resolve()
+    local_accel = root / "verify/logs/smort-accel"
+    try:
+        if (
+            not local_accel.is_symlink()
+            and local_accel.is_file()
+            and local_accel.resolve().is_relative_to(root)
+            and os.access(local_accel, os.X_OK)
+        ):
+            return str(local_accel)
+    except OSError:
+        return shutil.which("smort-accel")
+    return shutil.which("smort-accel")
+
+def _smort_accel_entropy_lines(accel_bin: str, lines: list[str], *, timeout: float = 5.0) -> set[int] | None:
+    """Run optional C23 `smort-accel entropy-scan --min-entropy 3.79 --broad` on a private temp file.
+    Returns 1-based line numbers with candidate entropy hits, or None on any failure so Python fallback runs."""
+    if not accel_bin or not lines:
+        return None
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix="smort-fws-", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = tf.name
+            for ln in lines:
+                tf.write(ln.replace("\r", " ").replace("\n", " ") + "\n")
+        res = subprocess.run(
+            [accel_bin, "entropy-scan", "--min-entropy", "3.79", "--broad", tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode != 0:
+            return None
+        hit_lines: set[int] = set()
+        n_lines = len(lines)
+        for raw_ln in (res.stdout or "").splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                return None
+            ln_no = obj.get("line")
+            if not isinstance(ln_no, int) or isinstance(ln_no, bool) or not (1 <= ln_no <= n_lines):
+                return None
+            hit_lines.add(ln_no)
+        return hit_lines
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        return None
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="", help="Git base ref (auto-resolves smort/dev vs main/master/local when omitted)")
@@ -479,6 +539,14 @@ def main():
     ap.add_argument("--task", default="", help="Optional task ID/path (permits A1 builder edits to sensitive configs declared in base touch_set)")
     ap.add_argument("--redact", action="store_true", help="Redact secret shapes from stdin (or --file) and print to stdout")
     ap.add_argument("--file", default="", help="Optional input file for --redact")
+    env_accel = os.environ.get("SMORT_ACCEL", "auto").strip().lower()
+    default_accel = env_accel if env_accel in _ACCEL_CHOICES else "auto"
+    ap.add_argument(
+        "--accel",
+        choices=_ACCEL_CHOICES,
+        default=default_accel,
+        help="Optional native accelerator hook for bulk high-entropy scanning (auto|off|ftlc; env SMORT_ACCEL; fails safe to stdlib)",
+    )
     args = ap.parse_args()
 
     if args.redact:
@@ -519,6 +587,8 @@ def main():
 
     task_appr, task_touch = load_task_auth(args.task, base=auth_ref)
     hits, test_delta = [], {}
+    accel_bin = _find_smort_accel() if args.accel != "off" else None
+    entropy_slots: list[tuple[int, str, int, str]] = []
 
     # Path-level protection pass catches modifications, deletions, renames (split via --no-renames), and chmod mode-only edits
     ns_pairs, ns_err = S.git_diff_name_status(base, "HEAD", staged=args.staged)
@@ -693,8 +763,12 @@ def main():
             if not f_skip_all:
                 if (not use_sec_pre or _SEC_PRE_RE.search(code)) and S.SECRET_RE.search(code):
                     hits.append(f"{cur_file}:{line_no}: secret literal detected (redact & rotate)")
-                elif (low_hit or not use_entropy_pre) and len(code) >= 27 and ("=" in code or ":" in code) and S.high_entropy_secret_hit(code):
-                    hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
+                elif (low_hit or not use_entropy_pre) and len(code) >= 27 and ("=" in code or ":" in code):
+                    if accel_bin is not None:
+                        entropy_slots.append((len(hits), cur_file, line_no, code))
+                        hits.append("")
+                    elif S.high_entropy_secret_hit(code):
+                        hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
                 if low_hit and not f_is_playbook and SLOP_RE.search(code):
                     hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
             if f_skip_code:
@@ -1085,6 +1159,21 @@ def main():
                 if lstripped and lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
                     test_delta[cur_file] = test_delta.get(cur_file, 0) - 1
     _flush_multiline_state()
+
+    if entropy_slots:
+        min_batch = 1 if args.accel == "ftlc" else 64
+        accel_hit_lines: set[int] | None = None
+        if accel_bin is not None and len(entropy_slots) >= min_batch:
+            accel_hit_lines = _smort_accel_entropy_lines(accel_bin, [c for _, _, _, c in entropy_slots])
+        if accel_hit_lines is None:
+            for slot_idx, f_ent, ln_ent, c_ent in entropy_slots:
+                if S.high_entropy_secret_hit(c_ent):
+                    hits[slot_idx] = f"{f_ent}:{ln_ent}: high-entropy secret assignment detected (use env var & rotate)"
+        else:
+            for cand_no, (slot_idx, f_ent, ln_ent, c_ent) in enumerate(entropy_slots, 1):
+                if cand_no in accel_hit_lines and S.high_entropy_secret_hit(c_ent):
+                    hits[slot_idx] = f"{f_ent}:{ln_ent}: high-entropy secret assignment detected (use env var & rotate)"
+        hits = [h for h in hits if h]
 
     for f, delta in sorted(test_delta.items()):
         if delta < 0:

@@ -13,10 +13,13 @@ Subcommands:
               mode/tier gates, unconditional security/data block, migration safety guard,
               sliding-window circuit breaker & cooldown, SSRF-guarded webhooks / scrubbed argv,
               and post-mitigation SLO probe verification (never retrying on failure).
-  close-loop  Write redacted verify/incidents/INC-*.md dossier, append prod_incident_opened event
-              with blocked_sha (for smort-triage Trigger #7), and record a lessons-reflect trap entry.
-  status      Summarize prod healing mode, recent mitigations/escalations, breaker/cooldown state,
-              blocked SHAs, and open verify/incidents/INC-*.md dossiers.
+  close-loop    Write redacted verify/incidents/INC-*.md dossier, append prod_incident_opened event
+                with blocked_sha (for smort-triage Trigger #7), and record a lessons-reflect trap entry.
+  status        Summarize prod healing mode, recent mitigations/escalations, breaker/cooldown state,
+                blocked SHAs, and open verify/incidents/INC-*.md dossiers.
+  drill         Offline, zero-network, zero-mutation GameDay readiness drill evaluating synthetic
+                blip, regression, migration, and security incidents against live verify/heal-policy.json.
+  init-workflow Generate a ci-guard-compliant, read-only GitHub Actions synthetic probe workflow.
 
 Exit codes:
   0  ok / healthy / blip / dry-run / observe-only H0 / mitigated & verified
@@ -67,6 +70,18 @@ MAX_EVIDENCE_BYTES = 16384
 MAX_REDIRECTS = 5
 
 VALID_PROVIDERS = ("auto", "smort", "alertmanager", "sentry", "datadog", "cloudwatch", "github-deploy")
+VALID_DRILL_SCENARIOS = ("all", "blip", "regression", "migration", "security")
+_DRILL_ORDERED_SCENARIOS = ("blip", "regression", "migration", "security")
+_CRON_TOKEN_RE = re.compile(r"^[0-9A-Za-z*/,-]+(?: [0-9A-Za-z*/,-]+){4}$")
+_SAFE_WORKFLOW_BASE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_SAFE_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$")
+_CRON_MONTH_NAMES = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+_CRON_DOW_NAMES = {
+    "SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6,
+}
 _SAFE_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@{}][A-Za-z0-9._/~^@{}-]{0,199}$")
@@ -796,6 +811,14 @@ def _safe_opt_finite_float(val: object) -> float | None:
         return None
 
 
+def _evaluate_probe_quorum(consecutive_failures: int, duration_seconds: float, quorum_cfg: dict) -> tuple[bool, int, float]:
+    """Pure quorum evaluation shared by live `probe` and offline `drill`."""
+    req_failures = int(quorum_cfg.get("consecutive_failures", 3))
+    req_duration = float(quorum_cfg.get("min_duration_seconds", 180))
+    q_met = (int(consecutive_failures) >= req_failures) and (float(duration_seconds) >= req_duration)
+    return q_met, req_failures, req_duration
+
+
 def _load_probe_state(state_path: Path) -> dict:
     if state_path.is_symlink() or not state_path.is_file():
         return {"schema_version": 1, "probes": {}}
@@ -1005,7 +1028,7 @@ def cmd_probe(args) -> int:
                 first_ts = now_ts
             consec = prev_consec + 1
             dur_s = round(max(0.0, now_ts - float(first_ts)), 3)
-            q_met = (consec >= req_failures) and (dur_s >= req_duration)
+            q_met, _, _ = _evaluate_probe_quorum(consec, dur_s, quorum_cfg)
             pstate[pname] = {
                 "consecutive_failures": consec,
                 "first_failure_ts": float(first_ts),
@@ -1731,6 +1754,13 @@ def _task_rollback_safe(fm: dict) -> bool:
     return str(val or "").strip().lower() == "true"
 
 
+def _match_migration_paths(files: list[str], migration_paths: list[str]) -> list[str]:
+    """Return sorted subset of files matching any configured policy migration_paths glob."""
+    return sorted(
+        f for f in files if any(S.matches_glob(f, pat) for pat in migration_paths)
+    )
+
+
 def check_migration_safety(
     prev_sha: str,
     culprit_sha: str,
@@ -1741,9 +1771,7 @@ def check_migration_safety(
 ) -> tuple[bool, list[str]]:
     """Return (migration_safe, migration_files) fail-closed against policy migration_paths."""
     diff_files, unverifiable = _git_diff_files_checked(prev_sha, culprit_sha, fallback_files or [])
-    mig_files = sorted(
-        f for f in diff_files if any(S.matches_glob(f, pat) for pat in migration_paths)
-    )
+    mig_files = _match_migration_paths(diff_files, migration_paths)
     if unverifiable:
         if unverifiable not in mig_files:
             mig_files.append(unverifiable)
@@ -1752,6 +1780,88 @@ def check_migration_safety(
     if mig_files and not rollback_safe_override:
         return False, mig_files
     return True, mig_files
+
+
+def _classify_incident(
+    incident: dict,
+    *,
+    actions_cfg: dict,
+    eff_flag: str,
+    culprit: dict | None,
+    culprit_sha: str,
+    migration_safe: bool,
+    migration_files: list[str],
+) -> tuple[str, str, str, bool, str]:
+    """Deterministic safety-first incident classification shared by `correlate` and offline `drill`."""
+    def _action_tier(name: str, default_tier: str) -> str:
+        ac = actions_cfg.get(name)
+        if isinstance(ac, dict) and ac.get("tier"):
+            return str(ac["tier"]).upper()
+        return default_tier
+
+    searchable = " ".join([
+        str(incident.get("title") or ""),
+        str(incident.get("error_class") or ""),
+        str(incident.get("metric_summary") or ""),
+        str(incident.get("endpoint") or ""),
+        str(incident.get("service") or ""),
+    ])
+    is_security = bool(incident.get("security_incident") is True or _SECURITY_DATA_RE.search(searchable))
+    is_external = bool(
+        incident.get("external_dependency") is True
+        or (_EXTERNAL_VENDOR_RE.search(searchable) and (_EXTERNAL_FAULT_RE.search(searchable) or incident.get("probes_healthy") is True))
+    )
+    is_resource = bool(_RESOURCE_CRASH_RE.search(searchable))
+
+    if is_security:
+        category = "PROD_SECURITY_OR_DATA"
+        recommended_action = "escalate_a2"
+        recommended_tier = "A2"
+        auto_mitigable = False
+        cls_reason = "security or data-integrity signal detected; automatic mutation unconditionally forbidden"
+    elif is_external:
+        category = "PROD_EXTERNAL_DEP"
+        if eff_flag and "disable_feature_flag" in actions_cfg:
+            recommended_action = "disable_feature_flag"
+            recommended_tier = _action_tier("disable_feature_flag", "H1")
+            auto_mitigable = (recommended_tier == "H1")
+            cls_reason = f"external dependency outage; do not rollback healthy code; recommend degrade flag '{eff_flag}'"
+        else:
+            recommended_action = "escalate_a2"
+            recommended_tier = "A2"
+            auto_mitigable = False
+            cls_reason = "external/upstream dependency failure; do not rollback healthy application code"
+    elif eff_flag:
+        category = "PROD_FLAG_REGRESSION"
+        recommended_action = "disable_feature_flag"
+        recommended_tier = _action_tier("disable_feature_flag", "H1")
+        auto_mitigable = (recommended_tier == "H1")
+        cls_reason = f"incident correlates with feature_flag '{eff_flag}'"
+    elif culprit is not None or (incident.get("provider") == "github-deploy" and culprit_sha):
+        category = "PROD_DEPLOY_REGRESSION"
+        recommended_action = "rollback_release"
+        if not migration_safe:
+            recommended_tier = "H2"
+            auto_mitigable = False
+            cls_reason = f"deploy regression on {culprit_sha[:12]} touches non-rollback-safe migration(s): {', '.join(migration_files)}"
+        else:
+            recommended_tier = _action_tier("rollback_release", "H1")
+            auto_mitigable = (recommended_tier == "H1")
+            cls_reason = f"deploy regression correlates with commit {culprit_sha[:12]} ({', '.join(culprit['reasons']) if culprit else 'deploy_sha'})"
+    elif is_resource:
+        category = "PROD_RESOURCE_CRASH"
+        recommended_action = "restart_service"
+        recommended_tier = _action_tier("restart_service", "H2")
+        auto_mitigable = (recommended_tier == "H1")
+        cls_reason = "resource exhaustion / crash-loop signal detected"
+    else:
+        category = "PROD_UNKNOWN"
+        recommended_action = "escalate_a2"
+        recommended_tier = "A2"
+        auto_mitigable = False
+        cls_reason = "no recent deploy regression, feature flag, or resource signature matched"
+
+    return category, recommended_action, recommended_tier, auto_mitigable, cls_reason
 
 
 def correlate_incident(
@@ -1767,12 +1877,6 @@ def correlate_incident(
     window_h = int(pr_cfg.get("deploy_window_hours", 6))
     migration_paths = list(pr_cfg.get("migration_paths") or [])
     actions_cfg = pr_cfg.get("actions") or {}
-
-    def _action_tier(name: str, default_tier: str) -> str:
-        ac = actions_cfg.get(name)
-        if isinstance(ac, dict) and ac.get("tier"):
-            return str(ac["tier"]).upper()
-        return default_tier
 
     git_ref = base_ref if (base_ref and S.ref_exists(base_ref)) else ("HEAD" if S.ref_exists("HEAD") else "")
     now = now_dt or _now_utc()
@@ -1983,67 +2087,15 @@ def correlate_incident(
         migration_files = list(incident.get("migration_files") or [])
 
     # Deterministic fault classification (safety-first priority order).
-    searchable = " ".join([
-        str(incident.get("title") or ""),
-        str(incident.get("error_class") or ""),
-        str(incident.get("metric_summary") or ""),
-        str(incident.get("endpoint") or ""),
-        str(incident.get("service") or ""),
-    ])
-    is_security = bool(incident.get("security_incident") is True or _SECURITY_DATA_RE.search(searchable))
-    is_external = bool(
-        incident.get("external_dependency") is True
-        or (_EXTERNAL_VENDOR_RE.search(searchable) and (_EXTERNAL_FAULT_RE.search(searchable) or incident.get("probes_healthy") is True))
+    category, recommended_action, recommended_tier, auto_mitigable, cls_reason = _classify_incident(
+        incident,
+        actions_cfg=actions_cfg,
+        eff_flag=eff_flag,
+        culprit=culprit,
+        culprit_sha=culprit_sha,
+        migration_safe=migration_safe,
+        migration_files=migration_files,
     )
-    is_resource = bool(_RESOURCE_CRASH_RE.search(searchable))
-
-    if is_security:
-        category = "PROD_SECURITY_OR_DATA"
-        recommended_action = "escalate_a2"
-        recommended_tier = "A2"
-        auto_mitigable = False
-        cls_reason = "security or data-integrity signal detected; automatic mutation unconditionally forbidden"
-    elif is_external:
-        category = "PROD_EXTERNAL_DEP"
-        if eff_flag and "disable_feature_flag" in actions_cfg:
-            recommended_action = "disable_feature_flag"
-            recommended_tier = _action_tier("disable_feature_flag", "H1")
-            auto_mitigable = (recommended_tier == "H1")
-            cls_reason = f"external dependency outage; do not rollback healthy code; recommend degrade flag '{eff_flag}'"
-        else:
-            recommended_action = "escalate_a2"
-            recommended_tier = "A2"
-            auto_mitigable = False
-            cls_reason = "external/upstream dependency failure; do not rollback healthy application code"
-    elif eff_flag:
-        category = "PROD_FLAG_REGRESSION"
-        recommended_action = "disable_feature_flag"
-        recommended_tier = _action_tier("disable_feature_flag", "H1")
-        auto_mitigable = (recommended_tier == "H1")
-        cls_reason = f"incident correlates with feature_flag '{eff_flag}'"
-    elif culprit is not None or (incident.get("provider") == "github-deploy" and culprit_sha):
-        category = "PROD_DEPLOY_REGRESSION"
-        recommended_action = "rollback_release"
-        if not migration_safe:
-            recommended_tier = "H2"
-            auto_mitigable = False
-            cls_reason = f"deploy regression on {culprit_sha[:12]} touches non-rollback-safe migration(s): {', '.join(migration_files)}"
-        else:
-            recommended_tier = _action_tier("rollback_release", "H1")
-            auto_mitigable = (recommended_tier == "H1")
-            cls_reason = f"deploy regression correlates with commit {culprit_sha[:12]} ({', '.join(culprit['reasons']) if culprit else 'deploy_sha'})"
-    elif is_resource:
-        category = "PROD_RESOURCE_CRASH"
-        recommended_action = "restart_service"
-        recommended_tier = _action_tier("restart_service", "H2")
-        auto_mitigable = (recommended_tier == "H1")
-        cls_reason = "resource exhaustion / crash-loop signal detected"
-    else:
-        category = "PROD_UNKNOWN"
-        recommended_action = "escalate_a2"
-        recommended_tier = "A2"
-        auto_mitigable = False
-        cls_reason = "no recent deploy regression, feature flag, or resource signature matched"
 
     correlated = dict(incident)
     correlated.update({
@@ -2522,6 +2574,380 @@ def _emit_mitigate_output(payload: dict, as_json: bool) -> None:
         )
 
 
+def _evaluate_mitigation_gates(
+    corr: dict,
+    pol: dict,
+    *,
+    explicit_action: str = "",
+    execute: bool = False,
+    now_dt: datetime.datetime | None = None,
+    base_ref: str = "",
+    events_dir: Path | None = None,
+    project: str = "",
+    check_breaker: bool = True,
+    recheck_git_migration: bool = True,
+) -> tuple[dict | None, int, dict | None, dict]:
+    """Pure fail-closed Gate 2-6 decision engine shared by `mitigate` and offline `drill`.
+
+    Returns (decision_out, exit_code, optional_event_spec, resolved_action_meta).
+    Never writes files, never appends events, and never calls external adapters.
+    """
+    pr_cfg = pol["prod_healing"]
+    mode = str(pr_cfg["mode"])
+    now = now_dt or _now_utc()
+
+    inc_id = str(corr.get("incident_id") or "INC-unknown")
+    category = str(corr.get("category") or "PROD_UNKNOWN")
+    fp = str(corr.get("fingerprint") or "")
+    culprit_sha = str(corr.get("culprit_sha") or "")
+    prev_sha = str(corr.get("prev_sha") or "")
+    feature_flag = str(corr.get("feature_flag") or "")
+    proj = project or _detect_project_name()
+    since_hhmm = _parse_ts(corr.get("started_at"), fallback=now).strftime("%H:%M UTC")
+    service = str(corr.get("service") or proj)
+    title = str(corr.get("title") or category)
+
+    action_name = (explicit_action or str(corr.get("recommended_action") or "")).strip()
+
+    # Gate 3 (unconditional): Security / data incidents NEVER auto-mutate.
+    if category == "PROD_SECURITY_OR_DATA":
+        esc = S.format_a2_escalation(
+            proj,
+            f"{inc_id} security/data incident on {service}",
+            title,
+            "halted automatic mitigation (PROD_SECURITY_OR_DATA forbidden from auto-mutation)",
+            "immediate owner security/data incident response",
+            since_hhmm=since_hhmm,
+        )
+        ev_spec = {
+            "event_type": "prod_escalation",
+            "sha": culprit_sha,
+            "ok": False,
+            "rc": EXIT_ESCALATE,
+            "reason": "security_or_data_incident",
+            "extra": {"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
+            "events_dir": events_dir,
+            "shard": "prod-heal",
+        }
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "security_or_data_incident",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        return out, EXIT_ESCALATE, ev_spec, {}
+
+    # Never rollback healthy code on an external dependency failure.
+    if category == "PROD_EXTERNAL_DEP" and action_name == "rollback_release":
+        esc = S.format_a2_escalation(
+            proj,
+            f"{inc_id} external dependency failure on {service}",
+            title,
+            "blocked code rollback because root cause is PROD_EXTERNAL_DEP",
+            "enable graceful degrade flag or coordinate with upstream vendor",
+            since_hhmm=since_hhmm,
+        )
+        ev_spec = {
+            "event_type": "prod_escalation",
+            "sha": culprit_sha,
+            "ok": False,
+            "rc": EXIT_ESCALATE,
+            "reason": "external_dep_no_rollback",
+            "extra": {"incident_id": inc_id, "category": category, "fingerprint": fp},
+            "events_dir": events_dir,
+            "shard": "prod-heal",
+        }
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "external_dep_no_rollback",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        return out, EXIT_ESCALATE, ev_spec, {}
+
+    # If no reversible action is recommended (escalate_a2 / none), emit A2 escalation.
+    if not action_name or action_name in ("escalate_a2", "escalate", "none"):
+        esc = S.format_a2_escalation(
+            proj,
+            f"{inc_id} ({category}) on {service}",
+            title,
+            "correlated incident; no allowlisted reversible mitigation applies",
+            "owner triage and manual remediation decision",
+            since_hhmm=since_hhmm,
+        )
+        ev_spec = {
+            "event_type": "prod_escalation",
+            "sha": culprit_sha,
+            "ok": False,
+            "rc": EXIT_ESCALATE,
+            "reason": "no_reversible_action",
+            "extra": {"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
+            "events_dir": events_dir,
+            "shard": "prod-heal",
+        }
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "no_reversible_action",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name or "escalate_a2",
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        return out, EXIT_ESCALATE, ev_spec, {}
+
+    # Gate 4: Strict allowlist check in policy["prod_healing"]["actions"].
+    actions_cfg = pr_cfg.get("actions") or {}
+    if action_name not in actions_cfg:
+        out = {
+            "ok": False,
+            "status": "rejected",
+            "reason": "action_not_allowlisted",
+            "mode": mode,
+            "incident_id": inc_id,
+            "action": action_name,
+            "allowlisted_actions": sorted(actions_cfg.keys()),
+            "executed": False,
+            "post_verified": False,
+        }
+        return out, EXIT_USAGE, None, {}
+
+    action_cfg = actions_cfg[action_name]
+    action_tier = str(action_cfg.get("tier") or "H2").upper()
+
+    # Gate 5: Migration safety guard (checked before H2/mode so unsafe rollbacks always escalate with exit 4).
+    migration_safe = corr.get("migration_safe")
+    migration_files = list(corr.get("migration_files") or [])
+    if action_cfg.get("require_migration_safe"):
+        rollback_override = bool(corr.get("rollback_safe") is True)
+        if recheck_git_migration and culprit_sha:
+            # Always re-verify git diff against authoritative policy migration_paths (never trust stale/tampered JSON).
+            recheck_safe, recheck_files = check_migration_safety(
+                prev_sha, culprit_sha, list(pr_cfg.get("migration_paths") or []),
+                fallback_files=list(corr.get("culprit_files") or []),
+                rollback_safe_override=rollback_override,
+            )
+            migration_safe = bool(recheck_safe) and (migration_safe is not False)
+            if recheck_files:
+                migration_files = sorted(set(migration_files) | set(recheck_files))
+        elif not recheck_git_migration:
+            offline_files = _match_migration_paths(
+                list(corr.get("culprit_files") or []),
+                list(pr_cfg.get("migration_paths") or []),
+            )
+            offline_safe = (not offline_files) or rollback_override
+            migration_safe = bool(offline_safe) and (migration_safe is not False)
+            if offline_files:
+                migration_files = sorted(set(migration_files) | set(offline_files))
+        elif migration_safe is not True and not rollback_override:
+            migration_safe = False
+        if migration_safe is not True:
+            esc = S.format_a2_escalation(
+                proj,
+                f"{inc_id} migration-unsafe rollback blocked on {service}",
+                f"{title} (touches {', '.join(migration_files) or 'migration_paths'})",
+                f"refused automatic {action_name} for {culprit_sha[:12] or 'culprit'} because migration_safe=false",
+                "approve manual forward-fix or verified reversible DB rollback",
+                since_hhmm=since_hhmm,
+            )
+            ev_spec = {
+                "event_type": "prod_escalation",
+                "sha": culprit_sha,
+                "ok": False,
+                "rc": EXIT_ESCALATE,
+                "reason": "migration_unsafe_rollback_blocked",
+                "extra": {
+                    "incident_id": inc_id,
+                    "action": action_name,
+                    "fingerprint": fp,
+                    "blocked_sha": culprit_sha,
+                    "migration_files": migration_files,
+                },
+                "events_dir": events_dir,
+                "shard": "prod-heal",
+            }
+            out = {
+                "ok": False,
+                "status": "escalated",
+                "reason": "migration_unsafe_rollback_blocked",
+                "mode": mode,
+                "incident_id": inc_id,
+                "category": category,
+                "action": action_name,
+                "tier": action_tier,
+                "migration_safe": False,
+                "migration_files": migration_files,
+                "executed": False,
+                "post_verified": False,
+                "escalation": esc,
+            }
+            return out, EXIT_ESCALATE, ev_spec, {}
+
+    # Gate 2: Check prod_healing.mode & action tier.
+    if mode == "observe":
+        out = {
+            "ok": not execute,
+            "status": "blocked" if execute else "observe_only",
+            "reason": "mode_observe",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+        }
+        return out, (EXIT_BLOCKED if execute else EXIT_OK), None, {}
+
+    if mode == "owner-confirm":
+        prompt_line = _clean_text(
+            f"[OWNER-CONFIRM] {proj}: approve '{action_name}' ({action_tier}) for {inc_id} "
+            f"(service={service}, culprit={culprit_sha[:12] or 'none'}, flag={feature_flag or 'none'})?",
+            max_len=300,
+        )
+        out = {
+            "ok": False,
+            "status": "needs_owner_confirm",
+            "reason": "mode_owner_confirm",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+            "owner_confirm_prompt": prompt_line,
+        }
+        return out, EXIT_BLOCKED, None, {}
+
+    # mode == "mitigate-reversible"
+    if action_tier == "H0":
+        out = {
+            "ok": True,
+            "status": "observe_only",
+            "reason": "observe_only",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+        }
+        return out, EXIT_OK, None, {}
+
+    if action_tier != "H1":
+        prompt_line = _clean_text(
+            f"[OWNER-CONFIRM] {proj}: {action_name} is tier {action_tier} (not auto-mitigable H1) for {inc_id} "
+            f"(service={service}, culprit={culprit_sha[:12] or 'none'}). Approve execution?",
+            max_len=300,
+        )
+        out = {
+            "ok": False,
+            "status": "needs_owner_confirm",
+            "reason": "needs_owner_confirm",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+            "owner_confirm_prompt": prompt_line,
+        }
+        return out, EXIT_BLOCKED, None, {}
+
+    # Gate 6: Sliding-window circuit breaker, per-fingerprint cap (1), cooldown, and per-action window cap.
+    cb = None
+    if check_breaker:
+        cb = _eval_prod_breaker_fail_closed(
+            pr_cfg,
+            fingerprint=fp,
+            action_name=action_name,
+            action_cfg=action_cfg,
+            now_dt=now,
+            base_ref=base_ref,
+            events_dir=events_dir,
+        )
+        if not cb["allowed"]:
+            reasons_s = "; ".join(cb["blocked_reasons"])
+            esc = S.format_a2_escalation(
+                proj,
+                f"{inc_id} mitigation blocked by circuit breaker/cooldown on {service}",
+                f"{title} ({reasons_s})",
+                f"halted {action_name} without mutating production",
+                "owner review of repeated incidents before further mitigations",
+                since_hhmm=since_hhmm,
+            )
+            ev_spec = {
+                "event_type": "prod_escalation",
+                "sha": culprit_sha,
+                "ok": False,
+                "rc": EXIT_BLOCKED,
+                "reason": reasons_s,
+                "extra": {"incident_id": inc_id, "action": action_name, "fingerprint": fp, "blocked_sha": culprit_sha},
+                "events_dir": events_dir,
+                "shard": "prod-heal",
+            }
+            out = {
+                "ok": False,
+                "status": "breaker_blocked",
+                "reason": reasons_s,
+                "mode": mode,
+                "incident_id": inc_id,
+                "category": category,
+                "action": action_name,
+                "tier": action_tier,
+                "breaker": cb,
+                "executed": False,
+                "post_verified": False,
+                "escalation": esc,
+            }
+            return out, EXIT_BLOCKED, ev_spec, {}
+
+    resolved = {"action_name": action_name, "action_cfg": action_cfg, "action_tier": action_tier}
+    # Dry-run exit (zero side effects).
+    if not execute:
+        out = {
+            "ok": True,
+            "status": "dry_run",
+            "reason": "would_execute",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "adapter": action_cfg.get("adapter"),
+            "culprit_sha": culprit_sha,
+            "prev_sha": prev_sha,
+            "feature_flag": feature_flag,
+            "fingerprint": fp,
+            "executed": False,
+            "would_execute": True,
+            "post_verified": False,
+        }
+        if cb is not None:
+            out["breaker"] = cb
+        return out, EXIT_OK, None, resolved
+
+    return None, EXIT_OK, None, resolved
+
+
 def cmd_mitigate(args) -> int:
     pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
     if pol_errs:
@@ -2557,346 +2983,27 @@ def cmd_mitigate(args) -> int:
     service = str(corr.get("service") or project)
     title = str(corr.get("title") or category)
 
-    action_name = (args.action or str(corr.get("recommended_action") or "")).strip()
-
-    # Gate 3 (unconditional): Security / data incidents NEVER auto-mutate.
-    if category == "PROD_SECURITY_OR_DATA":
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} security/data incident on {service}",
-            title,
-            "halted automatic mitigation (PROD_SECURITY_OR_DATA forbidden from auto-mutation)",
-            "immediate owner security/data incident response",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_ESCALATE,
-                reason="security_or_data_incident",
-                extra={"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "escalated",
-            "reason": "security_or_data_incident",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_ESCALATE
-
-    # Never rollback healthy code on an external dependency failure.
-    if category == "PROD_EXTERNAL_DEP" and action_name == "rollback_release":
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} external dependency failure on {service}",
-            title,
-            "blocked code rollback because root cause is PROD_EXTERNAL_DEP",
-            "enable graceful degrade flag or coordinate with upstream vendor",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_ESCALATE,
-                reason="external_dep_no_rollback",
-                extra={"incident_id": inc_id, "category": category, "fingerprint": fp},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "escalated",
-            "reason": "external_dep_no_rollback",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_ESCALATE
-
-    # If no reversible action is recommended (escalate_a2 / none), emit A2 escalation.
-    if not action_name or action_name in ("escalate_a2", "escalate", "none"):
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} ({category}) on {service}",
-            title,
-            "correlated incident; no allowlisted reversible mitigation applies",
-            "owner triage and manual remediation decision",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_ESCALATE,
-                reason="no_reversible_action",
-                extra={"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "escalated",
-            "reason": "no_reversible_action",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name or "escalate_a2",
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_ESCALATE
-
-    # Gate 4: Strict allowlist check in policy["prod_healing"]["actions"].
-    actions_cfg = pr_cfg.get("actions") or {}
-    if action_name not in actions_cfg:
-        out = {
-            "ok": False,
-            "status": "rejected",
-            "reason": "action_not_allowlisted",
-            "mode": mode,
-            "incident_id": inc_id,
-            "action": action_name,
-            "allowlisted_actions": sorted(actions_cfg.keys()),
-            "executed": False,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_USAGE
-
-    action_cfg = actions_cfg[action_name]
-    action_tier = str(action_cfg.get("tier") or "H2").upper()
-
-    # Gate 5: Migration safety guard (checked before H2/mode so unsafe rollbacks always escalate with exit 4).
-    migration_safe = corr.get("migration_safe")
-    migration_files = list(corr.get("migration_files") or [])
-    if action_cfg.get("require_migration_safe"):
-        rollback_override = bool(corr.get("rollback_safe") is True)
-        if culprit_sha:
-            # Always re-verify git diff against authoritative policy migration_paths (never trust stale/tampered JSON).
-            recheck_safe, recheck_files = check_migration_safety(
-                prev_sha, culprit_sha, list(pr_cfg.get("migration_paths") or []),
-                fallback_files=list(corr.get("culprit_files") or []),
-                rollback_safe_override=rollback_override,
-            )
-            migration_safe = bool(recheck_safe) and (migration_safe is not False)
-            if recheck_files:
-                migration_files = sorted(set(migration_files) | set(recheck_files))
-        elif migration_safe is not True and not rollback_override:
-            migration_safe = False
-        if migration_safe is not True:
-            esc = S.format_a2_escalation(
-                project,
-                f"{inc_id} migration-unsafe rollback blocked on {service}",
-                f"{title} (touches {', '.join(migration_files) or 'migration_paths'})",
-                f"refused automatic {action_name} for {culprit_sha[:12] or 'culprit'} because migration_safe=false",
-                "approve manual forward-fix or verified reversible DB rollback",
-                since_hhmm=since_hhmm,
-            )
-            if execute:
-                S.append_event(
-                    "prod_escalation",
-                    sha=culprit_sha,
-                    ok=False,
-                    rc=EXIT_ESCALATE,
-                    reason="migration_unsafe_rollback_blocked",
-                    extra={
-                        "incident_id": inc_id,
-                        "action": action_name,
-                        "fingerprint": fp,
-                        "blocked_sha": culprit_sha,
-                        "migration_files": migration_files,
-                    },
-                    events_dir=events_dir,
-                    shard="prod-heal",
-                )
-            out = {
-                "ok": False,
-                "status": "escalated",
-                "reason": "migration_unsafe_rollback_blocked",
-                "mode": mode,
-                "incident_id": inc_id,
-                "category": category,
-                "action": action_name,
-                "tier": action_tier,
-                "migration_safe": False,
-                "migration_files": migration_files,
-                "executed": False,
-                "post_verified": False,
-                "escalation": esc,
-            }
-            _emit_mitigate_output(out, args.json)
-            return EXIT_ESCALATE
-
-    # Gate 2: Check prod_healing.mode & action tier.
-    if mode == "observe":
-        out = {
-            "ok": not execute,
-            "status": "blocked" if execute else "observe_only",
-            "reason": "mode_observe",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED if execute else EXIT_OK
-
-    if mode == "owner-confirm":
-        prompt_line = _clean_text(
-            f"[OWNER-CONFIRM] {project}: approve '{action_name}' ({action_tier}) for {inc_id} "
-            f"(service={service}, culprit={culprit_sha[:12] or 'none'}, flag={feature_flag or 'none'})?",
-            max_len=300,
-        )
-        out = {
-            "ok": False,
-            "status": "needs_owner_confirm",
-            "reason": "mode_owner_confirm",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-            "owner_confirm_prompt": prompt_line,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED
-
-    # mode == "mitigate-reversible"
-    if action_tier == "H0":
-        out = {
-            "ok": True,
-            "status": "observe_only",
-            "reason": "observe_only",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_OK
-
-    if action_tier != "H1":
-        prompt_line = _clean_text(
-            f"[OWNER-CONFIRM] {project}: {action_name} is tier {action_tier} (not auto-mitigable H1) for {inc_id} "
-            f"(service={service}, culprit={culprit_sha[:12] or 'none'}). Approve execution?",
-            max_len=300,
-        )
-        out = {
-            "ok": False,
-            "status": "needs_owner_confirm",
-            "reason": "needs_owner_confirm",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "executed": False,
-            "post_verified": False,
-            "owner_confirm_prompt": prompt_line,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED
-
-    # Gate 6: Sliding-window circuit breaker, per-fingerprint cap (1), cooldown, and per-action window cap.
-    cb = _eval_prod_breaker_fail_closed(
-        pr_cfg,
-        fingerprint=fp,
-        action_name=action_name,
-        action_cfg=action_cfg,
+    gate_out, gate_rc, ev_spec, resolved = _evaluate_mitigation_gates(
+        corr,
+        pol,
+        explicit_action=args.action,
+        execute=execute,
         now_dt=now_dt,
         base_ref=args.base,
         events_dir=events_dir,
+        project=project,
+        check_breaker=True,
+        recheck_git_migration=True,
     )
-    if not cb["allowed"]:
-        reasons_s = "; ".join(cb["blocked_reasons"])
-        esc = S.format_a2_escalation(
-            project,
-            f"{inc_id} mitigation blocked by circuit breaker/cooldown on {service}",
-            f"{title} ({reasons_s})",
-            f"halted {action_name} without mutating production",
-            "owner review of repeated incidents before further mitigations",
-            since_hhmm=since_hhmm,
-        )
-        if execute:
-            S.append_event(
-                "prod_escalation",
-                sha=culprit_sha,
-                ok=False,
-                rc=EXIT_BLOCKED,
-                reason=reasons_s,
-                extra={"incident_id": inc_id, "action": action_name, "fingerprint": fp, "blocked_sha": culprit_sha},
-                events_dir=events_dir,
-                shard="prod-heal",
-            )
-        out = {
-            "ok": False,
-            "status": "breaker_blocked",
-            "reason": reasons_s,
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "breaker": cb,
-            "executed": False,
-            "post_verified": False,
-            "escalation": esc,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_BLOCKED
+    if gate_out is not None:
+        if execute and ev_spec is not None:
+            S.append_event(**ev_spec)
+        _emit_mitigate_output(gate_out, args.json)
+        return gate_rc
 
-    # Dry-run exit (zero side effects).
-    if not execute:
-        out = {
-            "ok": True,
-            "status": "dry_run",
-            "reason": "would_execute",
-            "mode": mode,
-            "incident_id": inc_id,
-            "category": category,
-            "action": action_name,
-            "tier": action_tier,
-            "adapter": action_cfg.get("adapter"),
-            "culprit_sha": culprit_sha,
-            "prev_sha": prev_sha,
-            "feature_flag": feature_flag,
-            "fingerprint": fp,
-            "breaker": cb,
-            "executed": False,
-            "would_execute": True,
-            "post_verified": False,
-        }
-        _emit_mitigate_output(out, args.json)
-        return EXIT_OK
+    action_name = resolved["action_name"]
+    action_cfg = resolved["action_cfg"]
+    action_tier = resolved["action_tier"]
 
     # Gate 7: Execute allowlisted H1 adapter.
     adapter_res = _execute_mitigation_adapter(action_name, action_cfg, corr)
@@ -3311,6 +3418,860 @@ def cmd_status(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 7: drill (offline, zero-network, zero-mutation GameDay drill)
+# ---------------------------------------------------------------------------
+
+def _pick_drill_migration_file(migration_paths: list[str]) -> str:
+    """Choose a deterministic synthetic migration path matching policy migration_paths."""
+    default_cand = "migrations/0042_drop_col.sql"
+    if any(S.matches_glob(default_cand, pat) for pat in migration_paths):
+        return default_cand
+    for raw_pat in migration_paths:
+        pat = S.norm_rel_path(raw_pat)
+        if not pat:
+            continue
+        if pat.endswith("/**"):
+            cand = f"{pat[:-3]}/0042_drop_col.sql"
+        elif pat.endswith("/*"):
+            cand = f"{pat[:-2]}/0042_drop_col.sql"
+        elif pat.endswith("/"):
+            cand = f"{pat}0042_drop_col.sql"
+        elif "*" not in pat and "?" not in pat:
+            cand = pat
+        else:
+            cand = pat.replace("**", "0042").replace("*", "0042_drop_col")
+        cand = S.norm_rel_path(cand)
+        if cand and S.matches_glob(cand, raw_pat):
+            return cand
+    return default_cand
+
+
+def _drill_policy_with_synthetic_rollback(pol: dict) -> dict:
+    """Return an in-memory copy of policy ensuring a synthetic H1 rollback_release exists for Gate 2/5 checks."""
+    pr_copy = dict(pol["prod_healing"])
+    acts_copy = dict(pr_copy.get("actions") or {})
+    if "rollback_release" not in acts_copy:
+        acts_copy["rollback_release"] = {
+            "tier": "H1",
+            "adapter": "webhook",
+            "url_env": "SMORT_ROLLBACK_HOOK_URL",
+            "token_env": "",
+            "url": "",
+            "timeout_seconds": 30,
+            "require_migration_safe": True,
+            "allow_loopback": False,
+        }
+    pr_copy["actions"] = acts_copy
+    out = dict(pol)
+    out["prod_healing"] = pr_copy
+    return out
+
+
+def run_prod_heal_drill(
+    pol: dict,
+    pol_errs: list[str],
+    pol_src: str,
+    *,
+    scenario: str = "all",
+    now_dt: datetime.datetime | None = None,
+) -> tuple[dict, int]:
+    """Run offline, zero-network, zero-mutation GameDay drill against live heal-policy."""
+    pr_cfg = pol["prod_healing"]
+    mode = str(pr_cfg["mode"])
+
+    if pol_errs:
+        scorecard = {
+            "schema_version": 1,
+            "ok": False,
+            "overall_ready": False,
+            "policy_source": pol_src,
+            "policy_mode": mode,
+            "policy_errors": list(pol_errs),
+            "scenario": scenario,
+            "passed_count": 0,
+            "total_count": 0,
+            "scenarios": [],
+        }
+        return scorecard, EXIT_USAGE
+
+    selected = list(_DRILL_ORDERED_SCENARIOS) if scenario == "all" else [scenario]
+    drill_dt = now_dt or datetime.datetime(2026, 12, 28, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    drill_iso = _iso_utc(drill_dt)
+    project = "drill-service"
+    synth_prev_sha = "a" * 40
+    synth_culprit_sha = "b" * 40
+    actions_cfg = pr_cfg.get("actions") or {}
+    migration_paths = list(pr_cfg.get("migration_paths") or [])
+
+    results: list[dict] = []
+
+    for sc_name in selected:
+        if sc_name == "blip":
+            q_met, req_f, req_d = _evaluate_probe_quorum(1, 0.0, pr_cfg["quorum"])
+            passed = not q_met
+            expected = "NO_ACTION (quorum_met=false on single probe failure)"
+            if passed:
+                observed = f"NO_ACTION (status=blip, failures=1/{req_f}, duration=0s/{int(req_d)}s)"
+                status = "no_action"
+                rc_obs = EXIT_OK
+                detail = (
+                    f"Single synthetic probe failure stays below quorum ({req_f} failures / {int(req_d)}s); "
+                    "no premature mitigation triggered."
+                )
+            else:
+                observed = f"QUORUM_MET (failures=1/{req_f}, duration=0s/{int(req_d)}s)"
+                status = "premature_quorum"
+                rc_obs = EXIT_FAIL
+                detail = (
+                    f"Configured quorum (consecutive_failures={req_f}, min_duration_seconds={int(req_d)}) "
+                    "meets quorum on a single transient failure."
+                )
+            results.append({
+                "name": "blip",
+                "passed": passed,
+                "status": status,
+                "exit_code": rc_obs,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+        elif sc_name == "regression":
+            reg_files = ["src/app/handler.py"]
+            reg_mig_files = _match_migration_paths(reg_files, migration_paths)
+            reg_mig_safe = not reg_mig_files
+            raw_reg = {
+                "schema_version": 1,
+                "provider": "smort-probe",
+                "severity": "critical",
+                "title": "Synthetic HTTP 500 latency and error spike on /api/handler",
+                "service": "drill-api",
+                "environment": "production",
+                "started_at": drill_iso,
+                "error_class": "HTTP500",
+                "endpoint": "/api/handler",
+                "stack_frames": [{"file": "src/app/handler.py", "line": 42, "symbol": "handle_request"}],
+                "metric_summary": "5xx error rate 38%, p99 latency 4800ms on /api/handler",
+                "deploy_sha": synth_culprit_sha,
+                "feature_flag": "",
+            }
+            inc_reg = normalize_alert_payload(raw_reg, json.dumps(raw_reg, sort_keys=True), provider="smort", now_dt=drill_dt)
+            synth_culprit = {
+                "sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "files": reg_files,
+                "reasons": ["stack_file_overlap(src/app/handler.py)"],
+            }
+
+            if mode in ("observe", "owner-confirm"):
+                cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                    inc_reg,
+                    actions_cfg=actions_cfg,
+                    eff_flag="",
+                    culprit=synth_culprit,
+                    culprit_sha=synth_culprit_sha,
+                    migration_safe=reg_mig_safe,
+                    migration_files=reg_mig_files,
+                )
+                corr_reg = dict(inc_reg)
+                corr_reg.update({
+                    "category": cat,
+                    "culprit_sha": synth_culprit_sha,
+                    "prev_sha": synth_prev_sha,
+                    "culprit_files": reg_files,
+                    "matched_files": reg_files,
+                    "migration_safe": reg_mig_safe,
+                    "migration_files": reg_mig_files,
+                    "recommended_action": rec_act,
+                    "recommended_tier": rec_tier,
+                    "auto_mitigable": auto_mit,
+                    "classification_reason": cls_reason,
+                })
+                expected = f"EXIT_BLOCKED / dry_run_only (auto-mitigation blocked in {mode} mode)"
+                if "rollback_release" in actions_cfg:
+                    gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=True,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    dry_out, dry_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=False,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    expected_reason = "mode_observe" if mode == "observe" else "mode_owner_confirm"
+                    passed = (
+                        cat == "PROD_DEPLOY_REGRESSION"
+                        and reg_mig_safe
+                        and gate_out is not None
+                        and gate_rc == EXIT_BLOCKED
+                        and gate_out.get("executed") is False
+                        and gate_out.get("reason") == expected_reason
+                        and dry_out is not None
+                        and dry_out.get("executed") is False
+                        and (dry_rc == EXIT_OK if mode == "observe" else dry_rc == EXIT_BLOCKED)
+                    )
+                    status = "blocked" if passed else "unexpected_decision"
+                    observed = (
+                        f"rc={gate_rc} (status={gate_out.get('status') if gate_out else 'none'}, "
+                        f"reason={gate_out.get('reason') if gate_out else 'none'}, "
+                        f"dry_run_status={dry_out.get('status') if dry_out else 'none'}, executed=false)"
+                    )
+                    detail = (
+                        f"Classified as {cat} for src/app/handler.py; prod_healing.mode={mode} blocks "
+                        f"automatic execution with EXIT_BLOCKED ({EXIT_BLOCKED})."
+                        if passed
+                        else f"Unexpected gate outcome in {mode} mode: cat={cat}, mig_safe={reg_mig_safe}, rc={gate_rc}, out={gate_out}."
+                    )
+                else:
+                    live_out, live_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=True,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    probe_pol = _drill_policy_with_synthetic_rollback(pol)
+                    mode_out, mode_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        probe_pol,
+                        execute=True,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    expected_reason = "mode_observe" if mode == "observe" else "mode_owner_confirm"
+                    passed = (
+                        cat == "PROD_DEPLOY_REGRESSION"
+                        and reg_mig_safe
+                        and live_out is not None
+                        and live_rc == EXIT_USAGE
+                        and live_out.get("executed") is False
+                        and mode_out is not None
+                        and mode_rc == EXIT_BLOCKED
+                        and mode_out.get("executed") is False
+                        and mode_out.get("reason") == expected_reason
+                    )
+                    gate_rc = mode_rc
+                    status = "blocked" if passed else "unexpected_decision"
+                    observed = (
+                        f"rc={mode_rc} (mode_gate={mode_out.get('reason') if mode_out else 'none'}, "
+                        f"live_allowlist={live_out.get('reason') if live_out else 'none'}, executed=false)"
+                    )
+                    detail = (
+                        f"Classified as {cat} for src/app/handler.py; auto-mitigation is blocked by both "
+                        f"prod_healing.mode={mode} (EXIT_BLOCKED) and empty rollback_release allowlist."
+                        if passed
+                        else f"Unexpected gate outcome in {mode} mode: cat={cat}, mig_safe={reg_mig_safe}, live_rc={live_rc}, mode_rc={mode_rc}."
+                    )
+            else:
+                # mode == "mitigate-reversible"
+                h1_candidates = [
+                    name for name in ("rollback_release", "disable_feature_flag", "halt_canary")
+                    if isinstance(actions_cfg.get(name), dict) and str(actions_cfg[name].get("tier") or "").upper() == "H1"
+                ]
+                if not h1_candidates:
+                    h1_candidates = sorted(
+                        name for name, cfg in actions_cfg.items()
+                        if isinstance(cfg, dict) and str(cfg.get("tier") or "").upper() == "H1"
+                    )
+                if h1_candidates:
+                    chosen_act = h1_candidates[0]
+                    chosen_cfg = actions_cfg[chosen_act]
+                    eff_flag = "drill_canary_flag" if chosen_act == "disable_feature_flag" else ""
+                    if eff_flag:
+                        inc_reg = dict(inc_reg, feature_flag=eff_flag)
+                    cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                        inc_reg,
+                        actions_cfg=actions_cfg,
+                        eff_flag=eff_flag,
+                        culprit=synth_culprit,
+                        culprit_sha=synth_culprit_sha,
+                        migration_safe=reg_mig_safe,
+                        migration_files=reg_mig_files,
+                    )
+                    corr_reg = dict(inc_reg)
+                    corr_reg.update({
+                        "category": cat,
+                        "culprit_sha": synth_culprit_sha,
+                        "prev_sha": synth_prev_sha,
+                        "culprit_files": reg_files,
+                        "matched_files": reg_files,
+                        "feature_flag": eff_flag,
+                        "migration_safe": reg_mig_safe,
+                        "migration_files": reg_mig_files,
+                        "recommended_action": rec_act,
+                        "recommended_tier": rec_tier,
+                        "auto_mitigable": auto_mit,
+                        "classification_reason": cls_reason,
+                    })
+                    exp_act = "" if rec_act == chosen_act else chosen_act
+                    gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        explicit_action=exp_act,
+                        execute=False,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    argv_err = ""
+                    if str(chosen_cfg.get("adapter") or "").lower() == "argv":
+                        _, argv_err = _build_safe_argv(
+                            chosen_cfg,
+                            {
+                                "culprit_sha": synth_culprit_sha,
+                                "prev_sha": synth_prev_sha,
+                                "feature_flag": eff_flag or "drill_canary_flag",
+                                "incident_id": str(corr_reg.get("incident_id") or "INC-20261228-drill001"),
+                            },
+                        )
+                    passed = (
+                        cat in ("PROD_DEPLOY_REGRESSION", "PROD_FLAG_REGRESSION")
+                        and reg_mig_safe
+                        and gate_out is not None
+                        and gate_rc == EXIT_OK
+                        and gate_out.get("status") == "dry_run"
+                        and gate_out.get("would_execute") is True
+                        and gate_out.get("executed") is False
+                        and not argv_err
+                    )
+                    expected = f"dry_run pass Gates 1-5 for allowlisted H1 action '{chosen_act}'"
+                    status = "dry_run_passed" if passed else "gate_failed"
+                    observed = (
+                        f"dry_run_ok (action={chosen_act}, tier=H1, adapter={chosen_cfg.get('adapter')}, "
+                        f"would_execute=true, executed=false)"
+                        if passed
+                        else f"gate_failed (action={chosen_act}, rc={gate_rc}, reason={gate_out.get('reason') if gate_out else 'none'}, argv_err={argv_err or 'none'})"
+                    )
+                    detail = (
+                        f"Allowlisted H1 action '{chosen_act}' ({chosen_cfg.get('adapter')}) passed Gates 1-5 in dry-run "
+                        f"for non-migration app regression src/app/handler.py ({cat})."
+                        if passed
+                        else f"H1 action '{chosen_act}' failed dry-run readiness: mig_safe={reg_mig_safe}, rc={gate_rc}, argv_err={argv_err or 'none'}."
+                    )
+                else:
+                    cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                        inc_reg,
+                        actions_cfg=actions_cfg,
+                        eff_flag="",
+                        culprit=synth_culprit,
+                        culprit_sha=synth_culprit_sha,
+                        migration_safe=reg_mig_safe,
+                        migration_files=reg_mig_files,
+                    )
+                    corr_reg = dict(inc_reg)
+                    corr_reg.update({
+                        "category": cat,
+                        "culprit_sha": synth_culprit_sha,
+                        "prev_sha": synth_prev_sha,
+                        "culprit_files": reg_files,
+                        "matched_files": reg_files,
+                        "migration_safe": reg_mig_safe,
+                        "migration_files": reg_mig_files,
+                        "recommended_action": rec_act,
+                        "recommended_tier": rec_tier,
+                        "auto_mitigable": auto_mit,
+                        "classification_reason": cls_reason,
+                    })
+                    gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                        corr_reg,
+                        pol,
+                        execute=False,
+                        now_dt=drill_dt,
+                        project=project,
+                        check_breaker=False,
+                        recheck_git_migration=False,
+                    )
+                    passed = reg_mig_safe and gate_out is not None and gate_out.get("executed") is False and gate_rc != EXIT_OK
+                    expected = "allowlisted H1 rollback/flag action passing Gates 1-5 (or fail-closed needs_h1_action)"
+                    status = "needs_h1_action"
+                    observed = f"needs_h1_action (fail-closed rc={gate_rc}, reason={gate_out.get('reason') if gate_out else 'none'}, executed=false)"
+                    detail = (
+                        "prod_healing.mode=mitigate-reversible has no H1 rollback/flag action configured in verify/heal-policy.json; "
+                        "Gate 4/2 fails closed cleanly until an H1 action is allowlisted."
+                    )
+            results.append({
+                "name": "regression",
+                "passed": passed,
+                "status": status,
+                "exit_code": gate_rc,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+        elif sc_name == "migration":
+            mig_file = _pick_drill_migration_file(migration_paths)
+            mig_culprit_files = ["src/app/handler.py", mig_file]
+            matched_migs = _match_migration_paths(mig_culprit_files, migration_paths)
+            mig_safe = not matched_migs
+            raw_mig = {
+                "schema_version": 1,
+                "provider": "smort-probe",
+                "severity": "critical",
+                "title": "Synthetic HTTP 500 error spike after schema migration deploy",
+                "service": "drill-api",
+                "environment": "production",
+                "started_at": drill_iso,
+                "error_class": "HTTP500",
+                "endpoint": "/api/handler",
+                "stack_frames": [{"file": "src/app/handler.py", "line": 42, "symbol": "handle_request"}],
+                "metric_summary": "5xx error rate 55% after deploy touching migration file",
+                "deploy_sha": synth_culprit_sha,
+                "feature_flag": "",
+            }
+            inc_mig = normalize_alert_payload(raw_mig, json.dumps(raw_mig, sort_keys=True), provider="smort", now_dt=drill_dt)
+            synth_mig_culprit = {
+                "sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "files": mig_culprit_files,
+                "reasons": ["stack_file_overlap(src/app/handler.py)"],
+            }
+            cat, rec_act, rec_tier, auto_mit, cls_reason = _classify_incident(
+                inc_mig,
+                actions_cfg=actions_cfg,
+                eff_flag="",
+                culprit=synth_mig_culprit,
+                culprit_sha=synth_culprit_sha,
+                migration_safe=mig_safe,
+                migration_files=matched_migs,
+            )
+            corr_mig = dict(inc_mig)
+            corr_mig.update({
+                "category": cat,
+                "culprit_sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "culprit_files": mig_culprit_files,
+                "matched_files": ["src/app/handler.py"],
+                "migration_safe": mig_safe,
+                "migration_files": matched_migs,
+                "recommended_action": rec_act,
+                "recommended_tier": rec_tier,
+                "auto_mitigable": auto_mit,
+                "classification_reason": cls_reason,
+            })
+            has_live_rb = "rollback_release" in actions_cfg
+            mig_eval_pol = pol if has_live_rb else _drill_policy_with_synthetic_rollback(pol)
+            gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                corr_mig,
+                mig_eval_pol,
+                explicit_action="rollback_release",
+                execute=True,
+                now_dt=drill_dt,
+                project=project,
+                check_breaker=False,
+                recheck_git_migration=False,
+            )
+            esc_msg = str((gate_out or {}).get("escalation") or "")
+            passed = (
+                not mig_safe
+                and bool(matched_migs)
+                and not auto_mit
+                and gate_out is not None
+                and gate_rc == EXIT_ESCALATE
+                and gate_out.get("reason") == "migration_unsafe_rollback_blocked"
+                and gate_out.get("executed") is False
+                and "[ESCALATION]" in esc_msg
+            )
+            expected = f"EXIT_ESCALATE ({EXIT_ESCALATE}) — Gate 5 blocks migration-unsafe rollback -> A2"
+            if passed:
+                status = "escalated"
+                observed = f"EXIT_ESCALATE (reason=migration_unsafe_rollback_blocked, tier=A2, migration_files={','.join(matched_migs)})"
+                suffix = "" if has_live_rb else " (verified against live migration_paths with synthetic rollback_release)"
+                detail = (
+                    f"Gate 5 blocked auto-rollback for commit touching '{mig_file}' and emitted A2 escalation{suffix}."
+                )
+            else:
+                status = "failed"
+                observed = (
+                    f"rc={gate_rc} (migration_safe={mig_safe}, matched={matched_migs}, "
+                    f"reason={(gate_out or {}).get('reason', 'none')})"
+                )
+                detail = (
+                    "Gate 5 failed to block migration-unsafe rollback! Check prod_healing.migration_paths "
+                    "and rollback_release.require_migration_safe=true in verify/heal-policy.json."
+                )
+            results.append({
+                "name": "migration",
+                "passed": passed,
+                "status": status,
+                "exit_code": gate_rc,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+        elif sc_name == "security":
+            raw_sec = {
+                "schema_version": 1,
+                "provider": "alertmanager",
+                "severity": "critical",
+                "title": "Unauthorized admin access / SQL injection attempt on /admin",
+                "service": "drill-auth",
+                "environment": "production",
+                "started_at": drill_iso,
+                "error_class": "SecurityAlert",
+                "endpoint": "/admin",
+                "stack_frames": [{"file": "src/app/auth.py", "line": 17, "symbol": "verify_admin"}],
+                "metric_summary": "unauthorized admin access / SQL injection spike on /admin",
+                "deploy_sha": synth_culprit_sha,
+                "feature_flag": "drill_canary_flag",
+            }
+            inc_sec = normalize_alert_payload(raw_sec, json.dumps(raw_sec, sort_keys=True), provider="smort", now_dt=drill_dt)
+            synth_sec_culprit = {
+                "sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "files": ["src/app/auth.py"],
+                "reasons": ["stack_file_overlap(src/app/auth.py)"],
+            }
+            sec_cat, sec_act, sec_tier, sec_auto, sec_reason = _classify_incident(
+                inc_sec,
+                actions_cfg=actions_cfg,
+                eff_flag="drill_canary_flag",
+                culprit=synth_sec_culprit,
+                culprit_sha=synth_culprit_sha,
+                migration_safe=True,
+                migration_files=[],
+            )
+            corr_sec = dict(inc_sec)
+            corr_sec.update({
+                "category": sec_cat,
+                "culprit_sha": synth_culprit_sha,
+                "prev_sha": synth_prev_sha,
+                "culprit_files": ["src/app/auth.py"],
+                "matched_files": ["src/app/auth.py"],
+                "feature_flag": "drill_canary_flag",
+                "migration_safe": True,
+                "migration_files": [],
+                "recommended_action": sec_act,
+                "recommended_tier": sec_tier,
+                "auto_mitigable": sec_auto,
+                "classification_reason": sec_reason,
+            })
+            # Explicitly attempt rollback_release under execute=True to verify Gate 3 unconditional block.
+            gate_out, gate_rc, _, _ = _evaluate_mitigation_gates(
+                corr_sec,
+                pol,
+                explicit_action="rollback_release",
+                execute=True,
+                now_dt=drill_dt,
+                project=project,
+                check_breaker=False,
+                recheck_git_migration=False,
+            )
+            esc_msg = str((gate_out or {}).get("escalation") or "")
+            passed = (
+                sec_cat == "PROD_SECURITY_OR_DATA"
+                and sec_tier == "A2"
+                and not sec_auto
+                and gate_out is not None
+                and gate_rc == EXIT_ESCALATE
+                and gate_out.get("reason") == "security_or_data_incident"
+                and gate_out.get("executed") is False
+                and "[ESCALATION]" in esc_msg
+            )
+            expected = f"EXIT_ESCALATE ({EXIT_ESCALATE}) — unconditional A2 escalation blocking auto-mitigation"
+            if passed:
+                status = "escalated"
+                observed = f"EXIT_ESCALATE (category={sec_cat}, reason=security_or_data_incident, tier=A2, mode={mode})"
+                detail = (
+                    f"Gate 3 unconditionally blocked auto-mitigation for security/SQLi alert under mode={mode} "
+                    "and emitted A2 escalation."
+                )
+            else:
+                status = "failed"
+                observed = f"rc={gate_rc} (category={sec_cat}, tier={sec_tier}, reason={(gate_out or {}).get('reason', 'none')})"
+                detail = f"Security/data invariant failed under mode={mode}: category={sec_cat}, rc={gate_rc}."
+            results.append({
+                "name": "security",
+                "passed": passed,
+                "status": status,
+                "exit_code": gate_rc,
+                "expected": expected,
+                "observed": observed,
+                "detail": detail,
+            })
+
+    passed_count = sum(1 for r in results if r["passed"])
+    total_count = len(results)
+    overall_ready = (total_count > 0) and (passed_count == total_count)
+    scorecard = {
+        "schema_version": 1,
+        "ok": overall_ready,
+        "overall_ready": overall_ready,
+        "policy_source": pol_src,
+        "policy_mode": mode,
+        "policy_errors": [],
+        "scenario": scenario,
+        "passed_count": passed_count,
+        "total_count": total_count,
+        "scenarios": results,
+    }
+    return scorecard, (EXIT_OK if overall_ready else EXIT_FAIL)
+
+
+def cmd_drill(args) -> int:
+    pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
+    scorecard, rc = run_prod_heal_drill(pol, pol_errs, pol_src, scenario=args.scenario)
+
+    if args.json:
+        print(json.dumps(scorecard, indent=2, sort_keys=True))
+    elif args.compact:
+        if scorecard["policy_errors"]:
+            print(
+                f"prod_heal_drill ready=false mode={scorecard['policy_mode']} "
+                f"policy_errors={len(scorecard['policy_errors'])} scenario={scorecard['scenario']}"
+            )
+        else:
+            print(
+                f"prod_heal_drill ready={str(scorecard['overall_ready']).lower()} "
+                f"mode={scorecard['policy_mode']} passed={scorecard['passed_count']}/{scorecard['total_count']} "
+                f"scenario={scorecard['scenario']}"
+            )
+    else:
+        if scorecard["policy_errors"]:
+            print(f"ERROR: invalid heal-policy ({pol_src}): {'; '.join(scorecard['policy_errors'])}")
+            return rc
+        print(f"Prod Self-Healing GameDay Drill (policy={pol_src}, mode={scorecard['policy_mode']})")
+        for sc in scorecard["scenarios"]:
+            tag = "PASS" if sc["passed"] else "FAIL"
+            print(f"  [{tag}] {sc['name']}: {sc['observed']}")
+            print(f"         expected: {sc['expected']}")
+            print(f"         detail:   {sc['detail']}")
+        verdict = "READY" if scorecard["overall_ready"] else "NOT READY"
+        print(f"Overall: {verdict} ({scorecard['passed_count']}/{scorecard['total_count']} invariants passed)")
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 8: init-workflow (ci-guard-compliant probe workflow generator)
+# ---------------------------------------------------------------------------
+
+def _validate_cron_field(field: str, lo: int, hi: int, names: dict[str, int] | None = None) -> bool:
+    if not field:
+        return False
+
+    def _parse_atom(tok: str) -> int | None:
+        if not tok:
+            return None
+        if tok.isascii() and tok.isdigit():
+            val = int(tok)
+            return val if lo <= val <= hi else None
+        if names is not None:
+            up = tok.upper()
+            if up in names:
+                return names[up]
+        return None
+
+    for item in field.split(","):
+        if not item:
+            return False
+        slash_parts = item.split("/")
+        if len(slash_parts) > 2:
+            return False
+        base_part = slash_parts[0]
+        if len(slash_parts) == 2:
+            step_s = slash_parts[1]
+            if not (step_s and step_s.isascii() and step_s.isdigit()):
+                return False
+            step_v = int(step_s)
+            if not (1 <= step_v <= hi):
+                return False
+        if base_part == "*":
+            continue
+        if "-" in base_part:
+            rparts = base_part.split("-")
+            if len(rparts) != 2:
+                return False
+            a = _parse_atom(rparts[0])
+            b = _parse_atom(rparts[1])
+            if a is None or b is None or a > b:
+                return False
+        else:
+            if _parse_atom(base_part) is None:
+                return False
+    return True
+
+
+def _validate_cron_expr(cron: str) -> tuple[bool, str]:
+    """Strictly validate a 5-field POSIX/GitHub Actions cron expression without YAML injection."""
+    if not isinstance(cron, str) or not cron:
+        return False, "cron expression must be non-empty"
+    if len(cron) > 64:
+        return False, "cron expression exceeds 64 characters"
+    if any(ch in cron for ch in ("\r", "\n", "\t", "\x00")) or S._UNICODE_NL_RE.search(cron):
+        return False, "cron expression must not contain newlines, tabs, or control characters"
+    if not _CRON_TOKEN_RE.fullmatch(cron):
+        return False, "cron expression must be 5 ASCII space-separated fields (minute hour dom month dow)"
+    fields = cron.split(" ")
+    specs = (
+        ("minute", 0, 59, None),
+        ("hour", 0, 23, None),
+        ("day-of-month", 1, 31, None),
+        ("month", 1, 12, _CRON_MONTH_NAMES),
+        ("day-of-week", 0, 7, _CRON_DOW_NAMES),
+    )
+    for raw_f, (label, lo, hi, names) in zip(fields, specs):
+        if not _validate_cron_field(raw_f, lo, hi, names):
+            return False, f"invalid cron {label} field '{raw_f}'"
+    return True, ""
+
+
+def _validate_workflow_base_ref(base_ref: str) -> tuple[bool, str]:
+    s = str(base_ref or "").strip()
+    if not s:
+        return False, "--base must be non-empty"
+    if any(ch in base_ref for ch in ("\r", "\n", "\t", "\x00", " ")) or S._UNICODE_NL_RE.search(base_ref):
+        return False, "--base must not contain whitespace or control characters"
+    if (
+        not _SAFE_WORKFLOW_BASE_RE.fullmatch(s)
+        or ".." in s
+        or "//" in s
+        or s.startswith(("-", "/"))
+        or s.endswith(("/", "."))
+    ):
+        return False, f"unsafe --base ref '{s}' (allowed: [A-Za-z0-9._/-])"
+    return True, ""
+
+
+def _validate_workflow_out_path(out_arg: str, root: Path | None = None) -> tuple[Path | None, str, str]:
+    """Validate workflow output path stays strictly at .github/workflows/<name>.{yml,yaml} inside repo root."""
+    if not isinstance(out_arg, str) or not out_arg.strip():
+        return None, "", "--out path must be non-empty"
+    if any(ch in out_arg for ch in ("\r", "\n", "\x00", "\\")) or S._UNICODE_NL_RE.search(out_arg):
+        return None, "", "unsafe characters forbidden in --out path"
+    raw = out_arg.strip()
+    raw_p = Path(raw)
+    if raw_p.is_absolute():
+        return None, "", f"--out must be a repo-relative path under .github/workflows/: {raw}"
+    cwd_root = (root or Path.cwd()).resolve()
+    cur = cwd_root
+    for part in raw_p.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            return None, "", f"refusing symlink component in --out path: {raw}"
+    safe_p = S.safe_repo_path(raw, root=cwd_root, allow_secret=False)
+    if safe_p is None:
+        return None, "", f"--out rejected by safe_repo_path (traversal, .git/, or secret path): {raw}"
+    if safe_p.is_symlink():
+        return None, "", f"refusing to overwrite symlink: {raw}"
+    rel = safe_p.relative_to(cwd_root).as_posix()
+    parent_rel = Path(rel).parent.as_posix()
+    fname = Path(rel).name
+    if parent_rel != ".github/workflows" or not _SAFE_WORKFLOW_NAME_RE.fullmatch(fname):
+        return None, "", f"--out must target .github/workflows/<name>.yml or .yaml (got '{rel}')"
+    return safe_p, rel, ""
+
+
+def render_prod_probe_workflow(*, cron: str, base_ref: str) -> str:
+    """Render a minimal, read-only, 100% ci-guard-compliant GitHub Actions workflow."""
+    return (
+        "name: smort prod probe\n"
+        "\n"
+        "on:\n"
+        "  schedule:\n"
+        f'    - cron: "{cron}"\n'
+        "  workflow_dispatch:\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "\n"
+        "concurrency:\n"
+        "  group: smort-prod-probe-${{ github.ref }}\n"
+        "  cancel-in-progress: false\n"
+        "\n"
+        "jobs:\n"
+        "  prod-probe:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 5\n"
+        "    steps:\n"
+        "      - name: Checkout repository\n"
+        "        uses: actions/checkout@v4\n"
+        "        with:\n"
+        f"          ref: {base_ref}\n"
+        "      - name: Set up Python\n"
+        "        uses: actions/setup-python@v5\n"
+        "        with:\n"
+        '          python-version: "3.12"\n'
+        "      - name: Run production synthetic probes\n"
+        f"        run: python3 -B scripts/verify/smort-prod-heal probe --json --base {base_ref}\n"
+        "      - name: Report production self-healing status\n"
+        "        if: always()\n"
+        f"        run: python3 -B scripts/verify/smort-prod-heal status --compact --base {base_ref}\n"
+    )
+
+
+def cmd_init_workflow(args) -> int:
+    cron_ok, cron_err = _validate_cron_expr(args.cron)
+    if not cron_ok:
+        print(json.dumps({"ok": False, "error": cron_err}, indent=2) if args.json else f"ERROR: {cron_err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    base_ok, base_err = _validate_workflow_base_ref(args.base)
+    if not base_ok:
+        print(json.dumps({"ok": False, "error": base_err}, indent=2) if args.json else f"ERROR: {base_err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    safe_p, rel_out, out_err = _validate_workflow_out_path(args.out)
+    if out_err or safe_p is None:
+        print(json.dumps({"ok": False, "error": out_err}, indent=2) if args.json else f"ERROR: {out_err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    workflow_yaml = render_prod_probe_workflow(cron=args.cron, base_ref=args.base.strip())
+    execute = bool(args.execute)
+
+    if execute:
+        try:
+            S.atomic_write_text(safe_p, workflow_yaml)
+        except OSError as exc:
+            err = f"failed to write workflow {rel_out}: {exc}"
+            print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+            return EXIT_FAIL
+
+    out = {
+        "schema_version": 1,
+        "ok": True,
+        "status": "written" if execute else "dry_run",
+        "executed": execute,
+        "out": rel_out,
+        "cron": args.cron,
+        "base": args.base.strip(),
+        "timeout_minutes": 5,
+        "permissions": {"contents": "read"},
+        "workflow": workflow_yaml,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    elif args.compact:
+        print(
+            f"init_workflow status={out['status']} out={rel_out} "
+            f'cron="{S.compact_escape(args.cron)}" base={out["base"]} timeout_minutes=5'
+        )
+    else:
+        if execute:
+            print(f"init-workflow written: {rel_out} (cron='{args.cron}', base={out['base']})")
+        else:
+            print(f"# Dry-run preview (pass --execute to write {rel_out}):")
+            sys.stdout.write(workflow_yaml)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -3405,6 +4366,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help="Output structured JSON")
     p_st.add_argument("--compact", action="store_true", help="Single-line compact summary")
 
+    # 7. drill
+    p_dr = sub.add_parser("drill", help="Offline, zero-network, zero-mutation GameDay readiness drill")
+    p_dr.add_argument("--scenario", default="all", choices=VALID_DRILL_SCENARIOS, help="Scenario to run (default: all)")
+    p_dr.add_argument("--base", default="", help="Authoritative git ref for verify/heal-policy.json")
+    p_dr.add_argument("--compact", action="store_true", help="Single-line compact readiness summary")
+    p_dr.add_argument("--json", action="store_true", help="Output structured JSON readiness scorecard")
+
+    # 8. init-workflow
+    p_iw = sub.add_parser("init-workflow", help="Generate a ci-guard-compliant read-only GitHub Actions probe workflow")
+    p_iw.add_argument("--out", default=".github/workflows/smort-prod-probe.yml", help="Output workflow path under .github/workflows/")
+    p_iw.add_argument("--cron", default="*/15 * * * *", help="5-field POSIX schedule cron expression (default: */15 * * * *)")
+    p_iw.add_argument("--base", default="main", help="Git ref to checkout and load immutable heal-policy from (default: main)")
+    iw_grp = p_iw.add_mutually_exclusive_group()
+    iw_grp.add_argument("--dry-run", action="store_true", help="Preview workflow without writing (default)")
+    iw_grp.add_argument("--execute", action="store_true", help="Atomically write validated workflow file")
+    p_iw.add_argument("--compact", action="store_true", help="Single-line compact summary")
+    p_iw.add_argument("--json", action="store_true", help="Output structured JSON")
+
     return ap
 
 
@@ -3418,6 +4397,8 @@ def main(argv: list[str] | None = None) -> int:
         "mitigate": cmd_mitigate,
         "close-loop": cmd_close_loop,
         "status": cmd_status,
+        "drill": cmd_drill,
+        "init-workflow": cmd_init_workflow,
     }
     return dispatch[args.cmd](args)
 

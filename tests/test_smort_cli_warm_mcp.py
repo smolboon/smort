@@ -655,6 +655,282 @@ print("STATE_OK")
         assert r_st.returncode == 0 and "STATE_OK" in r_st.stdout, r_st.stdout + r_st.stderr
 
 
+def test_dashboard_5tab_healing_and_graph_controls() -> None:
+    """Verify 5-tab smort dashboard (Self-Healing CI & Prod + upgraded Architecture Graph), redaction, and XSS safety."""
+    import re
+    import datetime as _dt
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+        # Include tests/ in ROOTS and add a governing ADR so node inspector exercises symbols, ADRs, tasks & tests.
+        pm_p = work / "PROJECT-MAP.md"
+        pm_p.write_text(
+            pm_p.read_text(encoding="utf-8").replace("<!-- PROJECT-MAP:ROOTS: src -->", "<!-- PROJECT-MAP:ROOTS: src, tests -->"),
+            encoding="utf-8",
+        )
+        (work / "docs" / "decisions").mkdir(parents=True, exist_ok=True)
+        (work / "docs" / "decisions" / "D-001-jwt.md").write_text(
+            "# D-001: JWT token contract\n\n"
+            "Status: accepted\n\n"
+            "Governs S1.C1 and `src/auth/core.py`.\n",
+            encoding="utf-8",
+        )
+        assert _run(["scripts/verify/smort", "index"], work).returncode == 0
+
+        now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        canary = "ghp_99887766554433221100aabbccddeeff1122"
+        xss_str = "</script><img src=x onerror=alert(1)>"
+
+        (work / "verify").mkdir(parents=True, exist_ok=True)
+        (work / "verify" / "heal-policy.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "ci_healing": {
+                    "mode": "pr-autofix",
+                    "breaker": {"window_minutes": 60, "max_actions": 2},
+                },
+                "prod_healing": {
+                    "mode": "owner-confirm",
+                    "cooldown_minutes": 15,
+                    "breaker": {"window_minutes": 60, "max_mitigations": 2},
+                },
+            }, indent=2),
+            encoding="utf-8",
+        )
+        ev_dir = work / "verify" / "events"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / "ci-heal.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "id": "ci-ev-1", "ts": now_iso, "type": "ci_rerun", "ok": True, "rc": 0,
+                    "task": "T-001", "sha": "1111aaa", "reason": f"Flake rerun {canary} {xss_str}",
+                }),
+                json.dumps({
+                    "id": "ci-ev-2", "ts": now_iso, "type": "ci_rerun", "ok": False, "rc": 1,
+                    "task": "T-001", "sha": "2222bbb", "reason": "Second rerun tripping breaker",
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (ev_dir / "prod-heal.jsonl").write_text(
+            json.dumps({
+                "id": "pr-ev-1", "ts": now_iso, "type": "prod_mitigation", "ok": True, "rc": 0,
+                "sha": "deadbeef1234", "reason": f"Rollback initiated token={canary}",
+                "extra": {"blocked_sha": "deadbeef1234", "incident_id": "INC-20261228-deadbeef"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        inc_dir = work / "verify" / "incidents"
+        inc_dir.mkdir(parents=True, exist_ok=True)
+        (inc_dir / "INC-20261228-deadbeef.md").write_text(
+            "# Incident Dossier: INC-20261228-deadbeef\n\n"
+            f"**Title:** Auth 500 spike {xss_str} {canary}\n\n"
+            "| Field | Value |\n|---|---|\n"
+            "| Incident ID | `INC-20261228-deadbeef` |\n"
+            "| Severity | `critical` |\n"
+            "| Culprit SHA | `deadbeef1234` |\n"
+            "| Constituents | `S1.C1` |\n"
+            "| Linked Tasks | `T-001` |\n\n"
+            "- **Matched stack/repo files:** `src/auth/core.py`\n",
+            encoding="utf-8",
+        )
+        (inc_dir / "INC-20261228-closed01.md").write_text(
+            "---\nid: INC-20261228-closed01\nseverity: low\nstatus: resolved\nsummary: Already fixed\n---\n",
+            encoding="utf-8",
+        )
+        (work / ".env").write_text(f"ENV_LEAK={canary}\n", encoding="utf-8")
+        (inc_dir / "INC-20261228-symlink01.md").symlink_to(work / ".env")
+
+        r_dash = _run(["scripts/verify/smort", "dashboard", "--offline", "--out", "verify/logs/dashboard.html"], work)
+        assert r_dash.returncode == 0, f"smort dashboard failed:\n{r_dash.stdout}\n{r_dash.stderr}"
+
+        html_out = (work / "verify" / "logs" / "dashboard.html").read_text(encoding="utf-8")
+        assert "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" in html_out
+        assert "http://" not in html_out and "https://" not in html_out
+        assert canary not in html_out, "Canary secret leaked into dashboard HTML!"
+        assert "</script><img" not in html_out, "Raw XSS breakout leaked into dashboard HTML!"
+        assert 'data-t="healing"' in html_out and 'id="p-healing"' in html_out
+        assert "Self-Healing (CI &amp; Prod)" in html_out
+        assert "Heal Status" in html_out
+        # Upgraded Architecture Graph controls
+        for tok in ('id="gq"', 'id="gfilters"', 'id="greset"', "Reset View", "mousedown", "wheel", "hasOwn.call(D.colors", "Math.max(0.05"):
+            assert tok in html_out, f"Missing graph control/safety token: {tok}"
+
+        m_json = re.search(r'<script type="application/json" id="smort-dash-data">(.*?)</script>', html_out, re.S)
+        assert m_json is not None, "Missing smort-dash-data script tag"
+        data = json.loads(m_json.group(1))
+        assert data["summary"]["heal_status"] == "BREAKER OPEN", data["summary"]
+        h = data["healing"]
+        assert h["ci_mode"] == "pr-autofix" and h["prod_mode"] == "owner-confirm", h
+        assert h["ci_breaker"]["open"] is True and h["ci_breaker"]["state"] == "OPEN" and h["ci_breaker"]["window_count"] == 2
+        assert h["prod_breaker"]["open"] is False and h["prod_breaker"]["cooldown_active"] is True
+        inc_ids = [x["id"] for x in h["incidents"]]
+        assert inc_ids == ["INC-20261228-deadbeef"], inc_ids
+        assert h["incidents"][0]["culprit_sha"] == "deadbeef1234"
+        assert "[redacted]" in h["incidents"][0]["summary"]
+        assert len(h["timeline"]) == 3
+        shards = {e["shard"] for e in h["timeline"]}
+        assert shards == {"ci-heal", "prod-heal"}, shards
+
+        # Node inspector fields populated per file (symbols, ADRs, tasks, tests)
+        auth_node = next((n for n in data["nodes"] if n["path"] == "src/auth/core.py"), None)
+        assert auth_node is not None, data["nodes"]
+        assert any("validate_jwt" in s for s in auth_node["symbols"]), auth_node
+        assert any("D-001" in a for a in auth_node["adrs"]), auth_node
+        assert any("T-001" in t for t in auth_node["tasks"]), auth_node
+        assert any("test_auth.py" in t for t in auth_node["tests"]), auth_node
+
+
+def test_accel_cli_status_build_and_safety() -> None:
+    """Verify smort accel status, dry-run build, safe-path rejection, and optional atomic compile + bench."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+
+        # --help documents accel and 5-tab dashboard
+        r_help = _run(["scripts/verify/smort", "--help"], work)
+        assert r_help.returncode == 0 and "accel" in r_help.stdout and "5-tab" in r_help.stdout, r_help.stdout
+
+        # 1. Read-only accel status --json (no accel/smort_accel.c yet)
+        status_before = _run(["git", "status", "--porcelain"], work, check=True).stdout
+        r_st = _run(["scripts/verify/smort", "accel", "status", "--json"], work)
+        assert r_st.returncode == 0, f"accel status failed:\n{r_st.stdout}\n{r_st.stderr}"
+        st_j = json.loads(r_st.stdout)
+        assert st_j["read_only"] is True
+        assert st_j["source"]["present"] is False
+        for k in ("ftlc", "clang", "gcc"):
+            assert k in st_j["compilers"] and "available" in st_j["compilers"][k]
+        for k in ("blood", "bgrep", "xerj", "tree_sitter"):
+            assert k in st_j["tools"] and "available" in st_j["tools"][k]
+        assert "available" in st_j["binary"]
+
+        # 2. Safe-path rejections on --out (traversal, secret path, symlink target)
+        for bad_out in ("../escape", "/tmp/smort_escape_bin", ".env", ".git/smort-accel"):
+            r_bad = _run(["scripts/verify/smort", "accel", "build", "--out", bad_out, "--dry-run", "--json"], work)
+            assert r_bad.returncode == 2, f"Expected rc=2 for --out {bad_out}, got {r_bad.returncode}: {r_bad.stdout} {r_bad.stderr}"
+            assert json.loads(r_bad.stdout)["status"] == "unsafe_out_path"
+
+        (work / "verify" / "logs").mkdir(parents=True, exist_ok=True)
+        sym_out = work / "verify" / "logs" / "sym-accel"
+        sym_out.symlink_to(work / "AGENTS.md")
+        r_sym = _run(["scripts/verify/smort", "accel", "build", "--out", "verify/logs/sym-accel", "--dry-run", "--json"], work)
+        assert r_sym.returncode == 2 and json.loads(r_sym.stdout)["status"] == "unsafe_out_path", r_sym.stdout
+        sym_out.unlink()
+
+        # 3. Missing accel/smort_accel.c exits cleanly with rc=4 and guidance
+        r_miss = _run(["scripts/verify/smort", "accel", "build", "--dry-run", "--json"], work)
+        assert r_miss.returncode == 4, (r_miss.returncode, r_miss.stdout, r_miss.stderr)
+        miss_j = json.loads(r_miss.stdout)
+        assert miss_j["status"] == "source_missing" and "smort_accel.c" in miss_j["guidance"]
+
+        # Missing binary on bench exits cleanly with rc=4 and guidance
+        r_bmiss = _run(["scripts/verify/smort", "accel", "bench", "--json"], work)
+        assert r_bmiss.returncode == 4 and json.loads(r_bmiss.stdout)["status"] == "binary_missing"
+
+        # 4. Copy real accel/smort_accel.c into temp repo -> test dry-run & atomic --execute + bench
+        src_c = REPO_ROOT / "accel" / "smort_accel.c"
+        assert src_c.is_file(), f"Missing {src_c}"
+        (work / "accel").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_c, work / "accel" / "smort_accel.c")
+
+        r_st2 = _run(["scripts/verify/smort", "accel", "status", "--json"], work)
+        assert r_st2.returncode == 0
+        st2 = json.loads(r_st2.stdout)
+        assert st2["source"]["present"] is True and st2["source"]["size_bytes"] > 1000
+
+        # Conflicting --dry-run --execute -> rc=2
+        assert _run(["scripts/verify/smort", "accel", "build", "--dry-run", "--execute"], work).returncode == 2
+
+        if st2["compilers"]["recommended"]:
+            # Default build is dry-run (writes nothing)
+            r_dry = _run(["scripts/verify/smort", "accel", "build", "--dry-run", "--json"], work)
+            assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
+            dry_j = json.loads(r_dry.stdout)
+            assert dry_j["ok"] is True and dry_j["dry_run"] is True and dry_j["executed"] is False
+            assert dry_j["command"] and not (work / "verify" / "logs" / "smort-accel").exists()
+
+            r_def_dry = _run(["scripts/verify/smort", "accel", "build", "--json"], work)
+            assert r_def_dry.returncode == 0 and json.loads(r_def_dry.stdout)["executed"] is False
+            assert not (work / "verify" / "logs" / "smort-accel").exists()
+
+            # --execute compiles atomically and probes version
+            r_exec = _run(["scripts/verify/smort", "accel", "build", "--execute", "--json"], work)
+            assert r_exec.returncode == 0, f"accel build --execute failed:\n{r_exec.stdout}\n{r_exec.stderr}"
+            ex_j = json.loads(r_exec.stdout)
+            assert ex_j["ok"] is True and ex_j["executed"] is True and ex_j["out"] == "verify/logs/smort-accel"
+            assert ex_j["version_probe"]["ok"] is True and ex_j["version_probe"]["data"]["engine"] == "smort-accel"
+            assert (work / "verify" / "logs" / "smort-accel").is_file()
+            assert not list((work / "verify" / "logs").glob("*.tmp")), "Leftover temp build files!"
+
+            # accel bench runs bench-scan over sample repo files
+            r_ab = _run(["scripts/verify/smort", "accel", "bench", "--iterations", "2", "--json"], work)
+            assert r_ab.returncode == 0, f"accel bench failed:\n{r_ab.stdout}\n{r_ab.stderr}"
+            ab_j = json.loads(r_ab.stdout)
+            assert ab_j["ok"] is True and ab_j["bench_scan"]["files"] >= 1 and ab_j["timing"]["count"] == 2
+
+        # Clean up copied untracked accel/ and verify repo remained clean
+        shutil.rmtree(work / "accel")
+        assert _run(["git", "status", "--porcelain"], work, check=True).stdout == status_before
+
+
+def test_mcp_explain_surfaces_open_incidents_and_schema_budget() -> None:
+    """Verify smort mcp smort_explain surfaces open verify/incidents/INC-*.md dossiers while preserving <=8 tools & <5000B schema."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+        assert _run(["scripts/verify/smort", "index"], work).returncode == 0
+
+        canary = "ghp_abcdef0123456789abcdef0123456789abcd"
+        inc_dir = work / "verify" / "incidents"
+        inc_dir.mkdir(parents=True, exist_ok=True)
+        (inc_dir / "INC-20261228-99aa11bb.md").write_text(
+            "---\n"
+            "id: INC-20261228-99aa11bb\n"
+            "severity: critical\n"
+            "status: open\n"
+            "culprit_sha: feedface1234\n"
+            "constituents: [S1.C1]\n"
+            "tasks: [T-001]\n"
+            "files: [src/auth/core.py]\n"
+            f"summary: Token regression leaked {canary}\n"
+            "---\n\n"
+            "Correlated with `src/auth/core.py` and S1.C1.\n",
+            encoding="utf-8",
+        )
+        (inc_dir / "INC-20261228-closed99.md").write_text(
+            "---\nid: INC-20261228-closed99\nseverity: high\nstatus: closed\nfiles: [src/auth/core.py]\nsummary: Closed issue\n---\n",
+            encoding="utf-8",
+        )
+        (work / ".env").write_text(f"SECRET={canary}\n", encoding="utf-8")
+        (inc_dir / "INC-20261228-sym99.md").symlink_to(work / ".env")
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "smort_explain", "arguments": {"target": "src/auth/core.py"}}},
+        ]
+        r_mcp = _run(["scripts/verify/smort", "mcp"], work, input_text="\n".join(json.dumps(r) for r in reqs) + "\n")
+        assert r_mcp.returncode == 0, r_mcp.stderr
+        resps = {r["id"]: r for r in (json.loads(ln) for ln in r_mcp.stdout.splitlines() if ln.strip())}
+
+        tools = resps[1]["result"]["tools"]
+        assert len(tools) <= 8, len(tools)
+        schema_bytes = len(json.dumps(tools).encode("utf-8"))
+        assert schema_bytes < 5000, f"MCP tool schema exceeds 5000 bytes: {schema_bytes}"
+
+        expl_res = resps[2]["result"]
+        assert expl_res["isError"] is False, expl_res
+        txt = expl_res["content"][0]["text"]
+        assert "Incidents:" in txt and "INC-20261228-99aa11bb" in txt, txt
+        assert "INC-20261228-closed99" not in txt, txt
+        assert "INC-20261228-sym99" not in txt, txt
+        assert canary not in txt and "[redacted]" in txt, txt
+
+
 def main() -> int:
     tests = [
         ("1. Static invariants (dont_write_bytecode, AST stdlib-only, lazy graph/viz, no bad patterns)", test_static_invariants),
@@ -663,6 +939,9 @@ def main() -> int:
         ("4. Persistent WarmDbHandle connection reuse, DB-change reload & in-proc smort_resume git refresh", test_warm_db_handle_reuse_reload_and_inproc_resume),
         ("5. Read-only PLAYBOOK §4.4 smort bench (no-DB check, alternating A/B, accelerators & smort-accel probe)", test_bench_cli),
         ("6. MCP JSON-RPC error codes, UTF-8 framing, DoS guards, C++ :: headings & in-proc state restoration", test_mcp_protocol_errors_dos_and_inproc_state),
+        ("7. 5-tab smort dashboard (Self-Healing CI & Prod, upgraded graph controls, redaction & XSS)", test_dashboard_5tab_healing_and_graph_controls),
+        ("8. smort accel CLI (status, dry-run build, safe-path rejection, atomic execute & bench-scan)", test_accel_cli_status_build_and_safety),
+        ("9. smort mcp smort_explain open incident dossiers & <=8 tools / <5000B schema budget", test_mcp_explain_surfaces_open_incidents_and_schema_budget),
     ]
     passed, failed = 0, 0
     for name, fn in tests:
