@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
-"""Zero-dep GitHub Actions job-timeout guard (.github/workflows/*.{yml,yaml}).
+"""Zero-dep GitHub Actions job-timeout & anti-weakening guard (.github/workflows/*.{yml,yaml}).
 Prevents hung jobs on serialized concurrency groups from inheriting GitHub's 360-minute default and stalling overnight queues.
+With --diff-base <ref>, also enforces fail-closed anti-weakening checks on workflow diffs (blocks newly added continue-on-error: true,
+shell error-swallowing patterns || true / || : / set +e / ; true in run: blocks, removed jobs, and deleted workflows unless waived by
+an accepted ADR via --allow-adr D-nnn).
 Supports 2-space and 4-space YAML indentation, tracks YAML block scalars (|/>/|-/|+), detects multiline quoted scalars & duplicate job keys, and handles ${{ ... }} expression timeouts cleanly.
-Exit codes: 0 ok, 1 violation/parse-error, 2 usage/missing-required-dir."""
+Exit codes: 0 ok, 1 violation/parse-error, 2 usage/missing-required-dir/invalid-ref."""
 from __future__ import annotations
-import argparse, re, sys
+import argparse, collections, re, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
 
 JOB_DECL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*):\s*(?:#.*)?$")
 KEY_RAW_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*):(.*)$")
+_YAML_KEY_VAL_RE = re.compile(r"""^(?:(["'])([A-Za-z_][A-Za-z0-9_.-]*)\1|([A-Za-z_][A-Za-z0-9_.-]*))\s*:(.*)$""")
 TOP_LEVEL_GHA_RE = re.compile(r"""^(?:(?:name|run-name|on|permissions|env|defaults|concurrency|['"]on['"])\s*:|\.\.\.\s*(?:#.*)?)""")
-BLOCK_SCALAR_RE = re.compile(r"(?::|^-\s+)\s*[|>](?:[+-]\d*|\d+[+-]?)?\s*$")
+_BLOCK_SCALAR_VAL_RE = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?$")
 NON_YAML12_NL_RE = re.compile(r"[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 NODE_PROP_RE = re.compile(r"^(?:&[^\s,\[\]{}]+|![^\s,\[\]{}]*)\s*")
 EXPR_RE = re.compile(r"^\$\{\{(?:(?!\}\}).)*\}\}$")
 ASCII_INT_RE = re.compile(r"^[0-9]+$")
+COE_SAFE_RE = re.compile(r"^(?:false|no|off|0|null|~|\$\{\{\s*false\s*\}\})$", re.I)
+SHELL_SWALLOW_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("|| true", re.compile(r"\|\|\s*(?:(?:(?:/usr)?/bin/|command\s+)?true(?:\s|$|[;&|)#}])|[\({]\s*(?:(?:/usr)?/bin/|command\s+)?true(?:\s*;)?\s*[\)}])")),
+    ("|| :", re.compile(r"\|\|\s*(?::(?:\s|$|[;&|)#}])|[\({]\s*:(?:\s*;)?\s*[\)}])")),
+    ("set +e", re.compile(r"(?<![A-Za-z0-9_.-])set\s+(?:(?:[+-][A-Za-z]*o\s+[A-Za-z_-]+|[+-][A-Za-z]*[A-Za-np-z])\s+)*(?:\+[A-Za-z]*e|\+o\s+errexit)(?:\s|$|[;&|)#}])")),
+    ("; true", re.compile(r";\s*(?:(?:(?:/usr)?/bin/|command\s+)?true|:)(?:\s|$|[;&|)#}])")),
+    ("|| exit 0", re.compile(r"\|\|\s*(?:[\({]\s*)?exit\s+0(?:\s*;)?(?:\s*[\)}])?(?:\s|$|[;&|)#}])")),
+    ("; exit 0", re.compile(r";\s*(?:[\({]\s*)?exit\s+0(?:\s*;)?(?:\s*[\)}])?(?:\s|$|[;&|)#}])")),
+    ("trap ERR", re.compile(r"(?<![A-Za-z0-9_.-])trap\s+(?:(?:'[^']*'|\"[^\"]*\"|[^\s'\"]+)\s+)*(?:ERR|SIGERR)(?:\s|$|[;&|)#}])|(?<![A-Za-z0-9_.-])trap\s+(?:'\s*exit\s+0\s*'|\"\s*exit\s+0\s*\")\s+(?:EXIT|0)(?:\s|$|[;&|)#}])")),
+)
 
 class ParseError(Exception):
     pass
@@ -127,6 +143,8 @@ def _check_unclosed_scalar_or_flow(s: str) -> str:
                 continue
             if ch in ("]", "}"):
                 depth -= 1
+                if depth < 0:
+                    return "unbalanced flow collection delimiter"
                 expect_val = False
                 i += 1
                 continue
@@ -143,9 +161,33 @@ def _check_unclosed_scalar_or_flow(s: str) -> str:
             return "unclosed multiline flow collection"
     return ""
 
+def _parse_block_scalar_style(line: str) -> str:
+    """Return '|' or '>' iff line is a genuine YAML 1.2 block scalar header, else ''."""
+    clean = _strip_yaml_inline_comment(line).strip()
+    if not clean:
+        return ""
+    was_seq = False
+    while clean.startswith("- "):
+        was_seq = True
+        clean = clean[2:].lstrip()
+    if clean == "-":
+        return ""
+    km = _YAML_KEY_VAL_RE.match(clean)
+    if km:
+        raw_v = km.group(4)
+        if raw_v and not raw_v[0].isspace():
+            return ""
+        val = _strip_node_props(raw_v)
+    elif was_seq:
+        val = _strip_node_props(clean)
+    else:
+        return ""
+    if _BLOCK_SCALAR_VAL_RE.fullmatch(val):
+        return val[0]
+    return ""
+
 def _is_block_scalar_header(line: str) -> bool:
-    clean = _strip_yaml_inline_comment(line)
-    return bool(clean and BLOCK_SCALAR_RE.search(clean))
+    return bool(_parse_block_scalar_style(line))
 
 def parse_jobs(text: str, where: str) -> list[tuple[str, dict[str, str]]]:
     m_bad_nl = NON_YAML12_NL_RE.search(text)
@@ -197,6 +239,8 @@ def parse_jobs(text: str, where: str) -> list[tuple[str, dict[str, str]]]:
             in_scalar_indent = None
         if stripped.startswith("#"):
             continue
+        if re.match(r"^ *\t", ln):
+            raise ParseError(f"{where}:{line_no}: tab indentation forbidden in YAML 1.2 ({ln!r})")
         if indent == 0:
             if TOP_LEVEL_GHA_RE.match(stripped):
                 break
@@ -224,6 +268,8 @@ def parse_jobs(text: str, where: str) -> list[tuple[str, dict[str, str]]]:
             raise ParseError(f"{where}:{line_no}: unexpected indentation before first job: {ln!r}")
         if key_indent is None:
             key_indent = indent
+        elif indent < key_indent:
+            raise ParseError(f"{where}:{line_no}: inconsistent indentation between job and key levels: {ln!r}")
         if indent == key_indent:
             if (stripped == "-" or stripped.startswith("- ")) and (last_key_empty or in_seq_at_key_indent):
                 in_seq_at_key_indent = True
@@ -276,6 +322,399 @@ def check_workflow(where: str, text: str, max_timeout: int, allow_expr: bool = F
         if not 1 <= val <= max_timeout:
             problems.append(f"{where}: job `{job_id}` has `timeout-minutes: {val}` outside 1..{max_timeout}")
     return problems, checked, exempt_reusable
+
+def _strip_shell_comment(line: str) -> str:
+    """Strip unquoted whitespace-preceded `# comment` from a shell command line."""
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+        i += 1
+    return line
+
+def _decode_yaml_dq(inner: str) -> str:
+    """Decode common YAML 1.2 double-quoted escapes so embedded newlines/tabs cannot hide shell commands."""
+    esc = {"n": "\n", "r": "\n", "t": "\t", '"': '"', "\\": "\\", "/": "/", "0": "\0", " ": " "}
+    out: list[str] = []
+    i, n = 0, len(inner)
+    while i < n:
+        if inner[i] == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            out.append(esc.get(nxt, nxt))
+            i += 2
+            continue
+        out.append(inner[i])
+        i += 1
+    return "".join(out)
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    v = _strip_node_props(_strip_yaml_inline_comment(raw)).strip()
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        return _decode_yaml_dq(v[1:-1])
+    if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    return v
+
+def _is_coe_weakening(raw_val: str) -> bool:
+    """Return True if a continue-on-error scalar value can evaluate truthy (anything other than explicit false literal)."""
+    v = _unquote_yaml_scalar(raw_val).strip()
+    if not v:
+        return False
+    return not bool(COE_SAFE_RE.fullmatch(v))
+
+def _scan_run_line(line: str, job_id: str, counts: collections.Counter[tuple[str, str]]) -> None:
+    cleaned = _strip_shell_comment(line).strip()
+    if not cleaned:
+        return
+    for label, pat in SHELL_SWALLOW_PATTERNS:
+        hits = pat.findall(cleaned)
+        if hits:
+            counts[(job_id, label)] += len(hits)
+
+def _scan_run_block(lines: list[str], style: str, job_id: str, counts: collections.Counter[tuple[str, str]]) -> None:
+    """Scan a multiline run: command block (literal '|', folded '>', or plain), joining continuations & operator wraps."""
+    if not lines or not job_id:
+        return
+    logical: list[str] = []
+    if style in (">", "plain"):
+        cur: list[str] = []
+        for raw in lines:
+            part = _strip_shell_comment(raw).strip()
+            if not part:
+                if cur:
+                    logical.append(" ".join(cur))
+                    cur = []
+                continue
+            cur.append(part)
+        if cur:
+            logical.append(" ".join(cur))
+    else:
+        buf = ""
+        for raw in lines:
+            part = _strip_shell_comment(raw).rstrip()
+            if not part.strip():
+                if buf:
+                    logical.append(buf)
+                    buf = ""
+                continue
+            st = part.strip()
+            if buf:
+                buf = f"{buf} {st}"
+            else:
+                buf = st
+            if buf.endswith("\\") and not buf.endswith("\\\\"):
+                buf = buf[:-1].rstrip()
+                continue
+            if buf.endswith(("||", "&&", ";")):
+                continue
+            logical.append(buf)
+            buf = ""
+        if buf:
+            logical.append(buf)
+    for cmd_ln in logical:
+        _scan_run_line(cmd_ln, job_id, counts)
+
+def _split_flow_top(s: str, sep: str = ",") -> list[str]:
+    """Split a single-line YAML flow collection body on top-level sep outside quotes, nested brackets, and ${{ ... }}."""
+    parts: list[str] = []
+    cur_start = 0
+    i, n, depth = 0, len(s), 0
+    while i < n:
+        if s.startswith("${{", i):
+            end = s.find("}}", i + 3)
+            if end < 0:
+                break
+            i = end + 2
+            continue
+        ch = s[i]
+        if ch in ("'", '"') and (i == cur_start or s[i - 1] in (" ", "\t", "[", "{", ",", ":")):
+            end = _scan_quoted_scalar(s, i)
+            if end < 0:
+                break
+            i = end
+            continue
+        if ch in ("[", "{"):
+            depth += 1
+        elif ch in ("]", "}"):
+            depth = max(0, depth - 1)
+        elif ch == sep and depth == 0:
+            parts.append(s[cur_start:i])
+            cur_start = i + 1
+        i += 1
+    parts.append(s[cur_start:])
+    return parts
+
+def _parse_flow_mapping(text: str) -> dict[str, str]:
+    s = _strip_node_props(_strip_yaml_inline_comment(text)).strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return {}
+    out: dict[str, str] = {}
+    for entry in _split_flow_top(s[1:-1], ","):
+        ent = entry.strip()
+        if not ent:
+            continue
+        km = _YAML_KEY_VAL_RE.match(ent)
+        if not km:
+            continue
+        k = (km.group(2) or km.group(3) or "").strip()
+        out[k] = km.group(4).strip()
+    return out
+
+def _extract_flow_step_mappings(text: str) -> list[dict[str, str]]:
+    s = _strip_node_props(_strip_yaml_inline_comment(text)).strip()
+    if s.startswith("{") and s.endswith("}"):
+        m = _parse_flow_mapping(s)
+        return [m] if m else []
+    if s.startswith("[") and s.endswith("]"):
+        out: list[dict[str, str]] = []
+        for item in _split_flow_top(s[1:-1], ","):
+            m = _parse_flow_mapping(item)
+            if m:
+                out.append(m)
+        return out
+    return []
+
+def _scan_step_mapping(step_map: dict[str, str], job_id: str, scope: str, coe_counts: collections.Counter[tuple[str, str]], swallow_counts: collections.Counter[tuple[str, str]]) -> None:
+    if "continue-on-error" in step_map and _is_coe_weakening(step_map["continue-on-error"]):
+        coe_counts[(job_id, scope)] += 1
+    if "run" in step_map:
+        v = _unquote_yaml_scalar(step_map["run"])
+        _scan_run_block(v.splitlines(), "|", job_id, swallow_counts)
+
+def _extract_workflow_signals(text: str) -> tuple[collections.Counter[tuple[str, str]], collections.Counter[tuple[str, str]]]:
+    """Extract (continue_on_error_counts[(job_id, scope)], run_swallow_counts[(job_id, pattern)]) from workflow YAML."""
+    coe_counts: collections.Counter[tuple[str, str]] = collections.Counter()
+    swallow_counts: collections.Counter[tuple[str, str]] = collections.Counter()
+    lines = re.split(r"\r\n|\n|\r", text)
+    jobs_starts = [i for i, ln in enumerate(lines) if re.match(r"^jobs:\s*(#.*)?$", ln)]
+    if not jobs_starts:
+        return coe_counts, swallow_counts
+    start = jobs_starts[0]
+    job_indent: int | None = None
+    key_indent: int | None = None
+    cur_job = ""
+    in_block_indent: int | None = None
+    block_kind = ""  # "", "run", "coe", "other"
+    block_style = ""  # "|", ">", "plain"
+    block_scope = "step"
+    block_buf: list[str] = []
+
+    def _flush_block() -> None:
+        nonlocal in_block_indent, block_kind, block_style, block_scope, block_buf
+        if cur_job and block_buf:
+            if block_kind == "run":
+                _scan_run_block(block_buf, block_style, cur_job, swallow_counts)
+            elif block_kind == "coe":
+                joined = " ".join(ln.strip() for ln in block_buf if ln.strip())
+                if _is_coe_weakening(joined):
+                    coe_counts[(cur_job, block_scope)] += 1
+        in_block_indent = None
+        block_kind = ""
+        block_style = ""
+        block_buf = []
+
+    for ln in lines[start + 1:]:
+        stripped = ln.strip()
+        if not stripped:
+            if in_block_indent is not None and block_kind == "run":
+                block_buf.append("")
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if in_block_indent is not None:
+            if indent > in_block_indent:
+                if block_kind in ("run", "coe"):
+                    block_buf.append(ln)
+                continue
+            _flush_block()
+        if stripped.startswith("#"):
+            continue
+        if indent == 0:
+            if TOP_LEVEL_GHA_RE.match(stripped):
+                break
+            continue
+        if job_indent is None:
+            job_indent = indent
+        if indent == job_indent:
+            jm = JOB_DECL_RE.match(stripped)
+            if jm:
+                cur_job = jm.group(1)
+                key_indent = None
+            continue
+        if not cur_job or indent < job_indent:
+            continue
+        if key_indent is None:
+            key_indent = indent
+        is_seq_item = False
+        work = stripped
+        if work == "-":
+            continue
+        if work.startswith("- "):
+            is_seq_item = True
+            work = work[2:].lstrip()
+        scope = "job" if (indent == key_indent and not is_seq_item) else "step"
+        if work.startswith("{"):
+            for smap in _extract_flow_step_mappings(work):
+                _scan_step_mapping(smap, cur_job, scope, coe_counts, swallow_counts)
+            continue
+        km = _YAML_KEY_VAL_RE.match(work)
+        if not km:
+            bstyle = _parse_block_scalar_style(stripped)
+            if bstyle:
+                in_block_indent = indent
+                block_kind = "other"
+                block_style = bstyle
+                block_buf = []
+            continue
+        k = (km.group(2) or km.group(3) or "").strip()
+        raw_v = km.group(4)
+        bstyle = _parse_block_scalar_style(work)
+        if k == "continue-on-error":
+            if bstyle:
+                in_block_indent = indent
+                block_kind = "coe"
+                block_style = bstyle
+                block_scope = scope
+                block_buf = []
+            else:
+                v_clean = _strip_node_props(_strip_yaml_inline_comment(raw_v)).strip()
+                if not v_clean:
+                    in_block_indent = indent
+                    block_kind = "coe"
+                    block_style = "plain"
+                    block_scope = scope
+                    block_buf = []
+                elif _is_coe_weakening(raw_v):
+                    coe_counts[(cur_job, scope)] += 1
+        elif k == "run":
+            if bstyle:
+                in_block_indent = indent
+                block_kind = "run"
+                block_style = bstyle
+                block_buf = []
+            else:
+                v_clean = _strip_node_props(_strip_yaml_inline_comment(raw_v)).strip()
+                if not v_clean:
+                    in_block_indent = indent
+                    block_kind = "run"
+                    block_style = "plain"
+                    block_buf = []
+                else:
+                    v = _unquote_yaml_scalar(raw_v)
+                    _scan_run_block(v.splitlines(), "|", cur_job, swallow_counts)
+        elif k == "steps":
+            v_clean = _strip_node_props(_strip_yaml_inline_comment(raw_v)).strip()
+            if v_clean.startswith("["):
+                for smap in _extract_flow_step_mappings(v_clean):
+                    _scan_step_mapping(smap, cur_job, "step", coe_counts, swallow_counts)
+        elif bstyle:
+            in_block_indent = indent
+            block_kind = "other"
+            block_style = bstyle
+            block_buf = []
+    _flush_block()
+    return coe_counts, swallow_counts
+
+def check_workflow_diff(
+    where: str,
+    base_text: str | None,
+    head_text: str | None,
+    max_timeout: int | None = None,
+    allow_expr: bool = False,
+) -> list[str]:
+    """Pure fail-closed anti-weakening detector comparing base_text -> head_text for a workflow file."""
+    problems: list[str] = []
+    if base_text is None:
+        return problems
+    if head_text is None:
+        return [f"{where}: anti-weakening: workflow file deleted (was present in base)"]
+    if base_text == head_text:
+        return problems
+
+    # 1. Removed jobs check
+    base_job_ids: list[str] = []
+    try:
+        base_job_ids = [jid for jid, _ in parse_jobs(base_text, f"{where}(base)")]
+    except ParseError:
+        base_job_ids = []
+    try:
+        head_jobs = parse_jobs(head_text, where)
+        head_job_ids = {jid for jid, _ in head_jobs}
+    except ParseError as exc:
+        problems.append(f"{where}: anti-weakening: unparseable modified workflow ({exc})")
+        head_job_ids = set()
+    for jid in base_job_ids:
+        if jid not in head_job_ids:
+            problems.append(f"{where}: anti-weakening: job `{jid}` removed from `jobs:`")
+
+    # 2. Newly added continue-on-error: true & shell error-swallowing patterns in run: blocks
+    base_coe, base_swallow = _extract_workflow_signals(base_text)
+    head_coe, head_swallow = _extract_workflow_signals(head_text)
+    for (jid, scope), h_cnt in sorted(head_coe.items()):
+        b_cnt = base_coe.get((jid, scope), 0)
+        if h_cnt > b_cnt:
+            problems.append(
+                f"{where}: anti-weakening: newly added `continue-on-error: true` in job `{jid}` ({scope} level; base={b_cnt}, head={h_cnt})"
+            )
+    for (jid, pat_lbl), h_cnt in sorted(head_swallow.items()):
+        b_cnt = base_swallow.get((jid, pat_lbl), 0)
+        if h_cnt > b_cnt:
+            problems.append(
+                f"{where}: anti-weakening: newly added shell error-swallowing `{pat_lbl}` in `run:` of job `{jid}` (base={b_cnt}, head={h_cnt})"
+            )
+
+    # 3. Optional timeout-minutes cap check if caller passes max_timeout directly
+    if max_timeout is not None and head_job_ids:
+        t_probs, _, _ = check_workflow(where, head_text, max_timeout, allow_expr=allow_expr)
+        problems.extend(t_probs)
+    return problems
+
+def _list_workflows_on_ref(ref: str, wdir_rel: str) -> dict[str, str]:
+    """Read all top-level *.yml/*.yaml files under wdir_rel on git ref."""
+    prefix = wdir_rel.rstrip("/")
+    target = f"{prefix}/" if prefix else "."
+    res = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-tree", "--name-only", ref, "--", target],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return {}
+    rels: list[str] = []
+    for ln in sorted(res.stdout.splitlines()):
+        rel = S.norm_rel_path(ln.strip())
+        if not rel or not rel.endswith((".yml", ".yaml")):
+            continue
+        parent = Path(rel).parent.as_posix()
+        if prefix and parent != prefix:
+            continue
+        rels.append(rel)
+    if not rels:
+        return {}
+    specs = [f"{ref}:{rel}" for rel in rels]
+    blobs = S.batch_git_cat_files(specs)
+    return {rel: blobs.get(sp, "") for rel, sp in zip(rels, specs)}
+
+def _list_workflows_local(wdir: Path, wdir_rel: str) -> dict[str, str]:
+    """Read all top-level *.yml/*.yaml files under local wdir keyed by normalized relative path."""
+    if not wdir.is_dir():
+        return {}
+    prefix = wdir_rel.rstrip("/")
+    out: dict[str, str] = {}
+    for p in sorted(wdir.iterdir()):
+        if p.is_file() and p.suffix in (".yml", ".yaml"):
+            rel = f"{prefix}/{p.name}" if prefix else p.name
+            out[rel] = p.read_text(encoding="utf-8", errors="replace")
+    return out
 
 _GOOD = """\
 name: CI
@@ -379,6 +818,8 @@ def self_test() -> int:
         ("duplicate timeout-minutes key", dup_key),
         ("duplicate job id", dup_job),
         ("u2028 line separator bypass", u2028_bypass),
+        ("tab indentation inside jobs", _GOOD.replace("    timeout-minutes: 15", "  \ttimeout-minutes: 15")),
+        ("inconsistent intermediate indent", _GOOD.replace("    timeout-minutes: 15", "    timeout-minutes: 15\n   extra: 1")),
     ]:
         try:
             check_workflow("fixture.yml", bad_txt, 60)
@@ -386,6 +827,61 @@ def self_test() -> int:
             fails += 1
         except ParseError:
             pass
+
+    # Anti-weakening diff self-tests (pure function, no git required)
+    base_wf = (
+        "name: CI\non: [push]\njobs:\n"
+        "  verify:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 20\n"
+        "    steps:\n"
+        "      - name: Run tests\n"
+        "        run: pytest -q\n"
+        "  lint:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - name: Existing tolerant grep\n"
+        "        continue-on-error: true\n"
+        "        run: grep -q marker README.md || true\n"
+    )
+    diff_cases = [
+        ("clean new step & new job", base_wf, base_wf + "  docs:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - run: echo ok # never || true\n", 0),
+        ("clean continue-on-error: false", base_wf, base_wf.replace("        run: pytest -q\n", "        continue-on-error: false\n        run: pytest -q\n"), 0),
+        ("clean trap cleanup EXIT", base_wf, base_wf.replace("run: pytest -q", "run: |\n          trap 'rm -rf tmp' EXIT\n          pytest -q"), 0),
+        ("brand new workflow", None, base_wf, 0),
+        ("unchanged pre-existing continue-on-error and || true", base_wf, base_wf.replace("pytest -q", "pytest -v"), 0),
+        ("newly added job-level continue-on-error: true", base_wf, base_wf.replace("    timeout-minutes: 20\n", "    timeout-minutes: 20\n    continue-on-error: true\n"), 1),
+        ("newly added step-level continue-on-error: true", base_wf, base_wf.replace("        run: pytest -q\n", "        continue-on-error: true\n        run: pytest -q\n"), 1),
+        ("newly added continue-on-error: yes", base_wf, base_wf.replace("        run: pytest -q\n", "        continue-on-error: yes\n        run: pytest -q\n"), 1),
+        ("newly added continue-on-error: !!bool true", base_wf, base_wf.replace("        run: pytest -q\n", "        continue-on-error: !!bool true\n        run: pytest -q\n"), 1),
+        ("newly added continue-on-error block scalar", base_wf, base_wf.replace("        run: pytest -q\n", "        continue-on-error: |\n          true\n        run: pytest -q\n"), 1),
+        ("newly added continue-on-error multiline plain", base_wf, base_wf.replace("        run: pytest -q\n", "        continue-on-error:\n          true\n        run: pytest -q\n"), 1),
+        ("newly added || true in single-line run", base_wf, base_wf.replace("run: pytest -q", "run: pytest -q || true"), 1),
+        ("newly added || : in block run", base_wf, base_wf.replace("run: pytest -q", "run: |\n          pytest -q || :"), 1),
+        ("newly added set +e in block run", base_wf, base_wf.replace("run: pytest -q", "run: |\n          set +e\n          pytest -q"), 1),
+        ("newly added set -o pipefail +o errexit", base_wf, base_wf.replace("run: pytest -q", "run: |\n          set -o pipefail +o errexit\n          pytest -q"), 1),
+        ("newly added ; true in run", base_wf, base_wf.replace("run: pytest -q", "run: pytest -q; true"), 1),
+        ("newly added ; exit 0 in run", base_wf, base_wf.replace("run: pytest -q", "run: pytest -q; exit 0"), 1),
+        ("newly added trap ERR in run", base_wf, base_wf.replace("run: pytest -q", "run: |\n          trap 'exit 0' ERR\n          pytest -q"), 1),
+        ("multiline || newline true bypass", base_wf, base_wf.replace("run: pytest -q", "run: |\n          pytest -q ||\n            true"), 1),
+        ("multiline plain run scalar bypass", base_wf, base_wf.replace("        run: pytest -q", "        run:\n          pytest -q || true"), 1),
+        ("anchored block run bypass", base_wf, base_wf.replace("run: pytest -q", "run: &r |\n          pytest -q || true"), 1),
+        ("double-quoted newline set +e bypass", base_wf, base_wf.replace("run: pytest -q", 'run: "set +e\\npytest -q"'), 1),
+        ("decoy name: foo:| block header bypass", base_wf, base_wf.replace("      - name: Run tests\n        run: pytest -q", "      - name: Run tests:|\n        continue-on-error: true\n        run: pytest -q || true"), 2),
+        ("flow-mapping step coe + swallow bypass", base_wf, base_wf.replace("      - name: Run tests\n        run: pytest -q", '      - { name: Run tests, continue-on-error: true, run: "pytest -q || true" }'), 2),
+        ("removed job from jobs:", base_wf, base_wf.split("  lint:")[0], 1),
+        ("deleted workflow file", base_wf, None, 1),
+    ]
+    for label, b_txt, h_txt, want in diff_cases:
+        d_probs = check_workflow_diff(".github/workflows/ci.yml", b_txt, h_txt)
+        if len(d_probs) != want:
+            print(f"FAIL diff {label}: expected {want}, got {len(d_probs)} ({d_probs})")
+            fails += 1
+        elif want > 0 and not all("anti-weakening:" in p for p in d_probs):
+            print(f"FAIL diff {label}: missing anti-weakening prefix ({d_probs})")
+            fails += 1
+
     print("self-test:", "PASS" if fails == 0 else f"FAIL ({fails})")
     return 1 if fails else 0
 
@@ -395,6 +891,9 @@ def main():
     ap.add_argument("--max-timeout", type=int, default=60)
     ap.add_argument("--allow-expr-timeout", action="store_true", help="Permit ${{ ... }} expressions in timeout-minutes")
     ap.add_argument("--require-workflows", action="store_true")
+    ap.add_argument("--diff-base", default="", help="Enforce anti-weakening diff checks against this git base ref")
+    ap.add_argument("--head", default=None, help="Optional git head ref for --diff-base comparison (default: working tree)")
+    ap.add_argument("--allow-adr", default="", help="Accepted ADR id (D-nnn) on --diff-base authorizing intentional workflow changes")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -403,6 +902,62 @@ def main():
     if args.max_timeout < 1:
         print(f"ERROR: --max-timeout must be >= 1, got {args.max_timeout}", file=sys.stderr)
         sys.exit(2)
+
+    if args.diff_base:
+        if not S.ref_exists(args.diff_base):
+            print(f"ERROR: invalid --diff-base ref '{args.diff_base}'", file=sys.stderr)
+            sys.exit(2)
+        if args.head is not None and not S.ref_exists(args.head):
+            print(f"ERROR: invalid --head ref '{args.head}'", file=sys.stderr)
+            sys.exit(2)
+        wdir = Path(args.dir)
+        if wdir.is_absolute():
+            try:
+                wdir_rel = S.norm_rel_path(wdir.resolve().relative_to(Path.cwd().resolve()).as_posix())
+            except ValueError:
+                wdir_rel = S.norm_rel_path(args.dir)
+        else:
+            wdir_rel = S.norm_rel_path(args.dir)
+        base_files = _list_workflows_on_ref(args.diff_base, wdir_rel)
+        if args.head is not None:
+            head_files = _list_workflows_on_ref(args.head, wdir_rel)
+        else:
+            head_files = _list_workflows_local(wdir, wdir_rel)
+        if not base_files and not head_files:
+            if args.require_workflows:
+                print(f"ERROR: no workflow files in '{args.dir}' (base={args.diff_base})", file=sys.stderr)
+                sys.exit(2)
+            print(f"OK: ci-guard clean (0 workflow files; diff-base={args.diff_base}).")
+            return
+        problems, diff_problems, total_jobs, total_exempt = [], [], 0, 0
+        for rel in sorted(head_files):
+            try:
+                p, c, ex = check_workflow(rel, head_files[rel], args.max_timeout, allow_expr=args.allow_expr_timeout)
+                problems.extend(p); total_jobs += c; total_exempt += ex
+            except ParseError as exc:
+                problems.append(str(exc))
+        for rel in sorted(set(base_files) | set(head_files)):
+            b_txt = base_files.get(rel)
+            h_txt = head_files.get(rel)
+            if b_txt != h_txt:
+                diff_problems.extend(check_workflow_diff(rel, b_txt, h_txt))
+        if diff_problems and args.allow_adr:
+            adr_id = args.allow_adr.strip().upper()
+            adr_st = S.decision_status(adr_id, ref=args.diff_base)
+            if adr_st == "accepted":
+                print(f"NOTICE: ci-guard anti-weakening override authorized by accepted ADR {adr_id} on {args.diff_base} ({len(diff_problems)} finding(s) waived).")
+                diff_problems = []
+            else:
+                diff_problems.insert(0, f"anti-weakening: --allow-adr {adr_id} is not accepted on {args.diff_base} (status={adr_st})")
+        all_problems = problems + diff_problems
+        if all_problems:
+            print("CI-GUARD FINDINGS:\n  " + "\n  ".join(all_problems))
+            sys.exit(1)
+        print(
+            f"OK: ci-guard clean ({total_jobs} job(s) across {len(head_files)} workflow(s) declare timeout-minutes <= {args.max_timeout}; "
+            f"diff-base={args.diff_base}; not_shown: exempt_reusable={total_exempt})."
+        )
+        return
 
     wdir = Path(args.dir)
     if not wdir.is_dir():

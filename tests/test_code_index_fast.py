@@ -77,29 +77,33 @@ def run_ci(args: list[str], cwd: Path, env: dict[str, str] | None = None) -> sub
 
 
 def test_invariants_and_stdlib_ast() -> None:
-    txt = CODE_INDEX_SRC.read_text(encoding="utf-8")
-    assert "sys.dont_write_bytecode = True" in txt, "Missing sys.dont_write_bytecode = True"
-    assert '.lstrip("./")' not in txt and ".lstrip('./')" not in txt, "Forbidden .lstrip('./') found!"
-    assert ("~" * 4) not in txt, "Forbidden four consecutive tildes found!"
-
-    tree = ast.parse(txt, filename="code-index")
     allowed = set(sys.stdlib_module_names) | {"_smort_lib", "_smort_deps", "_smort_truth", "_smort_graph", "_smort_viz"}
-    top_level_imports: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                root_mod = a.name.split(".")[0]
-                assert root_mod in allowed, f"Non-stdlib import: {a.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root_mod = node.module.split(".")[0]
-            assert root_mod in allowed, f"Non-stdlib from-import: {node.module}"
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Import):
-            for a in stmt.names:
-                top_level_imports.add(a.name.split(".")[0])
-        elif isinstance(stmt, ast.ImportFrom) and stmt.module:
-            top_level_imports.add(stmt.module.split(".")[0])
-    assert "_smort_viz" not in top_level_imports, "_smort_viz must NOT be imported at top level!"
+    bad_markers = re.compile(r"\b(?:TO" + "DO|FIX" + "ME|HA" + r"CK)\b")
+    for fn in ("code-index", "_smort_graph.py", "_smort_viz.py"):
+        fpath = VERIFY_DIR / fn
+        txt = fpath.read_text(encoding="utf-8")
+        assert "sys.dont_write_bytecode = True" in txt, f"{fn}: Missing sys.dont_write_bytecode = True"
+        assert '.lstrip("./")' not in txt and ".lstrip('./')" not in txt, f"{fn}: Forbidden .lstrip('./') found!"
+        assert (chr(126) * 4) not in txt, f"{fn}: Forbidden four consecutive tildes found!"
+        assert not bad_markers.search(txt), f"{fn}: Forbidden bare work-marker found!"
+        tree = ast.parse(txt, filename=fn)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    root_mod = a.name.split(".")[0]
+                    assert root_mod in allowed, f"{fn}: Non-stdlib import: {a.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root_mod = node.module.split(".")[0]
+                assert root_mod in allowed, f"{fn}: Non-stdlib from-import: {node.module}"
+        if fn == "code-index":
+            top_level_imports: set[str] = set()
+            for stmt in tree.body:
+                if isinstance(stmt, ast.Import):
+                    for a in stmt.names:
+                        top_level_imports.add(a.name.split(".")[0])
+                elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+                    top_level_imports.add(stmt.module.split(".")[0])
+            assert "_smort_viz" not in top_level_imports, "_smort_viz must NOT be imported at top level!"
     print("PASS: AST stdlib-only, sys.dont_write_bytecode, forbidden patterns, lazy _smort_viz")
 
 
@@ -688,12 +692,232 @@ def test_multiprocess_140_files_cold_build() -> None:
         print(f"PASS: multiprocess 140-file cold build ({mp_ms:.1f} ms) + SMORT_INDEX_PROCS=0 thread fallback")
 
 
+def test_audit_lexer_parser_security_and_perf_regressions(ci) -> None:
+    # 1. JS escaped newline in regex scan preserves exact line count + `export default /re/g`
+    js_esc_nl = "const x = 1 + /\\\n  y / 2;\nexport default /^https?:\\/\\//; // real comment\n"
+    c_js, b_js = ci.strip_comments_both(js_esc_nl, ".ts")
+    assert len(c_js) == len(b_js) == 3, (c_js, b_js)
+    assert "real comment" not in c_js[2] and "/re/" in c_js[2], c_js
+
+    # 2. Shell $# / ${#arr[@]} preservation, single-quote literal backslash, `function foo {`, & string call filtering
+    sh_src = (
+        "#!/usr/bin/env bash\n"
+        "source ./lib_helper.sh\n"
+        "function deploy_app {\n"
+        '  if [ $# -gt 0 ]; then n=${#items[@]}; real_callee; fi\n'
+        "  echo '\\' # strip_this_comment\n"
+        '  echo "fake_string_callee"\n'
+        "}\n"
+    )
+    sh_c, sh_b = ci.strip_comments_both(sh_src, ".sh")
+    assert len(sh_c) == len(sh_b) == len(sh_src.splitlines())
+    assert "$# -gt 0" in sh_c[3] and "${#items[@]}" in sh_c[3] and "real_callee" in sh_c[3], sh_c
+    assert "strip_this_comment" not in sh_c[4], sh_c
+    sh_res = ci.extract_file("scripts/run.sh", sh_src)
+    assert any(s["name"] == "deploy_app" for s in sh_res["symbols"]), sh_res
+    sh_calls = {c["name"] for c in sh_res["calls"]}
+    assert "real_callee" in sh_calls and "fake_string_callee" not in sh_calls and "deploy_app" not in sh_calls, sh_calls
+
+    # 3. Ruby =begin ... =end_not ... =end does not prematurely close comment + bang calls
+    rb_src = "=begin\nhidden\n=end_not\nstill_hidden\n=end\ndef run_rb; save!(1); end\n"
+    rb_c, rb_b = ci.strip_comments_both(rb_src, ".rb")
+    assert len(rb_c) == len(rb_b) == 6
+    assert "still_hidden" not in "\n".join(rb_c) and "def run_rb" in rb_c[5], rb_c
+    rb_res = ci.extract_file("app.rb", rb_src)
+    assert any(c["name"] == "save!" for c in rb_res["calls"]), rb_res
+
+    # 4. Rust multiline string, const/unsafe/type decls, r#use immunity, and deep use-tree RecursionError guard
+    rs_src = (
+        "let r#use = 1; // not a use stmt\n"
+        "pub const fn rs_const_fn() -> u32 { 1 }\n"
+        "pub unsafe fn rs_unsafe_fn() {}\n"
+        "pub type RsAlias = u64;\n"
+        'pub fn rs_multi() -> &\'static str {\n'
+        '    let s = "line1\n'
+        '    /* keep inside string */\n'
+        '    "; // trailing_rs_cmt\n'
+        '    s\n'
+        "}\n"
+    )
+    rs_c, rs_b = ci.strip_comments_both(rs_src, ".rs")
+    assert len(rs_c) == len(rs_b) == len(rs_src.splitlines())
+    assert "trailing_rs_cmt" not in rs_c[7] and "/* keep inside string */" in rs_c[6], rs_c
+    rs_res = ci.extract_file("src/lib.rs", rs_src)
+    rs_syms = {s["name"]: s["kind"] for s in rs_res["symbols"]}
+    assert rs_syms.get("rs_const_fn") == "fn" and rs_syms.get("rs_unsafe_fn") == "fn" and rs_syms.get("RsAlias") == "type", rs_syms
+    assert not rs_res["imports"], f"r#use should not emit import: {rs_res['imports']}"
+    deep_rs = "use " + "{" * 1500 + "foo" + "}" * 1500 + ";"
+    assert ci.extract_rust("deep.rs", deep_rs)["imports"] == []
+
+    # 5. Python deep expression RecursionError guard + docstring secret redaction
+    deep_py = "x = " + "a + " * 1200 + "b\n"
+    ci.extract_python("deep.py", deep_py)
+    fake_tok = "ghp_" + "AbCdEf0123456789" * 2 + "XyZw"
+    py_sec = f'class Vault:\n    """Token {fake_tok}."""\n    def load(self):\n        """Key {fake_tok}."""\n        return 1\n'
+    py_res = ci.extract_python("vault.py", py_sec)
+    assert all(fake_tok not in s["doc"] and "[redacted]" in s["doc"] for s in py_res["symbols"]), py_res["symbols"]
+
+    # 6. Go inline closing paren in import group + C++ out-of-line/Allman + Kotlin generic + C# generic base
+    go_src = 'package main\nimport (\n  "fmt"\n  "os")\nfunc GoAfterImport() { fmt.Println() }\n'
+    go_res = ci.extract_file("a.go", go_src)
+    assert any(s["name"] == "GoAfterImport" for s in go_res["symbols"]), go_res
+    assert {i["spec"] for i in go_res["imports"]} == {"fmt", "os"}, go_res["imports"]
+
+    cpp_src = "int Engine::step(int x) noexcept override {\n  return x;\n}\nint allman_fn(int y)\n{\n  return y;\n}\n"
+    cpp_res = ci.extract_file("a.cpp", cpp_src)
+    cpp_names = {s["name"] for s in cpp_res["symbols"]}
+    assert "step" in cpp_names and "allman_fn" in cpp_names, cpp_names
+
+    kt_res = ci.extract_file("a.kt", "fun <T> genericKt(x: T) { helperKt(x) }\n")
+    assert any(s["name"] == "genericKt" for s in kt_res["symbols"]), kt_res
+    cs_res = ci.extract_file("a.cs", "public class Repo<T> : BaseRepo { }\n")
+    assert cs_res["symbols"][0]["bases"] == ["BaseRepo"], cs_res["symbols"]
+
+    # 7. _enrich_symbol_spans ignores braces in strings/comments (exact end_line!) + O(S log C) & ReDoS perf
+    ts_brace = (
+        "export function realSpan() {\n"
+        '  const s = "}"; // }\n'
+        "  return afterFakeClose();\n"
+        "}\n"
+    )
+    tb_res = ci.extract_file("span.ts", ts_brace)
+    assert tb_res["symbols"][0]["end_line"] == 4, tb_res["symbols"]
+    assert "afterFakeClose" in tb_res["symbols"][0]["callees"], tb_res["symbols"]
+
+    blank_ts = "\n" * 8000 + "export const ok = 1;\n"
+    t0 = time.perf_counter()
+    list(ci.TS_FROM_IMPORT_RE.finditer(blank_ts))
+    list(ci.TS_SIDE_EFFECT_IMPORT_RE.finditer(blank_ts))
+    redos_ms = (time.perf_counter() - t0) * 1000.0
+    assert redos_ms < 25.0, f"TS import regex quadratic regression: {redos_ms:.2f} ms"
+
+    ts_unit = (
+        "/* cmt */\n"
+        "export function renderItem_IDX(x: number): string {\n"
+        '  const s = `v=${fmt("a`b", x)}`;\n'
+        "  return helperA(s) || helperB(s);\n"
+        "}\n"
+    )
+    big_ts = "".join(ts_unit.replace("IDX", str(i)) for i in range(800))
+    t_b0 = time.perf_counter()
+    big_res = ci.extract_file("big.ts", big_ts)
+    big_ms = (time.perf_counter() - t_b0) * 1000.0
+    assert len(big_res["symbols"]) == 800 and big_ms < 120.0, f"extract_file 800-sym TS too slow: {big_ms:.2f} ms"
+    c_p, b_p = ci.strip_comments_both(big_ts, ".ts")
+    assert c_p == ci.strip_comments_preserve_lines(big_ts, ".ts", False)
+    assert b_p == ci.strip_comments_preserve_lines(big_ts, ".ts", True)
+
+    # 8. _extract_dirty_item TOCTOU missing file returns clean sentinel without raising
+    res_miss = ci._extract_dirty_item(("__definitely_nonexistent_file_xyz__.py", 123, 45, "", False))
+    assert res_miss[3] == -1 and res_miss[1] is None, res_miss
+
+    # 9. End-to-end CLI regressions: .sh source resolution, fast-path self-heal, verify-docs S1.C1.M1,
+    #    bypass Blood barrel, xerj fail-safe & .env path filter, corpus refresh traversal & license re-check!
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        repo = root / "reg_repo"
+        repo.mkdir()
+        init_git_repo(repo)
+        copy_verify_scripts(repo)
+        (repo / "src/sh").mkdir(parents=True)
+        (repo / "src/blood").mkdir(parents=True)
+        (repo / "src/sh/lib.sh").write_text("helper_sh() { echo ok; }\n", encoding="utf-8")
+        (repo / "src/sh/main.sh").write_text("source ./lib.sh\nhelper_sh\n", encoding="utf-8")
+        (repo / "src/blood/hub.blood").write_text("pub fn verify_tok() -> bool { true }\n", encoding="utf-8")
+        (repo / "src/blood/mod.blood").write_text('import "./hub.blood";\n', encoding="utf-8")
+        (repo / "src/blood/caller.blood").write_text('import "./mod.blood";\npub fn go() -> bool { raw_decode() }\n', encoding="utf-8")
+        (repo / "src/blood/rogue.blood").write_text("pub fn sneak() -> bool { raw_decode() }\n", encoding="utf-8")
+        (repo / "PROJECT-MAP.md").write_text(
+            "### 1.3 Component spec notes\n"
+            "| ID | Owner | Layer | Contracts | Notes |\n"
+            "|---|---|---|---|---|\n"
+            "| `S1.C1.M1` | core | L1 | `verify_tok` | references `S1.C1.M1` and `verify_tok` |\n",
+            encoding="utf-8",
+        )
+        commit_all(repo, "feat: seed regression repo")
+
+        assert run_ci(["build", "--quiet"], repo).returncode == 0
+        idx = json.loads((repo / "verify/code-index.json").read_text(encoding="utf-8"))
+        edges = {(e["source"], e["target"]) for e in idx["edges"]}
+        assert ("src/sh/main.sh", "src/sh/lib.sh") in edges, f"Shell source edge missing: {edges}"
+
+        # verify-docs allows S1.C1.M1 constituent IDs without false drift
+        r_vd = run_ci(["verify-docs", "--strict"], repo)
+        assert r_vd.returncode == 0, r_vd.stdout + r_vd.stderr
+
+        # bypass treats mod.blood as barrel (caller.blood allowed, rogue.blood caught)
+        r_bp = run_ci(["bypass", "src/blood/hub.blood", "--pattern", r"raw_decode\("], repo)
+        assert r_bp.returncode == 1 and "rogue.blood" in r_bp.stdout and "caller.blood" not in r_bp.stdout, r_bp.stdout
+
+        # Fast-path self-healing after transient directory mtime bump
+        tmp_touch = repo / "src/sh/__transient__.tmp"
+        tmp_touch.write_text("x", encoding="utf-8")
+        tmp_touch.unlink()
+        assert run_ci(["search", "verify_tok", "--format", "leane"], repo).returncode == 0
+        probe_heal = (
+            "import importlib.machinery, importlib.util, io, json, subprocess, sys\n"
+            "from contextlib import redirect_stdout\n"
+            "sys.path.insert(0, 'scripts/verify')\n"
+            "orig_run = subprocess.run; ls_calls = []\n"
+            "def w(cmd, *a, **kw):\n"
+            "    if isinstance(cmd, (list, tuple)) and 'ls-files' in cmd: ls_calls.append(1)\n"
+            "    return orig_run(cmd, *a, **kw)\n"
+            "subprocess.run = w\n"
+            "ld = importlib.machinery.SourceFileLoader('ci_h', 'scripts/verify/code-index')\n"
+            "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('ci_h', ld))\n"
+            "ld.exec_module(m); buf = io.StringIO(); sys.argv = ['code-index', 'search', 'verify_tok', '--format', 'leane']\n"
+            "with redirect_stdout(buf): m.main()\n"
+            "print(json.dumps({'ls': len(ls_calls), 'ok': 'hub.blood' in buf.getvalue()}))\n"
+        )
+        r_heal = subprocess.run([sys.executable, "-B", "-c", probe_heal], cwd=repo, capture_output=True, text=True)
+        assert r_heal.returncode == 0, r_heal.stderr
+        assert json.loads(r_heal.stdout.strip()) == {"ls": 0, "ok": True}, r_heal.stdout
+
+        # xerj: --accel xerj fails safe to builtin SQLite FTS5 when xerj exits 1; --backend xerj drops .env secret path lines
+        fake_bin = root / "xbin"
+        fake_bin.mkdir()
+        fake_xerj = fake_bin / "xerj"
+        fake_xerj.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+        fake_xerj.chmod(0o755)
+        xenv = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        r_fs = run_ci(["search", "verify_tok", "--accel", "xerj", "--json"], repo, env=xenv)
+        assert r_fs.returncode == 0 and json.loads(r_fs.stdout)["backend"].startswith("builtin"), r_fs.stdout + r_fs.stderr
+
+        fake_xerj.write_text(
+            "#!/usr/bin/env python3\n"
+            "print('.env:1:DB_PASS=shortsecret123')\n"
+            "print('src/blood/hub.blood:1:pub fn verify_tok()')\n",
+            encoding="utf-8",
+        )
+        r_xf = run_ci(["search", "verify_tok", "--backend", "xerj", "--json"], repo, env=xenv)
+        assert r_xf.returncode == 0 and "shortsecret123" not in r_xf.stdout and "hub.blood" in r_xf.stdout, r_xf.stdout
+
+        # corpus refresh rejects path traversal & re-checks SPDX license change from unknown -> GPL-3.0
+        r_trav = run_ci(["corpus", "refresh", "../../etc/passwd"], repo)
+        assert r_trav.returncode == 2, r_trav.stdout + r_trav.stderr
+
+        ref_dir = root / "ref_relicense"
+        ref_dir.mkdir()
+        (ref_dir / "lib.py").write_text("def ref_demo(): return 1\n", encoding="utf-8")
+        assert run_ci(["corpus", "index", "retest", str(ref_dir), "--allow-license"], repo).returncode == 0
+        # Invalid search flags return exit 2
+        assert run_ci(["corpus", "search", "retest", "ref_demo", "--kind", "bogus"], repo).returncode == 2
+        assert run_ci(["corpus", "search", "retest", "ref_demo", "--top", "0"], repo).returncode == 2
+        # Upstream relicenses from unknown -> GPL-3.0: refresh without explicit --allow-license MUST block (exit 1)!
+        (ref_dir / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", encoding="utf-8")
+        r_re = run_ci(["corpus", "refresh", "retest"], repo)
+        assert r_re.returncode == 1 and "LICENSE WALL" in r_re.stderr, r_re.stdout + r_re.stderr
+
+    print(f"PASS: audit lexer/parser/security/perf regressions (800-sym TS={big_ms:.1f}ms, 8k-blank ReDoS={redos_ms:.2f}ms)")
+
+
 def main() -> None:
     test_invariants_and_stdlib_ast()
     ci = load_code_index_module()
     test_strip_comments_parity_and_benchmarks(ci)
     test_polyglot_e2e_fast_path_and_git_counts()
     test_multiprocess_140_files_cold_build()
+    test_audit_lexer_parser_security_and_perf_regressions(ci)
     print("ALL TESTS PASSED")
 
 

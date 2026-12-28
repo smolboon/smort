@@ -4,7 +4,7 @@ unified cross-artifact knowledge graph, deterministic Louvain clustering, Tarjan
 unified explain dossier, LEANE wire formatter, offline HTML5 Canvas explorer, and Reference-Coding corpora.
 Exit codes: 0 ok, 1 error/drift/bypass/license-blocked, 2 usage, 3 ambiguous, 4 not found or NEEDS_DECISION (shrink-guard)."""
 from __future__ import annotations
-import argparse, ast, datetime, fnmatch, hashlib, importlib, json, os, pickle, re, shutil, stat, subprocess, sys, time
+import argparse, ast, bisect, contextlib, datetime, fnmatch, hashlib, importlib, json, os, pickle, re, shutil, stat, subprocess, sys, time
 from collections import defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -61,11 +61,11 @@ C_KW = frozenset({"if", "for", "while", "switch", "catch", "return", "sizeof", "
 JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 CPP_EXTS = (".c", ".h", ".cc", ".cpp", ".hpp")
 TS_FROM_IMPORT_RE = re.compile(
-    r"(?:^|[;\n])\s*(import|export)\s+(?:(type)\s+)?(\*(?:\s+as\s+[A-Za-z_]\w*)?|\{[^}]*\}|[A-Za-z_]\w*(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_]\w*))?)\s+from\s+['\"]([^'\"]+)['\"]",
-    re.S,
+    r"(?:^|;)[ \t]*(import|export)\s+(?:(type)\s+)?(\*(?:\s+as\s+[A-Za-z_]\w*)?|\{[^}]*\}|[A-Za-z_]\w*(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_]\w*))?)\s+from\s+['\"]([^'\"]+)['\"]",
+    re.S | re.M,
 )
-TS_SIDE_EFFECT_IMPORT_RE = re.compile(r"(?:^|[;\n])\s*(import)\s+['\"]([^'\"]+)['\"]")
-RUST_USE_STMT_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?(use)\s+([^;]+);", re.S)
+TS_SIDE_EFFECT_IMPORT_RE = re.compile(r"(?:^|;)[ \t]*(import)\s+['\"]([^'\"]+)['\"]", re.M)
+RUST_USE_STMT_RE = re.compile(r"(?<!r#)\b(?:pub(?:\([^)]*\))?\s+)?(use)\s+([^;]+);", re.S)
 RS_RAW_RE = re.compile(r'[bc]?r(#*)"')
 RS_CHAR_RE = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'")
 CPP_RAW_RE = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
@@ -111,12 +111,13 @@ _PY_STRIP_RE = re.compile(
 )
 _SH_STRIP_RE = re.compile(
     r'"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
-    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
+    r"|'[^'\n]*(?:'|(?=\n)|\Z)"
     r"|`(?:\\[\s\S]?|[^`\\])*(?:`|\Z)"
-    r"|#[^\n]*"
+    r"|(?:^|(?<=[\s;|&()]))#[^\n]*",
+    re.M,
 )
 _RB_STRIP_RE = re.compile(
-    r"(?m)^=begin(?=[ \t\r\n]|$)[\s\S]*?(?:^=end[^\n]*|\Z)"
+    r"(?m)^=begin(?=[ \t\r\n]|$)[\s\S]*?(?:^=end(?=[ \t\r\n]|$)[^\n]*|\Z)"
     r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
     r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n)|\Z)"
     r"|`(?:\\[\s\S]?|[^`\\\n])*(?:`|(?=\n)|\Z)"
@@ -193,7 +194,7 @@ _RS_BLOOD_TOK_RE = re.compile(
     r"//[^\n]*"
     r"|/\*"
     r'|(?<![A-Za-z0-9_])[bc]?r(?P<rsh>#*)"'
-    r'|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n)|\Z)'
+    r'|"(?:\\[\s\S]?|[^"\\])*(?:"|\Z)'
     r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
 )
 _SWIFT_TOK_RE = re.compile(
@@ -223,7 +224,10 @@ _JS_TPL_EXPR_RE = re.compile(
     r"|/"
 )
 _JS_TPL_BODY_RE = re.compile(r"\\[\s\S]?|\$\{|`")
-_JS_REGEX_PRE_KW = frozenset({"return", "case", "throw", "typeof", "in", "of", "delete", "void", "yield", "await", "else"})
+_JS_REGEX_PRE_KW = frozenset({
+    "return", "case", "throw", "typeof", "in", "of", "delete", "void", "yield", "await", "else",
+    "default", "do", "extends", "new",
+})
 
 def _js_regex_allowed_chunks(out: list[str]) -> bool:
     """Check whether `/` may start a JS/TS regex literal by inspecting the tail of chunk list `out`."""
@@ -266,6 +270,115 @@ def _js_regex_allowed_chunks(out: list[str]) -> bool:
         if c_idx >= 0:
             k = len(out[c_idx]) - 1
     return "".join(reversed(wchars)) in _JS_REGEX_PRE_KW
+
+def _strip_js_ts_both(text: str) -> tuple[list[str], list[str]]:
+    """Single-pass stateful JS/TS/TSX scanner producing (clean_lines, blank_lines) with exact 1:1 length parity."""
+    clean_out: list[str] = []
+    blank_out: list[str] = []
+    pos, n = 0, len(text)
+    in_tpl = False
+    tpl_braces: list[int] = []
+    while pos < n:
+        if in_tpl:
+            m = _JS_TPL_BODY_RE.search(text, pos)
+            if m is None:
+                seg = _blank_nl(text[pos:])
+                clean_out.append(seg)
+                blank_out.append(seg)
+                break
+            if m.start() > pos:
+                seg = _blank_nl(text[pos : m.start()])
+                clean_out.append(seg)
+                blank_out.append(seg)
+            tok = m.group(0)
+            pos = m.end()
+            if tok == "${":
+                tpl_braces.append(1)
+                in_tpl = False
+                clean_out.append("${")
+                blank_out.append("${")
+            elif tok == "`":
+                in_tpl = False
+                clean_out.append("`")
+                blank_out.append("`")
+            else:
+                rep = "\n" if len(tok) == 2 and tok[1] == "\n" else " "
+                clean_out.append(rep)
+                blank_out.append(rep)
+            continue
+        rx = _JS_TPL_EXPR_RE if tpl_braces else _JS_CODE_RE
+        m = rx.search(text, pos)
+        if m is None:
+            seg = text[pos:]
+            clean_out.append(seg)
+            blank_out.append(seg)
+            break
+        if m.start() > pos:
+            seg = text[pos : m.start()]
+            clean_out.append(seg)
+            blank_out.append(seg)
+        tok = m.group(0)
+        ch = tok[0]
+        if ch == "/":
+            if len(tok) > 1:
+                if tok[1] == "/":
+                    pos = m.end()
+                else:
+                    nl = tok.count("\n")
+                    rep = ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+                    clean_out.append(rep)
+                    blank_out.append(rep)
+                    pos = m.end()
+            else:
+                if _js_regex_allowed_chunks(clean_out):
+                    j, in_cc, closed = m.start() + 1, False, False
+                    while j < n and text[j] != "\n":
+                        c = text[j]
+                        if c == "\\" and j + 1 < n and text[j + 1] != "\n":
+                            j += 2
+                            continue
+                        if c == "[":
+                            in_cc = True
+                        elif c == "]":
+                            in_cc = False
+                        elif c == "/" and not in_cc:
+                            closed = True
+                            j += 1
+                            while j < n and text[j].isalpha():
+                                j += 1
+                            break
+                        j += 1
+                    if closed:
+                        clean_out.append("/re/")
+                        blank_out.append("/re/")
+                        pos = j
+                        continue
+                clean_out.append("/")
+                blank_out.append("/")
+                pos = m.end()
+        elif ch == "`":
+            in_tpl = True
+            clean_out.append("`")
+            blank_out.append("`")
+            pos = m.end()
+        elif ch == "{":
+            tpl_braces[-1] += 1
+            clean_out.append("{")
+            blank_out.append("{")
+            pos = m.end()
+        elif ch == "}":
+            tpl_braces[-1] -= 1
+            if tpl_braces[-1] == 0:
+                tpl_braces.pop()
+                in_tpl = True
+            clean_out.append("}")
+            blank_out.append("}")
+            pos = m.end()
+        else:
+            clean_out.append(tok)
+            blank_out.append(_blank_single_quoted(tok))
+            pos = m.end()
+    return "".join(clean_out).splitlines(), "".join(blank_out).splitlines()
 
 def _strip_js_ts(text: str, blank_strings: bool) -> list[str]:
     """Regex-accelerated stateful JS/TS/TSX scanner preserving nested ${...} templates & regex literals."""
@@ -315,7 +428,7 @@ def _strip_js_ts(text: str, blank_strings: bool) -> list[str]:
                     j, in_cc, closed = m.start() + 1, False, False
                     while j < n and text[j] != "\n":
                         c = text[j]
-                        if c == "\\" and j + 1 < n:
+                        if c == "\\" and j + 1 < n and text[j + 1] != "\n":
                             j += 2
                             continue
                         if c == "[":
@@ -354,6 +467,110 @@ def _strip_js_ts(text: str, blank_strings: bool) -> list[str]:
             out.append(_blank_single_quoted(tok) if blank_strings else tok)
             pos = m.end()
     return "".join(out).splitlines()
+
+def _strip_nested_slash_both(text: str, *, is_swift: bool = False) -> tuple[list[str], list[str]]:
+    """Single-pass nested-comment scanner returning (clean_lines, blank_lines) for Rust/Blood/Swift."""
+    clean_out: list[str] = []
+    blank_out: list[str] = []
+    pos, n = 0, len(text)
+    rx = _SWIFT_TOK_RE if is_swift else _RS_BLOOD_TOK_RE
+    while pos < n:
+        m = rx.search(text, pos)
+        if m is None:
+            seg = text[pos:]
+            clean_out.append(seg)
+            blank_out.append(seg)
+            break
+        if m.start() > pos:
+            seg = text[pos : m.start()]
+            clean_out.append(seg)
+            blank_out.append(seg)
+        tok = m.group(0)
+        if tok.startswith("//"):
+            pos = m.end()
+        elif tok == "/*":
+            depth = 1
+            blk_start = m.end()
+            scan = blk_start
+            while depth > 0:
+                bm = _BLK_DELIM_RE.search(text, scan)
+                if bm is None:
+                    rep = "\n" * text.count("\n", blk_start, n)
+                    clean_out.append(rep)
+                    blank_out.append(rep)
+                    pos = n
+                    break
+                depth += 1 if bm.group(0) == "/*" else -1
+                scan = bm.end()
+            else:
+                rep = "\n" * text.count("\n", blk_start, scan) + " "
+                clean_out.append(rep)
+                blank_out.append(rep)
+                pos = scan
+        elif is_swift and tok.startswith("#"):
+            hashes = len(m.group("sh3") or m.group("sh1") or "")
+            is_triple = tok.endswith('"""')
+            q = '"""' if is_triple else '"'
+            end_delim = q + "#" * hashes
+            end_idx = text.find(end_delim, m.end())
+            if end_idx == -1:
+                rep = q + _blank_nl(text[m.end():])
+                pos = n
+            else:
+                rep = q + _blank_nl(text[m.end():end_idx]) + q
+                pos = end_idx + len(end_delim)
+            clean_out.append(rep)
+            blank_out.append(rep)
+        elif is_swift and tok.startswith('"""'):
+            inner = tok[3:-3] if m.group("tdq") else tok[3:]
+            rep = '"""' + _blank_nl(inner) + ('"""' if m.group("tdq") else "")
+            clean_out.append(rep)
+            blank_out.append(rep)
+            pos = m.end()
+        elif (not is_swift) and tok[0] in ("r", "b", "c"):
+            hashes = len(m.group("rsh") or "")
+            end_delim = '"' + "#" * hashes
+            end_idx = text.find(end_delim, m.end())
+            if end_idx == -1:
+                rep = '"' + _blank_nl(text[m.end():])
+                pos = n
+            else:
+                rep = '"' + _blank_nl(text[m.end():end_idx]) + '"'
+                pos = end_idx + len(end_delim)
+            clean_out.append(rep)
+            blank_out.append(rep)
+        elif tok[0] == "'":
+            clean_out.append(tok)
+            blank_out.append(("'" + " " * (len(tok) - 2) + "'") if len(tok) >= 2 else tok)
+            pos = m.end()
+        else:
+            clean_out.append(tok)
+            blank_out.append(_blank_single_quoted(tok))
+            pos = m.end()
+    return "".join(clean_out).splitlines(), "".join(blank_out).splitlines()
+
+def _strip_regex_both(text: str, rx: re.Pattern, classify_fn) -> tuple[list[str], list[str]]:
+    """Single-pass finditer helper building (clean_lines, blank_lines) without scanning text twice."""
+    clean_out: list[str] = []
+    blank_out: list[str] = []
+    pos = 0
+    for m in rx.finditer(text):
+        s, e = m.span()
+        if s > pos:
+            seg = text[pos:s]
+            clean_out.append(seg)
+            blank_out.append(seg)
+        c_rep, b_rep = classify_fn(m)
+        if c_rep:
+            clean_out.append(c_rep)
+        if b_rep:
+            blank_out.append(b_rep)
+        pos = e
+    if pos < len(text):
+        seg = text[pos:]
+        clean_out.append(seg)
+        blank_out.append(seg)
+    return "".join(clean_out).splitlines(), "".join(blank_out).splitlines()
 
 def _strip_nested_slash_lang(text: str, blank_strings: bool, *, is_swift: bool = False) -> list[str]:
     """Regex-accelerated scanner for nested /* /* */ */ block comments + raw strings (Rust, Blood, Swift)."""
@@ -586,6 +803,94 @@ def strip_comments_preserve_lines(text: str, ext: str, blank_strings: bool = Fal
         return text.splitlines()
     return _SH_STRIP_RE.sub(lambda m: m.group(0) if m.group(0)[0] == "#" else _blank_single_quoted(m.group(0)), text).splitlines()
 
+def strip_comments_both(text: str, ext: str) -> tuple[list[str], list[str]]:
+    """Single-pass comment stripping returning (clean_lines, blank_lines) with exact 1:1 length parity."""
+    if not text:
+        return [], []
+    if ext in JS_EXTS:
+        return _strip_js_ts_both(text)
+    if ext in (".rs", ".blood"):
+        return _strip_nested_slash_both(text, is_swift=False)
+    if ext == ".swift":
+        return _strip_nested_slash_both(text, is_swift=True)
+    if ext == ".go":
+        def _cls_go(m: re.Match) -> tuple[str, str]:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return "", ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                rep = ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+                return rep, rep
+            if tok[0] == "`":
+                closed = m.group("bt") is not None
+                rep = "`" + _blank_nl(tok[1:-1] if closed else tok[1:]) + ("`" if closed else "")
+                return rep, rep
+            return tok, _blank_single_quoted(tok)
+        return _strip_regex_both(text, _GO_STRIP_RE, _cls_go)
+    if ext in CPP_EXTS:
+        cpp_rx = _CPP_STRIP_RAW_RE if 'R"' in text else _CPP_STRIP_FAST_RE
+        def _cls_cpp(m: re.Match) -> tuple[str, str]:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return "", ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                rep = ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+                return rep, rep
+            if tok[0].isdigit():
+                return tok, tok
+            if tok[0] in ("R", "u", "U", "L"):
+                rc = m.group("rc")
+                open_idx = tok.index("(")
+                inner = tok[open_idx + 1 : -len(rc)] if rc else tok[open_idx + 1 :]
+                rep = '"' + _blank_nl(inner) + ('"' if rc else "")
+                return rep, rep
+            return tok, _blank_single_quoted(tok)
+        return _strip_regex_both(text, cpp_rx, _cls_cpp)
+    if ext == ".sh":
+        def _cls_sh(m: re.Match) -> tuple[str, str]:
+            tok = m.group(0)
+            if tok[0] == "#":
+                return "", ""
+            return tok, _blank_single_quoted(tok)
+        return _strip_regex_both(text, _SH_STRIP_RE, _cls_sh)
+    if ext == ".rb":
+        def _cls_rb(m: re.Match) -> tuple[str, str]:
+            tok = m.group(0)
+            if tok[0] == "#":
+                return "", ""
+            if tok.startswith("=begin"):
+                rep = "\n" * tok.count("\n")
+                return rep, rep
+            return tok, _blank_single_quoted(tok)
+        return _strip_regex_both(text, _RB_STRIP_RE, _cls_rb)
+    if ext == ".php":
+        def _cls_php(m: re.Match) -> tuple[str, str]:
+            tok = m.group(0)
+            if tok.startswith(("//", "#")):
+                return "", ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                rep = ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+                return rep, rep
+            return tok, _blank_single_quoted(tok)
+        return _strip_regex_both(text, _PHP_STRIP_RE, _cls_php)
+    if ext == ".zig":
+        def _cls_zig(m: re.Match) -> tuple[str, str]:
+            tok = m.group(0)
+            if tok.startswith("//"):
+                return "", ""
+            if tok.startswith("/*"):
+                nl = tok.count("\n")
+                rep = ("\n" * nl + " ") if m.group("bc") else ("\n" * nl)
+                return rep, rep
+            if tok.startswith("\\\\"):
+                return tok, ("\\\\" + " " * (len(tok) - 2))
+            return tok, _blank_single_quoted(tok)
+        return _strip_regex_both(text, _ZIG_STRIP_RE, _cls_zig)
+    return strip_comments_preserve_lines(text, ext, blank_strings=False), strip_comments_preserve_lines(text, ext, blank_strings=True)
+
 def extract_python(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
     try:
@@ -631,7 +936,7 @@ def extract_python(path: str, text: str) -> dict:
                     bases.append(b.id)
                 elif isinstance(b, ast.Attribute):
                     bases.append(b.attr)
-            doc_s = (ast.get_docstring(node) or "").splitlines()[0].strip()[:140] if ast.get_docstring(node) else ""
+            doc_s = S.redact_secrets((ast.get_docstring(node) or "").splitlines()[0].strip())[:140] if ast.get_docstring(node) else ""
             sig_s = f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
             symbols.append({
                 "name": node.name, "kind": "class", "line": node.lineno,
@@ -661,7 +966,7 @@ def extract_python(path: str, text: str) -> dict:
                 arg_names.append("**" + node.args.kwarg.arg)
             async_p = "async " if isinstance(node, ast.AsyncFunctionDef) else ""
             sig_s = f"{async_p}def {node.name}({', '.join(arg_names)})"[:180]
-            doc_s = (ast.get_docstring(node) or "").splitlines()[0].strip()[:140] if ast.get_docstring(node) else ""
+            doc_s = S.redact_secrets((ast.get_docstring(node) or "").splitlines()[0].strip())[:140] if ast.get_docstring(node) else ""
             fn_callees: list[str] = []
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Call):
@@ -696,14 +1001,27 @@ def extract_python(path: str, text: str) -> dict:
         for ch in ast.iter_child_nodes(node):
             walk(ch, cls_prefix, in_tc, in_fn)
 
-    walk(tree)
+    try:
+        walk(tree)
+    except RecursionError:
+        pass
     return {"imports": imports, "symbols": symbols, "calls": calls}
+
+_CALL_IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+_TS_DYN_IMPORT_RE = re.compile(r"\b(import)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)")
+_TS_REQUIRE_RE = re.compile(r"\b(require)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)")
+_TS_CLASS_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_]\w*)(?:\s+extends\s+([A-Za-z_]\w*))?")
+_TS_METHOD_RE = re.compile(r"^\s+(?:(?:public|private|protected|readonly|static|async|override|get|set)\s+)*([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{")
+_TS_FUNC_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s+([A-Za-z_]\w*)")
+_TS_TYPE_RE = re.compile(r"^\s*(?:export\s+)?(?:(?:const\s+)?(enum)|(interface|type))\s+([A-Za-z_]\w*)")
+_TS_ARROW_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:<[^>]*>\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*(?::[^=]+)?=>")
+_TS_EXPORT_VAR_RE = re.compile(r"^\s*export\s+(?:const|let)\s+([A-Za-z_]\w*)")
+_TS_INLINE_TYPE_RE = re.compile(r"^type\s+")
 
 def extract_ts_js(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
     ext = Path(path).suffix.lower()
-    clean_lines = strip_comments_preserve_lines(text, ext)
-    blank_lines = strip_comments_preserve_lines(text, ext, blank_strings=True)
+    clean_lines, blank_lines = strip_comments_both(text, ext)
     clean_text = "\n".join(clean_lines)
     blank_text = "\n".join(blank_lines)
     for m in TS_FROM_IMPORT_RE.finditer(clean_text):
@@ -714,7 +1032,7 @@ def extract_ts_js(path: str, text: str) -> dict:
         is_inline_type = False
         if not m.group(2) and clause.startswith("{") and clause.endswith("}"):
             specs = [s.strip() for s in clause[1:-1].split(",") if s.strip()]
-            is_inline_type = bool(specs) and all(s.startswith("type ") for s in specs)
+            is_inline_type = bool(specs) and all(_TS_INLINE_TYPE_RE.match(s) for s in specs)
         kind = "type_only" if (m.group(2) or is_inline_type) else "import"
         imports.append({"spec": m.group(4), "line": ln, "kind": kind})
     for m in TS_SIDE_EFFECT_IMPORT_RE.finditer(clean_text):
@@ -724,14 +1042,16 @@ def extract_ts_js(path: str, text: str) -> dict:
         imports.append({"spec": m.group(2), "line": ln, "kind": "import"})
     cur_class, class_depth, class_opened = "", 0, False
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
-        for dm in re.finditer(r"\b(import)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", line):
-            if bline[dm.start(1) : dm.end(1)] == "import":
-                imports.append({"spec": dm.group(2), "line": ln, "kind": "deferred"})
-        for rm in re.finditer(r"\b(require)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", line):
-            if bline[rm.start(1) : rm.end(1)] == "require":
-                imports.append({"spec": rm.group(2), "line": ln, "kind": "import"})
+        if "import" in line:
+            for dm in _TS_DYN_IMPORT_RE.finditer(line):
+                if bline[dm.start(1) : dm.end(1)] == "import":
+                    imports.append({"spec": dm.group(2), "line": ln, "kind": "deferred"})
+        if "require" in line:
+            for rm in _TS_REQUIRE_RE.finditer(line):
+                if bline[rm.start(1) : rm.end(1)] == "require":
+                    imports.append({"spec": rm.group(2), "line": ln, "kind": "import"})
         defined_here: set[str] = set()
-        cm = re.match(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_]\w*)(?:\s+extends\s+([A-Za-z_]\w*))?", bline)
+        cm = _TS_CLASS_RE.match(bline) if "class" in bline else None
         if cm:
             cur_class = cm.group(1)
             opens = bline.count("{")
@@ -743,8 +1063,8 @@ def extract_ts_js(path: str, text: str) -> dict:
                 cur_class, class_depth, class_opened = "", 0, False
         else:
             if cur_class:
-                if class_opened and class_depth == 1:
-                    mm = re.match(r"^\s+(?:(?:public|private|protected|readonly|static|async|override|get|set)\s+)*([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{", bline)
+                if class_opened and class_depth == 1 and "(" in bline and "{" in bline:
+                    mm = _TS_METHOD_RE.match(bline)
                     if mm and mm.group(1) not in JS_KW and mm.group(1) != "constructor":
                         symbols.append({"name": f"{cur_class}.{mm.group(1)}", "kind": "method", "line": ln, "bases": []})
                         defined_here.add(mm.group(1))
@@ -754,29 +1074,32 @@ def extract_ts_js(path: str, text: str) -> dict:
                 class_depth += opens - bline.count("}")
                 if class_opened and class_depth <= 0:
                     cur_class, class_depth, class_opened = "", 0, False
-            fm = re.match(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)", bline)
+            fm = _TS_FUNC_RE.match(bline) if "function" in bline else None
             if fm:
                 symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
                 defined_here.add(fm.group(1))
-            im = re.match(r"^\s*(?:export\s+)?(?:(?:const\s+)?(enum)|(interface|type))\s+([A-Za-z_]\w*)", bline)
+            im = _TS_TYPE_RE.match(bline) if ("enum" in bline or "interface" in bline or "type" in bline) else None
             if im:
                 symbols.append({"name": im.group(3), "kind": im.group(1) or im.group(2), "line": ln, "bases": []})
-            am = re.match(r"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:<[^>]*>\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*(?::[^=]+)?=>", bline)
+            am = _TS_ARROW_RE.match(bline) if "=>" in bline else None
             if am:
                 symbols.append({"name": am.group(1), "kind": "function", "line": ln, "bases": []})
                 defined_here.add(am.group(1))
-            else:
-                vm = re.match(r"^\s*export\s+(?:const|let)\s+([A-Za-z_]\w*)", bline)
+            elif "export" in bline:
+                vm = _TS_EXPORT_VAR_RE.match(bline)
                 if vm:
                     symbols.append({"name": vm.group(1), "kind": "const", "line": ln, "bases": []})
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in JS_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in bline:
+            for callm in _CALL_IDENT_RE.finditer(bline):
+                cn = callm.group(1)
+                if cn not in JS_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def _expand_rust_use_tree(prefix: str, expr: str) -> list[str]:
+def _expand_rust_use_tree(prefix: str, expr: str, _depth: int = 0) -> list[str]:
     """Recursively expand Rust `use` trees including arbitrarily nested `{a::{b, c}, d as e}`."""
+    if _depth > 64:
+        return []
     s = expr.strip()
     if not s:
         return []
@@ -802,13 +1125,13 @@ def _expand_rust_use_tree(prefix: str, expr: str) -> list[str]:
             parts.append(tok)
         out: list[str] = []
         for p in parts:
-            out.extend(_expand_rust_use_tree(prefix, p))
+            out.extend(_expand_rust_use_tree(prefix, p, _depth + 1))
         return out
     brace = s.find("{")
     if brace != -1 and s.endswith("}"):
         head = s[:brace].strip().rstrip(":")
         sub_pref = f"{prefix}::{head}" if (prefix and head) else (head or prefix)
-        return _expand_rust_use_tree(sub_pref, s[brace:])
+        return _expand_rust_use_tree(sub_pref, s[brace:], _depth + 1)
     tok = re.split(r"\s+as\s+", s, maxsplit=1)[0].strip().rstrip(":")
     if not tok:
         return []
@@ -818,6 +1141,10 @@ def _expand_rust_use_tree(prefix: str, expr: str) -> list[str]:
     if not tok:
         return [prefix] if prefix else []
     return [f"{prefix}::{tok}" if prefix else tok]
+
+_RS_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;")
+_RS_SYM_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern(?:\s+\"[^\"]*\")?\s+)?(fn|struct|enum|trait|type)\s+([A-Za-z_]\w*)")
+_RS_IMPL_RE = re.compile(r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([A-Za-z_]\w*)\s+for\s+([A-Za-z_]\w*)")
 
 def extract_rust(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
@@ -830,68 +1157,79 @@ def extract_rust(path: str, text: str) -> dict:
                 imports.append({"spec": spec, "line": ln, "kind": "import"})
     for ln, line in enumerate(clean_lines, 1):
         defined_here: set[str] = set()
-        mm = re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;", line)
+        mm = _RS_MOD_RE.match(line)
         if mm:
             imports.append({"spec": f"self::{mm.group(1)}", "line": ln, "kind": "import"})
-        sm = re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(fn|struct|enum|trait)\s+([A-Za-z_]\w*)", line)
+        sm = _RS_SYM_RE.match(line)
         if sm:
             symbols.append({"name": sm.group(2), "kind": sm.group(1), "line": ln, "bases": []})
             defined_here.add(sm.group(2))
-        implm = re.match(r"^\s*impl(?:<[^>]*>)?\s+([A-Za-z_]\w*)\s+for\s+([A-Za-z_]\w*)", line)
+        implm = _RS_IMPL_RE.match(line)
         if implm:
             symbols.append({"name": implm.group(2), "kind": "impl", "line": ln, "bases": [implm.group(1)]})
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", line):
-            cn = callm.group(1)
-            if cn not in ("if", "for", "while", "match", "fn", "Some", "Ok", "Err") and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in line:
+            for callm in _CALL_IDENT_RE.finditer(line):
+                cn = callm.group(1)
+                if cn not in ("if", "for", "while", "match", "fn", "Some", "Ok", "Err") and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": clean_lines}
+
+_GO_IMP_OPEN_RE = re.compile(r"^import\s*\(")
+_GO_IMP_QUOTED_RE = re.compile(r'"([^"]+)"')
+_GO_IMP_SINGLE_RE = re.compile(r'^import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"')
+_GO_FUNC_RE = re.compile(r"^func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)(?:\[[^\]]+\])?\s*\(")
+_GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_]\w*)(?:\[[^\]]+\])?\s+(struct|interface)\b")
 
 def extract_go(path: str, text: str) -> dict:
     imports, symbols, calls, in_imp = [], [], [], False
-    clean_lines = strip_comments_preserve_lines(text, ".go")
-    blank_lines = strip_comments_preserve_lines(text, ".go", blank_strings=True)
+    clean_lines, blank_lines = strip_comments_both(text, ".go")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
         if not s:
             continue
-        if re.match(r"^import\s*\($", s):
-            in_imp = True
+        if _GO_IMP_OPEN_RE.match(s):
+            for gm in _GO_IMP_QUOTED_RE.finditer(s):
+                imports.append({"spec": gm.group(1), "line": ln, "kind": "import"})
+            if ")" not in s:
+                in_imp = True
             continue
         if in_imp:
-            if s == ")":
-                in_imp = False
-                continue
-            gm = re.search(r'"([^"]+)"', s)
-            if gm:
+            head = s.split(")", 1)[0] if ")" in s else s
+            for gm in _GO_IMP_QUOTED_RE.finditer(head):
                 imports.append({"spec": gm.group(1), "line": ln, "kind": "import"})
+            if ")" in s:
+                in_imp = False
             continue
         defined_here: set[str] = set()
-        im = re.match(r'^import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"', s)
+        im = _GO_IMP_SINGLE_RE.match(s)
         if im:
             imports.append({"spec": im.group(1), "line": ln, "kind": "import"})
-        fm = re.match(r"^func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)(?:\[[^\]]+\])?\s*\(", s)
+        fm = _GO_FUNC_RE.match(s)
         if fm:
             symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
             defined_here.add(fm.group(1))
-        tm = re.match(r"^type\s+([A-Za-z_]\w*)(?:\[[^\]]+\])?\s+(struct|interface)\b", s)
+        tm = _GO_TYPE_RE.match(s)
         if tm:
             symbols.append({"name": tm.group(1), "kind": tm.group(2), "line": ln, "bases": []})
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in ("if", "for", "switch", "func", "return") and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in bline:
+            for callm in _CALL_IDENT_RE.finditer(bline):
+                cn = callm.group(1)
+                if cn not in ("if", "for", "switch", "func", "return") and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
 _JK_MOD_RE = re.compile(r"^(?:(?:public|private|protected|internal|override|suspend|static|final|synchronized|abstract|native|inline|open)\s+)*")
-_JK_FN_RE = re.compile(r"^(?:fun\s+|[A-Za-z_][\w.]*(?:<[^<>]{0,80}>)?(?:\[\])?\??\s+)([A-Za-z_]\w*)\s*\(")
+_JK_FN_RE = re.compile(r"^(?:fun\s+(?:<[^<>]{0,80}>\s+)?|[A-Za-z_][\w.]*(?:<[^<>]{0,80}>)?(?:\[\])?\??\s+)([A-Za-z_]\w*)\s*\(")
 _CPP_MOD_RE = re.compile(r"^(?:(?:static|inline|extern|virtual|constexpr|const|unsigned|signed|volatile)\s+)*")
-_CPP_FN_RE = re.compile(r"^[A-Za-z_][\w:<>]{0,80}[*&]*\s+[*&]*([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:const\s*)?\{")
+_CPP_FN_RE = re.compile(r"^[A-Za-z_][\w:<>]{0,80}[*&]*\s+[*&]*(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:(?:const|noexcept|override|final)\s*)*\{")
+_CPP_FN_ALLMAN_RE = re.compile(r"^[A-Za-z_][\w:<>]{0,80}[*&]*\s+[*&]*(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:(?:const|noexcept|override|final)\s*)*$")
 _CS_MOD_RE = re.compile(r"^(?:(?:public|private|protected|internal|static|async|virtual|override|abstract|sealed|extern|unsafe|partial)\s+)+")
 _CS_FN_RE = re.compile(r"^[A-Za-z_][\w.]*(?:<[^<>]{0,80}>)?(?:\[\])?\??\s+([A-Za-z_]\w*)\s*(?:<[^<>]{0,80}>)?\s*\(")
 
 def extract_java_kotlin(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
-    for ln, line in enumerate(strip_comments_preserve_lines(text, Path(path).suffix.lower(), blank_strings=True), 1):
+    blank_lines = strip_comments_preserve_lines(text, Path(path).suffix.lower(), blank_strings=True)
+    for ln, line in enumerate(blank_lines, 1):
         s = line.strip()
         if not s:
             continue
@@ -913,17 +1251,18 @@ def extract_java_kotlin(path: str, text: str) -> dict:
                 if fm and fm.group(1) not in C_KW:
                     symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
                     defined_here.add(fm.group(1))
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", line):
-            cn = callm.group(1)
-            if cn not in C_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in line:
+            for callm in _CALL_IDENT_RE.finditer(line):
+                cn = callm.group(1)
+                if cn not in C_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
 def extract_c_cpp(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
     ext = Path(path).suffix.lower()
-    clean_lines = strip_comments_preserve_lines(text, ext)
-    blank_lines = strip_comments_preserve_lines(text, ext, blank_strings=True)
+    clean_lines, blank_lines = strip_comments_both(text, ext)
+    n_bl = len(blank_lines)
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
         if not s:
@@ -936,23 +1275,28 @@ def extract_c_cpp(path: str, text: str) -> dict:
         cm = re.match(r"^(?:typedef\s+)?(class|struct|enum)\s+([A-Za-z_]\w*)(?:\s*:\s*(?:public|private|protected)?\s*([A-Za-z_]\w*))?", bs)
         if cm:
             symbols.append({"name": cm.group(2), "kind": cm.group(1), "line": ln, "bases": [cm.group(3)] if cm.group(3) else []})
-        if "(" in bs and "{" in bs:
-            body = _CPP_MOD_RE.sub("", bs)
-            first_tok = body.split(None, 1)[0] if body else ""
-            if first_tok not in C_KW:
-                fm = _CPP_FN_RE.match(body)
-                if fm and fm.group(1) not in C_KW:
-                    symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
-                    defined_here.add(fm.group(1))
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in C_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in bs:
+            has_brace = "{" in bs
+            next_is_brace = (not has_brace) and (ln < n_bl) and blank_lines[ln].lstrip().startswith("{")
+            if has_brace or next_is_brace:
+                body = _CPP_MOD_RE.sub("", bs)
+                first_tok = body.split(None, 1)[0] if body else ""
+                if first_tok not in C_KW:
+                    fm = _CPP_FN_RE.match(body) if has_brace else _CPP_FN_ALLMAN_RE.match(body)
+                    if fm and fm.group(1) not in C_KW:
+                        symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
+                        defined_here.add(fm.group(1))
+        if "(" in bline:
+            for callm in _CALL_IDENT_RE.finditer(bline):
+                cn = callm.group(1)
+                if cn not in C_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
 def extract_csharp(path: str, text: str) -> dict:
     imports, symbols, calls, namespaces = [], [], [], []
-    for ln, line in enumerate(strip_comments_preserve_lines(text, ".cs", blank_strings=True), 1):
+    blank_lines = strip_comments_preserve_lines(text, ".cs", blank_strings=True)
+    for ln, line in enumerate(blank_lines, 1):
         s = line.strip()
         if not s:
             continue
@@ -963,7 +1307,7 @@ def extract_csharp(path: str, text: str) -> dict:
         um = re.match(r"^(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_]\w*\s*=\s*)?([A-Za-z0-9_.]+)\s*;", s)
         if um:
             imports.append({"spec": um.group(1), "line": ln, "kind": "import"})
-        cm = re.match(r"^(?:(?:public|private|protected|internal|abstract|sealed|static|partial)\s+)*(class|interface|struct|record|enum)\s+([A-Za-z_]\w*)(?:\s*:\s*([A-Za-z_]\w*))?", s)
+        cm = re.match(r"^(?:(?:public|private|protected|internal|abstract|sealed|static|partial)\s+)*(class|interface|struct|record|enum)\s+([A-Za-z_]\w*)(?:<[^>]*>)?(?:\s*:\s*([A-Za-z_]\w*))?", s)
         if cm:
             symbols.append({"name": cm.group(2), "kind": cm.group(1), "line": ln, "bases": [cm.group(3)] if cm.group(3) else []})
         if "(" in s:
@@ -974,11 +1318,12 @@ def extract_csharp(path: str, text: str) -> dict:
                 if fm and fm.group(1) not in C_KW:
                     symbols.append({"name": fm.group(1), "kind": "method", "line": ln, "bases": []})
                     defined_here.add(fm.group(1))
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", line):
-            cn = callm.group(1)
-            if cn not in C_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls, "namespaces": sorted(set(namespaces))}
+        if "(" in line:
+            for callm in _CALL_IDENT_RE.finditer(line):
+                cn = callm.group(1)
+                if cn not in C_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "namespaces": sorted(set(namespaces)), "_blank_lines": blank_lines}
 
 def extract_hcl(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
@@ -1016,21 +1361,26 @@ def extract_sql(path: str, text: str) -> dict:
 
 def extract_shell(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
-    lines = strip_comments_preserve_lines(text, ".sh")
-    for ln, line in enumerate(lines, 1):
+    clean_lines, blank_lines = strip_comments_both(text, ".sh")
+    for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
+        bs = bline.strip()
         if not s:
             continue
+        defined_here: set[str] = set()
         sm = re.match(r"^(?:source|\.)\s+['\"]?([^'\"\s;]+)['\"]?", s)
         if sm:
             imports.append({"spec": sm.group(1), "line": ln, "kind": "import"})
-        fm = re.match(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)", s)
+        fm = re.match(r"^(?:function\s+([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\))", bs)
         if fm:
-            symbols.append({"name": fm.group(1), "kind": "function", "line": ln, "bases": []})
-        for cm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_-]{2,})\b", s):
-            if cm.group(1) not in ("function", "source", "return", "export", "local", "then", "elif", "else", "done", "esac"):
-                calls.append({"name": cm.group(1), "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+            fn_nm = fm.group(1) or fm.group(2)
+            symbols.append({"name": fn_nm, "kind": "function", "line": ln, "bases": []})
+            defined_here.add(fn_nm)
+        for cm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_-]{2,})\b", bs):
+            cn = cm.group(1)
+            if cn not in ("function", "source", "return", "export", "local", "then", "elif", "else", "done", "esac") and cn not in defined_here:
+                calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
 _BLOOD_KW = frozenset({"if", "for", "while", "match", "fn", "return", "perform", "handle", "with", "Some", "Ok", "Err", "let", "mut", "pub"})
 _ZIG_KW = frozenset({
@@ -1054,12 +1404,11 @@ _PHP_KW = frozenset({
     "echo", "print", "require", "require_once", "include", "include_once", "new", "throw",
     "yield", "eval", "die", "exit", "declare", "use", "namespace",
 })
-_BLOOD_USE_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?(use)\s+([^;]+);", re.S)
+_BLOOD_USE_RE = re.compile(r"(?<!r#)\b(?:pub(?:\([^)]*\))?\s+)?(use)\s+([^;]+);", re.S)
 
 def extract_blood(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines = strip_comments_preserve_lines(text, ".blood")
-    blank_lines = strip_comments_preserve_lines(text, ".blood", blank_strings=True)
+    clean_lines, blank_lines = strip_comments_both(text, ".blood")
     blank_text = "\n".join(blank_lines)
     for m in _BLOOD_USE_RE.finditer(blank_text):
         ln = blank_text.count("\n", 0, m.start(1)) + 1
@@ -1108,24 +1457,25 @@ def extract_blood(path: str, text: str) -> dict:
         implm = re.match(r"^impl(?:<[^>]*>)?\s+([A-Za-z_]\w*)\s+for\s+([A-Za-z_]\w*)", bs)
         if implm:
             symbols.append({"name": implm.group(2), "kind": "impl", "line": ln, "bases": [implm.group(1)]})
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in _BLOOD_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in bline:
+            for callm in _CALL_IDENT_RE.finditer(bline):
+                cn = callm.group(1)
+                if cn not in _BLOOD_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
 def extract_zig(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines = strip_comments_preserve_lines(text, ".zig")
-    blank_lines = strip_comments_preserve_lines(text, ".zig", blank_strings=True)
+    clean_lines, blank_lines = strip_comments_both(text, ".zig")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         bs = bline.strip()
         if not bs:
             continue
         defined_here: set[str] = set()
-        for im in re.finditer(r'@import\s*\(\s*"([^"]+)"\s*\)', line):
-            if bline[im.start() : im.start() + 7] == "@import":
-                imports.append({"spec": im.group(1), "line": ln, "kind": "import"})
+        if "@import" in line:
+            for im in re.finditer(r'@import\s*\(\s*"([^"]+)"\s*\)', line):
+                if bline[im.start() : im.start() + 7] == "@import":
+                    imports.append({"spec": im.group(1), "line": ln, "kind": "import"})
         fm = re.match(
             r"^(?:pub\s+)?(?:(?:export|inline|noinline|extern(?:\s+\"[^\"]*\")?)\s+)*fn\s+([A-Za-z_]\w*)\s*\(",
             bs,
@@ -1140,11 +1490,12 @@ def extract_zig(path: str, text: str) -> dict:
         if tm:
             symbols.append({"name": tm.group(1), "kind": tm.group(2), "line": ln, "bases": []})
             defined_here.add(tm.group(1))
-        for callm in re.finditer(r"(?<!@)\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in _ZIG_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in bline:
+            for callm in re.finditer(r"(?<!@)\b([A-Za-z_]\w*)\s*\(", bline):
+                cn = callm.group(1)
+                if cn not in _ZIG_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
 def extract_swift(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
@@ -1202,16 +1553,16 @@ def extract_swift(path: str, text: str) -> dict:
                 type_depth += opens - bline.count("}")
                 if type_opened and type_depth <= 0:
                     cur_type, type_depth, type_opened = "", 0, False
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in _SWIFT_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls}
+        if "(" in bline:
+            for callm in _CALL_IDENT_RE.finditer(bline):
+                cn = callm.group(1)
+                if cn not in _SWIFT_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
 def extract_ruby(path: str, text: str) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines = strip_comments_preserve_lines(text, ".rb")
-    blank_lines = strip_comments_preserve_lines(text, ".rb", blank_strings=True)
+    clean_lines, blank_lines = strip_comments_both(text, ".rb")
     scope_stack: list[tuple[int, str]] = []
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
@@ -1251,16 +1602,16 @@ def extract_ruby(path: str, text: str) -> dict:
                 qname = f"{scope_stack[-1][1]}.{fn}" if scope_stack else fn
                 symbols.append({"name": qname, "kind": "method" if scope_stack else "function", "line": ln, "bases": []})
                 defined_here.add(fn)
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in _RUBY_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
+        if "(" in bline:
+            for callm in re.finditer(r"\b([A-Za-z_]\w*[!?]?)\s*\(", bline):
+                cn = callm.group(1)
+                if cn not in _RUBY_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
 def extract_php(path: str, text: str) -> dict:
     imports, symbols, calls, namespaces = [], [], [], []
-    clean_lines = strip_comments_preserve_lines(text, ".php")
-    blank_lines = strip_comments_preserve_lines(text, ".php", blank_strings=True)
+    clean_lines, blank_lines = strip_comments_both(text, ".php")
     cur_class, class_depth, class_opened = "", 0, False
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         bs = bline.strip()
@@ -1284,10 +1635,10 @@ def extract_php(path: str, text: str) -> dict:
                 if item:
                     imports.append({"spec": f"{pref}\\{item}", "line": ln, "kind": "import"})
         else:
-            um = re.match(r"^use\s+(?:(?:function|const)\s+)?\\?([A-Za-z_][A-Za-z0-9_\\]*(?:\s*,\s*\\?[A-Za-z_][A-Za-z0-9_\\]*)*)(?:\s+as\s+[A-Za-z_]\w*)?\s*;", bs)
+            um = re.match(r"^use\s+(?:(?:function|const)\s+)?\\?([A-Za-z_][A-Za-z0-9_\\]*(?:\s+as\s+[A-Za-z_]\w*)?(?:\s*,\s*\\?[A-Za-z_][A-Za-z0-9_\\]*(?:\s+as\s+[A-Za-z_]\w*)?)*)\s*;", bs)
             if um:
                 for part in um.group(1).split(","):
-                    item = part.strip().strip("\\")
+                    item = re.split(r"\s+as\s+", part.strip(), maxsplit=1)[0].strip().strip("\\")
                     if item:
                         imports.append({"spec": item, "line": ln, "kind": "import"})
         cm = re.match(
@@ -1318,19 +1669,30 @@ def extract_php(path: str, text: str) -> dict:
                 class_depth += opens - bline.count("}")
                 if class_opened and class_depth <= 0:
                     cur_class, class_depth, class_opened = "", 0, False
-        for callm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", bline):
-            cn = callm.group(1)
-            if cn not in _PHP_KW and cn not in defined_here:
-                calls.append({"name": cn, "line": ln})
-    return {"imports": imports, "symbols": symbols, "calls": calls, "namespaces": sorted(set(namespaces))}
+        if "(" in bline:
+            for callm in _CALL_IDENT_RE.finditer(bline):
+                cn = callm.group(1)
+                if cn not in _PHP_KW and cn not in defined_here:
+                    calls.append({"name": cn, "line": ln})
+    return {"imports": imports, "symbols": symbols, "calls": calls, "namespaces": sorted(set(namespaces)), "_blank_lines": blank_lines}
 
 def _enrich_symbol_spans(text: str, ext: str, parsed: dict) -> dict:
-    """Attach 1-line signatures, brace-tracked end_line, symbol-scoped callees, and lang metadata."""
+    """Attach 1-line signatures, brace-tracked end_line (on comment/string-stripped lines), O(S log C) symbol-scoped callees, and lang metadata."""
+    blank_lines = parsed.pop("_blank_lines", None)
     lines = text.splitlines()
     n = len(lines)
     syms = parsed.get("symbols") or []
     calls = parsed.get("calls") or []
     brace_lang = ext in (*JS_EXTS, ".rs", ".go", ".java", ".kt", *CPP_EXTS, ".cs", ".sh", ".blood", ".zig", ".swift", ".php")
+    brace_lines = blank_lines if (isinstance(blank_lines, list) and len(blank_lines) == n) else lines
+    call_lines: list[int] = []
+    call_names: list[str] = []
+    if calls:
+        sorted_calls = sorted(((int(c.get("line", 0)), c["name"]) for c in calls), key=lambda x: x[0])
+        call_lines = [x[0] for x in sorted_calls]
+        call_names = [x[1] for x in sorted_calls]
+    bisect_left = bisect.bisect_left
+    bisect_right = bisect.bisect_right
     for i, s in enumerate(syms):
         ln = max(1, min(n, int(s.get("line", 1)))) if n else 1
         if not s.get("signature") and n:
@@ -1341,9 +1703,9 @@ def _enrich_symbol_spans(text: str, ext: str, parsed: dict) -> dict:
                 depth = 0
                 opened = False
                 for j in range(ln, min(n, ln + 250) + 1):
-                    raw_l = lines[j - 1]
-                    depth += raw_l.count("{") - raw_l.count("}")
-                    if "{" in raw_l:
+                    b_l = brace_lines[j - 1]
+                    depth += b_l.count("{") - b_l.count("}")
+                    if "{" in b_l:
                         opened = True
                     end_ln = j
                     if opened and depth <= 0:
@@ -1354,8 +1716,13 @@ def _enrich_symbol_spans(text: str, ext: str, parsed: dict) -> dict:
                 end_ln = min(n, ln + 40)
             s["end_line"] = end_ln
         if "callees" not in s:
-            sl, el = int(s.get("line", 1)), int(s.get("end_line", ln))
-            s["callees"] = sorted({c["name"] for c in calls if sl <= int(c.get("line", 0)) <= el})[:30]
+            if call_lines:
+                sl, el = int(s.get("line", 1)), int(s.get("end_line", ln))
+                lo = bisect_left(call_lines, sl)
+                hi = bisect_right(call_lines, el)
+                s["callees"] = sorted(set(call_names[lo:hi]))[:30]
+            else:
+                s["callees"] = []
         s.setdefault("doc", "")
     parsed["lang"] = ext.lstrip(".")
     return parsed
@@ -1427,7 +1794,7 @@ def _augment_symbols_with_treesitter(ext: str, text: str, parsed: dict) -> dict:
                     el = int(nd.end_point[0]) + 1
                     if nm and (nm, sl) not in seen_s:
                         seen_s.add((nm, sl))
-                        sig = lines[sl - 1].strip()[:160] if 1 <= sl <= len(lines) else nm
+                        sig = S.redact_secrets(lines[sl - 1].strip())[:160] if 1 <= sl <= len(lines) else nm
                         ts_syms.append({"name": nm, "kind": ntype.split("_")[0], "line": sl, "end_line": max(sl, el), "signature": sig, "bases": []})
             children = getattr(nd, "children", ()) or ()
             for ch in reversed(children):
@@ -2177,6 +2544,13 @@ def resolve_import(src_file: str, spec: str, resolver: dict, ts_aliases: list[di
                 if hit:
                     return [hit]
         return []
+    if ext == ".sh":
+        sp_clean = re.sub(r'^\$\{?(?:SCRIPT_DIR|DIR|BASE_DIR|ROOT_DIR)\}?/', "./", spec)
+        cand = norm_rel(parent, sp_clean)
+        for c in (cand, sp_clean, spec):
+            if c and c in lookup:
+                return [lookup[c]]
+        return []
     return []
 
 def _staleness_warning_from_ts(raw_ts: str, max_age_days: int) -> str:
@@ -2288,7 +2662,7 @@ def _try_sqlite_fast_path(db_path: Path, roots: list[str], *, no_rebuild: bool, 
     if not db_path.is_file():
         return False, "", False
     try:
-        conn = G.open_db(db_path, create=False)
+        conn = G.open_db(db_path, create=False, read_only=True)
     except Exception:
         return False, "", False
     try:
@@ -2346,7 +2720,10 @@ def _try_sqlite_fast_path(db_path: Path, roots: list[str], *, no_rebuild: bool, 
 def _extract_dirty_item(task: tuple[str, int, int, str, bool]) -> tuple[str, dict | None, str | None, int, int]:
     """Top-level picklable worker for ThreadPoolExecutor / ProcessPoolExecutor file extraction."""
     f, mtime_ns, size, old_sha, force = task
-    raw = Path(f).read_bytes()
+    try:
+        raw = Path(f).read_bytes()
+    except OSError:
+        return f, None, None, -1, -1
     h = sha256_bytes(raw)
     if not force and old_sha and old_sha == h:
         return f, None, None, mtime_ns, size
@@ -2386,6 +2763,8 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
             for f in files
         )
     ):
+        # Heal SQLite fast-path metadata (e.g. after transient .git/index or dir mtime change) so future queries stay zero-git
+        _write_fast_meta(db_path, roots)
         return prev
 
     new_files = {}
@@ -2402,6 +2781,9 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
     decoded_cache: dict[str, str] = {}
     def _record_result(res_tuple: tuple[str, dict | None, str | None, int, int]) -> None:
         f, entry, txt, mtime_ns, size = res_tuple
+        if mtime_ns < 0:
+            # File vanished or became unreadable mid-build (TOCTOU race); skip cleanly.
+            return
         if entry is None:
             new_files[f] = {**old_files[f], "mtime_ns": mtime_ns, "size": size}
         else:
@@ -2420,10 +2802,11 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
             try:
                 chunk_sz = max(1, min(32, n_dirty // (workers * 2)))
                 with ProcessPoolExecutor(max_workers=workers) as ex:
-                    for item_res in ex.map(_extract_dirty_item, dirty_tasks, chunksize=chunk_sz):
-                        _record_result(item_res)
+                    mp_results = list(ex.map(_extract_dirty_item, dirty_tasks, chunksize=chunk_sz))
+                for item_res in mp_results:
+                    _record_result(item_res)
                 used_mp = True
-            except (OSError, PermissionError, RuntimeError, AttributeError, pickle.PicklingError):
+            except (OSError, PermissionError, RuntimeError, AttributeError, pickle.PicklingError, ImportError, EOFError, ValueError):
                 used_mp = False
         if not used_mp:
             with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -2691,12 +3074,16 @@ def cmd_affected(data: dict, target: str, as_json: bool, compact: bool, stale_wa
     }
     cross_ctx = {"tests": [], "adrs": [], "tasks": [], "findings": [], "lessons": []}
     if db_path and db_path.is_file():
+        conn = None
         try:
-            conn = G.open_db(db_path, create=False)
+            conn = G.open_db(db_path, create=False, read_only=True)
             cross_ctx = G.query_cross_artifact_context(conn, sorted(affected_files), aff_consts)
-            conn.close()
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
     if as_json:
         print(json.dumps({
             "root": f"{root_file}:L{sym_line} ({sym_name})",
@@ -2868,12 +3255,16 @@ def cmd_hubs(data: dict, top_n: int, compact: bool, stale_warn: str, db_path: Pa
     clipped = max(0, len(all_ranked) - len(ranked))
     struct = None
     if db_path and db_path.is_file():
+        conn = None
         try:
-            conn = G.open_db(db_path, create=False)
+            conn = G.open_db(db_path, create=False, read_only=True)
             struct = G.analyze_graph_structure(conn)
-            conn.close()
         except Exception:
             struct = None
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
     if as_json:
         out = {
             "fan_in": [{"file": f, "indeg": d} for f, d in ranked],
@@ -2962,7 +3353,7 @@ def cmd_bypass(data: dict, hub_ref: str, pattern: str):
     for e in data["edges"]:
         if e.get("kind") != "type_only":
             rev_rt[e["target"]].append(e["source"])
-    barrel_names = {"index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "index.mts", "index.cts", "__init__.py", "mod.rs", "lib.rs"}
+    barrel_names = {"index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "index.mts", "index.cts", "__init__.py", "mod.rs", "lib.rs", "mod.blood", "lib.blood"}
     hub_and_barrels = set(hub_files)
     q = deque(hub_files)
     while q:
@@ -3100,7 +3491,7 @@ def cmd_verify_docs(data: dict, strict: bool):
         if (
             not tok or "{{" in tok or tok.lower() in ("none", "n/a", "—")
             or tok.startswith(("GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "HEAD ", "OPTIONS ", "HTTP ", "/"))
-            or re.fullmatch(r"(?:S\d+(?:\.C\d+)?|E-\d+|F-\d+|FR-\d+|NFR-\d+|T-\d+|D-\d+)", tok)
+            or re.fullmatch(r"(?:S\d+(?:\.C\d+(?:\.M\d+)?)?|E-\d+|F-\d+|FR-\d+|NFR-\d+|T-\d+|D-\d+)", tok)
         ):
             skipped_non_syms += 1
             continue
@@ -3225,7 +3616,7 @@ def _bgrep_literal_floor(
         if rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")):
             continue
         p_obj = Path(rel)
-        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts):
+        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts) or (p_obj.parts and p_obj.parts[0] in ("target", "dist", "build")):
             continue
         if file_glob and not (fnmatch.fnmatch(rel, file_glob) or fnmatch.fnmatch(p_obj.name, file_glob)):
             continue
@@ -3236,7 +3627,10 @@ def _bgrep_literal_floor(
             st = os.lstat(safe_p)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
                 continue
-            lines = safe_p.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_b = safe_p.read_bytes()
+            if b"\x00" in raw_b[:4096]:
+                continue
+            lines = raw_b.decode("utf-8", errors="replace").splitlines()
         except OSError:
             continue
         lno = max(1, min(len(lines), int(parts[1]))) if lines else 1
@@ -3279,7 +3673,7 @@ def _fresh_db_literal_floor(
         return []
     t0 = time.monotonic()
     try:
-        conn = G.open_db(db_path, create=False)
+        conn = G.open_db(db_path, create=False, read_only=True)
         try:
             cands = [r["path"] for r in conn.execute("SELECT path FROM files WHERE skipped_reason = '' ORDER BY path").fetchall()]
         finally:
@@ -3334,23 +3728,57 @@ def _fresh_db_literal_floor(
     hits.sort(key=lambda x: (-x[0], x[1]["file"]))
     return [h for _, h in hits[:top_n]]
 
-def _run_xerj_backend(query: str, *, kind: str, file_glob: str, top_n: int, budget: int, as_json: bool, compact: bool):
+def _filter_xerj_secret_lines(text: str) -> str:
+    """Drop any xerj output lines referencing secret paths (e.g. .env, *.pem, .ssh/) before redacting token patterns."""
+    kept: list[str] = []
+    for ln in (text or "").splitlines():
+        head = ln.split(":", 1)[0].strip()
+        if head and not head.startswith("ARGS=") and S.is_secret_review_path(S.norm_rel_path(head)):
+            continue
+        kept.append(ln)
+    return "\n".join(kept)
+
+def _run_xerj_backend(
+    query: str,
+    *,
+    kind: str,
+    file_glob: str,
+    top_n: int,
+    budget: int,
+    as_json: bool,
+    compact: bool,
+    fail_safe: bool = False,
+) -> bool:
     xerj_bin = shutil.which("xerj")
     if not xerj_bin:
+        if fail_safe:
+            return False
         print("ERROR: --backend xerj requested, but 'xerj' was not found in PATH; omit --backend or use --backend builtin.", file=sys.stderr)
         sys.exit(2)
-    cmd = [xerj_bin, "search", query, "-k", str(max(1, top_n))]
+    cmd = [xerj_bin, "search"]
+    if query.startswith("-"):
+        cmd.append("--")
+    cmd += [query, "-k", str(max(1, top_n))]
     if file_glob:
         cmd += ["--prefix", file_glob.rstrip("*")]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
+        if fail_safe:
+            return False
         print("ERROR: xerj search timed out after 30s.", file=sys.stderr)
         sys.exit(1)
-    # Mandatory smort secret redaction around xerj output (closes xerj's default unredacted indexing gap!)
-    out = S.redact_secrets((res.stdout or "").strip())
-    err = S.redact_secrets((res.stderr or "").strip())
+    except OSError as exc:
+        if fail_safe:
+            return False
+        print(f"ERROR: xerj search failed to launch: {exc}", file=sys.stderr)
+        sys.exit(1)
+    # Mandatory smort secret-path filter + token redaction around xerj output
+    out = S.redact_secrets(_filter_xerj_secret_lines(res.stdout or "").strip())
+    err = S.redact_secrets(_filter_xerj_secret_lines(res.stderr or "").strip())
     if res.returncode != 0:
+        if fail_safe:
+            return False
         print(err or out or f"ERROR: xerj exited {res.returncode}", file=sys.stderr)
         sys.exit(res.returncode if res.returncode in (1, 2, 3, 4) else 1)
     if budget > 0 and len(out) > budget:
@@ -3363,6 +3791,7 @@ def _run_xerj_backend(query: str, *, kind: str, file_glob: str, top_n: int, budg
         print("@not_shown backend=xerj")
     else:
         print(out)
+    return True
 
 def cmd_search(
     db_path: Path,
@@ -3388,9 +3817,12 @@ def cmd_search(
     if kind not in CORPUS_KINDS:
         print(f"USAGE: --kind must be one of {', '.join(CORPUS_KINDS)}, got '{kind}'", file=sys.stderr)
         sys.exit(2)
-    if backend == "xerj" or (backend == "auto" and shutil.which("xerj")) or (accel == "xerj" and shutil.which("xerj")):
-        _run_xerj_backend(query, kind=kind, file_glob=file_glob, top_n=top_n, budget=budget, as_json=as_json, compact=compact)
+    if backend == "xerj":
+        _run_xerj_backend(query, kind=kind, file_glob=file_glob, top_n=top_n, budget=budget, as_json=as_json, compact=compact, fail_safe=False)
         return
+    if (backend == "auto" or accel == "xerj") and shutil.which("xerj"):
+        if _run_xerj_backend(query, kind=kind, file_glob=file_glob, top_n=top_n, budget=budget, as_json=as_json, compact=compact, fail_safe=True):
+            return
 
     root_dir = Path.cwd()
     payload = G.search_db(
@@ -3401,7 +3833,7 @@ def cmd_search(
     results = payload["results"]
     terms = payload.get("terms") or []
     stale_files = payload.get("stale_files") or []
-    has_explicit_bool = bool(re.search(r'(?:^|\s)(?:AND|OR|NOT|NEAR(?:/\d+)?)(?:\s|$)|"[^"]+"', query))
+    has_explicit_bool = bool(G._FTS_EXPLICIT_BOOL_RE.search(query))
     if not has_explicit_bool and kind in ("all", "code") and terms and (not results or (stale_files and len(results) < top_n)):
         excl_files = {r["file"] for r in results}
         need_n = max(2, top_n - len(results))
@@ -3421,19 +3853,39 @@ def cmd_search(
                 if probe and isinstance(probe.get("results"), list):
                     root_res = root_dir.resolve()
                     clean_hits: list[dict] = []
-                    for item in probe["results"][:need_n]:
+                    seen_fp: set[str] = set()
+                    for item in probe["results"][: max(need_n * 2, need_n)]:
+                        if len(clean_hits) >= need_n:
+                            break
                         if not isinstance(item, dict):
                             continue
                         fp_rel = S.norm_rel_path(str(item.get("file") or ""))
-                        if not fp_rel or fp_rel in excl_files or S.safe_repo_path(fp_rel, root_res, allow_secret=False) is None:
+                        if not fp_rel or fp_rel in excl_files or fp_rel in seen_fp:
                             continue
-                        sl = max(1, int(item.get("start_line") or 1))
-                        el = max(sl, int(item.get("end_line") or sl))
+                        if fp_rel.startswith(("verify/logs/", "verify/code-index", "scripts/verify/")):
+                            continue
+                        p_obj = Path(fp_rel)
+                        if any(seg in SKIP_DIRS_ANY for seg in p_obj.parts):
+                            continue
+                        if file_glob and not (fnmatch.fnmatch(fp_rel, file_glob) or fnmatch.fnmatch(p_obj.name, file_glob)):
+                            continue
+                        safe_p = S.safe_repo_path(fp_rel, root_res, allow_secret=False)
+                        if safe_p is None:
+                            continue
+                        try:
+                            if (root_res / fp_rel).is_symlink():
+                                continue
+                            sl = max(1, int(item.get("start_line") or 1))
+                            el = max(sl, int(item.get("end_line") or sl))
+                            sc = round(float(item.get("score") or 1.0), 3)
+                        except (TypeError, ValueError, OSError):
+                            continue
+                        seen_fp.add(fp_rel)
                         clean_hits.append({
-                            "score": round(float(item.get("score") or 1.0), 3),
+                            "score": sc,
                             "file": fp_rel,
                             "kind": "code",
-                            "title": f"{Path(fp_rel).name} [on disk]",
+                            "title": f"{p_obj.name} [on disk]",
                             "start_line": sl,
                             "end_line": el,
                             "snippet_range": f"{fp_rel}:L{sl}-L{el}",
@@ -3538,9 +3990,11 @@ def cmd_search(
         print(stale_warn, file=sys.stderr)
 
 def cmd_def(db_path: Path, symbol: str, as_json: bool, compact: bool):
-    conn = G.open_db(db_path, create=False)
-    rc, defs = G.query_def(conn, symbol)
-    conn.close()
+    conn = G.open_db(db_path, create=False, read_only=True)
+    try:
+        rc, defs = G.query_def(conn, symbol)
+    finally:
+        conn.close()
     if rc != 0:
         if compact:
             print(f'@no sym="{S.compact_escape(symbol)}" why=not-found')
@@ -3560,9 +4014,11 @@ def cmd_def(db_path: Path, symbol: str, as_json: bool, compact: bool):
             print(f"  {d['doc']}")
 
 def cmd_callers(db_path: Path, symbol: str, as_json: bool, compact: bool):
-    conn = G.open_db(db_path, create=False)
-    rc, res = G.query_callers(conn, symbol, Path.cwd())
-    conn.close()
+    conn = G.open_db(db_path, create=False, read_only=True)
+    try:
+        rc, res = G.query_callers(conn, symbol, Path.cwd())
+    finally:
+        conn.close()
     if rc != 0:
         print(res.get("error", f"NOT FOUND: '{symbol}'"), file=sys.stderr)
         sys.exit(rc)
@@ -3585,9 +4041,11 @@ def cmd_callers(db_path: Path, symbol: str, as_json: bool, compact: bool):
         print("  (none)")
 
 def cmd_path(db_path: Path, src_q: str, dst_q: str, as_json: bool, compact: bool):
-    conn = G.open_db(db_path, create=False)
-    rc, res = G.find_shortest_path(conn, src_q, dst_q)
-    conn.close()
+    conn = G.open_db(db_path, create=False, read_only=True)
+    try:
+        rc, res = G.find_shortest_path(conn, src_q, dst_q)
+    finally:
+        conn.close()
     if rc != 0:
         if as_json:
             print(json.dumps(res, indent=2))
@@ -3609,9 +4067,11 @@ def cmd_path(db_path: Path, src_q: str, dst_q: str, as_json: bool, compact: bool
         print(f"  {h['from']} --[{h['rel']} | {h['confidence']}]--> {h['to']}  ({h['source_file']}:L{h['line']})")
 
 def cmd_explain(db_path: Path, target: str, as_json: bool, compact: bool):
-    conn = G.open_db(db_path, create=False)
-    rc, res = G.explain_target(conn, target)
-    conn.close()
+    conn = G.open_db(db_path, create=False, read_only=True)
+    try:
+        rc, res = G.explain_target(conn, target)
+    finally:
+        conn.close()
     if rc != 0:
         if as_json:
             print(json.dumps(res, indent=2))
@@ -3658,63 +4118,65 @@ def cmd_map(data: dict, db_path: Path, *, out_path: str, fmt: str, want_html: bo
     manifests = data.get("manifests") or {}
     csum = data.get("corpus_summary") or {}
 
-    conn = G.open_db(db_path, create=False) if db_path.is_file() else None
-    struct = G.analyze_graph_structure(conn) if conn else {}
-    app_data = S.build_codebase_appendix("", offline=True, include_symbols=False) if Path("PROJECT-MAP.md").is_file() else None
-    freshness = (app_data or {}).get("constituents") or {}
+    conn = G.open_db(db_path, create=False, read_only=True) if db_path.is_file() else None
+    try:
+        struct = G.analyze_graph_structure(conn) if conn else {}
+        app_data = S.build_codebase_appendix("", offline=True, include_symbols=False) if Path("PROJECT-MAP.md").is_file() else None
+        freshness = (app_data or {}).get("constituents") or {}
 
-    if want_html or fmt == "html":
-        if conn is None:
-            print("ERROR: SQLite code-index DB not found; run code-index build first.", file=sys.stderr)
-            sys.exit(1)
-        rendered = _viz().render_offline_html_explorer(conn, title="smort Codebase Explorer", appendix_data=app_data, struct_data=struct)
-        conn.close()
-        if out_path:
-            safe_out = S.safe_repo_path(out_path, Path.cwd().resolve(), allow_secret=False)
-            if safe_out is None:
-                print(f"ERROR: refusing to write --out '{out_path}' (outside repository root, .git/, or secret path).", file=sys.stderr)
-                sys.exit(2)
-            S.atomic_write_text(safe_out, rendered)
-            print(f"OK: wrote offline HTML codebase explorer to {out_path} ({len(files)} code files).")
-        else:
-            sys.stdout.write(rendered)
-        return
+        if want_html or fmt == "html":
+            if conn is None:
+                print("ERROR: SQLite code-index DB not found; run code-index build first.", file=sys.stderr)
+                sys.exit(1)
+            rendered = _viz().render_offline_html_explorer(conn, title="smort Codebase Explorer", appendix_data=app_data, struct_data=struct)
+            if out_path:
+                safe_out = S.safe_repo_path(out_path, Path.cwd().resolve(), allow_secret=False)
+                if safe_out is None:
+                    print(f"ERROR: refusing to write --out '{out_path}' (outside repository root, .git/, or secret path).", file=sys.stderr)
+                    sys.exit(2)
+                S.atomic_write_text(safe_out, rendered)
+                print(f"OK: wrote offline HTML codebase explorer to {out_path} ({len(files)} code files).")
+            else:
+                sys.stdout.write(rendered)
+            return
 
-    lang_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"files": 0, "loc": 0, "symbols": 0})
-    dir_stats: dict[str, dict] = defaultdict(lambda: {"files": 0, "loc": 0, "symbols": []})
-    total_loc, total_syms = 0, 0
-    for fp, info in sorted(files.items()):
-        ext = Path(fp).suffix.lower() or "(none)"
-        loc = int(info.get("loc") or 0)
-        syms = info.get("symbols") or []
-        total_loc += loc
-        total_syms += len(syms)
-        lang_stats[ext]["files"] += 1
-        lang_stats[ext]["loc"] += loc
-        lang_stats[ext]["symbols"] += len(syms)
-        dkey = Path(fp).parent.as_posix()
-        dir_stats[dkey]["files"] += 1
-        dir_stats[dkey]["loc"] += loc
-        for s in syms:
-            dir_stats[dkey]["symbols"].append({"file": fp, "line": int(s.get("line", 1)), "kind": s.get("kind", "sym"), "name": s.get("name", "")})
+        lang_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"files": 0, "loc": 0, "symbols": 0})
+        dir_stats: dict[str, dict] = defaultdict(lambda: {"files": 0, "loc": 0, "symbols": []})
+        total_loc, total_syms = 0, 0
+        for fp, info in sorted(files.items()):
+            ext = Path(fp).suffix.lower() or "(none)"
+            loc = int(info.get("loc") or 0)
+            syms = info.get("symbols") or []
+            total_loc += loc
+            total_syms += len(syms)
+            lang_stats[ext]["files"] += 1
+            lang_stats[ext]["loc"] += loc
+            lang_stats[ext]["symbols"] += len(syms)
+            dkey = Path(fp).parent.as_posix()
+            dir_stats[dkey]["files"] += 1
+            dir_stats[dkey]["loc"] += loc
+            for s in syms:
+                dir_stats[dkey]["symbols"].append({"file": fp, "line": int(s.get("line", 1)), "kind": s.get("kind", "sym"), "name": s.get("name", "")})
 
-    corpus_by_kind: dict[str, dict[str, int]] = {}
-    total_chunks = int(csum.get("chunks") or 0)
-    total_cfiles = sum((csum.get("kinds") or {}).values())
-    if conn is not None:
-        for r in conn.execute("SELECT kind, COUNT(*) AS fc FROM files WHERE skipped_reason = '' GROUP BY kind ORDER BY kind").fetchall():
-            cc = conn.execute("SELECT COUNT(*) FROM chunks WHERE kind = ?", (r["kind"],)).fetchone()[0]
-            corpus_by_kind[r["kind"]] = {"files": int(r["fc"]), "chunks": int(cc)}
-        total_chunks = sum(v["chunks"] for v in corpus_by_kind.values())
-        total_cfiles = sum(v["files"] for v in corpus_by_kind.values())
+        corpus_by_kind: dict[str, dict[str, int]] = {}
+        total_chunks = int(csum.get("chunks") or 0)
+        total_cfiles = sum((csum.get("kinds") or {}).values())
+        if conn is not None:
+            for r in conn.execute("SELECT kind, COUNT(*) AS fc FROM files WHERE skipped_reason = '' GROUP BY kind ORDER BY kind").fetchall():
+                cc = conn.execute("SELECT COUNT(*) FROM chunks WHERE kind = ?", (r["kind"],)).fetchone()[0]
+                corpus_by_kind[r["kind"]] = {"files": int(r["fc"]), "chunks": int(cc)}
+            total_chunks = sum(v["chunks"] for v in corpus_by_kind.values())
+            total_cfiles = sum(v["files"] for v in corpus_by_kind.values())
 
-    want_json = as_json or fmt == "json"
-    top_hubs = (struct.get("fan_in") or [])[:10]
-    cycles = find_runtime_cycles(data)
-    start_here = _viz().compute_start_here_order(conn, freshness, limit=10) if (conn and not compact) else []
-    mermaid_blk = _viz().render_mermaid_architecture(conn, freshness) if (conn and not compact and not want_json) else ""
-    if conn is not None:
-        conn.close()
+        want_json = as_json or fmt == "json"
+        top_hubs = (struct.get("fan_in") or [])[:10]
+        cycles = find_runtime_cycles(data)
+        start_here = _viz().compute_start_here_order(conn, freshness, limit=10) if (conn and not compact) else []
+        mermaid_blk = _viz().render_mermaid_architecture(conn, freshness) if (conn and not compact and not want_json) else ""
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
     sym_toc: list[dict] = []
     for dkey in sorted(dir_stats):
@@ -3867,15 +4329,26 @@ def cmd_corpus(
         return
 
     if sub == "refresh":
+        if not G.CORPUS_SLUG_RE.fullmatch(slug):
+            print(f"USAGE: invalid corpus name '{slug}'", file=sys.stderr)
+            sys.exit(2)
         dbp = G.corpus_db_path(slug)
         if not dbp.is_file():
             print(f"NOT FOUND: corpus '{slug}' does not exist.", file=sys.stderr)
             sys.exit(4)
-        conn = G.open_db(dbp, create=False)
-        meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
-        conn.close()
+        conn = G.open_db(dbp, create=False, read_only=True)
+        try:
+            meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta").fetchall()}
+        finally:
+            conn.close()
         src_dir_s = meta.get("source_dir", "")
-        ov_flag = allow_license or (meta.get("license_override") == "1")
+        ov_flag = allow_license
+        if not ov_flag and meta.get("license_override") == "1" and src_dir_s:
+            cur_p = Path(src_dir_s)
+            if not cur_p.is_symlink() and cur_p.is_dir():
+                cur_spdx, cur_cls = S.detect_spdx_license(cur_p.resolve())
+                if cur_spdx == meta.get("license_spdx") and cur_cls == meta.get("license_class"):
+                    ov_flag = True
         sub, rest = "index", ["index", slug, src_dir_s]
         allow_license = ov_flag
 
@@ -3907,6 +4380,12 @@ def cmd_corpus(
     if sub == "search":
         if len(rest) < 3:
             print("USAGE: code-index corpus search <name> <query> [--kind ...] [--file ...] [--top N]", file=sys.stderr)
+            sys.exit(2)
+        if top_n <= 0 or context_lines < 0 or budget <= 0:
+            print("USAGE: --top > 0, --context >= 0, --budget > 0 required", file=sys.stderr)
+            sys.exit(2)
+        if kind not in CORPUS_KINDS:
+            print(f"USAGE: --kind must be one of {', '.join(CORPUS_KINDS)}, got '{kind}'", file=sys.stderr)
             sys.exit(2)
         query = " ".join(rest[2:]).strip()
         rc, res = G.corpus_search_db(slug, query, kind=kind, file_glob=file_glob, top_n=top_n, context_lines=context_lines)
@@ -3989,12 +4468,21 @@ def main():
         )
         return
 
-    if args.cmd == "search" and (args.backend == "xerj" or (args.backend == "auto" and shutil.which("xerj")) or (args.accel == "xerj" and shutil.which("xerj"))):
+    if args.cmd == "search" and (args.backend == "xerj" or ((args.backend == "auto" or args.accel == "xerj") and shutil.which("xerj"))):
         q_xerj = " ".join(args.rest).strip()
         if not q_xerj:
             sys.exit(2)
-        _run_xerj_backend(q_xerj, kind=args.kind, file_glob=args.file_glob, top_n=args.top, budget=args.budget, as_json=args.json, compact=args.compact)
-        return
+        if args.top <= 0 or args.context < 0 or args.budget <= 0:
+            print("USAGE: --top > 0, --context >= 0, --budget > 0 required", file=sys.stderr)
+            sys.exit(2)
+        if args.kind not in CORPUS_KINDS:
+            print(f"USAGE: --kind must be one of {', '.join(CORPUS_KINDS)}, got '{args.kind}'", file=sys.stderr)
+            sys.exit(2)
+        if _run_xerj_backend(
+            q_xerj, kind=args.kind, file_glob=args.file_glob, top_n=args.top, budget=args.budget,
+            as_json=args.json, compact=args.compact, fail_safe=(args.backend != "xerj"),
+        ):
+            return
 
     roots = configured_roots(args.roots)
     cache_path = S.resolve_code_index_path(args.cache, args.worktree)

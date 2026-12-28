@@ -35,6 +35,15 @@ STALE_COUNT_STRINGS = (
     "All 22 Python files",
     "23 engine scripts",
     "24 scripts + 3 configs",
+    "44 artifacts",
+    "29 scripts/lib",
+    "`29` scripts/lib",
+    "count == 44",
+    "30-suite",
+    "30 suites",
+    "All 28 Python files",
+    "28 engine scripts",
+    "29 scripts/lib + 3 configs",
 )
 
 SUITE1_BANNED_STRINGS = (

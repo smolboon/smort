@@ -46,6 +46,23 @@ def load_manifest(path: str) -> dict:
         sys.exit(1)
     return data
 
+def _strip_balanced_parens(text: str) -> str:
+    s = (text or "").strip()
+    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            return s[1:-1].strip()
+    return s
+
 def parse_reply(reply: str, merge_codes: list[str], decision_codes: list[str]) -> dict:
     approvals: list[str] = []
     explicit_approvals: set[str] = set()
@@ -58,11 +75,11 @@ def parse_reply(reply: str, merge_codes: list[str], decision_codes: list[str]) -
 
     valid_m = set(merge_codes)
     valid_d = set(decision_codes)
-    clauses = [c.strip() for c in re.split(r"[;\n]+", reply or "") if c.strip()]
+    clauses = [c.strip() for c in re.split(r"[;\r\n]+", reply or "") if c.strip()]
     if not clauses:
         errors.append("empty owner reply (provide e.g. 'approve M0 M1; hold M2 (reason); D1 A')")
     for clause in clauses:
-        low = clause.lower()
+        low = re.sub(r"\s+", " ", clause.lower()).strip()
         if re.match(r"^approve\s+all$", low):
             approve_all = True
             continue
@@ -81,12 +98,13 @@ def parse_reply(reply: str, merge_codes: list[str], decision_codes: list[str]) -
                     if c not in approvals:
                         approvals.append(c)
             continue
-        # Supports multiple codes: 'hold M1 M2 (load test)' or 'reject M3, M4 schema'
-        m_hr = re.match(r"^(hold|reject)\s+((?:M\d+(?:[\s,]+|$))+)(?:\(([^)]*)\)|(.+))?$", clause, re.I)
+        # Supports multiple codes: 'hold M1 M2 (load test)', 'hold M1(reason)', or 'reject M3, M4 schema'
+        m_hr = re.match(r"^(hold|reject)\s+((?:M\d+(?:[\s,]+|(?=\()|$))+)(.*)$", clause, re.I)
         if m_hr:
             act = m_hr.group(1).lower()
             codes = [c.upper() for c in re.findall(r"\bM\d+\b", m_hr.group(2), re.I)]
-            reason = (m_hr.group(3) or m_hr.group(4) or "owner requested").strip()
+            raw_reason = (m_hr.group(3) or "").strip()
+            reason = _strip_balanced_parens(raw_reason) or "owner requested"
             for code in codes:
                 if code not in valid_m:
                     errors.append(f"unknown merge code '{code}' in '{clause}'")
@@ -100,11 +118,14 @@ def parse_reply(reply: str, merge_codes: list[str], decision_codes: list[str]) -
             dcode, choice = m_dec.group(1).upper(), m_dec.group(2).strip()
             if dcode not in valid_d:
                 errors.append(f"unknown decision code '{dcode}' (available: {', '.join(decision_codes) or 'none'})")
+            elif dcode in decisions and decisions[dcode].lower() != choice.lower():
+                errors.append(f"contradictory choices for decision '{dcode}' ('{decisions[dcode]}' vs '{choice}')")
             else:
                 decisions[dcode] = choice
             continue
         if low in ("pause", "freeze", "unfreeze", "resume", "ship release"):
-            toggles.append(low)
+            if low not in toggles:
+                toggles.append(low)
             continue
         errors.append(f"unrecognized reply clause: '{clause}'")
 
@@ -112,6 +133,11 @@ def parse_reply(reply: str, merge_codes: list[str], decision_codes: list[str]) -
         errors.append(f"contradictory actions for '{code}' (both hold and reject)")
     for code in sorted(explicit_approvals & (set(holds) | set(rejects))):
         errors.append(f"contradictory actions for '{code}' (explicitly approved and held/rejected)")
+    tset = set(toggles)
+    if {"freeze", "unfreeze"} <= tset:
+        errors.append("contradictory toggles (both freeze and unfreeze)")
+    if {"pause", "resume"} <= tset:
+        errors.append("contradictory toggles (both pause and resume)")
 
     if approve_all:
         approvals = [c for c in merge_codes if c not in holds and c not in rejects]
@@ -165,28 +191,29 @@ def write_adr_stub(dec_item: dict, choice: str, now_s: str) -> tuple[str, Path, 
     slug = re.sub(r"[^a-z0-9]+", "-", (dec_item.get("title") or dec_item["code"]).lower()).strip("-")[:40] or "decision"
     raw_tid = str(dec_item.get("task_id") or dec_item["code"])
     tid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_tid).strip(".-") or str(dec_item["code"])
-    ch_low = choice.strip().lower()
+    safe_choice = S.redact_secrets(S._UNICODE_NL_RE.sub(" ", choice).replace("`", "'").strip())
+    ch_low = safe_choice.lower()
     adr_status = "rejected" if re.match(r"^(?:reject|rejected|decline|declined|deny|denied|no)\b", ch_low) else "accepted"
     adr_dir = Path("docs/decisions")
     adr_dir.mkdir(parents=True, exist_ok=True)
     # Idempotency: avoid duplicate ADRs on re-run for the same (task_id, slug, choice)
     suffix = f"-{tid}-{slug}.md"
-    for existing in sorted(adr_dir.glob("D-*.md")):
+    for existing in sorted(p for p in adr_dir.iterdir() if p.is_file() and re.match(r"^D-\d+", p.name, re.I) and p.name.endswith(".md")):
         if existing.name.endswith(suffix):
             etxt = existing.read_text(encoding="utf-8", errors="replace")
-            if f"- **Decision:** `{choice}`" in etxt:
+            if f"- **Decision:** `{safe_choice}`" in etxt:
                 m_id = re.match(r"^(D-\d+)", existing.name, re.I)
-                return (m_id.group(1) if m_id else existing.stem), existing, False, adr_status
+                return (m_id.group(1).upper() if m_id else existing.stem), existing, False, adr_status
     adr_id = allocate_next_adr_id(adr_dir)
     out = adr_dir / f"{adr_id}-{tid}-{slug}.md"
     action_label = "rejected at Owner Availability Slot" if adr_status == "rejected" else "approved at Owner Availability Slot"
     S.atomic_write_text(
         out,
-        f"# {adr_id} ({tid}, slot {dec_item['code']}): {dec_item.get('title', 'Slot Decision')}\n\n"
+        f"# {adr_id} ({tid}, slot {dec_item['code']}): {S.redact_secrets(str(dec_item.get('title', 'Slot Decision')))}\n\n"
         f"- **Date:** {now_s}\n"
         f"- Status: {adr_status}\n"
-        f"- **Decision:** `{choice}` ({action_label})\n"
-        f"- **Reason / Context:** {dec_item.get('approval_reason', 'Owner slot decision')}\n",
+        f"- **Decision:** `{safe_choice}` ({action_label})\n"
+        f"- **Reason / Context:** {S.redact_secrets(str(dec_item.get('approval_reason', 'Owner slot decision')))}\n",
     )
     return adr_id, out, True, adr_status
 
@@ -204,6 +231,20 @@ def _is_m0_bookkeeping_only(path: str, allow_immutable: bool = False) -> bool:
     if allow_immutable and S.is_policy_or_immutable(path):
         return True
     return False
+
+def _task_claimants_on_refs(tid: str, *refs: str) -> str:
+    seen: list[str] = []
+    for ref in refs:
+        if not ref or not tid:
+            continue
+        _, tfm, _ = S.read_task_on_ref(ref, tid)
+        if not tfm:
+            continue
+        for part in str(tfm.get("claim", "")).split(","):
+            c = part.strip()
+            if c and c.lower() != "none" and c.lower() not in {x.lower() for x in seen}:
+                seen.append(c)
+    return ", ".join(seen)
 
 def _verify_m0_constituents(
     target_ref: str,
@@ -230,8 +271,34 @@ def _verify_m0_constituents(
         c_sha = parts[0]
         parents = parts[1:]
         if len(parents) >= 2:
-            # Merge commit (e.g. smort-integrate --no-ff): second parent must carry valid attestation note!
             p1, p2 = parents[0], parents[1]
+            # Check if the merge commit itself carries an attestation note (covers evil/conflict/octopus merges explicitly attested)
+            c_note = S.read_verify_note(c_sha)
+            if c_note:
+                ctid = str(c_note.get("task") or "").strip()
+                c_claim = _task_claimants_on_refs(ctid, p1, c_sha, target_sha)
+                ok_c, err_c, vc_note = S.verify_attestation(
+                    c_sha,
+                    ctid,
+                    expected_approval="A0",
+                    base_ref=p1,
+                    main_ref=main_ref,
+                    enforce_policy=True,
+                    target_ref=target_sha,
+                    claimant=c_claim,
+                    require_note=True,
+                )
+                if not ok_c:
+                    return f"M0 merge commit {c_sha[:10]} ({ctid}) failed attestation: {err_c}"
+                bmsg = S.blocking_findings_for_item({"task_id": ctid}, p1, c_sha, note=vc_note)
+                if bmsg:
+                    return f"M0 merge commit {ctid}: {bmsg}"
+                if ctid and vc_note is not None:
+                    attested_tasks[ctid] = (c_sha, vc_note)
+                continue
+            if len(parents) > 2:
+                return f"M0 octopus merge commit {c_sha[:10]} ({len(parents)} parents) is unattested (refusing unverified multi-parent merge)"
+            # Merge commit (e.g. smort-integrate --no-ff): second parent must carry valid A0 attestation note!
             note = S.read_verify_note(p2)
             if not note:
                 # Check if merge actually introduced non-bookkeeping code files
@@ -240,14 +307,29 @@ def _verify_m0_constituents(
                 if code_cf:
                     return f"M0 merge commit {c_sha[:10]} (parent {p2[:10]}) lacks refs/notes/smort-verify attestation for code change(s): {', '.join(code_cf[:5])}"
                 continue
+            # Guard against evil merges that inject unverified code changes beyond the clean merge of (p1, p2)!
+            mt_clean = subprocess.run(["git", "merge-tree", "--write-tree", p1, p2], capture_output=True, text=True)
+            if mt_clean.returncode != 0:
+                return f"M0 merge commit {c_sha[:10]} resolved merge conflicts without an attestation note on {c_sha[:10]}"
+            clean_tree = mt_clean.stdout.splitlines()[0].strip() if mt_clean.stdout else ""
+            if clean_tree:
+                ev_diff, ev_err = S.git_diff_names(clean_tree, c_sha, three_dot=False)
+                if ev_err:
+                    return f"M0 evil-merge check failed on {c_sha[:10]}: {ev_err}"
+                evil_code = [p for p in ev_diff if not _is_m0_bookkeeping_only(p, allow_immutable=allow_immutable)]
+                if evil_code:
+                    return f"M0 merge commit {c_sha[:10]} modified code beyond attested parent {p2[:10]}: {', '.join(evil_code[:5])}"
             ntid = str(note.get("task") or "").strip()
+            p2_claim = _task_claimants_on_refs(ntid, p1, p2, target_sha)
             ok_a, err_a, v_note = S.verify_attestation(
                 p2,
                 ntid,
+                expected_approval="A0",
                 base_ref=p1,
                 main_ref=main_ref,
                 enforce_policy=True,
                 target_ref=target_sha,
+                claimant=p2_claim,
                 require_note=True,
             )
             if not ok_a:
@@ -258,7 +340,7 @@ def _verify_m0_constituents(
             if ntid and v_note is not None:
                 attested_tasks[ntid] = (p2, v_note)
         else:
-            # Direct non-merge commit on smort/dev: allow bookkeeping-only commits; require attestation on code commits!
+            # Direct non-merge commit on smort/dev: allow bookkeeping-only commits; require A0 attestation on code commits!
             p1 = parents[0] if parents else ""
             if p1:
                 cf, _ = S.git_diff_names(p1, c_sha)
@@ -274,13 +356,16 @@ def _verify_m0_constituents(
                     "(stage A0 work via smort-verify + smort-integrate or pass --allow-unverified)"
                 )
             ntid = str(note.get("task") or "").strip()
+            c_claim = _task_claimants_on_refs(ntid, p1 or target_sha, c_sha, target_sha)
             ok_a, err_a, v_note = S.verify_attestation(
                 c_sha,
                 ntid,
+                expected_approval="A0",
                 base_ref=p1 or target_sha,
                 main_ref=main_ref,
                 enforce_policy=True,
                 target_ref=target_sha,
+                claimant=c_claim,
                 require_note=True,
             )
             if not ok_a:
@@ -316,18 +401,21 @@ def _dep_covered_by_accepted_adr_on_ref(dep: str, ref: str) -> bool:
     dep_low = dep.strip().lower()
     if not dep_low:
         return False
+    pkg_low = dep_low.rsplit(":", 1)[-1].strip()
+    pkg_re = re.compile(rf"(?<![a-z0-9_@.-]){re.escape(pkg_low)}(?![a-z0-9_.-])") if pkg_low else None
     res = subprocess.run(["git", "ls-tree", "-r", "--name-only", ref, "--", "docs/decisions/"], capture_output=True, text=True)
     if res.returncode != 0:
         return False
     for line in res.stdout.splitlines():
         p = line.strip()
         bn = Path(p).name
-        m = re.match(r"^(D-\d{3,})(?:[-.]|$)", bn)
+        m = re.match(r"^(D-\d{3,})(?:[-.]|$)", bn, re.I)
         if not m or not bn.endswith(".md"):
             continue
-        did = m.group(1)
+        did = m.group(1).upper()
         if S.decision_status(did, ref=ref) == "accepted":
-            if dep_low in S.git_show_text(ref, p).lower():
+            txt_low = S.git_show_text(ref, p).lower()
+            if dep_low in txt_low or (pkg_re is not None and pkg_re.search(txt_low)):
                 return True
     return False
 
@@ -355,6 +443,8 @@ def check_pin_and_attestation(
     if not allow_head_moved:
         if not pinned_sha:
             return f"{item['code']} ({item.get('task_id') or source_ref}): missing head_sha TOCTOU pin in manifest", "", None
+        if not re.fullmatch(r"[0-9a-f]{40}", pinned_sha):
+            return f"{item['code']} ({item.get('task_id') or source_ref}): invalid head_sha TOCTOU pin '{pinned_sha}' (expected exact 40-char lowercase hex SHA)", "", None
         if not source_ref or not S.ref_exists(source_ref):
             return f"{item['code']}: source ref '{source_ref}' not fetched locally; run git fetch origin", "", None
         live_sha = S.rev_sha(source_ref)
@@ -368,7 +458,7 @@ def check_pin_and_attestation(
         effective_sha = pinned_sha
     else:
         effective_sha = (S.rev_sha(source_ref) if (source_ref and S.ref_exists(source_ref)) else "") or (
-            pinned_sha if (pinned_sha and S.ref_exists(pinned_sha)) else ""
+            S.rev_sha(pinned_sha) if (pinned_sha and S.ref_exists(pinned_sha)) else ""
         )
 
     if not effective_sha or not S.ref_exists(effective_sha):
@@ -414,7 +504,13 @@ def check_pin_and_attestation(
         unapproved_deps = [d for d in m0_deps if not _dep_covered_by_accepted_adr_on_ref(d, target_ref)]
         if unapproved_deps:
             return f"{item['code']} ({source_ref}): M0 staging adds unapproved runtime dependency(ies): {', '.join(unapproved_deps)} (requires A1 PR or accepted ADR)", "", None
-    sym_hits = S.check_symlinks_and_gitlinks(target_ref, effective_sha, dnt=dnt)
+    sym_hits = S.check_symlinks_and_gitlinks(
+        target_ref,
+        effective_sha,
+        dnt=dnt,
+        sens=(sens if (kind == "m0-staging" and not allow_immutable) else None),
+        approval=("A0" if (kind == "m0-staging" and not allow_immutable) else ""),
+    )
     if sym_hits:
         return f"{item['code']} ({item.get('task_id') or source_ref}): symlink/gitlink violation(s): {'; '.join(sym_hits)}", "", None
     h_hits, h_err = S.scan_commit_history_secrets(target_ref, effective_sha, skip_files=S.SKIP_SECRET_SCAN_FILES)
@@ -448,20 +544,24 @@ def check_pin_and_attestation(
             unmet = [d for d in unmet if S.decision_status(d, ref=task_base_ref) != "accepted"]
         if unmet:
             return f"{item['code']} ({tid or source_ref}): unmet ADR prerequisite(s): {', '.join(unmet)}", "", None
-        # Check A1 touch_set containment on task's own diff (unless --allow-immutable)
+        # Check A1 touch_set containment (and symlink touch_set escapes) on task's own diff (unless --allow-immutable)
         patterns = S.as_list(auth_fm.get("touch_set"))
         if not allow_immutable and patterns:
             a1_diff, a1_derr = S.git_diff_names(task_base_ref, effective_sha)
-            if not a1_derr:
-                allowed_ev = f"verify/events/{tid}.jsonl"
-                outside: list[str] = []
-                for f in a1_diff:
-                    if f == task_rel or f == allowed_ev or f.startswith(("handoffs/", "verify/lessons/")) or (f.startswith("changes/") and S.task_file_matches(f, tid)):
-                        continue
-                    if not any(S.matches_glob(f, pat) for pat in patterns):
-                        outside.append(f)
-                if outside:
-                    return f"{item['code']} ({tid or source_ref}): outside touch_set: {', '.join(outside[:5])}", "", None
+            if a1_derr:
+                return f"{item['code']} ({tid or source_ref}): unable to inspect A1 touch_set diff: {a1_derr}", "", None
+            allowed_ev = f"verify/events/{tid}.jsonl"
+            outside: list[str] = []
+            for f in a1_diff:
+                if f == task_rel or f == allowed_ev or f.startswith(("handoffs/", "verify/lessons/")) or (f.startswith("changes/") and S.task_file_matches(f, tid)):
+                    continue
+                if not any(S.matches_glob(f, pat) for pat in patterns):
+                    outside.append(f)
+            if outside:
+                return f"{item['code']} ({tid or source_ref}): outside touch_set: {', '.join(outside[:5])}", "", None
+            a1_sym_hits = S.check_symlinks_and_gitlinks(task_base_ref, effective_sha, dnt=dnt, touch_set=patterns)
+            if a1_sym_hits:
+                return f"{item['code']} ({tid or source_ref}): symlink/gitlink violation(s): {'; '.join(a1_sym_hits)}", "", None
         if not allow_unverified:
             auth_claim = str((base_fm or {}).get("claim", "")).strip()
             if not auth_claim or auth_claim.lower() == "none":
@@ -486,22 +586,43 @@ def check_pin_and_attestation(
                     if bmsg:
                         return f"{item['code']} ({tid or source_ref}): {bmsg}", "", att_note
                 return f"{item['code']} ({tid or source_ref}): {att_err}", "", att_note
-            # Cross-task contract invalidation if target_sha contains commits beyond note.base_sha (skip if already merged / idempotent no-op)
+            # Cross-task contract invalidation if target_sha (or co-approved M0 dev_base_ref) advanced beyond note.base_sha
             note_base = str((att_note or {}).get("base_sha") or "").strip()
-            if note_base and note_base != target_sha and not allow_stale_base:
-                tgt_behind_note = subprocess.run(["git", "merge-base", "--is-ancestor", target_sha, note_base], capture_output=True).returncode == 0
+            if note_base and not allow_stale_base:
                 already_merged = subprocess.run(["git", "merge-base", "--is-ancestor", effective_sha, target_sha], capture_output=True).returncode == 0
-                if not tgt_behind_note and not already_merged:
-                    a1_files, _ = S.git_diff_names(task_base_ref, effective_sha)
-                    ci_res = S.check_contract_invalidation(note_base, target_sha, a1_files)
-                    if ci_res.get("invalidated"):
-                        reasons = "; ".join(ci_res.get("reasons") or ["contract/affected files changed on target"])
-                        return (
-                            f"{item['code']} ({tid or source_ref}): CROSS-TASK CONTRACT INVALIDATION "
-                            f"(verified at {note_base[:10]}, target now {target_sha[:10]}): {reasons} — rebase and re-verify (or pass --allow-stale-base)",
-                            "",
-                            att_note,
-                        )
+                if not already_merged:
+                    check_targets: list[tuple[str, str]] = []
+                    if note_base != target_sha:
+                        check_targets.append(("target", target_sha))
+                    if m0_approved and dev_base_ref and S.ref_exists(dev_base_ref):
+                        dev_sha = S.rev_sha(dev_base_ref)
+                        if dev_sha and dev_sha != note_base and dev_sha != target_sha:
+                            check_targets.append(("M0 staging", dev_sha))
+                    if check_targets:
+                        if not S.rev_sha(note_base):
+                            return (
+                                f"{item['code']} ({tid or source_ref}): CROSS-TASK CONTRACT INVALIDATION: "
+                                f"attestation base_sha '{note_base[:12]}' unavailable locally — fetch full history or re-verify (or pass --allow-stale-base)",
+                                "",
+                                att_note,
+                            )
+                        a1_files, a1_ci_err = S.git_diff_names(task_base_ref, effective_sha)
+                        if a1_ci_err:
+                            return f"{item['code']} ({tid or source_ref}): contract invalidation diff failed: {a1_ci_err}", "", att_note
+                        idx_p = S.find_existing_code_index_path() or Path("verify/code-index.json")
+                        for lbl, chk_sha in check_targets:
+                            chk_behind_note = subprocess.run(["git", "merge-base", "--is-ancestor", chk_sha, note_base], capture_output=True).returncode == 0
+                            if chk_behind_note:
+                                continue
+                            ci_res = S.check_contract_invalidation(note_base, chk_sha, a1_files, code_index_path=idx_p)
+                            if ci_res.get("invalidated"):
+                                reasons = "; ".join(ci_res.get("reasons") or ["contract/affected files changed on target"])
+                                return (
+                                    f"{item['code']} ({tid or source_ref}): CROSS-TASK CONTRACT INVALIDATION "
+                                    f"(verified at {note_base[:10]}, {lbl} now {chk_sha[:10]}): {reasons} — rebase and re-verify (or pass --allow-stale-base)",
+                                    "",
+                                    att_note,
+                                )
     block_msg = S.blocking_findings_for_item(item, task_base_ref, effective_sha, note=att_note)
     if block_msg:
         return f"{item['code']} ({item.get('task_id') or source_ref}): {block_msg}", "", att_note
@@ -692,6 +813,8 @@ def main():
                 if mt2.returncode == 1:
                     c_lines = [l.strip() for l in mt2.stdout.splitlines() if "CONFLICT" in l]
                     conflict_errs.append(f"{c1} vs {c2} (both -> {tgt_b}): {'; '.join(c_lines[:3] or ['pairwise conflict'])}")
+                elif mt2.returncode != 0:
+                    conflict_errs.append(f"{c1} vs {c2} merge-tree error: {mt2.stderr.strip()}")
     if conflict_errs:
         print("SLOT-APPLY BLOCKED (MERGE CONFLICT PRE-FLIGHT):\n  " + "\n  ".join(conflict_errs), file=sys.stderr)
         sys.exit(1)
@@ -724,8 +847,23 @@ def main():
     merged_a1_items: list[tuple[str, str]] = []
     m0_merged = False
     default_target_branch = S.strip_origin(manifest.get("main") or S.resolve_main_ref() or "main")
+    created_untracked: list[Path] = []
+    created_bk_branch = ""
+    bk_return_branch = ""
 
     def _rollback_unpushed() -> None:
+        subprocess.run(["git", "reset", "--hard", "HEAD"], capture_output=True)
+        for up in created_untracked:
+            try:
+                if up.exists():
+                    up.unlink()
+            except OSError:
+                pass
+        created_untracked.clear()
+        if created_bk_branch:
+            if bk_return_branch and S.ref_exists(bk_return_branch):
+                subprocess.run(["git", "checkout", bk_return_branch], capture_output=True)
+            subprocess.run(["git", "branch", "-D", created_bk_branch], capture_output=True)
         for tb, old_sha in pre_slot_sha.items():
             if tb in pushed_branches or not old_sha:
                 continue
@@ -783,7 +921,14 @@ def main():
         or bool(parsed["toggles"])
     )
     slot_bk_branch = f"smort/slot-{ts_slug}" if args.bookkeeping_pr else ""
+    if slot_bk_branch and S.ref_exists(slot_bk_branch):
+        n_bk = 2
+        while S.ref_exists(f"{slot_bk_branch}-{n_bk}"):
+            n_bk += 1
+        slot_bk_branch = f"{slot_bk_branch}-{n_bk}"
     bk_base_branch = touched_targets[0] if touched_targets else default_target_branch
+    slot_ev_path = Path("verify/events/slot.jsonl")
+    slot_ev_existed = slot_ev_path.exists()
     if rc == 0:
         if do_exec and needs_bookkeeping:
             if bk_base_branch:
@@ -800,7 +945,17 @@ def main():
                         print(f"ERROR: git checkout -b {slot_bk_branch} failed: {cb.stderr.strip()}", file=sys.stderr)
                         rc = 1
                         _rollback_unpushed()
+                    else:
+                        created_bk_branch = slot_bk_branch
+                        bk_return_branch = bk_base_branch
+                slot_ev_existed = slot_ev_path.exists()
         if rc == 0 and do_exec:
+            def _track_slot_ev(ev_written) -> None:
+                if ev_written and slot_ev_path.is_file():
+                    if not slot_ev_existed and slot_ev_path not in created_untracked:
+                        created_untracked.append(slot_ev_path)
+                    bookkeeping_paths.append(slot_ev_path.as_posix())
+
             # 1) M0 merge: transition all staged A0 tasks on main -> status: merged (stamping merged_at) + emit slot_applied event
             if m0_merged:
                 promoted_m0: list[str] = []
@@ -822,25 +977,23 @@ def main():
                     ok=True, rc=0, reason=f"slot:{results['slot']}:m0",
                     extra={"approval": "A0", "kind": "m0-staging", "promoted_tasks": promoted_m0}, shard="slot",
                 )
-                if ev_m0 and Path("verify/events/slot.jsonl").is_file():
-                    bookkeeping_paths.append("verify/events/slot.jsonl")
+                _track_slot_ev(ev_m0)
 
-            # 2) Merged A1 tasks: stamp status: merged, merged_at, and sync --notes-only verified_by/verified_code_hash
+            # 2) Merged A1 tasks: stamp status: merged, merged_at, and sync authoritative verified_* fields from Git Note
             for code_a1, tid in merged_a1_items:
                 tf = S.find_task_file(tid)
                 if tf:
                     raw_t = tf.read_text(encoding="utf-8", errors="replace")
-                    tfm = S.parse_fm(raw_t, tf.as_posix())
                     updates = {"status": "merged", "merged_at": now_iso}
                     anote = verified_notes.get(code_a1)
                     if isinstance(anote, dict):
-                        if not str(tfm.get("verified_by", "")).strip() and anote.get("verifier"):
+                        if anote.get("verifier"):
                             updates["verified_by"] = str(anote["verifier"])
-                        if not str(tfm.get("verified_code_hash", "")).strip() and anote.get("verified_code_hash"):
+                        if anote.get("verified_code_hash"):
                             updates["verified_code_hash"] = str(anote["verified_code_hash"])
-                        if not str(tfm.get("verified_at", "")).strip() and anote.get("verified_at"):
+                        if anote.get("verified_at"):
                             updates["verified_at"] = str(anote["verified_at"])
-                        if not str(tfm.get("verified_mode", "")).strip() and anote.get("mode"):
+                        if anote.get("mode"):
                             updates["verified_mode"] = str(anote["mode"])
                     upd_t = S.update_frontmatter(raw_t, updates)
                     upd_t = S.append_task_log_entry(upd_t, f"merged via availability slot ({results['slot']})")
@@ -851,8 +1004,7 @@ def main():
                     "slot_applied", task=tid, lane="integration", branch=bk_base_branch, sha=S.rev_sha("HEAD"),
                     ok=True, rc=0, reason=f"slot:{results['slot']}", extra={"approval": "A1"}, shard="slot",
                 )
-                if ev_s and Path("verify/events/slot.jsonl").is_file():
-                    bookkeeping_paths.append("verify/events/slot.jsonl")
+                _track_slot_ev(ev_s)
 
             # 3) Held items: awaiting-slot -> parked (held: <reason>)
             for hcode, hreason in parsed["holds"].items():
@@ -871,8 +1023,7 @@ def main():
                     "slot_applied", task=htid or hcode, lane="integration", branch=bk_base_branch, sha=S.rev_sha("HEAD"),
                     ok=True, rc=0, reason=f"hold:{clean_r}", extra={"code": hcode, "action": "hold"}, shard="slot",
                 )
-                if ev_h and Path("verify/events/slot.jsonl").is_file():
-                    bookkeeping_paths.append("verify/events/slot.jsonl")
+                _track_slot_ev(ev_h)
 
             # 4) Rejected items: status -> rejected
             for rcode, rreason in parsed["rejects"].items():
@@ -891,8 +1042,7 @@ def main():
                     "slot_applied", task=rtid or rcode, lane="integration", branch=bk_base_branch, sha=S.rev_sha("HEAD"),
                     ok=True, rc=0, reason=f"reject:{clean_r}", extra={"code": rcode, "action": "reject"}, shard="slot",
                 )
-                if ev_r and Path("verify/events/slot.jsonl").is_file():
-                    bookkeeping_paths.append("verify/events/slot.jsonl")
+                _track_slot_ev(ev_r)
 
         if rc == 0:
             for dcode, choice in parsed["decisions"].items():
@@ -902,6 +1052,7 @@ def main():
                 elif do_exec:
                     adr_id, adr, created, adr_status = write_adr_stub(ditem, choice, now_s)
                     if created:
+                        created_untracked.append(adr)
                         bookkeeping_paths.append(adr.as_posix())
                     # Update decided needs-approval task status cleanly
                     dtid = str(ditem.get("task_id") or "")
@@ -922,8 +1073,7 @@ def main():
                         ok=True, rc=0, reason=f"decision:{adr_id}:{adr_status}",
                         extra={"code": dcode, "adr_id": adr_id, "choice": choice, "status": adr_status}, shard="slot",
                     )
-                    if ev_d and Path("verify/events/slot.jsonl").is_file():
-                        bookkeeping_paths.append("verify/events/slot.jsonl")
+                    _track_slot_ev(ev_d)
                     results["decisions"].append({"code": dcode, "adr_id": adr_id, "status": adr_status, "choice": choice, "detail": f"{'wrote' if created else 'already recorded'} {adr.as_posix()}"})
                 else:
                     results["decisions"].append({"code": dcode, "choice": choice, "detail": f"Would write sequential ADR in docs/decisions/ for {dcode} ({ditem.get('task_id')})"})
@@ -937,14 +1087,13 @@ def main():
                         "slot_applied", task="slot-toggle", lane="integration", branch=bk_base_branch, sha=S.rev_sha("HEAD"),
                         ok=True, rc=0, reason=f"toggle:{tog}", extra={"toggle": tog, "changed": changed}, shard="slot",
                     )
-                    if ev_t and Path("verify/events/slot.jsonl").is_file():
-                        bookkeeping_paths.append("verify/events/slot.jsonl")
+                    _track_slot_ev(ev_t)
                     results["toggles"].append({"toggle": tog, "detail": detail_t})
                 else:
                     results["toggles"].append({"toggle": tog, "detail": f"Would apply '{tog}' to PROGRAM.md"})
 
             if rc == 0 and do_exec and any_task_updated and Path("TASKS.md").is_file() and Path("scripts/verify/tasks-index").is_file():
-                ti = subprocess.run([sys.executable, "scripts/verify/tasks-index"], capture_output=True, text=True)
+                ti = subprocess.run([sys.executable, "-B", "scripts/verify/tasks-index"], capture_output=True, text=True)
                 if ti.returncode != 0:
                     print(f"ERROR: tasks-index refresh failed: {ti.stderr.strip() or ti.stdout.strip()}", file=sys.stderr)
                     rc = 1
@@ -964,16 +1113,19 @@ def main():
                     if cm.returncode != 0:
                         print(f"ERROR: slot bookkeeping commit failed: {cm.stderr.strip() or cm.stdout.strip()} (rolling back)", file=sys.stderr)
                         rc = 1
-                        if args.bookkeeping_pr and slot_bk_branch:
-                            subprocess.run(["git", "checkout", bk_base_branch], capture_output=True)
-                            subprocess.run(["git", "branch", "-D", slot_bk_branch], capture_output=True)
                         _rollback_unpushed()
                     else:
+                        created_untracked.clear()
                         cur_br = S.current_branch()
                         if args.bookkeeping_pr:
                             results["bookkeeping_pr_branch"] = slot_bk_branch
                         elif cur_br and cur_br not in touched_targets:
                             touched_targets.append(cur_br)
+            if rc == 0 and do_exec and args.bookkeeping_pr and created_bk_branch and not results.get("bookkeeping_pr_branch"):
+                # Nothing changed to commit on bookkeeping branch; clean up unused branch instead of stranding repo
+                if bk_return_branch and S.ref_exists(bk_return_branch):
+                    subprocess.run(["git", "checkout", bk_return_branch], capture_output=True)
+                subprocess.run(["git", "branch", "-D", created_bk_branch], capture_output=True)
 
     if rc == 0 and do_exec and args.bookkeeping_pr and results.get("bookkeeping_pr_branch"):
         if args.push and not args.offline and S.has_origin():
@@ -1001,7 +1153,7 @@ def main():
                 results["bookkeeping_pr_note"] = f"gh CLI not found; open PR manually: gh pr create --base {bk_base_branch} --head {slot_bk_branch}"
         else:
             results["bookkeeping_pr_note"] = f"Local bookkeeping branch '{slot_bk_branch}' ready; push & open PR: git push -u origin {slot_bk_branch} && gh pr create --base {bk_base_branch} --head {slot_bk_branch}"
-    elif rc == 0 and do_exec and args.push and touched_targets:
+    elif rc == 0 and do_exec and args.push and not args.bookkeeping_pr and touched_targets:
         env = {**os.environ, "SMORT_ALLOW_MAIN_PUSH": "1"}
         for tb in touched_targets:
             pr = subprocess.run(["git", "push", "origin", tb], capture_output=True, text=True, env=env)

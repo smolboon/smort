@@ -30,12 +30,16 @@ def touch_overlap(pats_a: list[str], pats_b: list[str]) -> list[str]:
 def has_touch_overlap(pats_a: list[str], pats_b: list[str]) -> bool:
     return any(S.patterns_overlap(a, b) for a in pats_a for b in pats_b)
 
+def _nat_id_key(tid: str) -> tuple:
+    """Natural ID sort key: T-2 < T-10 < T-100 without concatenating separate digit runs."""
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", str(tid or "")))
+
 def _mermaid_node_id(raw: str) -> str:
     nid = re.sub(r"[^A-Za-z0-9_]", "_", str(raw or ""))
     return f"N_{nid}" if (not nid or nid[0].isdigit()) else nid
 
-def check_cycles(tasks: dict):
-    """Iterative Tarjan SCC cycle detector reporting true cycle members only (never innocent downstream nodes)."""
+def find_cycle_nodes(tasks: dict) -> set[str]:
+    """Iterative Tarjan SCC cycle detector returning true cycle members only (never innocent upstream/downstream nodes)."""
     adj: dict[str, list[str]] = {tid: [] for tid in tasks}
     for tid, t in tasks.items():
         for dep in S.parse_task_deps(t):
@@ -48,14 +52,14 @@ def check_cycles(tasks: dict):
     stack: list[str] = []
     cycle_nodes: set[str] = set()
 
-    for start in sorted(tasks):
+    for start in sorted(tasks, key=_nat_id_key):
         if start in indices:
             continue
         indices[start] = lowlink[start] = index_counter
         index_counter += 1
         stack.append(start)
         on_stack.add(start)
-        frames: list[tuple[str, list[str], int]] = [(start, sorted(set(adj[start])), 0)]
+        frames: list[tuple[str, list[str], int]] = [(start, sorted(set(adj[start]), key=_nat_id_key), 0)]
         while frames:
             u, nbrs, idx = frames[-1]
             if idx < len(nbrs):
@@ -66,7 +70,7 @@ def check_cycles(tasks: dict):
                     index_counter += 1
                     stack.append(v)
                     on_stack.add(v)
-                    frames.append((v, sorted(set(adj[v])), 0))
+                    frames.append((v, sorted(set(adj[v]), key=_nat_id_key), 0))
                 elif v in on_stack:
                     lowlink[u] = min(lowlink[u], indices[v])
             else:
@@ -84,11 +88,22 @@ def check_cycles(tasks: dict):
                             break
                     if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj[scc[0]]):
                         cycle_nodes.update(scc)
+    return cycle_nodes
+
+def check_cycles(tasks: dict):
+    cycle_nodes = find_cycle_nodes(tasks)
     if cycle_nodes:
-        sys.exit(f"ERROR: dependency cycle detected in tasks: {', '.join(sorted(cycle_nodes))}")
+        sys.exit(f"ERROR: dependency cycle detected in tasks: {', '.join(sorted(cycle_nodes, key=_nat_id_key))}")
 
 def overlay_live_branches(tasks: dict, base: str, stale_hours: float, archived: set[str] | None = None, local_only: bool = False):
     live_active, stale, malformed = {}, [], []
+    # Fast path when caller already memoized _known_branch_refs and zero matching smort/T-* refs exist
+    if hasattr(S, "_git_memo_get") and hasattr(S, "_GIT_MEMO_MISS"):
+        cached_refs = S._git_memo_get("_known_branch_refs", ())
+        if cached_refs is not S._GIT_MEMO_MISS and isinstance(cached_refs, (set, list, tuple)):
+            prefixes = ("smort/T-",) if local_only else ("smort/T-", "origin/smort/T-")
+            if not any(str(r).startswith(prefixes) for r in cached_refs):
+                return live_active, stale, malformed
     arch_set = archived or set()
     for m in S.inspect_live_task_branches(base, with_diff_files=True, with_diff_lines=False, local_only=local_only):
         tid, ref, age_h = m["tid"], m["ref"], m["age_h"]
@@ -107,6 +122,7 @@ def overlay_live_branches(tasks: dict, base: str, stale_hours: float, archived: 
                     td = S.parse_fm(m["blob"], m["spec"], require=True)
                     branch_touch = S.as_list(td.get("touch_set"))
                     br_status = _scalar(td, "status").lower()
+                    br_id = _scalar(td, "id")
                     if base_t:
                         # Keep base authoritative for priority, approval, lane, constituents, depends_on, and touch_set!
                         merged_t = dict(base_t)
@@ -124,7 +140,12 @@ def overlay_live_branches(tasks: dict, base: str, stale_hours: float, archived: 
                             merged_t["pr"] = _scalar(td, "pr")
                         tasks[tid] = merged_t
                     else:
-                        if br_status in FORBIDDEN_UNMERGED_STATES:
+                        if not br_id or br_id != tid:
+                            malformed.append((tid, ref, f"task id '{br_id or 'missing'}' does not match branch '{tid}'"))
+                            is_bad = True
+                            td["id"] = tid
+                            td["status"] = "malformed"
+                        elif br_status in FORBIDDEN_UNMERGED_STATES:
                             malformed.append((tid, ref, f"unmerged branch claims terminal status '{br_status}'"))
                             is_bad = True
                             td["status"] = "malformed"
@@ -148,11 +169,9 @@ def overlay_live_branches(tasks: dict, base: str, stale_hours: float, archived: 
     return live_active, stale, malformed
 
 def claim_rank(tid: str, t: dict) -> tuple:
-    num = int(re.sub(r"\D", "", tid) or 999999)
-    return (PRIO_ORDER.get(_scalar(t, "priority", "P3").upper(), 9), num, tid)
+    return (PRIO_ORDER.get(_scalar(t, "priority", "P3").upper(), 9), _nat_id_key(tid), tid)
 
 def next_rank(tid: str, t: dict, build_order: dict[str, int], dep_counts: dict[str, int]) -> tuple:
-    num = int(re.sub(r"\D", "", tid) or 999999)
     consts = S.as_list(t.get("constituents"))
     b_ord = min((build_order.get(c, 999) for c in consts), default=999)
     est_raw = _scalar(t, "estimate", "M").upper()
@@ -163,7 +182,7 @@ def next_rank(tid: str, t: dict, build_order: dict[str, int], dep_counts: dict[s
         b_ord,
         -dep_counts.get(tid, 0),
         EST_ORDER.get(est_key, 1),
-        num,
+        _nat_id_key(tid),
         tid,
     )
 
@@ -217,7 +236,7 @@ def existing_indexed_ids(text: str) -> set[str]:
     ids = set()
     for line in m.group(1).splitlines():
         if line.strip().startswith("|"):
-            cell = line.strip().strip("|").split("|")[0].strip()
+            cell = line.strip().strip("|").split("|")[0].strip().strip("`")
             if re.match(r"^T-\d+$", cell):
                 ids.add(cell)
     return ids
@@ -363,7 +382,7 @@ def render(
         return "\n".join(rows)
     def _cell(v: str) -> str:
         return v.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-    for tid in sorted(tasks, key=lambda x: (int(re.sub(r"\D", "", x) or 999999), x)):
+    for tid in sorted(tasks, key=_nat_id_key):
         t = tasks[tid]
         const = ", ".join(S.as_list(t.get("constituents")))
         deps = ", ".join(S.as_list(t.get("depends_on")) + [d for d in S.parse_decision_deps(t) if d not in S.as_list(t.get("depends_on"))])
@@ -377,13 +396,13 @@ def render(
         )
     edges: list[str] = []
     edge_tids: set[str] = set()
-    for tid in sorted(tasks):
+    for tid in sorted(tasks, key=_nat_id_key):
         for dep in S.parse_task_deps(tasks[tid]):
             if dep in tasks:
                 edges.append(f"  {_mermaid_node_id(dep)}[{dep}] --> {_mermaid_node_id(tid)}[{tid}]")
                 edge_tids.add(dep)
                 edge_tids.add(tid)
-    for tid in sorted(tasks):
+    for tid in sorted(tasks, key=_nat_id_key):
         for did in S.parse_decision_deps(tasks[tid]):
             edges.append(f"  {_mermaid_node_id(did)}(({did})) -.-> {_mermaid_node_id(tid)}[{tid}]")
             edge_tids.add(tid)
@@ -394,7 +413,7 @@ def render(
             "  classDef ready fill:#fef3c7,stroke:#d97706",
             "  classDef blocked fill:#fee2e2,stroke:#dc2626",
         ]
-        for tid in sorted(edge_tids):
+        for tid in sorted(edge_tids, key=_nat_id_key):
             st_l = _scalar(tasks[tid], "status").lower()
             nid = _mermaid_node_id(tid)
             if st_l in ("merged", "staged", "verified"):
@@ -447,18 +466,19 @@ def _write_or_check_tasks_md(
     if START not in text or END not in text:
         sys.exit("ERROR: missing TASKS-INDEX markers in TASKS.md")
     baseline_ids = existing_indexed_ids(text)
-    if args.check:
-        ref_txt = S.git_show_text("HEAD", "TASKS.md")
-        if ref_txt and ref_txt == text:
-            try:
-                bref = S.resolve_base_ref(args.base)
-                if bref and S.rev_sha(bref) != S.rev_sha("HEAD"):
-                    ref_txt = S.git_show_text(bref, "TASKS.md")
-            except ValueError:
-                pass
-        if ref_txt:
-            baseline_ids |= existing_indexed_ids(ref_txt)
-    vanished = sorted(baseline_ids - set(tasks) - archived)
+    if not args.force:
+        head_txt = S.git_show_text("HEAD", "TASKS.md")
+        if head_txt:
+            baseline_ids |= existing_indexed_ids(head_txt)
+        try:
+            bref = S.resolve_base_ref(args.base)
+            if bref and S.rev_sha(bref) != S.rev_sha("HEAD"):
+                base_txt = S.git_show_text(bref, "TASKS.md")
+                if base_txt:
+                    baseline_ids |= existing_indexed_ids(base_txt)
+        except ValueError:
+            pass
+    vanished = sorted(baseline_ids - set(tasks) - archived, key=_nat_id_key)
     if vanished and not args.force:
         print(f"NEEDS_DECISION (SHRINK-GUARD): task(s) disappeared without moving to tasks/archive/: {', '.join(vanished)} (restore, archive, or pass --force)", file=sys.stderr)
         sys.exit(1 if args.check else 4)
@@ -521,7 +541,8 @@ def main():
     use_base_tree = live_mode and not args.validate and base != "HEAD" and bool(S.rev_sha(base)) and S.rev_sha(base) != S.rev_sha("HEAD")
     if use_base_tree:
         tasks, archived, archived_consts = S.load_tasks_from_ref(base, include_archive=True)
-        archived_tasks = _load_archived_tasks_from_ref(base)
+        if args.update_live:
+            archived_tasks = _load_archived_tasks_from_ref(base)
     else:
         for p in sorted(Path("tasks").glob("T-*.md")):
             if not p.is_file():
@@ -553,10 +574,24 @@ def main():
         return
 
     if live_mode:
+        base_task_ids = set(tasks)
         active, stale, malformed = overlay_live_branches(tasks, base, args.stale_hours, archived=archived, local_only=args.offline)
+        cyc_live = find_cycle_nodes(tasks)
+        if cyc_live:
+            bad_branch_cyc = sorted((tid for tid in cyc_live if tid not in base_task_ids), key=_nat_id_key)
+            if bad_branch_cyc:
+                cyc_lbl = ", ".join(sorted(cyc_live, key=_nat_id_key))
+                for btid in bad_branch_cyc:
+                    bt = dict(tasks[btid])
+                    ref_b = str(bt.get("_ref") or f"smort/{btid}")
+                    bt["status"] = "malformed"
+                    bt["depends_on"] = []
+                    tasks[btid] = bt
+                    active[btid] = bt
+                    malformed.append((btid, ref_b, f"dependency cycle involving {cyc_lbl}"))
         check_cycles(tasks)
         overlaps = []
-        aids = sorted(active)
+        aids = sorted(active, key=_nat_id_key)
         for i, a in enumerate(aids):
             for b in aids[i + 1:]:
                 ov = touch_overlap(active[a]["_effective_paths"], active[b]["_effective_paths"])
@@ -573,10 +608,15 @@ def main():
                 if me in (a, b):
                     other = b if a == me else a
                     other_st = _scalar(active[other], "status", "claimed").lower()
-                    other_older = (active[other].get("_age_h", 0.0) - active[me].get("_age_h", 0.0)) > (5.0 / 60.0)
-                    # Never let a latecomer preempt an already-running branch; only break simultaneous claimed-race ties by rank!
+                    age_delta = active[other].get("_age_h", 0.0) - active[me].get("_age_h", 0.0)
+                    other_older = age_delta > (5.0 / 60.0)
+                    me_older = (-age_delta) > (5.0 / 60.0)
+                    # Never let a latecomer preempt an already-running or older branch; only break simultaneous claimed-race ties by rank!
                     if other_st != "claimed" or other_older:
                         sys.exit(f"CLAIM LOST: {other} ({other_st}) already holds overlapping touch_set ({ov[0]}). Delete origin/smort/{me} and re-pick.")
+                    if me_older:
+                        print(f"WARN: {me} predates overlapping claim {other} ({ov[0]}); {other} must yield.")
+                        continue
                     if claim_rank(other, active[other]) < claim_rank(me, active[me]):
                         sys.exit(f"CLAIM LOST: {other} beats {me} on overlapping touch_set ({ov[0]}). Delete origin/smort/{me} and re-pick.")
                     print(f"WARN: {me} outranks simultaneous overlapping claim {other} ({ov[0]}); {other} must yield.")
@@ -656,7 +696,7 @@ def main():
             payload = {
                 "base": base,
                 "stop_reason": stop_reason or None,
-                "active": {k: {"status": _scalar(v, "status"), "lane": _scalar(v, "lane"), "approval": _scalar(v, "approval", "A1"), "age_h": round(v["_age_h"], 2)} for k, v in sorted(active.items())},
+                "active": {k: {"status": _scalar(v, "status"), "lane": _scalar(v, "lane"), "approval": _scalar(v, "approval", "A1"), "age_h": round(v["_age_h"], 2)} for k, v in sorted(active.items(), key=lambda kv: _nat_id_key(kv[0]))},
                 "stale": [{"id": tid, "ref": ref, "age_h": round(age, 2)} for tid, ref, age in stale],
                 "overlaps": [{"a": a, "b": b, "pair": ov[0]} for a, b, ov in overlaps],
                 "malformed_branches": [{"id": tid, "ref": ref, "error": err} for tid, ref, err in malformed],
@@ -667,7 +707,7 @@ def main():
             return
 
         if args.compact:
-            for k, v in sorted(active.items()):
+            for k, v in sorted(active.items(), key=lambda kv: _nat_id_key(kv[0])):
                 print(f"@active id={k} status={_scalar(v, 'status')} appr={_scalar(v, 'approval', 'A1')} lane={_scalar(v, 'lane')} age_h={v['_age_h']:.1f}")
             for tid, ref, age in stale:
                 print(f"@warn kind=stale id={tid} ref={ref} age_h={age:.1f}")
@@ -690,7 +730,7 @@ def main():
             return
 
         if not args.update_live:
-            print(f"Live active branches ({len(active)}, base={base}): " + (", ".join(f"{k}[{_scalar(v, 'status')}/{_scalar(v, 'approval', 'A1')}]" for k, v in sorted(active.items())) or "none"))
+            print(f"Live active branches ({len(active)}, base={base}): " + (", ".join(f"{k}[{_scalar(v, 'status')}/{_scalar(v, 'approval', 'A1')}]" for k, v in sorted(active.items(), key=lambda kv: _nat_id_key(kv[0]))) or "none"))
             for tid, ref, age in stale:
                 print(f"  STALE ({age:.1f}h > {args.stale_hours}h): {tid} ({ref})")
             for a, b, ov in overlaps:

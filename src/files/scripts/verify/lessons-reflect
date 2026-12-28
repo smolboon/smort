@@ -31,13 +31,15 @@ def lesson_id(topic: str, outcome: str, note: str) -> str:
 def clean_inline(text: str) -> str:
     return re.sub(r"[\r\n\u2028\u2029\x85]+", " ", S.redact_secrets(str(text or ""))).strip()
 
-def parse_iso(ts: str, fallback: datetime.datetime | None = None) -> datetime.datetime:
-    s = (ts or "").strip().replace("Z", "+00:00")
+def parse_iso(ts: str, fallback: datetime.datetime | None = None, *, end_of_day: bool = True) -> datetime.datetime:
+    s = (ts or "").strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
     if len(s) == 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", s):
-        s += "T23:59:59+00:00"
+        s += "T23:59:59+00:00" if end_of_day else "T00:00:00+00:00"
     try:
         dt = datetime.datetime.fromisoformat(s)
-        return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc) if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
     except ValueError:
         if fallback is not None:
             return fallback
@@ -107,11 +109,17 @@ def cmd_log(args, lessons_dir: Path, base_dir: Path):
         if shard.lower() == "human":
             shard = "agent-human"
         target = lessons_dir / f"{shard}.jsonl"
+    if target.is_symlink():
+        print(f"ERROR: refusing to append to symlinked lesson shard: {target}", file=sys.stderr)
+        sys.exit(2)
     line_bytes = (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target, open_flags, 0o644)
+    locked = False
     try:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
         view = memoryview(line_bytes)
         written = 0
         while written < len(view):
@@ -120,7 +128,7 @@ def cmd_log(args, lessons_dir: Path, base_dir: Path):
                 raise OSError("short write appending lesson shard")
             written += n
     finally:
-        if fcntl is not None:
+        if locked and fcntl is not None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
@@ -202,10 +210,30 @@ def reflect(
     corrupt_lines = 0
     if lessons_dir.is_dir():
         for jf in sorted(lessons_dir.glob("*.jsonl")):
-            if not jf.is_file():
+            if jf.is_symlink() or not jf.is_file():
                 continue
             trusted_human_shard = (jf.name == HUMAN_SHARD_NAME)
-            for line in jf.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                with jf.open("r", encoding="utf-8", errors="replace") as fh:
+                    locked_sh = False
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+                            locked_sh = True
+                        except OSError:
+                            pass
+                    try:
+                        shard_text = fh.read()
+                    finally:
+                        if locked_sh and fcntl is not None:
+                            try:
+                                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+            except OSError:
+                corrupt_lines += 1
+                continue
+            for line in shard_text.splitlines():
                 line = line.strip()
                 if not line:
                     continue
@@ -221,6 +249,7 @@ def reflect(
 
     deduped = {}
     duplicates_collapsed = 0
+    _epoch_min = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
     for trusted_human, shard_name, rec in raw_entries:
         # Only honor human=true from protected verify/lessons/human.jsonl so builders cannot hijack Hot-Set overrides!
         eff_human = bool(rec.get("human", False)) and trusted_human
@@ -235,7 +264,9 @@ def reflect(
         key = (rid, str(rec.get("task", "")), str(rec.get("agent", "")), eff_human)
         if key in deduped:
             duplicates_collapsed += 1
-            if str(rec.get("ts", "")) >= str(deduped[key].get("ts", "")):
+            new_dt = parse_iso(str(rec.get("ts", "")), fallback=_epoch_min, end_of_day=False)
+            old_dt = parse_iso(str(deduped[key].get("ts", "")), fallback=_epoch_min, end_of_day=False)
+            if new_dt >= old_dt:
                 deduped[key] = rec
         else:
             deduped[key] = rec
@@ -255,20 +286,20 @@ def reflect(
     active_fp_paths: set[str] = set()
     retired_stale, outside_as_of = 0, 0
     for rec in deduped.values():
-        created_dt = parse_iso(str(rec.get("created_at") or rec.get("ts") or ""), fallback=ref_clock)
-        valid_from_dt = parse_iso(str(rec.get("valid_from") or rec.get("ts") or ""), fallback=created_dt)
+        created_dt = parse_iso(str(rec.get("created_at") or rec.get("ts") or ""), fallback=ref_clock, end_of_day=False)
+        valid_from_dt = parse_iso(str(rec.get("valid_from") or rec.get("ts") or ""), fallback=created_dt, end_of_day=False)
         valid_until_raw = str(rec.get("valid_until") or "").strip()
         valid_until_dt = None
         valid_until_date_only = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", valid_until_raw))
         if valid_until_raw:
             try:
-                valid_until_dt = parse_iso(valid_until_raw)
+                valid_until_dt = parse_iso(valid_until_raw, end_of_day=True)
             except ValueError:
                 corrupt_lines += 1
                 valid_until_dt = None
 
         if as_of is not None:
-            vu_expired = bool(valid_until_dt and (valid_until_dt < as_of if valid_until_date_only else valid_until_dt <= as_of))
+            vu_expired = bool(valid_until_dt and (as_of.date() > valid_until_dt.date() if valid_until_date_only else valid_until_dt <= as_of))
             if created_dt > as_of or valid_from_dt > as_of or vu_expired:
                 outside_as_of += 1
                 continue
@@ -276,7 +307,7 @@ def reflect(
                 retired_stale += 1
                 continue
         else:
-            vu_expired = bool(valid_until_dt and (valid_until_dt < ref_clock if valid_until_date_only else valid_until_dt <= ref_clock))
+            vu_expired = bool(valid_until_dt and (ref_clock.date() > valid_until_dt.date() if valid_until_date_only else valid_until_dt <= ref_clock))
             if valid_from_dt > ref_clock or vu_expired:
                 outside_as_of += 1
                 continue
@@ -474,11 +505,46 @@ def main():
                 existing_ov = loaded_ov
         except Exception:
             existing_ov = None
-    ov_params = (existing_ov.get("build_params") or {}) if isinstance(existing_ov, dict) else {}
-    half_life = float(args.half_life) if args.half_life is not None else float(ov_params.get("half_life", 30.0) if args.check else 30.0)
-    min_corr = int(args.min_corroboration) if args.min_corroboration is not None else int(ov_params.get("min_corroboration", 2) if args.check else 2)
-    human_weight = float(args.human_weight) if args.human_weight is not None else float(ov_params.get("human_weight", 3.0) if args.check else 3.0)
-    max_bytes = int(args.max_bytes) if args.max_bytes is not None else int(ov_params.get("max_bytes", 0) if args.check else 0)
+    raw_ov_params = existing_ov.get("build_params") if isinstance(existing_ov, dict) else None
+    ov_params = raw_ov_params if isinstance(raw_ov_params, dict) else {}
+
+    def _safe_ov_float(key: str, default: float) -> float:
+        if not args.check or key not in ov_params:
+            return default
+        v = ov_params[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return default
+        fv = float(v)
+        return fv if (math.isfinite(fv) and fv > 0.0) else default
+
+    def _safe_ov_int(key: str, default: int, min_val: int) -> int:
+        if not args.check or key not in ov_params:
+            return default
+        v = ov_params[key]
+        if isinstance(v, bool) or not isinstance(v, int):
+            return default
+        return v if v >= min_val else default
+
+    half_life = float(args.half_life) if args.half_life is not None else _safe_ov_float("half_life", 30.0)
+    min_corr = int(args.min_corroboration) if args.min_corroboration is not None else _safe_ov_int("min_corroboration", 2, 1)
+    human_weight = float(args.human_weight) if args.human_weight is not None else _safe_ov_float("human_weight", 3.0)
+    max_bytes = int(args.max_bytes) if args.max_bytes is not None else _safe_ov_int("max_bytes", 0, 0)
+
+    if not math.isfinite(half_life) or half_life <= 0:
+        print(f"USAGE: --half-life must be a finite number > 0, got {half_life!r}", file=sys.stderr)
+        sys.exit(2)
+    if min_corr < 1:
+        print(f"USAGE: --min-corroboration must be >= 1, got {min_corr}", file=sys.stderr)
+        sys.exit(2)
+    if not math.isfinite(human_weight) or human_weight <= 0:
+        print(f"USAGE: --human-weight must be a finite number > 0, got {human_weight!r}", file=sys.stderr)
+        sys.exit(2)
+    if max_bytes < 0:
+        print(f"USAGE: --max-bytes must be >= 0, got {max_bytes}", file=sys.stderr)
+        sys.exit(2)
+    if args.max_age_days < 0:
+        print(f"USAGE: --max-age-days must be >= 0, got {args.max_age_days}", file=sys.stderr)
+        sys.exit(2)
 
     for flag, val in (("--now", args.now), ("--as-of", args.as_of)):
         if val:
@@ -555,7 +621,10 @@ def main():
     elif args.check and existing_md:
         rd_m = REF_DAY_RE.search(existing_md[:400])
         if rd_m:
-            ref_dt = parse_iso(rd_m.group(1))
+            try:
+                ref_dt = parse_iso(rd_m.group(1))
+            except ValueError:
+                sys.exit(f"DRIFT: verify/LESSONS.md has invalid ref-day={rd_m.group(1)}; run scripts/verify/lessons-reflect build")
             age_d = (today_utc.date() - ref_dt.date()).days
             if age_d < 0:
                 sys.exit(f"DRIFT: verify/LESSONS.md ref-day={rd_m.group(1)} is in the future ({-age_d}d ahead); run scripts/verify/lessons-reflect build")

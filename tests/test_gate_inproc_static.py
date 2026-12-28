@@ -425,25 +425,311 @@ def test_isolated_script_dir_never_imports_target_repo() -> None:
             bp.write_text(poison_py, encoding="utf-8")
             if not bad_name.endswith(".py"):
                 bp.chmod(0o755)
-        # Also place decoy modules in target repo root and pass target scripts/verify in PYTHONPATH to test stripping!
+        # Also place decoy modules in target repo root AND a target subdir and pass them in PYTHONPATH to test stripping!
         (target / "_smort_graph.py").write_text(poison_py, encoding="utf-8")
         (target / "_smort_viz.py").write_text(poison_py, encoding="utf-8")
+        evil_sub = target / "evil_pkg"
+        evil_sub.mkdir()
+        (evil_sub / "_smort_lib.py").write_text(poison_py, encoding="utf-8")
+        (evil_sub / "_smort_graph.py").write_text(poison_py, encoding="utf-8")
 
-        r = _run(
-            [sys.executable, "-B", str(trusted_dir / "gate"), "--fast", "--task", "T-001", "--allow-dirty"],
-            target,
-            env={
-                **ENV_NO_GL,
-                "PYTHONPATH": f"{target}{os.pathsep}{target / 'scripts' / 'verify'}",
-            },
-        )
-        assert not pwn_log.exists(), f"SECURITY FAILURE: target repo module executed/imported:\n{pwn_log.read_text(encoding='utf-8')}"
-        assert r.returncode == 0, f"Isolated trusted gate failed:\n{r.stdout}\n{r.stderr}"
-        assert "[PASS] touch-set-check" in r.stdout
-        assert "[PASS] fake-work-scan" in r.stdout
-        assert "[PASS] project-map" in r.stdout
-        assert "[PASS] code-index" in r.stdout
+        poison_pp = f"{target}{os.pathsep}{target / 'scripts' / 'verify'}{os.pathsep}{evil_sub}"
+        for extra_flags in ([], ["--subprocess-checks"]):
+            r = _run(
+                [sys.executable, "-B", str(trusted_dir / "gate"), "--fast", "--task", "T-001", "--allow-dirty", *extra_flags],
+                target,
+                env={
+                    **ENV_NO_GL,
+                    "PYTHONPATH": poison_pp,
+                },
+            )
+            assert not pwn_log.exists(), f"SECURITY FAILURE ({extra_flags}): target repo module executed/imported:\n{pwn_log.read_text(encoding='utf-8')}"
+            assert r.returncode == 0, f"Isolated trusted gate ({extra_flags}) failed:\n{r.stdout}\n{r.stderr}"
+            assert "[PASS] touch-set-check" in r.stdout
+            assert "[PASS] fake-work-scan" in r.stdout
+            assert "[PASS] project-map" in r.stdout
+            assert "[PASS] code-index" in r.stdout
         assert not (trusted_dir / "__pycache__").exists()
+
+
+def test_gate_metrics_path_safety_and_red_worktree_cleanup() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _, work = _setup_realistic_repo(root)
+        clean_sha = _git(["rev-parse", "HEAD"], work).stdout.strip()
+
+        # 1. SMORT_METRICS_OUT set to an existing directory fails cleanly (no IsADirectoryError crash)
+        m_dir = root / "metrics_is_dir"
+        m_dir.mkdir()
+        r_dir = _run(
+            [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001"],
+            work,
+            env={**ENV_NO_GL, "SMORT_METRICS_OUT": str(m_dir)},
+        )
+        assert r_dir.returncode == 1 and "must not be a directory" in r_dir.stdout, r_dir.stdout + r_dir.stderr
+        assert _extract_done_line(r_dir.stdout), "Missing smort-done on directory metrics path"
+
+        # 2. SMORT_METRICS_OUT set to a symlink loop fails cleanly (no RuntimeError crash)
+        loop_a = root / "loop_a.json"
+        loop_b = root / "loop_b.json"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        r_loop = _run(
+            [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001"],
+            work,
+            env={**ENV_NO_GL, "SMORT_METRICS_OUT": str(loop_a)},
+        )
+        assert r_loop.returncode == 1 and "must not be a symlink" in r_loop.stdout, r_loop.stdout + r_loop.stderr
+        assert _extract_done_line(r_loop.stdout)
+
+        # 3. SMORT_METRICS_OUT traversing a repo-internal symlinked parent dir is rejected and never deletes outside files
+        outside_dir = root / "outside_dir"
+        outside_dir.mkdir()
+        precious = outside_dir / "precious.json"
+        precious.write_text('{"keep": 1}\n', encoding="utf-8")
+        (work / "verify" / "logs").mkdir(parents=True, exist_ok=True)
+        link_parent = work / "verify" / "logs" / "esc_dir"
+        link_parent.symlink_to(outside_dir)
+        try:
+            r_esc = _run(
+                [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001", "--allow-dirty"],
+                work,
+                env={**ENV_NO_GL, "SMORT_METRICS_OUT": "verify/logs/esc_dir/precious.json"},
+            )
+            assert r_esc.returncode == 1 and "symlinked parent" in r_esc.stdout, r_esc.stdout + r_esc.stderr
+            assert precious.is_file(), "gate must never unlink files outside repo through symlinked parent!"
+        finally:
+            link_parent.unlink(missing_ok=True)
+
+        # 4. Caller's SMORT_METRICS_OUT file is NOT unlinked when security_guard_failed skips project-checks.sh
+        caller_m = root / "caller_preserved.json"
+        caller_m.write_text('{"test_count": 1}\n', encoding="utf-8")
+        (work / "src" / "core" / "domain" / "widget.py").write_text("assert True\n", encoding="utf-8")
+        _commit_all(work, "feat(T-001): trigger fake-work-scan fail")
+        r_skip = _run(
+            [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001"],
+            work,
+            env={**ENV_NO_GL, "SMORT_METRICS_OUT": str(caller_m)},
+        )
+        assert r_skip.returncode == 1 and caller_m.is_file(), "SMORT_METRICS_OUT should not be unlinked when project-checks is skipped"
+        _git(["reset", "--hard", clean_sha], work)
+
+        # 5. --red-sha + --verify-red-cmd cleans up read-only artifacts in detached worktree & leaves zero stale worktrees
+        _git(["checkout", "smort/dev"], work)
+        _git(["checkout", "-b", "smort/T-001-redtest"], work)
+        (work / "tests" / "test_widget.py").write_text(
+            "from src.core.domain.widget import compute\nassert compute(2) == 99\n",
+            encoding="utf-8",
+        )
+        red_sha = _commit_all(work, "test(T-001): failing red test")
+        (work / "src" / "core" / "domain" / "widget.py").write_text(
+            "def compute(x: int) -> int:\n    return 99 if x == 2 else x + 1\n",
+            encoding="utf-8",
+        )
+        _commit_all(work, "feat(T-001): make red test green")
+
+        tmp_root = Path(tempfile.gettempdir())
+        before_wts = set(p.name for p in tmp_root.glob("smort-red-wt.*"))
+        ro_cmd = (
+            "if ! PYTHONPATH=. python3 tests/test_widget.py; then "
+            "mkdir -p ro_leak && printf x > ro_leak/f && chmod 555 ro_leak/f ro_leak && exit 1; fi"
+        )
+        r_ro = _run(
+            [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001", "--red-sha", red_sha, "--verify-red-cmd", ro_cmd],
+            work,
+            env=ENV_NO_GL,
+        )
+        assert r_ro.returncode == 0 and "[PASS] verify-red-cmd" in r_ro.stdout, r_ro.stdout + r_ro.stderr
+        after_wts = set(p.name for p in tmp_root.glob("smort-red-wt.*"))
+        assert after_wts == before_wts, f"Leaked smort-red-wt temp dirs: {after_wts - before_wts}"
+        wt_list = _git(["worktree", "list", "--porcelain"], work).stdout
+        assert "smort-red-wt." not in wt_list, f"Stale git worktree left behind:\n{wt_list}"
+
+        # 6. --verify-red-cmd timeout kills grandchild process group and cleans worktree quickly
+        t_start = time.perf_counter()
+        r_to = _run(
+            [
+                sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001",
+                "--red-sha", red_sha, "--verify-red-cmd", "sleep 30 & wait",
+            ],
+            work,
+            env={**ENV_NO_GL, "SMORT_RED_CMD_TIMEOUT": "1"},
+        )
+        elapsed = time.perf_counter() - t_start
+        assert r_to.returncode == 1 and "timed out (1s)" in r_to.stdout, r_to.stdout + r_to.stderr
+        assert elapsed < 10.0, f"Timeout hung waiting on grandchild process group ({elapsed:.2f}s)"
+        assert set(p.name for p in tmp_root.glob("smort-red-wt.*")) == before_wts
+        assert "smort-red-wt." not in _git(["worktree", "list", "--porcelain"], work).stdout
+
+
+def test_touch_set_ratchet_install_hooks_regressions() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _, work = _setup_realistic_repo(root)
+        clean_sha = _git(["rev-parse", "HEAD"], work).stdout.strip()
+
+        # --- touch-set-check regressions ---
+        # 1. Symlinked task file rejected
+        (work / "tasks" / "T-002.md").write_text(_make_task_md("T-002", touch_set=["**"]), encoding="utf-8")
+        t1_orig = (work / "tasks" / "T-001.md").read_text(encoding="utf-8")
+        (work / "tasks" / "T-001.md").unlink()
+        (work / "tasks" / "T-001.md").symlink_to("T-002.md")
+        r_sym_t = _run([sys.executable, "-B", "scripts/verify/touch-set-check", "T-001", "--base", "smort/dev"], work)
+        assert r_sym_t.returncode == 2 and "symlink" in r_sym_t.stderr, r_sym_t.stdout + r_sym_t.stderr
+        (work / "tasks" / "T-001.md").unlink()
+        (work / "tasks" / "T-001.md").write_text(t1_orig, encoding="utf-8")
+        (work / "tasks" / "T-002.md").unlink()
+
+        # 2. Deleting id: in task frontmatter on branch flagged as policy tampering
+        (work / "tasks" / "T-001.md").write_text(t1_orig.replace("id: T-001\n", "id:\n"), encoding="utf-8")
+        _commit_all(work, "evil(T-001): blank task id")
+        r_id = _run([sys.executable, "-B", "scripts/verify/touch-set-check", "T-001", "--base", "smort/dev"], work)
+        assert r_id.returncode == 1 and "tampered task id" in r_id.stdout, r_id.stdout + r_id.stderr
+        _git(["reset", "--hard", clean_sha], work)
+
+        # 3. Uppercase forged event type VERIFY_ATTESTED in verify/events/T-001.jsonl blocked
+        ev_dir = work / "verify" / "events"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / "T-001.jsonl").write_text('{"type": "VERIFY_ATTESTED", "task": "T-001", "sha": "deadbeef"}\n', encoding="utf-8")
+        _commit_all(work, "evil(T-001): forged uppercase verify_attested")
+        r_ev = _run([sys.executable, "-B", "scripts/verify/touch-set-check", "T-001", "--base", "smort/dev"], work)
+        assert r_ev.returncode == 1 and "forbidden builder event type" in r_ev.stdout, r_ev.stdout + r_ev.stderr
+        _git(["reset", "--hard", clean_sha], work)
+
+        # 4. Symlinked lesson shard pointing inside touch_set blocked
+        les_dir = work / "verify" / "lessons"
+        les_dir.mkdir(parents=True, exist_ok=True)
+        (les_dir / "T-001.jsonl").symlink_to("../../src/core/domain/widget.py")
+        _commit_all(work, "evil(T-001): symlink lesson shard")
+        r_les = _run([sys.executable, "-B", "scripts/verify/touch-set-check", "T-001", "--base", "smort/dev"], work)
+        assert r_les.returncode == 1 and "symlink forbidden" in r_les.stdout, r_les.stdout + r_les.stderr
+        _git(["reset", "--hard", clean_sha], work)
+
+        # 5. A0 new-dep ADR token boundary: "upgrade" must NOT waive dep "pg"
+        _git(["checkout", "smort/dev"], work)
+        (work / "docs" / "decisions").mkdir(parents=True, exist_ok=True)
+        (work / "docs" / "decisions" / "D-011-upgrade.md").write_text(
+            "# D-011: System upgrade notes\n\n- Status: accepted\n\nWe plan an upgrade next quarter.\n",
+            encoding="utf-8",
+        )
+        (work / "package.json").write_text('{"name": "app", "dependencies": {}}\n', encoding="utf-8")
+        (work / "tasks" / "T-011.md").write_text(
+            _make_task_md("T-011", approval="A0", touch_set=["package.json"], extra_fm="depends_on: [D-011]\n"),
+            encoding="utf-8",
+        )
+        _commit_all(work, "chore: base with D-011 upgrade and T-011")
+        _git(["checkout", "-b", "smort/T-011"], work)
+        (work / "package.json").write_text('{"name": "app", "dependencies": {"pg": "^8.0.0"}}\n', encoding="utf-8")
+        _commit_all(work, "feat(T-011): add pg dep")
+        r_dep = _run([sys.executable, "-B", "scripts/verify/touch-set-check", "T-011", "--base", "smort/dev"], work)
+        assert r_dep.returncode == 1 and "A0 NEW-DEPENDENCY ESCALATION" in r_dep.stdout, r_dep.stdout + r_dep.stderr
+        _git(["checkout", "smort/T-001"], work)
+
+        # --- ratchet-check regressions ---
+        # 6. Malformed budgets.json shapes fail cleanly without AttributeError crash
+        bad_b1 = root / "bad_budgets_perf.json"
+        bad_b1.write_text('{"perf": "not-an-object"}\n', encoding="utf-8")
+        r_b1 = _run([sys.executable, "-B", "scripts/verify/ratchet-check", "--budgets", str(bad_b1), "--measure", "p95_ms=10"], work)
+        assert r_b1.returncode == 1 and "perf must be an object" in r_b1.stdout, r_b1.stdout + r_b1.stderr
+
+        bad_b2 = root / "bad_budgets_list.json"
+        bad_b2.write_text("[]\n", encoding="utf-8")
+        r_b2 = _run([sys.executable, "-B", "scripts/verify/ratchet-check", "--budgets", str(bad_b2), "--check-hot-set"], work)
+        assert r_b2.returncode == 1 and "root must be a JSON object" in r_b2.stdout, r_b2.stdout + r_b2.stderr
+
+        # 7. Huge int 10**400, 1e400, NaN, bool, and invalid UTF-8 in metrics-file fail cleanly (no OverflowError/UnicodeDecodeError)
+        huge_m = root / "huge_metrics.json"
+        huge_m.write_text('{"coverage_pct": ' + ("1" + "0" * 400) + ', "mutation_pct": 1e400, "test_count": true}\n', encoding="utf-8")
+        r_hm = _run([sys.executable, "-B", "scripts/verify/ratchet-check", "--metrics-file", str(huge_m)], work)
+        assert r_hm.returncode == 1 and "METRICS FILE ERRORS" in r_hm.stdout, r_hm.stdout + r_hm.stderr
+
+        bad_utf8 = root / "bad_utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+        r_u8 = _run([sys.executable, "-B", "scripts/verify/ratchet-check", "--metrics-file", str(bad_utf8)], work)
+        assert r_u8.returncode == 1 and "unable to read metrics file" in r_u8.stdout, r_u8.stdout + r_u8.stderr
+
+        # 8. Symlinked ratchet.json / budgets.json rejected, empty --measure key rejected
+        sym_r = root / "sym_ratchet.json"
+        sym_r.symlink_to(work / "verify" / "ratchet.json")
+        r_sr = _run([sys.executable, "-B", "scripts/verify/ratchet-check", "--ratchet", str(sym_r), "--verify-config"], work)
+        assert r_sr.returncode == 1 and "symlink forbidden" in r_sr.stdout, r_sr.stdout + r_sr.stderr
+        r_ek = _run([sys.executable, "-B", "scripts/verify/ratchet-check", "--budgets", "verify/budgets.json", "--measure", "=5"], work)
+        assert r_ek.returncode == 2 and "invalid key" in r_ek.stderr, r_ek.stdout + r_ek.stderr
+
+        # 9. --allow-lower --decision fails closed in git repo with non-standard branch (no main/master/smort/dev)
+        trunk_repo = root / "trunk_repo"
+        trunk_repo.mkdir()
+        _git(["init", "-b", "trunk"], trunk_repo)
+        _git(["config", "user.name", "Smort Tester"], trunk_repo)
+        _git(["config", "user.email", "tester@example.com"], trunk_repo)
+        shutil.copytree(SRC_FILES_DIR / "scripts" / "verify", trunk_repo / "scripts" / "verify")
+        (trunk_repo / "verify").mkdir(exist_ok=True)
+        (trunk_repo / "verify" / "ratchet.json").write_text('{"test_count": 10, "coverage_pct": 80.0, "mutation_pct": 0.0}\n', encoding="utf-8")
+        _commit_all(trunk_repo, "init trunk")
+        (trunk_repo / "docs" / "decisions").mkdir(parents=True, exist_ok=True)
+        (trunk_repo / "docs" / "decisions" / "D-007-lower.md").write_text("# D-007\n\n- Status: accepted\n", encoding="utf-8")
+        # Uncommitted local D-007 MUST NOT authorize --allow-lower without an authoritative base ref!
+        r_al_blk = _run(
+            [sys.executable, "-B", "scripts/verify/ratchet-check", "--tests", "5", "--allow-lower", "--decision", "D-007"],
+            trunk_repo,
+        )
+        assert r_al_blk.returncode == 4 and "unable to resolve authoritative integration base ref" in r_al_blk.stderr, r_al_blk.stdout + r_al_blk.stderr
+        _commit_all(trunk_repo, "chore: commit accepted D-007 on trunk")
+        r_al_ok = _run(
+            [sys.executable, "-B", "scripts/verify/ratchet-check", "--tests", "5", "--allow-lower", "--decision", "D-007", "--base", "trunk"],
+            trunk_repo,
+        )
+        assert r_al_ok.returncode == 0, r_al_ok.stdout + r_al_ok.stderr
+
+        # --- install-hooks regressions ---
+        # 10. Invalid --protected tokens rejected on install and --check; --check --refresh-index requires post-* hooks
+        r_bad_p = _run([sys.executable, "-B", "scripts/verify/install-hooks", "--protected", "-evil"], work)
+        assert r_bad_p.returncode == 2
+        r_bad_pc = _run([sys.executable, "-B", "scripts/verify/install-hooks", "--check", "--protected", "a..b"], work)
+        assert r_bad_pc.returncode == 2
+
+        r_ih = _run([sys.executable, "-B", "scripts/verify/install-hooks"], work)
+        assert r_ih.returncode == 0, r_ih.stdout + r_ih.stderr
+        r_chk_ri_miss = _run([sys.executable, "-B", "scripts/verify/install-hooks", "--check", "--refresh-index"], work)
+        assert r_chk_ri_miss.returncode == 1 and "missing" in r_chk_ri_miss.stderr, r_chk_ri_miss.stdout + r_chk_ri_miss.stderr
+        r_ih_ri = _run([sys.executable, "-B", "scripts/verify/install-hooks", "--refresh-index"], work)
+        assert r_ih_ri.returncode == 0
+        assert _run([sys.executable, "-B", "scripts/verify/install-hooks", "--check", "--refresh-index"], work).returncode == 0
+
+        # 11. Symlinked hook file rejected by --check
+        pc_hook = work / ".githooks" / "pre-commit"
+        real_copy = root / "real_pc"
+        shutil.copy2(pc_hook, real_copy)
+        pc_hook.unlink()
+        pc_hook.symlink_to(real_copy)
+        r_sym_hk = _run([sys.executable, "-B", "scripts/verify/install-hooks", "--check"], work)
+        assert r_sym_hk.returncode == 1 and "symlink forbidden" in r_sym_hk.stderr, r_sym_hk.stdout + r_sym_hk.stderr
+        pc_hook.unlink()
+        assert _run([sys.executable, "-B", "scripts/verify/install-hooks", "--refresh-index"], work).returncode == 0
+
+        # 12. Pre-commit Day-1 bootstrap guard blocks renaming scripts/verify/gate -> scripts/verify/project-checks.sh
+        boot_repo = root / "boot_repo"
+        boot_repo.mkdir()
+        _git(["init", "-b", "main"], boot_repo)
+        _git(["config", "user.name", "Smort Tester"], boot_repo)
+        _git(["config", "user.email", "tester@example.com"], boot_repo)
+        shutil.copytree(SRC_FILES_DIR, boot_repo, dirs_exist_ok=True)
+        for script in (boot_repo / "scripts" / "verify").iterdir():
+            if script.is_file() and not script.name.endswith(".py"):
+                script.chmod(0o755)
+        _commit_all(boot_repo, "chore: stub project-checks")
+        assert _run([sys.executable, "-B", "scripts/verify/install-hooks"], boot_repo).returncode == 0
+        _git(["mv", "-f", "scripts/verify/gate", "scripts/verify/project-checks.sh"], boot_repo)
+        r_mv = _run(["git", "commit", "-m", "evil: mv gate onto project-checks"], boot_repo)
+        assert r_mv.returncode != 0 and "BLOCKED" in (r_mv.stdout + r_mv.stderr), r_mv.stdout + r_mv.stderr
+        assert "syntax error" not in (r_mv.stdout + r_mv.stderr)
+        # Positive control: legitimate Day-1 bootstrap edit to scripts/verify/project-checks.sh succeeds!
+        _git(["reset", "--hard", "HEAD"], boot_repo)
+        (boot_repo / "scripts" / "verify" / "project-checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (boot_repo / "scripts" / "verify" / "project-checks.sh").chmod(0o755)
+        _git(["add", "scripts/verify/project-checks.sh"], boot_repo)
+        r_boot_ok = _run(["git", "commit", "-m", "chore: wire project-checks.sh"], boot_repo)
+        assert r_boot_ok.returncode == 0, f"Day-1 bootstrap wiring of project-checks.sh should pass:\n{r_boot_ok.stdout}\n{r_boot_ok.stderr}"
 
 
 def test_benchmark_inproc_vs_subprocess() -> None:
@@ -511,6 +797,8 @@ def main() -> None:
         ("preflight_git_subprocess_count_and_edge_cases", test_preflight_git_subprocess_count_and_edge_cases),
         ("inproc_vs_subprocess_full_parity", test_inproc_vs_subprocess_full_parity),
         ("isolated_script_dir_never_imports_target_repo", test_isolated_script_dir_never_imports_target_repo),
+        ("gate_metrics_path_safety_and_red_worktree_cleanup", test_gate_metrics_path_safety_and_red_worktree_cleanup),
+        ("touch_set_ratchet_install_hooks_regressions", test_touch_set_ratchet_install_hooks_regressions),
         ("benchmark_inproc_vs_subprocess", test_benchmark_inproc_vs_subprocess),
         ("gate_static_invariants_and_ast_stdlib_only", test_gate_static_invariants_and_ast_stdlib_only),
     ]

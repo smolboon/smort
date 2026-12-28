@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
 
 _PLACEHOLDER_CSV = frozenset({"none", "n/a", "na", "—", "-", "–", "null", "nil"})
+_FINDING_PLACEHOLDERS = _PLACEHOLDER_CSV | frozenset({"(none)", "(no findings)", "no findings", "nothing"})
+_YAML_SPECIAL_SCALARS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "y", "n", "~", "---", "..."})
 _TIER_ORDER = {"T0": 0, "T1": 1, "T2": 2, "T3": 3}
 _PRIO_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 _VALID_PRIORITIES = frozenset(_PRIO_ORDER)
@@ -57,7 +59,8 @@ def split_csv(val: str) -> list[str]:
     return out
 
 def _clean_line(val: str) -> str:
-    return S._UNICODE_NL_RE.sub(" ", S.redact_secrets(str(val or ""))).strip()
+    raw = str(val or "").replace("\x00", "")
+    return S._UNICODE_NL_RE.sub(" ", S.defang_untrusted(S.redact_secrets(raw))).strip()
 
 def _yaml_scalar(val: str, limit: int = 0) -> str:
     s = _clean_line(val)
@@ -65,7 +68,11 @@ def _yaml_scalar(val: str, limit: int = 0) -> str:
         s = s[:limit].rstrip()
     if not s:
         return '""'
-    if re.search(r'[:#\[\]{}"\'\\]', s) or s.startswith(("-", "?", "!", "&", "*", "@", "`", "|", ">", "%")):
+    if (
+        re.search(r'[:#\[\]{}"\'\\]', s)
+        or s.startswith(("-", "?", "!", "&", "*", "@", "`", "|", ">", "%", "~", ","))
+        or s.lower() in _YAML_SPECIAL_SCALARS
+    ):
         return '"' + s.replace("\\", "/").replace('"', "'") + '"'
     return s
 
@@ -75,7 +82,11 @@ def _yaml_inline_list(items: list[str]) -> str:
         s = _clean_line(raw)
         if not s:
             continue
-        if re.search(r'[,:#\[\]{}"\'\\]', s):
+        if (
+            re.search(r'[,:#\[\]{}"\'\\]', s)
+            or s.startswith(("-", "?", "!", "&", "*", "@", "`", "|", ">", "%", "~"))
+            or s.lower() in _YAML_SPECIAL_SCALARS
+        ):
             cleaned.append('"' + s.replace("\\", "/").replace('"', "'") + '"')
         else:
             cleaned.append(s)
@@ -86,7 +97,8 @@ def _md_table_cell(val: str, *, code: bool = False) -> str:
     return f"`{s}`" if code else s
 
 def _defang_context(text: str) -> str:
-    norm = S._UNICODE_NL_RE.sub("\n", S.redact_secrets(str(text or "")))
+    raw = str(text or "").replace("\x00", "")
+    norm = S._UNICODE_NL_RE.sub("\n", S.defang_untrusted(S.redact_secrets(raw)))
     out_lines: list[str] = []
     for ln in norm.split("\n"):
         if re.match(r"^\s*#{1,6}(?:\s+|$)", ln):
@@ -125,10 +137,47 @@ def _all_pm_constituent_ids(ref: str = "") -> set[str]:
         and "{{" not in str(r.get("Source path", ""))
     }
 
+def _load_task_entries(scan_ref: str = "HEAD") -> list[tuple[str, str, dict, bool]]:
+    """Load (rel_path, raw_text, parsed_fm, is_archive) once for tasks/T-*.md and tasks/archive/T-*.md."""
+    out: list[tuple[str, str, dict, bool]] = []
+    if scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref):
+        ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", scan_ref, "tasks/"], capture_output=True)
+        if ls.returncode == 0:
+            paths = sorted(
+                raw.decode("utf-8", errors="replace")
+                for raw in ls.stdout.split(b"\0")
+                if raw and re.match(r"^tasks/(?:archive/)?T-[^/]+\.md$", raw.decode("utf-8", errors="replace"))
+            )
+            blobs = S.batch_git_cat_files([f"{scan_ref}:{p}" for p in paths])
+            for p in paths:
+                blob = blobs.get(f"{scan_ref}:{p}", "")
+                if blob:
+                    out.append((p, blob, S.parse_fm(blob), p.startswith("tasks/archive/")))
+            return out
+    for d, is_arch in ((Path("tasks"), False), (Path("tasks/archive"), True)):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("T-*.md")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            out.append((p.as_posix(), txt, S.parse_fm(txt), is_arch))
+    return out
+
+
+def _tasks_tree_clean_vs_head() -> bool:
+    res = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no", "--", "tasks"],
+        capture_output=True, text=True,
+    )
+    return res.returncode == 0 and not res.stdout.strip()
+
+
 def existing_fingerprints_and_coverage(
     base: str = "",
     *,
     include_drafts: bool = True,
+    preloaded_local_tasks: list[tuple[str, str, dict, bool]] | None = None,
 ) -> tuple[set[str], set[tuple[str, str]], dict[str, list[tuple[str, str]]], int, set[tuple[str, tuple[str, ...], str]]]:
     """Scan tasks/T-*.md, optional tasks/draft-*.md, tasks/archive/T-*.md, base ref, and open smort/T-* branches."""
     fps: set[str] = set()
@@ -158,18 +207,26 @@ def existing_fingerprints_and_coverage(
                 if entry not in const_tasks.setdefault(c, []):
                     const_tasks[c].append(entry)
 
-    dirs: list[tuple[Path, str, bool, bool]] = [(Path("tasks"), "T-*.md", False, False)]
-    if include_drafts:
-        dirs.append((Path("tasks"), "draft-*.md", True, False))
-    dirs.append((Path("tasks/archive"), "T-*.md", False, True))
-    for d, pat, is_d, is_a in dirs:
-        if not d.is_dir():
-            continue
-        for p in sorted(d.glob(pat)):
-            if not p.is_file():
+    if preloaded_local_tasks is not None:
+        for _, _, fm, is_a in preloaded_local_tasks:
+            _ingest_fm(fm, is_draft=False, is_archive=is_a)
+        if include_drafts and Path("tasks").is_dir():
+            for p in sorted(Path("tasks").glob("draft-*.md")):
+                if not p.is_symlink() and p.is_file():
+                    _ingest_fm(S.parse_fm(p.read_text(encoding="utf-8", errors="replace")), is_draft=True, is_archive=False)
+    else:
+        dirs: list[tuple[Path, str, bool, bool]] = [(Path("tasks"), "T-*.md", False, False)]
+        if include_drafts:
+            dirs.append((Path("tasks"), "draft-*.md", True, False))
+        dirs.append((Path("tasks/archive"), "T-*.md", False, True))
+        for d, pat, is_d, is_a in dirs:
+            if not d.is_dir():
                 continue
-            txt = p.read_text(encoding="utf-8", errors="replace")
-            _ingest_fm(S.parse_fm(txt), is_draft=is_d, is_archive=is_a)
+            for p in sorted(d.glob(pat)):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                _ingest_fm(S.parse_fm(txt), is_draft=is_d, is_archive=is_a)
 
     bref = base
     if not bref:
@@ -177,7 +234,8 @@ def existing_fingerprints_and_coverage(
             bref = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True)
         except Exception:
             bref = ""
-    if bref and S.ref_exists(bref):
+    skip_base_tree = bool(bref and S.ref_exists(bref) and S.rev_sha(bref) == S.rev_sha("HEAD") and _tasks_tree_clean_vs_head())
+    if bref and S.ref_exists(bref) and not skip_base_tree:
         try:
             ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", bref, "tasks/"], capture_output=True)
             if ls.returncode == 0:
@@ -391,19 +449,31 @@ def _read_doc_for_scan(rel_path: str, scan_ref: str) -> str:
     p = Path(rel_path)
     return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
 
-def scan_trigger_findings_and_audit(leaves: dict, sens: list[str], scan_ref: str = "HEAD") -> list[dict]:
+def scan_trigger_findings_and_audit(
+    leaves: dict,
+    sens: list[str],
+    scan_ref: str = "HEAD",
+    *,
+    preloaded_tasks: list[tuple[str, str, dict, bool]] | None = None,
+) -> list[dict]:
     items: list[dict] = []
-    for stem, raw in _iter_task_texts(scan_ref):
-        fm = S.parse_fm(raw)
+    entries = preloaded_tasks if preloaded_tasks is not None else _load_task_entries(scan_ref)
+    for rel_p, raw, fm, _ in entries:
+        stem = Path(rel_p).stem
         src_tid = str(fm.get("id") or stem).strip()
         for f in S.parse_findings_block(raw):
             bullet_m = None
-            if str(f.get("evidence") or "") == "unparseable finding" and str(f.get("existing_code") or "").lstrip().startswith(("-", "*")):
-                bullet_m = re.match(
-                    r"^[-*]\s*(?:\[(?P<st>[^\]]+)\]\s*)?(?P<sev>P[0-3])\s+(?:(?P<fid>[A-Za-z0-9._-]+)\s+)?`?(?P<path>[^`:\s]+)(?::(?P<line>\d+))?`?\s*(?:[—–:-]\s*)?(?P<msg>.*)$",
-                    str(f.get("existing_code") or "").strip(),
-                    re.I,
-                )
+            raw_existing = str(f.get("existing_code") or "")
+            if str(f.get("evidence") or "") == "unparseable finding":
+                stripped_ex = raw_existing.strip().lstrip("-* \t").strip().lower()
+                if not stripped_ex or stripped_ex in _FINDING_PLACEHOLDERS:
+                    continue
+                if raw_existing.lstrip().startswith(("-", "*")):
+                    bullet_m = re.match(
+                        r"^[-*]\s*(?:\[(?P<st>[^\]]+)\]\s*)?(?P<sev>P[0-3])\s+(?:(?P<fid>[A-Za-z0-9._-]+)\s+)?`?(?P<path>[^`:\s]+)(?::(?P<line>\d+))?`?\s*(?:[—–:-]\s*)?(?P<msg>.*)$",
+                        raw_existing.strip(),
+                        re.I,
+                    )
             if bullet_m:
                 st = (bullet_m.group("st") or "open").strip().lower()
                 if st != "open":
@@ -596,7 +666,13 @@ def scan_trigger_findings_and_audit(leaves: dict, sens: list[str], scan_ref: str
                 bt_m = re.search(r"`([^`]+)`", loc_raw)
                 cand_loc = bt_m.group(1).strip() if bt_m else loc_raw.split()[0].strip("`") if loc_raw.split() else ""
                 cand_path = S.norm_rel_path(cand_loc.split(":", 1)[0])
-                if cand_path and "{{" not in cand_path and ("/" in cand_path or "." in cand_path):
+                if (
+                    cand_path
+                    and "{{" not in cand_path
+                    and "://" not in cand_loc
+                    and not _has_path_traversal(cand_path)
+                    and ("/" in cand_path or "." in cand_path)
+                ):
                     loc_tok = cand_loc
                     fpath = cand_path
                 else:
@@ -626,7 +702,26 @@ def scan_trigger_findings_and_audit(leaves: dict, sens: list[str], scan_ref: str
                 })
     return items
 
-def scan_trigger_regressions(leaves: dict, sens: list[str], scan_ref: str = "HEAD") -> list[dict]:
+def _filter_events_since(events: list[dict], *, since_days: float, event_type: str = "") -> list[dict]:
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=float(since_days))
+    out: list[dict] = []
+    for ev in events:
+        if event_type and str(ev.get("type") or "") != event_type:
+            continue
+        dt = S._parse_iso_utc(str(ev.get("ts") or ""))
+        if dt is None or dt < cutoff:
+            continue
+        out.append(ev)
+    return out
+
+
+def scan_trigger_regressions(
+    leaves: dict,
+    sens: list[str],
+    scan_ref: str = "HEAD",
+    *,
+    preloaded_events: list[dict] | None = None,
+) -> list[dict]:
     items: list[dict] = []
     log_ref = scan_ref if (scan_ref and S.ref_exists(scan_ref)) else "HEAD"
     gl = subprocess.run(["git", "log", "-n", "30", "--format=%H\t%s", log_ref], capture_output=True, text=True)
@@ -664,8 +759,13 @@ def scan_trigger_regressions(leaves: dict, sens: list[str], scan_ref: str = "HEA
             })
 
     ev_ref = log_ref if log_ref != "HEAD" else ""
+    gate_evs = (
+        _filter_events_since(preloaded_events, since_days=7.0, event_type="gate_run")
+        if preloaded_events is not None
+        else S.load_events(event_type="gate_run", since_days=7.0, ref=ev_ref, include_local_log=False)
+    )
     base_evs_by_br: dict[str, list[dict]] = {}
-    for ev in S.load_events(event_type="gate_run", since_days=7.0, ref=ev_ref, include_local_log=False):
+    for ev in gate_evs:
         br = str(ev.get("branch") or "")
         if br in ("main", "master", "smort/dev"):
             base_evs_by_br.setdefault(br, []).append(ev)
@@ -710,7 +810,7 @@ def scan_trigger_regressions(leaves: dict, sens: list[str], scan_ref: str = "HEA
 def _grep_code_refs_for_flag(flag: str, scan_ref: str = "HEAD") -> list[str]:
     cmd = ["git", "grep", "-F", "-l", "-e", flag]
     if scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref):
-        cmd.append(scan_ref)
+        cmd.extend([scan_ref, "--"])
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         return []
@@ -731,32 +831,15 @@ def scan_trigger_stale_flags(
     sens: list[str],
     verify_code_flags: bool = False,
     scan_ref: str = "HEAD",
+    *,
+    preloaded_tasks: list[tuple[str, str, dict, bool]] | None = None,
 ) -> list[dict]:
     items: list[dict] = []
     now_ep = time.time()
-    sources: list[tuple[str, str, bool]] = []
-    if scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref):
-        ls = subprocess.run(["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", scan_ref, "tasks/"], capture_output=True)
-        if ls.returncode == 0:
-            paths = sorted(
-                raw.decode("utf-8", errors="replace")
-                for raw in ls.stdout.split(b"\0")
-                if raw and re.match(r"^tasks/(?:archive/)?T-[^/]+\.md$", raw.decode("utf-8", errors="replace"))
-            )
-            blobs = S.batch_git_cat_files([f"{scan_ref}:{p}" for p in paths])
-            for p in paths:
-                blob = blobs.get(f"{scan_ref}:{p}", "")
-                if blob:
-                    sources.append((p, blob, p.startswith("tasks/archive/")))
-    if not sources:
-        for d in (Path("tasks"), Path("tasks/archive")):
-            if not d.is_dir():
-                continue
-            for p in sorted(d.glob("T-*.md")):
-                if p.is_file():
-                    sources.append((p.as_posix(), p.read_text(encoding="utf-8", errors="replace"), d.name == "archive"))
-    for rel_p, raw_txt, is_arch in sources:
-        fm = S.parse_fm(raw_txt)
+    entries = preloaded_tasks if preloaded_tasks is not None else _load_task_entries(scan_ref)
+    if not entries and scan_ref and scan_ref != "HEAD":
+        entries = _load_task_entries("HEAD")
+    for rel_p, _, fm, is_arch in entries:
         st = str(fm.get("status") or "").strip().lower()
         if not is_arch and st not in ("merged", "archived"):
             continue
@@ -877,11 +960,14 @@ def scan_trigger_dep_cves(audit_json_path: str, sens: list[str]) -> list[dict]:
     if not audit_json_path:
         return []
     p = Path(audit_json_path)
+    if p.is_symlink():
+        print(f"ERROR: refusing to read symlink --audit-json file: {audit_json_path}", file=sys.stderr)
+        sys.exit(2)
     if not p.is_file():
         print(f"ERROR: --audit-json file not found: {audit_json_path}", file=sys.stderr)
         sys.exit(2)
     try:
-        raw = _parse_audit_payload(p.read_text(encoding="utf-8"))
+        raw = _parse_audit_payload(p.read_text(encoding="utf-8", errors="replace"))
     except Exception as exc:
         print(f"ERROR: invalid JSON in {audit_json_path}: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -924,9 +1010,10 @@ def scan_trigger_dep_cves(audit_json_path: str, sens: list[str]) -> list[dict]:
             else:
                 entries.append(x)
     elif isinstance(raw, dict):
+        vulns_obj = raw.get("vulnerabilities")
         # Check cargo audit BEFORE npm audit (cargo's raw["vulnerabilities"] is ALSO a dict with "list"!)
-        if isinstance((raw.get("vulnerabilities") or {}).get("list"), list):
-            for v in raw["vulnerabilities"]["list"]:
+        if isinstance(vulns_obj, dict) and isinstance(vulns_obj.get("list"), list):
+            for v in vulns_obj["list"]:
                 if not isinstance(v, dict):
                     continue
                 adv = v.get("advisory") or {}
@@ -943,8 +1030,12 @@ def scan_trigger_dep_cves(audit_json_path: str, sens: list[str]) -> list[dict]:
                     "reason": "no patched crate version available" if no_fix else "none",
                     "manifest": "Cargo.toml",
                 })
-        elif isinstance(raw.get("vulnerabilities"), dict):
-            for pkg, info in raw["vulnerabilities"].items():
+        elif isinstance(vulns_obj, list):
+            for v in vulns_obj:
+                if isinstance(v, dict):
+                    entries.append(v)
+        elif isinstance(vulns_obj, dict):
+            for pkg, info in vulns_obj.items():
                 if not isinstance(info, dict):
                     continue
                 via = info.get("via") or []
@@ -1001,6 +1092,8 @@ def scan_trigger_dep_cves(audit_json_path: str, sens: list[str]) -> list[dict]:
         sev = str(e.get("severity") or "moderate").strip().lower()
         is_major = bool(e.get("major", False))
         manifest = str(e.get("manifest") or "package.json").strip()
+        if _has_path_traversal(manifest):
+            manifest = "package.json"
         prio = "P1" if sev in ("critical", "high") else "P2"
         def_appr = "A1" if is_major else "A0"
         def_reason = str(e.get("reason") or ("major dependency upgrade" if is_major else "none"))
@@ -1026,6 +1119,250 @@ def scan_trigger_dep_cves(audit_json_path: str, sens: list[str]) -> list[dict]:
         })
     return items
 
+def _extract_safe_event_files(raw_list) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list or []:
+        raw_p = item.get("path") if isinstance(item, dict) else item
+        p = S.norm_rel_path(str(raw_p or ""))
+        if not p or p in seen or _has_path_traversal(p) or p.startswith(S.META_PREFIXES):
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+def _commit_non_meta_files(sha: str) -> list[str]:
+    if not sha or sha.startswith("-") or not S.ref_exists(sha):
+        return []
+    if S.ref_exists(f"{sha}~1"):
+        df, _ = S.git_diff_names(f"{sha}~1", sha, three_dot=False)
+    else:
+        res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff-tree", "--root", "-m", "--no-renames", "--no-commit-id", "--name-only", "-r", "-z", sha, "--"],
+            capture_output=True,
+        )
+        df = [tok.decode("utf-8", errors="replace") for tok in res.stdout.split(b"\0") if tok] if res.returncode == 0 else []
+    return _extract_safe_event_files(df)
+
+def scan_trigger_ci_heal(
+    leaves: dict,
+    sens: list[str],
+    scan_ref: str = "HEAD",
+    *,
+    preloaded_events: list[dict] | None = None,
+) -> list[dict]:
+    """Trigger #6: synthesize P0/P1 tasks from ci_revert, recurring ci_flake, and ci_escalation events."""
+    items: list[dict] = []
+    ev_ref = scan_ref if scan_ref != "HEAD" else ""
+    evs = (
+        preloaded_events
+        if preloaded_events is not None
+        else S.load_events(since_days=14.0, ref=ev_ref, include_local_log=False)
+    )
+    for ev in evs:
+        et = str(ev.get("type") or "")
+        if et not in ("ci_revert", "ci_flake", "ci_escalation"):
+            continue
+        ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+        fp_src = str(ex.get("fingerprint") or ev.get("id") or "").strip()
+        if not fp_src:
+            continue
+        non_meta = _extract_safe_event_files(ex.get("failing_files") or ex.get("files") or [])
+        if et == "ci_revert":
+            csha = str(ex.get("culprit_sha") or ev.get("sha") or "")[:12]
+            if not non_meta and csha:
+                non_meta = _commit_non_meta_files(csha)
+            touch = non_meta[:20] or ["src/**"]
+            consts = sorted({c for p in non_meta if (c := S.file_to_leaf(p, leaves))})
+            lane = str(leaves[consts[0]].get("Lane", "backend")).strip().lower() if consts and consts[0] in leaves else "backend"
+            appr, areason = classify_approval(touch, sens)
+            items.append({
+                "trigger": "ci_regression",
+                "fingerprint": fingerprint("ci_regression", f"ci_revert|{csha or fp_src}"),
+                "title": f"Fix root cause of CI-reverted commit {csha[:7] or fp_src[:7]}"[:70],
+                "feature": "infra",
+                "constituents": consts,
+                "domain": "1 Correctness & Soundness",
+                "traces_to": [csha or fp_src],
+                "lane": lane or "backend",
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P0",
+                "estimate": "M",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"Self-fixing CI reverted culprit `{csha}` on `{ev.get('branch') or 'smort/dev'}` (fingerprint `{fp_src}`, reason: {ev.get('reason') or 'ci failure'}). Add failing-first regression test and root-cause fix.",
+                "ac": [{"id": "AC-1", "criterion": f"Root cause of reverted commit {csha[:7] or fp_src[:7]} fixed with failing-first test", "check": f"Add failing-first regression test covering {csha[:7] or fp_src[:7]}", "expected": "exit 0", "type": "manual"}],
+            })
+        elif et == "ci_flake":
+            touch = non_meta[:20] or ["src/**"]
+            consts = sorted({c for p in non_meta if (c := S.file_to_leaf(p, leaves))})
+            lane = str(leaves[consts[0]].get("Lane", "backend")).strip().lower() if consts and consts[0] in leaves else "backend"
+            ftests = [str(t).strip() for t in (ex.get("failing_tests") or []) if str(t).strip()]
+            tlabel = ftests[0] if ftests else fp_src[:10]
+            appr, areason = classify_approval(touch, sens)
+            items.append({
+                "trigger": "ci_regression",
+                "fingerprint": fingerprint("ci_regression", f"ci_flake|{tlabel}"),
+                "title": f"De-flake non-deterministic CI test: {tlabel}"[:70],
+                "feature": "infra",
+                "constituents": consts,
+                "domain": "6 Verifiability & Rigor",
+                "traces_to": [fp_src],
+                "lane": lane or "backend",
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P1",
+                "estimate": "S",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"CI recorded flaky test `{tlabel}` (fingerprint `{fp_src}`). Fix underlying race/determinism issue — never skip or delete the test.",
+                "ac": [{"id": "AC-1", "criterion": f"Test {tlabel} passes 5 consecutive deterministic runs", "check": f"Run {tlabel} 5x cleanly without skipping assertions", "expected": "exit 0", "type": "manual"}],
+            })
+        elif et == "ci_escalation":
+            touch = non_meta[:20] or ["src/**"]
+            consts = sorted({c for p in non_meta if (c := S.file_to_leaf(p, leaves))})
+            lane = str(leaves[consts[0]].get("Lane", "backend")).strip().lower() if consts and consts[0] in leaves else "backend"
+            cat = str(ex.get("category") or ev.get("reason") or "ci_failure")
+            def_appr = "A1" if "WORKFLOW" in cat.upper() or "POLICY" in cat.upper() else "A0"
+            def_reason = "CI workflow/policy escalation" if def_appr == "A1" else "none"
+            appr, areason = classify_approval(touch, sens, default_appr=def_appr, default_reason=def_reason)
+            items.append({
+                "trigger": "ci_regression",
+                "fingerprint": fingerprint("ci_regression", f"ci_escalation|{fp_src}"),
+                "title": f"Resolve escalated CI failure ({cat[:28]}): {fp_src[:8]}"[:70],
+                "feature": "infra",
+                "constituents": consts,
+                "domain": "8 Delivery & Coordination",
+                "traces_to": [fp_src],
+                "lane": "integration" if def_appr == "A1" else (lane or "backend"),
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P0",
+                "estimate": "M",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"Escalated CI failure `{cat}` on `{ev.get('branch') or 'unknown'}` (fingerprint `{fp_src}`, reason: {ev.get('reason') or 'cap_or_breaker'}).",
+                "ac": [{"id": "AC-1", "criterion": f"Escalated CI failure {fp_src[:8]} resolved and gate passes green", "check": f"Reproduce and fix CI failure {fp_src[:8]}", "expected": "exit 0", "type": "manual"}],
+            })
+    return items
+
+_PROD_EVENT_PRIORITY = {"prod_incident_opened": 3, "prod_escalation": 2, "prod_mitigation": 1}
+
+def scan_trigger_prod_incidents(
+    leaves: dict,
+    sens: list[str],
+    scan_ref: str = "HEAD",
+    *,
+    preloaded_events: list[dict] | None = None,
+) -> list[dict]:
+    """Trigger #7: synthesize P0 hotfix/regression tasks from prod_incident_opened, prod_mitigation, and prod_escalation events."""
+    ev_ref = scan_ref if scan_ref != "HEAD" else ""
+    evs = (
+        preloaded_events
+        if preloaded_events is not None
+        else S.load_events(since_days=14.0, ref=ev_ref, include_local_log=False)
+    )
+    grouped: dict[str, dict] = {}
+    for ev in evs:
+        et = str(ev.get("type") or "")
+        if et not in _PROD_EVENT_PRIORITY:
+            continue
+        ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+        inc_id = str(ex.get("incident_id") or "").strip()
+        fp_src = str(ex.get("fingerprint") or inc_id or ev.get("id") or "").strip()
+        if not fp_src:
+            continue
+        key = inc_id or fp_src
+        culprit_sha = str(ex.get("blocked_sha") or ex.get("culprit_sha") or ev.get("sha") or "")[:12]
+        raw_files: list = []
+        for fk in ("files", "suspect_files", "matched_files", "culprit_files"):
+            fv = ex.get(fk)
+            if isinstance(fv, list):
+                raw_files.extend(fv)
+        non_meta = _extract_safe_event_files(raw_files)
+        if not non_meta and culprit_sha:
+            non_meta = _commit_non_meta_files(culprit_sha)
+        ev_consts = [str(c).strip() for c in (ex.get("constituents") or []) if str(c).strip()]
+        service = str(ex.get("service") or "").strip()
+        title_hint = str(ex.get("title") or ev.get("reason") or "").strip()
+        dossier = str(ex.get("dossier") or ev.get("ref") or "").strip()
+        prio_rank = _PROD_EVENT_PRIORITY[et]
+
+        cur = grouped.get(key)
+        if cur is None:
+            grouped[key] = {
+                "rank": prio_rank,
+                "et": et,
+                "inc_id": inc_id,
+                "fp_src": fp_src,
+                "culprit_sha": culprit_sha,
+                "files": list(non_meta),
+                "consts": list(ev_consts),
+                "service": service,
+                "title_hint": title_hint,
+                "dossier": dossier,
+            }
+        else:
+            for f in non_meta:
+                if f not in cur["files"]:
+                    cur["files"].append(f)
+            for c in ev_consts:
+                if c not in cur["consts"]:
+                    cur["consts"].append(c)
+            if prio_rank >= cur["rank"]:
+                cur["rank"] = prio_rank
+                cur["et"] = et
+                if title_hint:
+                    cur["title_hint"] = title_hint
+                if service:
+                    cur["service"] = service
+                if dossier:
+                    cur["dossier"] = dossier
+                if culprit_sha:
+                    cur["culprit_sha"] = culprit_sha
+            else:
+                if not cur["service"] and service:
+                    cur["service"] = service
+                if not cur["dossier"] and dossier:
+                    cur["dossier"] = dossier
+                if not cur["culprit_sha"] and culprit_sha:
+                    cur["culprit_sha"] = culprit_sha
+
+    items: list[dict] = []
+    for key, rec in grouped.items():
+        inc_id = rec["inc_id"]
+        fp_src = rec["fp_src"]
+        et = rec["et"]
+        culprit_sha = rec["culprit_sha"]
+        non_meta = rec["files"]
+        touch = non_meta[:20] or ["src/**"]
+        consts = rec["consts"] or sorted({c for p in non_meta if (c := S.file_to_leaf(p, leaves))})
+        lane = str(leaves[consts[0]].get("Lane", "backend")).strip().lower() if consts and consts[0] in leaves else "backend"
+        service = rec["service"] or "prod"
+        title_hint = rec["title_hint"] or service
+        appr, areason = classify_approval(touch, sens, default_appr="A1", default_reason="production incident hotfix")
+        dossier = rec["dossier"]
+        items.append({
+            "trigger": "prod_incident",
+            "fingerprint": fingerprint("prod_incident", f"{inc_id or fp_src}"),
+            "title": f"Fix P0 prod incident {inc_id or fp_src[:8]}: {title_hint}"[:70],
+            "feature": "infra",
+            "constituents": consts,
+            "domain": "7 Operational Readiness & UX",
+            "traces_to": [x for x in (inc_id, culprit_sha) if x] or [fp_src],
+            "lane": lane or "backend",
+            "approval": appr,
+            "approval_reason": areason,
+            "priority": "P0",
+            "estimate": "M",
+            "depends_on": [],
+            "touch_set": touch,
+            "context": f"Production incident `{inc_id or fp_src}` ({et}, service=`{service}`, culprit=`{culprit_sha or 'unknown'}`, dossier=`{dossier or 'none'}`): {title_hint}. Write a failing-first reproducer matching the incident before implementing the fix.",
+            "ac": [{"id": "AC-1", "criterion": f"Production incident {inc_id or fp_src[:8]} reproduced failing-first and fixed", "check": f"Add failing-first regression test reproducing {inc_id or fp_src[:8]}", "expected": "exit 0", "type": "manual"}],
+        })
+    return items
+
 def cmd_scan(args) -> None:
     try:
         base = S.resolve_base_ref(args.base, for_new_task=True, allow_head_fallback=True)
@@ -1035,14 +1372,26 @@ def cmd_scan(args) -> None:
     pm_ref = scan_ref if scan_ref != "HEAD" else ""
     leaves, edges, feats, build_order = S.load_constituent_leaves(ref=pm_ref)
     sens = S.load_a1_sensitive_paths(base_ref=base)
-    seen_fps, fc_covered, const_tasks, _, _ = existing_fingerprints_and_coverage(base=base, include_drafts=True)
+
+    # Load task tree & 14-day event journal ONCE and share across triggers (avoids redundant disk/git/JSON scans).
+    task_entries = _load_task_entries(scan_ref)
+    ev_ref = scan_ref if (scan_ref and scan_ref != "HEAD" and S.ref_exists(scan_ref)) else ""
+    events_14d = S.load_events(since_days=14.0, ref=ev_ref, include_local_log=False)
+
+    seen_fps, fc_covered, const_tasks, _, _ = existing_fingerprints_and_coverage(
+        base=base,
+        include_drafts=True,
+        preloaded_local_tasks=task_entries if scan_ref == "HEAD" else None,
+    )
 
     candidates: list[dict] = []
     candidates.extend(scan_trigger_unbuilt_features(leaves, edges, feats, build_order, fc_covered, const_tasks, sens))
-    candidates.extend(scan_trigger_findings_and_audit(leaves, sens, scan_ref=scan_ref))
-    candidates.extend(scan_trigger_regressions(leaves, sens, scan_ref=scan_ref))
-    candidates.extend(scan_trigger_stale_flags(args.flag_max_days, leaves, sens, verify_code_flags=args.verify_code_flags, scan_ref=scan_ref))
+    candidates.extend(scan_trigger_findings_and_audit(leaves, sens, scan_ref=scan_ref, preloaded_tasks=task_entries))
+    candidates.extend(scan_trigger_regressions(leaves, sens, scan_ref=scan_ref, preloaded_events=events_14d))
+    candidates.extend(scan_trigger_stale_flags(args.flag_max_days, leaves, sens, verify_code_flags=args.verify_code_flags, scan_ref=scan_ref, preloaded_tasks=task_entries))
     candidates.extend(scan_trigger_dep_cves(args.audit_json, sens))
+    candidates.extend(scan_trigger_ci_heal(leaves, sens, scan_ref=scan_ref, preloaded_events=events_14d))
+    candidates.extend(scan_trigger_prod_incidents(leaves, sens, scan_ref=scan_ref, preloaded_events=events_14d))
 
     lane_filter = (args.lane or "").strip().lower()
     if lane_filter:
@@ -1177,19 +1526,25 @@ def cmd_promote(args) -> None:
     valid_consts = _all_pm_constituent_ids(ref=base if (args.base and S.ref_exists(base)) else "")
 
     tdir = Path("tasks")
-    drafts = sorted(p for p in tdir.glob("draft-*.md") if p.is_file()) if tdir.is_dir() else []
+    all_draft_candidates = sorted(tdir.glob("draft-*.md")) if tdir.is_dir() else []
+    drafts: list[Path] = []
+    rejected: list[dict] = []
+    for p in all_draft_candidates:
+        if p.is_symlink():
+            rejected.append({"path": p.as_posix(), "reason": "refusing symlink draft file"})
+        elif p.is_file():
+            drafts.append(p)
 
     existing_tasks: dict[str, dict] = {}
     if tdir.is_dir():
         for p in sorted(tdir.glob("T-*.md")):
-            if p.is_file():
+            if not p.is_symlink() and p.is_file():
                 efm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"))
                 etid = str(efm.get("id") or "").strip()
                 if etid:
                     existing_tasks[etid] = efm
 
     planned: list[dict] = []
-    rejected: list[dict] = []
     next_num = max_num
     for dp in drafts:
         raw = dp.read_text(encoding="utf-8", errors="replace")
@@ -1287,31 +1642,50 @@ def cmd_promote(args) -> None:
     promoted: list[dict] = []
     written_paths: list[Path] = []
     removed_drafts: list[tuple[Path, str]] = []
+    tasks_md_path = Path("TASKS.md")
+    tasks_md_orig: str | None = None
     if do_exec and planned:
+        if tasks_md_path.is_file() and not tasks_md_path.is_symlink():
+            tasks_md_orig = tasks_md_path.read_text(encoding="utf-8", errors="replace")
         try:
             for it in planned:
                 dp = it["dp"]
+                if it["out_path"].exists() or it["out_path"].is_symlink():
+                    raise RuntimeError(f"target task path already exists: {it['out_path'].as_posix()}")
                 upd = S.update_frontmatter(it["raw"], {
                     "id": it["id"],
                     "status": it["status"],
                     "approval": it["approval"],
-                    "approval_reason": it["approval_reason"],
+                    "approval_reason": _yaml_scalar(it["approval_reason"]),
                 })
                 upd = S.append_task_log_entry(upd, f"promoted from {dp.name} -> {it['id']} (status={it['status']}, approval={it['approval']})")
                 S.atomic_write_text(it["out_path"], upd)
                 written_paths.append(it["out_path"])
                 removed_drafts.append((dp, it["raw"]))
                 dp.unlink(missing_ok=True)
-            if Path("TASKS.md").is_file() and Path("scripts/verify/tasks-index").is_file():
-                ti = subprocess.run([sys.executable, "scripts/verify/tasks-index"], capture_output=True, text=True)
+            if tasks_md_path.is_file() and Path("scripts/verify/tasks-index").is_file():
+                ti = subprocess.run([sys.executable, "-B", "scripts/verify/tasks-index"], capture_output=True, text=True)
                 if ti.returncode != 0:
                     raise RuntimeError(f"tasks-index refresh failed after promotion: {ti.stderr.strip() or ti.stdout.strip()}")
-        except Exception as exc:
-            # Transactional rollback: restore removed drafts & clean newly created task files
+        except BaseException as exc:
+            # Transactional rollback: restore removed drafts, clean newly created task files, and restore TASKS.md
             for wp in written_paths:
-                wp.unlink(missing_ok=True)
+                try:
+                    wp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             for dp_orig, orig_txt in removed_drafts:
-                S.atomic_write_text(dp_orig, orig_txt)
+                try:
+                    S.atomic_write_text(dp_orig, orig_txt)
+                except OSError:
+                    pass
+            if tasks_md_orig is not None:
+                try:
+                    S.atomic_write_text(tasks_md_path, tasks_md_orig)
+                except OSError:
+                    pass
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             print(f"ERROR: {exc} (rolled back promoted task files and restored drafts)", file=sys.stderr)
             sys.exit(1)
 

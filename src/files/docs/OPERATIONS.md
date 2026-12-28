@@ -94,6 +94,25 @@ If a merged `A0` or `A1` PR breaks `main` (or `smort/dev`), integration lane imm
 ### 4.7 Emergency hotfix path (`A2` incidents only)
 Branch `smort/hotfix-<slug>` off `origin/main` → minimal fix + failing repro check where feasible → 2-step `scripts/verify/smort-verify <T-nnn> --verifier <id> --review-manifest <json> --red-sha <sha> --verify-red-cmd "<cmd>" [--allow-no-red --allow-no-red-reason "<why>"] --execute --push` (or `gate --fast --emit-pow` + clean-checkout verifier) → `[ESCALATION]` for immediate owner merge/deploy → Known Mistake (`AGENTS.md §6`) within 24 h.
 
+### 4.8 Self-Fixing CI (`scripts/verify/smort-ci-heal` & `ci-guard --diff-base`)
+Governed by immutable `verify/heal-policy.json` (`ci_healing.mode`: `observe` Day-0 default → `pr-autofix` → `full`, changed only via owner ADR `D-nnn` + `--allow-immutable`):
+1. **Sanitized ingest & deterministic classification:** `smort ci-heal ingest` + `classify` redact secrets, wrap raw CI logs/JUnit payloads in `<untrusted_source>` (prompt-injection defense), compute a normalized `failure_fingerprint`, and classify deterministically into `CI_INFRA_TRANSIENT`, `CI_FLAKY_TEST`, `CI_BASE_DRIFT`, `CI_CODE_REGRESSION`, or `CI_WORKFLOW_OR_POLICY`.
+2. **Bounded actions & circuit breakers:** `smort ci-heal plan` (`--dry-run` default) enforces per-fingerprint caps, per-PR caps, and the sliding-window breaker in `verify/events/ci-heal.jsonl`. Under `--execute`:
+   - `CI_INFRA_TRANSIENT`: bounded idempotent `gh run rerun --failed` (`≤ max_infra_reruns`).
+   - `CI_FLAKY_TEST`: bounded rerun + `ci_flake` event + `smort-triage` `P1` de-flake task (**never** skips or deletes assertions).
+   - `CI_BASE_DRIFT`: isolated worktree rebase test + `conflict-matrix` + `gate --fast`.
+   - `CI_CODE_REGRESSION` on PR branches: emits bounded `handoffs/ci-heal-<slug>.md` Repair Packet (optional `--runner-cmd`); any fix commit must still pass `gate --fast`, `ci-guard --diff-base`, and independent `smort-verify`.
+   - `CI_CODE_REGRESSION` on protected `smort/dev` (`full` mode): `smort ci-heal revert --sha <culprit> --execute` opens `smort/revert-<sha7>` with anti-oscillation protection (never re-reverts or touches `main` unless explicitly listed in `allow_auto_revert_branches`) and triggers a `P0` follow-up task via `smort-triage`.
+   - `CI_WORKFLOW_OR_POLICY`: never auto-merged (`A1` into `awaiting-slot`); `ci-guard --diff-base <ref>` blocks CI-weakening edits (`continue-on-error: true`, `|| true`, dropped jobs/workflows) unless backed by an accepted ADR.
+3. **Opt-in workflow trigger:** Drive via GitHub Actions `workflow_run: [completed]` (with `timeout-minutes: 10` and minimal scopes), cron, or a host automation calling `scripts/verify/smort ci-heal execute --gh-run "$RUN_ID" --execute`.
+
+### 4.9 Self-Healing Production (`scripts/verify/smort-prod-heal`)
+Governed by immutable `verify/heal-policy.json` (`prod_healing.mode`: `observe` Day-0 default → `owner-confirm` → `mitigate-reversible`, owner ADR required to change):
+1. **Quorum probes & alert normalization:** `smort prod-heal probe` runs SSRF-hardened stdlib HTTP/JSON health checks with consecutive-failure + minimum-duration quorum (`verify/logs/prod-probe-state.json`) so transient blips never page. `smort prod-heal ingest` normalizes Alertmanager/Prometheus, Sentry, Datadog, CloudWatch, GitHub Deployment Status, and `smort-incident-v1` payloads into redacted `<untrusted_source>` JSON.
+2. **Git + `code-index` correlation & migration safety:** `smort prod-heal correlate` maps stack frames/endpoints against `code-index`, `PROJECT-MAP.md` constituents, `verify/events/deploy.jsonl`, and recent commits/feature flags into `PROD_SECURITY_OR_DATA`, `PROD_EXTERNAL_DEP`, `PROD_FLAG_REGRESSION`, `PROD_DEPLOY_REGRESSION`, or `PROD_RESOURCE_CRASH`. Any culprit release touching `migration_paths` without `rollback_safe: true` automatically downgrades `rollback_release` from `H1` to `H2`.
+3. **Allowlisted mitigation & post-verify:** `smort prod-heal mitigate` (`--dry-run` default) executes **zero** arbitrary shell commands — only pre-declared `H1` webhook/`argv` adapters (env-var credentials only) while respecting circuit breakers and cooldowns. `PROD_SECURITY_OR_DATA` never auto-mutates and escalates `A2` immediately. After `post_verify_seconds`, probes re-run; unrecovered SLOs trip the breaker, stop retries, and emit `[ESCALATION]` (`§6.3`).
+4. **Mandatory close-loop:** `smort prod-heal close-loop --execute` writes a redacted dossier (`verify/incidents/INC-*.md`), records `blocked_shas`, triggers `smort-triage` (`P0` hotfix task requiring a failing-first reproducer), and logs a trap into `verify/lessons/prod-heal.jsonl`.
+
 ## 5. Weekly cadence & Project Completion protocol
 
 | When | Milestone | Owner decides |

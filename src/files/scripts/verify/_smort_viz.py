@@ -23,11 +23,28 @@ BADGE_COLORS = {
     "UNMAPPED": "#94a3b8",
 }
 
+def _redact_obj(obj: object) -> object:
+    """Recursively redact secrets in strings before JSON serialization so secrets cannot corrupt JSON syntax."""
+    if isinstance(obj, str):
+        return S.redact_secrets(obj)
+    if isinstance(obj, dict):
+        return {(_redact_obj(k) if isinstance(k, str) else k): _redact_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_obj(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_redact_obj(v) for v in obj]
+    return obj
+
 def _safe_json_for_script(obj: object) -> str:
     """Serialize JSON safely for embedding inside <script type='application/json'> (prevents </script> breakout & redacts secrets)."""
-    raw = json.dumps(obj, separators=(",", ":"))
-    red = S.redact_secrets(raw)
-    return red.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    raw = json.dumps(_redact_obj(obj), separators=(",", ":"))
+    return (
+        raw.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 def compute_start_here_order(conn: sqlite3.Connection, freshness: dict[str, dict] | None = None, limit: int = 12) -> list[dict]:
     """Compute a narrative onboarding reading order: (1) Entrypoints, (2) Core Hubs/Contracts, (3) Needs Attention."""
@@ -81,6 +98,13 @@ def compute_start_here_order(conn: sqlite3.Connection, freshness: dict[str, dict
 def _mermaid_id(raw: str) -> str:
     return "N_" + re.sub(r"[^A-Za-z0-9_]", "_", raw)
 
+def _mermaid_label(raw: str, max_len: int = 56) -> str:
+    """Sanitize and redact Mermaid node label text to prevent fence breakout or HTML/syntax injection."""
+    clean = S.redact_secrets(str(raw or ""))
+    clean = re.sub(r"[\r\n\t]+", " ", clean)
+    clean = re.sub(r'["\[\]`<>|{}]', "", clean).strip()
+    return clean[:max_len] or "node"
+
 def render_mermaid_architecture(conn: sqlite3.Connection | None = None, freshness: dict[str, dict] | None = None) -> str:
     """Emit a Mermaid flowchart TD showing constituents (or Louvain communities) colored by live verification truth."""
     fresh = freshness or {}
@@ -98,7 +122,7 @@ def render_mermaid_architecture(conn: sqlite3.Connection | None = None, freshnes
         for cid in sorted(fresh):
             info = fresh[cid]
             mid = _mermaid_id(cid)
-            lbl = re.sub(r'["\[\]]', "", f"{cid}: {info.get('name', cid)} [{info.get('truth_badge', 'LACKING')}]")[:56]
+            lbl = _mermaid_label(f"{cid}: {info.get('name', cid)} [{info.get('truth_badge', 'LACKING')}]")
             lines.append(f'    {mid}["{lbl}"]:::{cls_map.get(info.get("truth_badge", "LACKING"), "lacking")}')
         if conn is not None:
             for e in conn.execute("SELECT DISTINCT src, dst FROM edges WHERE rel = 'map_edge' ORDER BY src, dst").fetchall():
@@ -109,7 +133,7 @@ def render_mermaid_architecture(conn: sqlite3.Connection | None = None, freshnes
         comms = conn.execute("SELECT community_id, label, node_count, cohesion FROM communities ORDER BY community_id LIMIT 20").fetchall()
         c_ids = {r["community_id"] for r in comms}
         for r in comms:
-            lbl = re.sub(r'["\[\]]', "", f"C{r['community_id']}: {r['label']} ({r['node_count']}f, coh={r['cohesion']})")[:56]
+            lbl = _mermaid_label(f"C{r['community_id']}: {r['label']} ({r['node_count']}f, coh={r['cohesion']})")
             lines.append(f'    C{r["community_id"]}["{lbl}"]:::inprog')
         node_c = {r["id"]: r["community_id"] for r in conn.execute("SELECT id, community_id FROM nodes WHERE node_type = 'code'").fetchall()}
         c_edges: set[tuple[int, int]] = set()
@@ -124,15 +148,25 @@ def render_mermaid_architecture(conn: sqlite3.Connection | None = None, freshnes
 
 def _compute_packed_layout(nodes: list[dict], communities: list[dict]) -> None:
     """Deterministic Python-precomputed community-packed 2D coordinates (zero browser physics freeze)."""
+    if not nodes:
+        return
     by_comm: dict[int, list[dict]] = defaultdict(list)
     for n in nodes:
-        by_comm[int(n.get("community", -1))].append(n)
+        raw_c = n.get("community")
+        cid = int(raw_c) if raw_c is not None else -1
+        by_comm[cid].append(n)
     comm_order = sorted(by_comm.keys(), key=lambda c: (-len(by_comm[c]), c))
     golden = 2.399963229728653
+    max_r = max((38.0 * math.sqrt(max(1, len(by_comm[c]) - 1)) + 48.0) for c in comm_order)
+    ring_step = max(240.0, max_r * 1.15)
     for ci, cid in enumerate(comm_order):
         members = sorted(by_comm[cid], key=lambda x: (-x.get("deg", 0), x["path"]))
-        cx = math.cos(ci * golden) * (240.0 * math.sqrt(ci + 0.5)) if len(comm_order) > 1 else 0.0
-        cy = math.sin(ci * golden) * (240.0 * math.sqrt(ci + 0.5)) if len(comm_order) > 1 else 0.0
+        if len(comm_order) == 1 or ci == 0:
+            cx, cy = 0.0, 0.0
+        else:
+            dist = ring_step * math.sqrt(ci)
+            cx = math.cos(ci * golden) * dist
+            cy = math.sin(ci * golden) * dist
         for mi, m in enumerate(members):
             if mi == 0:
                 m["x"], m["y"] = round(cx, 1), round(cy, 1)
@@ -303,21 +337,26 @@ ul{{margin:4px 0;padding-left:16px;}}
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
   const insp = document.getElementById('inspector'), qEl = document.getElementById('q');
   const nodeMap = new Map(D.nodes.map(n => [n.path, n]));
-  let scale = 1, ox = 0, oy = 0, drag = false, lx = 0, ly = 0, selected = null, filterB = 'ALL', query = '';
+  let scale = 1, ox = 0, oy = 0, drag = false, moved = false, lx = 0, ly = 0, selected = null, filterB = 'ALL', query = '';
+  const hasOwn = Object.prototype.hasOwnProperty;
 
-  function esc(s){{ return String(s||'').replace(/[&<>"]/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])); }}
+  function esc(s){{ return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+  function colorFor(b){{ return hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8'; }}
   function fit(){{
     const r = cv.parentElement.getBoundingClientRect();
-    cv.width = Math.max(300, r.width * devicePixelRatio);
-    cv.height = Math.max(200, r.height * devicePixelRatio);
-    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-    if (!D.nodes.length) return;
+    if (r.width < 10 || r.height < 10) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.max(300, r.width), ch = Math.max(200, r.height);
+    cv.width = Math.round(cw * dpr);
+    cv.height = Math.round(ch * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!D.nodes.length){{ scale = 1; ox = cw / 2; oy = ch / 2; draw(); return; }}
     let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9;
     for (const n of D.nodes){{ if(n.x<minX)minX=n.x; if(n.x>maxX)maxX=n.x; if(n.y<minY)minY=n.y; if(n.y>maxY)maxY=n.y; }}
     const w = Math.max(120, maxX - minX + 120), h = Math.max(120, maxY - minY + 120);
-    scale = Math.min(r.width / w, r.height / h, 1.8);
-    ox = r.width / 2 - ((minX + maxX) / 2) * scale;
-    oy = r.height / 2 - ((minY + maxY) / 2) * scale;
+    scale = Math.max(0.05, Math.min(cw / w, ch / h, 1.8));
+    ox = cw / 2 - ((minX + maxX) / 2) * scale;
+    oy = ch / 2 - ((minY + maxY) / 2) * scale;
     draw();
   }}
   function visible(n){{
@@ -327,8 +366,15 @@ ul{{margin:4px 0;padding-left:16px;}}
     return hay.includes(query);
   }}
   function draw(){{
-    const w = cv.width / devicePixelRatio, h = cv.height / devicePixelRatio;
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.width / dpr, h = cv.height / dpr;
     ctx.clearRect(0, 0, w, h);
+    if (!D.nodes.length){{
+      ctx.fillStyle = '#94a3b8'; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('No indexed code nodes to display.', w / 2, h / 2);
+      ctx.textAlign = 'start';
+      return;
+    }}
     ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
     ctx.lineWidth = 1 / scale;
     for (const e of D.edges){{
@@ -344,7 +390,7 @@ ul{{margin:4px 0;padding-left:16px;}}
       if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
       const rad = Math.min(16, 5 + Math.sqrt(n.deg + 1) * 2.1);
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
-      ctx.fillStyle = D.colors[n.badge] || '#94a3b8'; ctx.fill();
+      ctx.fillStyle = colorFor(n.badge); ctx.fill();
       if (selected && selected.path === n.path){{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
       if (scale > 0.55 || n.deg >= 3 || (selected && selected.path === n.path)){{
         ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
@@ -356,31 +402,41 @@ ul{{margin:4px 0;padding-left:16px;}}
   function showOverview(){{
     let h = '<h2>Start Here (Reading Order)</h2><ul>';
     for (const s of D.start_here) h += '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>';
-    h += '</ul><h2>Louvain Communities (' + D.communities.length + ')</h2><ul>';
-    for (const c of D.communities.slice(0, 12)) h += '<li><b>C' + c.id + '</b> ' + esc(c.label) + ' <span class="muted">(' + c.count + ' files, coh=' + c.cohesion + ')</span></li>';
+    h += '</ul><h2>Louvain Communities (' + esc(D.communities.length) + ')</h2><ul>';
+    for (const c of D.communities.slice(0, 12)) h += '<li><b>C' + esc(c.id) + '</b> ' + esc(c.label) + ' <span class="muted">(' + esc(c.count) + ' files, coh=' + esc(c.cohesion) + ')</span></li>';
     h += '</ul>';
     if (D.articulation_points.length){{
       h += '<h2>Bridge / Articulation Hotspots</h2><ul>' + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('') + '</ul>';
     }}
-    h += '<p class="muted">Click any node to inspect symbols, ADRs, tasks, findings &amp; verification proof. Skipped files: ' + D.skipped_files + '. Offline CSP-safe zero-CDN viewer.</p>';
+    h += '<p class="muted">Click any node to inspect symbols, ADRs, tasks, findings &amp; verification proof. Skipped files: ' + esc(D.skipped_files) + '. Offline CSP-safe zero-CDN viewer.</p>';
     insp.innerHTML = h;
   }}
   function showNode(n){{
     if (!n){{ showOverview(); return; }}
-    const col = D.colors[n.badge] || '#94a3b8';
+    const col = esc(colorFor(n.badge));
     let h = '<h2>' + esc(n.path) + '</h2>'
       + '<span class="badge" style="background:' + col + '">' + esc(n.badge) + '</span> '
-      + '<code>' + esc(n.constituent) + '</code> · C' + n.community + ' · ' + n.loc + ' LOC · in=' + n.indeg + ' out=' + n.outdeg
+      + '<code>' + esc(n.constituent) + '</code> · C' + esc(n.community) + ' · ' + esc(n.loc) + ' LOC · in=' + esc(n.indeg) + ' out=' + esc(n.outdeg)
       + '<p class="muted">' + esc(n.reason) + '</p>';
-    const sec = (t, arr) => arr && arr.length ? '<h2>' + t + '</h2><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
+    const sec = (t, arr) => arr && arr.length ? '<h2>' + esc(t) + '</h2><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
     h += sec('Symbols', n.symbols) + sec('Governing ADRs', n.adrs) + sec('Active Tasks', n.tasks) + sec('Open Findings', n.findings) + sec('Lessons', n.lessons) + sec('Covering Tests', n.tests);
     insp.innerHTML = h;
   }}
-  cv.addEventListener('mousedown', e => {{ drag = true; lx = e.clientX; ly = e.clientY; }});
+  cv.addEventListener('mousedown', e => {{ drag = true; moved = false; lx = e.clientX; ly = e.clientY; }});
   window.addEventListener('mouseup', () => drag = false);
-  window.addEventListener('mousemove', e => {{ if(!drag) return; ox += e.clientX - lx; oy += e.clientY - ly; lx = e.clientX; ly = e.clientY; draw(); }});
-  cv.addEventListener('wheel', e => {{ e.preventDefault(); const f = e.deltaY < 0 ? 1.12 : 0.89; const r = cv.getBoundingClientRect(); const mx = e.clientX - r.left, my = e.clientY - r.top; ox = mx - (mx - ox) * f; oy = my - (my - oy) * f; scale *= f; draw(); }}, {{passive:false}});
+  window.addEventListener('mousemove', e => {{ if(!drag) return; const dx = e.clientX - lx, dy = e.clientY - ly; if (Math.abs(dx) + Math.abs(dy) > 2) moved = true; ox += dx; oy += dy; lx = e.clientX; ly = e.clientY; draw(); }});
+  cv.addEventListener('wheel', e => {{
+    e.preventDefault();
+    const f = e.deltaY < 0 ? 1.12 : 0.89;
+    const nextScale = Math.max(0.05, Math.min(12, scale * f));
+    const ratio = nextScale / scale;
+    const r = cv.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    ox = mx - (mx - ox) * ratio; oy = my - (my - oy) * ratio; scale = nextScale; draw();
+  }}, {{passive:false}});
   cv.addEventListener('click', e => {{
+    if (moved) {{ moved = false; return; }}
+    if (!D.nodes.length) return;
     const r = cv.getBoundingClientRect();
     const wx = (e.clientX - r.left - ox) / scale, wy = (e.clientY - r.top - oy) / scale;
     let best = null, bd = 24 / scale;
@@ -591,11 +647,14 @@ def render_unified_dashboard(
   </section>
   <section class="panel" id="p-findings"></section>
 </main>
+<script type="application/json" id="smort-dash-data">{data_js}</script>
 <script>
 (() => {{
-  const D = {data_js};
+  const D = JSON.parse(document.getElementById('smort-dash-data').textContent);
+  const hasOwn = Object.prototype.hasOwnProperty;
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
-  const badge = b => '<span class="badge" style="background:' + (D.colors[b] || '#94a3b8') + '">' + esc(b) + '</span>';
+  const colorFor = b => hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8';
+  const badge = b => '<span class="badge" style="background:' + esc(colorFor(b)) + '">' + esc(b) + '</span>';
   const S = D.summary;
   document.getElementById('kpis').innerHTML = [
     ['Working', S.working + '/' + S.total, '#22c55e'],
@@ -607,8 +666,8 @@ def render_unified_dashboard(
     ['Open Findings', S.findings_total, '#ef4444']
   ].map(([l,v,c]) => '<div class="kpi"><div class="v" style="color:'+c+'">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
 
-  let ov = '<h3>Constituents (' + D.constituents.length + ')</h3><table><thead><tr><th>ID</th><th>Name</th><th>Truth</th><th>Reason</th><th>Findings</th></tr></thead><tbody>';
-  for (const c of D.constituents) ov += '<tr><td><code>'+esc(c.id)+'</code></td><td>'+esc(c.name)+'</td><td>'+badge(c.badge)+'</td><td class="muted">'+esc(c.reason)+'</td><td>'+c.open_findings+'</td></tr>';
+  let ov = '<h3>Constituents (' + esc(D.constituents.length) + ')</h3><table><thead><tr><th>ID</th><th>Name</th><th>Truth</th><th>Reason</th><th>Findings</th></tr></thead><tbody>';
+  for (const c of D.constituents) ov += '<tr><td><code>'+esc(c.id)+'</code></td><td>'+esc(c.name)+'</td><td>'+badge(c.badge)+'</td><td class="muted">'+esc(c.reason)+'</td><td>'+esc(c.open_findings)+'</td></tr>';
   ov += '</tbody></table>';
   if (D.audit_gaps.length) {{
     ov += '<h3>Audit Domain Gaps</h3><table><thead><tr><th>Domain</th><th>Target</th><th>Verified</th><th>Missing</th></tr></thead><tbody>';
@@ -628,29 +687,41 @@ def render_unified_dashboard(
   renderTasks('');
   document.getElementById('tq').addEventListener('input', e => renderTasks(e.target.value));
 
-  let fh = '<h3>Open Findings (' + D.findings.length + ')</h3><table><thead><tr><th>Sev</th><th>Task</th><th>Constituent</th><th>Path</th><th>Evidence</th></tr></thead><tbody>';
+  let fh = '<h3>Open Findings (' + esc(D.findings.length) + ')</h3><table><thead><tr><th>Sev</th><th>Task</th><th>Constituent</th><th>Path</th><th>Evidence</th></tr></thead><tbody>';
   for (const f of D.findings) fh += '<tr><td>'+esc(f.severity)+'</td><td><code>'+esc(f.task)+'</code></td><td><code>'+esc(f.constituent)+'</code></td><td><code>'+esc(f.path)+'</code></td><td>'+esc(f.evidence)+'</td></tr>';
   if (!D.findings.length) fh += '<tr><td colspan="5" class="muted">Zero open findings.</td></tr>';
-  fh += '</tbody></table><h3>Top Lessons (' + D.lessons.length + ')</h3><ul>' + (D.lessons.map(l => '<li>'+esc(l)+'</li>').join('') || '<li class="muted">None recorded.</li>') + '</ul>';
+  fh += '</tbody></table><h3>Top Lessons (' + esc(D.lessons.length) + ')</h3><ul>' + (D.lessons.map(l => '<li>'+esc(l)+'</li>').join('') || '<li class="muted">None recorded.</li>') + '</ul>';
   document.getElementById('p-findings').innerHTML = fh;
 
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), ginsp = document.getElementById('ginsp');
   const nmap = new Map(D.nodes.map(n => [n.path, n]));
   let scale = 1, ox = 0, oy = 0, sel = null;
+  function showDashOverview() {{
+    ginsp.innerHTML = '<h3>Communities (' + esc(D.communities.length) + ')</h3><ul>' + D.communities.slice(0, 15).map(c => '<li><b>C'+esc(c.id)+'</b> '+esc(c.label)+' ('+esc(c.count)+')</li>').join('') + '</ul><p class="muted">Click any node to inspect.</p>';
+  }}
   function fit() {{
-    const r = cv.getBoundingClientRect(); if (r.width < 10) return;
-    cv.width = r.width * devicePixelRatio; cv.height = r.height * devicePixelRatio;
-    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-    if (!D.nodes.length) return;
+    const r = cv.getBoundingClientRect(); if (r.width < 10 || r.height < 10) return;
+    const dpr = window.devicePixelRatio || 1;
+    cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!D.nodes.length) {{ scale = 1; ox = r.width / 2; oy = r.height / 2; draw(); return; }}
     let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9;
     for (const n of D.nodes) {{ if(n.x<minX)minX=n.x; if(n.x>maxX)maxX=n.x; if(n.y<minY)minY=n.y; if(n.y>maxY)maxY=n.y; }}
-    scale = Math.min(r.width / Math.max(120, maxX - minX + 120), r.height / Math.max(120, maxY - minY + 120), 1.8);
+    scale = Math.max(0.05, Math.min(r.width / Math.max(120, maxX - minX + 120), r.height / Math.max(120, maxY - minY + 120), 1.8));
     ox = r.width / 2 - ((minX + maxX) / 2) * scale; oy = r.height / 2 - ((minY + maxY) / 2) * scale;
     draw();
   }}
   function draw() {{
-    const w = cv.width / devicePixelRatio, h = cv.height / devicePixelRatio;
-    ctx.clearRect(0, 0, w, h); ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.width / dpr, h = cv.height / dpr;
+    ctx.clearRect(0, 0, w, h);
+    if (!D.nodes.length) {{
+      ctx.fillStyle = '#94a3b8'; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('No indexed code nodes to display.', w / 2, h / 2);
+      ctx.textAlign = 'start';
+      return;
+    }}
+    ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
     ctx.strokeStyle = 'rgba(148,163,184,0.22)'; ctx.lineWidth = 1 / scale;
     for (const e of D.edges) {{
       const a = nmap.get(e.s), b = nmap.get(e.t); if (!a || !b) continue;
@@ -659,19 +730,22 @@ def render_unified_dashboard(
     for (const n of D.nodes) {{
       const rad = Math.min(14, 5 + Math.sqrt(n.deg + 1) * 2);
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
-      ctx.fillStyle = D.colors[n.badge] || '#94a3b8'; ctx.fill();
+      ctx.fillStyle = colorFor(n.badge); ctx.fill();
       if (sel && sel.path === n.path) {{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
     }}
     ctx.restore();
   }}
-  ginsp.innerHTML = '<h3>Communities (' + D.communities.length + ')</h3><ul>' + D.communities.slice(0, 15).map(c => '<li><b>C'+c.id+'</b> '+esc(c.label)+' ('+c.count+')</li>').join('') + '</ul><p class="muted">Click any node to inspect.</p>';
+  showDashOverview();
   cv.addEventListener('click', e => {{
+    if (!D.nodes.length) return;
     const r = cv.getBoundingClientRect(), wx = (e.clientX - r.left - ox) / scale, wy = (e.clientY - r.top - oy) / scale;
     let best = null, bd = 24 / scale;
     for (const n of D.nodes) {{ const d = Math.hypot(n.x - wx, n.y - wy); if (d < bd) {{ bd = d; best = n; }} }}
     sel = best; draw();
-    if (best) ginsp.innerHTML = '<h3>' + esc(best.path) + '</h3>' + badge(best.badge) + ' <code>' + esc(best.constituent) + '</code> · C' + best.community + ' · ' + best.loc + ' LOC<p class="muted">' + esc(best.reason) + '</p>';
+    if (best) ginsp.innerHTML = '<h3>' + esc(best.path) + '</h3>' + badge(best.badge) + ' <code>' + esc(best.constituent) + '</code> · C' + esc(best.community) + ' · ' + esc(best.loc) + ' LOC<p class="muted">' + esc(best.reason) + '</p>';
+    else showDashOverview();
   }});
+  window.addEventListener('resize', () => {{ if (document.getElementById('p-graph').classList.contains('active')) fit(); }});
   document.getElementById('tabs').addEventListener('click', e => {{
     const b = e.target.closest('button[data-t]'); if (!b) return;
     document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === b));

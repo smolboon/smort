@@ -2,12 +2,16 @@
 """Verification suite and alternating A/B benchmark for accel/smort_accel.c."""
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import platform
+import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -15,8 +19,12 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parent.parent
 SRC_C = ROOT / "accel" / "smort_accel.c"
+BLOOD_SPIKE = ROOT / "accel" / "blood_spike.blood"
+BUILD_SMORT_PY = ROOT / "scripts" / "build_smort.py"
 
 
 # =============================================================================
@@ -98,13 +106,23 @@ def test_version(bin_path: Path) -> None:
 def test_sha256(bin_path: Path, work_dir: Path) -> None:
     # Deterministic 200 KB binary payload covering all byte values 0x00..0xFF
     large_bin = bytes(((i * 37 + (i >> 8) * 13) & 0xFF) for i in range(200 * 1024))
+    chunk_m1 = bytes((i * 19 + 7) & 0xFF for i in range(65535))
+    chunk_eq = bytes((i * 23 + 11) & 0xFF for i in range(65536))
+    chunk_p1 = bytes((i * 29 + 13) & 0xFF for i in range(65537))
     cases: list[tuple[str, bytes]] = [
         ("empty.bin", b""),
         ("one.bin", b"a"),
         ("len55.bin", b"A" * 55),
         ("len56.bin", b"B" * 56),
+        ("len63.bin", b"X" * 63),
         ("len64.bin", b"C" * 64),
+        ("len65.bin", b"Y" * 65),
+        ("len119.bin", b"Z" * 119),
+        ("len120.bin", b"W" * 120),
         ("len128.bin", b"D" * 128),
+        ("chunk_65535.bin", chunk_m1),
+        ("chunk_65536.bin", chunk_eq),
+        ("chunk_65537.bin", chunk_p1),
         ("bin200k.bin", large_bin),
     ]
     paths: list[Path] = []
@@ -130,6 +148,28 @@ def test_sha256(bin_path: Path, work_dir: Path) -> None:
         assert got_path == str(p), f"Path mismatch: {got_path!r} != {str(p)!r}"
         exp_hex = expected_hashes[str(p)]
         assert got_hex == exp_hex, f"SHA-256 mismatch for {p.name}: {got_hex} != {exp_hex}"
+
+    # Streaming stdin ("-") with embedded NUL bytes and empty stdin
+    for stdin_payload in (b"", b"\x00\xff\x00hello\x00" * 1024):
+        r_stdin = subprocess.run(
+            [str(bin_path), "sha256", "-"],
+            input=stdin_payload,
+            capture_output=True,
+            check=True,
+        )
+        got = r_stdin.stdout.decode("utf-8").strip()
+        exp = f"{hashlib.sha256(stdin_payload).hexdigest()}  -"
+        assert got == exp, f"stdin sha256 mismatch: {got!r} != {exp!r}"
+
+    # Directory & missing file must fail cleanly (rc=1) while still hashing valid siblings
+    missing_p = work_dir / "does_not_exist.bin"
+    r_err = subprocess.run(
+        [str(bin_path), "sha256", str(work_dir), str(missing_p), str(paths[1])],
+        capture_output=True,
+        text=True,
+    )
+    assert r_err.returncode == 1, f"Expected rc=1 on dir/missing, got {r_err.returncode}"
+    assert expected_hashes[str(paths[1])] in r_err.stdout, "Valid file after error should still hash"
 
 
 def run_strip(bin_path: Path, ext: str, source: str) -> str:
@@ -251,6 +291,136 @@ def test_strip_comments(bin_path: Path) -> None:
     assert tf_out == 'a = "http://ok" \nb = 2 \n \nc = 3\n'
 
 
+def test_strip_comments_regressions(bin_path: Path, work_dir: Path) -> None:
+    # 1. C++ / C23 character literal prefixes (L'x', u'x', U'x', u8'x') vs digit separators (1'000'000)
+    cpp_src = (
+        "wchar_t w = L'x'; // strip after L-char\n"
+        "char16_t u16 = u'y'; /* strip after u-char */\n"
+        "char32_t u32 = U'z'; // strip after U-char\n"
+        "auto c8 = u8'a'; /* strip after u8-char */\n"
+        "uint64_t n = 1'000'000 + 0xDEAD'BEEF; // strip after digit sep\n"
+        'const char *raw = R"(// keep\n/* keep */)"; // strip after raw\n'
+        'const char *tag = u8R"tag(") // keep)tag"; // strip after tagged raw\n'
+    )
+    cpp_expected = (
+        "wchar_t w = L'x'; \n"
+        "char16_t u16 = u'y';  \n"
+        "char32_t u32 = U'z'; \n"
+        "auto c8 = u8'a';  \n"
+        "uint64_t n = 1'000'000 + 0xDEAD'BEEF; \n"
+        'const char *raw = R"(// keep\n/* keep */)"; \n'
+        'const char *tag = u8R"tag(") // keep)tag"; \n'
+    )
+    assert run_strip(bin_path, ".cpp", cpp_src) == cpp_expected
+    # C23 digit separator + wide char literal on .c as well
+    assert run_strip(bin_path, ".c", "int x = 1'000; wchar_t w = L'a'; // drop\n") == "int x = 1'000; wchar_t w = L'a'; \n"
+
+    # 2. Rust: unclosed/malformed '\ across newline, UTF-8 & escaped char literals, invalid UTF-8 bytes
+    rs_src = (
+        "let bad = '\\\n"
+        "// must still be stripped\n"
+        "let utf = '🦀'; // strip after 4-byte utf8 char\n"
+        "let hex = '\\x7f'; // strip after hex escape\n"
+        "let uni = '\\u{1F600}'; // strip after unicode escape\n"
+        'let br = br##"/* keep "# */"##; // strip after br##\n'
+    )
+    rs_expected = (
+        "let bad = '\\\n"
+        "\n"
+        "let utf = '🦀'; \n"
+        "let hex = '\\x7f'; \n"
+        "let uni = '\\u{1F600}'; \n"
+        'let br = br##"/* keep "# */"##; \n'
+    )
+    assert run_strip(bin_path, ".rs", rs_src) == rs_expected
+    # Invalid UTF-8 lead byte after quote + embedded NUL bytes + truncated EOF inputs must not crash or read OOB
+    for raw_bytes, ext in (
+        (b"let x = '\xc0\n'; // drop\n", ".rs"),
+        (b"int a = 0;\x00 // drop\nint b = 1;\n", ".c"),
+        (b"/* unclosed block\nline2", ".c"),
+        (b'const char *s = "trailing\\', ".c"),
+        (b"let r = r###\"unclosed", ".rs"),
+        (b'"""unclosed triple\\', ".py"),
+    ):
+        res = subprocess.run([str(bin_path), "strip-comments", ext], input=raw_bytes, capture_output=True, check=True)
+        assert res.stdout.count(b"\n") == raw_bytes.count(b"\n"), f"Newline drift on {ext}: {raw_bytes!r}"
+    # Embedded NUL byte preserved intact
+    nul_out = subprocess.run(
+        [str(bin_path), "strip-comments", ".c"],
+        input=b"a\x00b // drop\nc\n",
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert nul_out == b"a\x00b \nc\n", f"NUL handling mismatch: {nul_out!r}"
+
+    # 3. JS/TS: regex literals (with [//] and "), division vs regex, .mts/.cts extensions, nested templates
+    ts_src = (
+        "const r1 = /http:[/][/]example\\.com/gi; // drop\n"
+        'const r2 = /"not a string/; // drop\n'
+        "const d1 = a / b / c; // drop\n"
+        "const d2 = x++ / 2; // drop\n"
+        'const tpl = `a ${ { k: "}" } /* } */ } // keep`; // drop\n'
+    )
+    ts_expected = (
+        "const r1 = /http:[/][/]example\\.com/gi; \n"
+        'const r2 = /"not a string/; \n'
+        "const d1 = a / b / c; \n"
+        "const d2 = x++ / 2; \n"
+        'const tpl = `a ${ { k: "}" }   } // keep`; \n'
+    )
+    for ext in (".ts", ".mts", ".cts", ".js"):
+        got = run_strip(bin_path, ext, ts_src)
+        assert got == ts_expected, f"{ext} mismatch:\nGOT: {got!r}\nEXP: {ts_expected!r}"
+
+    # 4. Shell: $# / ${#arr[@]} / mid-word # preserved; word-start # stripped
+    sh_src = "echo $# ${#arr[@]} https://a.b/#frag # drop\necho '# keep\n# still' # drop2\n"
+    sh_exp = "echo $# ${#arr[@]} https://a.b/#frag \necho '# keep\n# still' \n"
+    assert run_strip(bin_path, ".sh", sh_src) == sh_exp
+
+    # 5. PHP 8 #[Attribute] preserved while # line comments stripped
+    php_src = '#[Route("/api")] # drop\n$x = 1; // drop2\n'
+    assert run_strip(bin_path, ".php", php_src) == '#[Route("/api")] \n$x = 1; \n'
+
+    # 6. SQL backtick identifiers with -- and doubled backticks
+    sql_src = "SELECT `col--1`, `a``--b` -- drop\nFROM t;\n"
+    assert run_strip(bin_path, ".sql", sql_src) == "SELECT `col--1`, `a``--b` \nFROM t;\n"
+
+    # 7. Ruby =begin ... =end block comments preserving exact newline count
+    rb_src = "=begin\n# hidden\nfoo = 1\n=end trailing\nx = 2 # drop\n"
+    rb_out = run_strip(bin_path, ".rb", rb_src)
+    assert rb_out.count("\n") == rb_src.count("\n") and rb_out == "\n\n\n\nx = 2 \n", repr(rb_out)
+
+    # 8. Extensionless file named "go" & dotfile ".rs" in bench-scan must match Path.suffix == ""
+    noext_dir = work_dir / "noext"
+    noext_dir.mkdir(exist_ok=True)
+    f_go = noext_dir / "go"
+    f_dot = noext_dir / ".rs"
+    f_go.write_text("/* not a go file\nline2\n", encoding="utf-8")
+    f_dot.write_text("line1\nline2\n", encoding="utf-8")
+    r_bench = subprocess.run(
+        [str(bin_path), "bench-scan", str(f_go), str(f_dot)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(r_bench.stdout) == py_bench_scan([f_go, f_dot])
+
+    # 9. Self-contained multi-language parity cases matching code-index strip_comments_preserve_lines
+    parity_cases = [
+        (".c", 'int a = 1; // drop\n/* multi\nline */ int b = 2;\n', ['int a = 1; ', '', '  int b = 2;']),
+        (".rs", "fn f<'a>(x: &'a str) -> usize { /* a /* b */ c */ x.len() } // drop\n", ["fn f<'a>(x: &'a str) -> usize {   x.len() } "]),
+        (".py", 's = "a # b" # drop\n# full\nx = 1\n', ['s = "a # b" ', '', 'x = 1']),
+        (".sql", "SELECT 1 /* blk */ -- drop\nFROM t;\n", ["SELECT 1   ", "FROM t;"]),
+        (".go", 'x := 1 // drop\n/* blk */ y := 2\n', ['x := 1 ', '  y := 2']),
+        (".sh", 'echo "a # b" # drop\nx=1\n', ['echo "a # b" ', 'x=1']),
+        (".tf", 'a = "http://x" # d1\nb = 2 // d2\n/* d3 */\n', ['a = "http://x" ', 'b = 2 ', ' ']),
+        (".php", '#[Route("/x")] # drop\n$a = 1; // drop\n', ['#[Route("/x")] ', '$a = 1; ']),
+    ]
+    for ext, sample, exp_lines in parity_cases:
+        c_lines = run_strip(bin_path, ext, sample).splitlines()
+        assert c_lines == exp_lines, f"code-index parity mismatch for {ext}:\n  C:   {c_lines!r}\n  Exp: {exp_lines!r}"
+
+
 def test_entropy_scan(bin_path: Path, work_dir: Path) -> None:
     secret_a = "k9M2pV7nQ4wR8zT1yU5bC3aD6fG0hJ2x"
     secret_b = "mQ7vR2xK9pN4wL8zT1yU5bC3aD6fG0hJ"
@@ -292,6 +462,224 @@ def test_entropy_scan(bin_path: Path, work_dir: Path) -> None:
     assert hits[1]["line"] == 12
     assert hits[1]["len"] == len(secret_b)
     assert hits[1]["entropy"] >= 4.2
+
+
+def test_entropy_scan_regressions(bin_path: Path, work_dir: Path) -> None:
+    sec1 = "k9M2pV7nQ4wR8zT1yU5bC3aD6fG0hJ2x"
+    sec2 = "mQ7vR2xK9pN4wL8zT1yU5bC3aD6fG0hJ"
+    sec_b64 = "k9M2pV7nQ4wR8zT1yU5bC3aD6fG0hJ=="
+    # Long (>256 byte) high-entropy token & placeholder-containing long token
+    long_secret = "".join(
+        "aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ0123456789-_"[((i * 17 + 5) % 64)]
+        for i in range(300)
+    )
+    long_placeholder = long_secret[:140] + "REDACTED" + long_secret[148:]
+
+    reg_file = work_dir / "entropy_regressions.env"
+    reg_file.write_text(
+        "\n".join([
+            "DOCS_URL=https://api.service.internal/v2/AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+            "url:https://api.service.internal/v2/AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+            f"DB_URL=postgres://admin@corp.com:{sec1}@db.internal:5432/prod",
+            f"DB_EX=postgres://svc:{sec2}@db.example.com:5432/prod",
+            f'EMAIL_URL = "https://admin@corp.com:{sec1}@api.internal/v1"',
+            f'STRIPE_URL = "https://{sec2}:@api.stripe.com/v1/charges"',
+            f'GH_URL = "https://{sec1}:x-oauth-basic@github.com/org/repo.git"',
+            f"B64_TOK={sec_b64}",
+            f"LONG_TOK={long_secret}",
+            f"LONG_SAFE={long_placeholder}",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    res = subprocess.run(
+        [str(bin_path), "entropy-scan", str(reg_file)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for secret in (sec1, sec2, sec_b64, long_secret):
+        assert secret not in res.stdout and secret not in res.stderr, "Raw secret leaked!"
+
+    hits = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+    got_pairs = [(h["line"], h["len"]) for h in hits]
+    exp_pairs = [
+        (3, len(sec1)),
+        (4, len(sec2)),
+        (5, len(sec1)),
+        (6, len(sec2)),
+        (7, len(sec1)),
+        (8, len(sec_b64)),
+        (9, len(long_secret)),
+    ]
+    assert got_pairs == exp_pairs, f"Entropy regression mismatch:\n  got: {got_pairs}\n  exp: {exp_pairs}\n  hits: {hits}"
+    assert py_entropy_scan_text(reg_file.read_text(encoding="utf-8")) == len(exp_pairs)
+
+    # Adversarial 50,000 '=' banner must run in O(L) (< 200 ms even under load, vs >340 ms O(L^2) bug)
+    banner = work_dir / "eq_banner.txt"
+    banner.write_text("=" * 50_000 + "\n", encoding="utf-8")
+    t0 = time.perf_counter()
+    r_eq = subprocess.run([str(bin_path), "entropy-scan", str(banner)], capture_output=True, text=True, check=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert r_eq.stdout.strip() == "", f"Expected 0 hits on '=' banner, got {r_eq.stdout!r}"
+    assert elapsed_ms < 200.0, f"50k '=' banner regressed to O(L^2): {elapsed_ms:.1f} ms"
+
+    # Directory passed to entropy-scan must fail cleanly (rc=1)
+    r_dir = subprocess.run([str(bin_path), "entropy-scan", str(work_dir)], capture_output=True, text=True)
+    assert r_dir.returncode == 1 and "read error" in r_dir.stderr
+
+
+def test_build_smort_regressions(work_dir: Path) -> None:
+    # Syntax check via ast.parse (never creates __pycache__)
+    source = BUILD_SMORT_PY.read_text(encoding="utf-8")
+    ast.parse(source, filename=str(BUILD_SMORT_PY))
+    assert "sys.dont_write_bytecode = True" in source
+
+    spec = importlib.util.spec_from_file_location("_build_smort_test", str(BUILD_SMORT_PY))
+    assert spec is not None and spec.loader is not None
+    bs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bs)
+
+    # 1. atomic_write cleans up temp files on write failure AND os.replace failure, and preserves/sets modes
+    aw_dir = work_dir / "aw"
+    aw_dir.mkdir()
+    target = aw_dir / "out.txt"
+    bs.atomic_write(target, "hello\n")
+    assert target.read_bytes() == b"hello\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    target.chmod(0o755)
+    bs.atomic_write(target, "updated\n")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
+    # Write failure (lone surrogate cannot encode to UTF-8) -> zero leaked temp files
+    try:
+        bs.atomic_write(target, "\ud800")
+        raise AssertionError("Expected UnicodeEncodeError")
+    except UnicodeEncodeError:
+        pass
+    assert list(aw_dir.glob("*.tmp.*")) == [], f"Leaked temp file after write error: {list(aw_dir.iterdir())}"
+    assert target.read_bytes() == b"updated\n", "Original file must remain intact on failed write"
+
+    # os.replace failure (target is a directory) -> zero leaked temp files
+    dir_target = aw_dir / "dir_target"
+    dir_target.mkdir()
+    try:
+        bs.atomic_write(dir_target, "x\n")
+        raise AssertionError("Expected OSError replacing directory")
+    except OSError:
+        pass
+    assert list(aw_dir.glob("*.tmp.*")) == [], f"Leaked temp file after replace error: {list(aw_dir.iterdir())}"
+
+    # 2. Path validation rejects traversal, abs paths, backslashes, NULs, double slashes, and symlinks
+    files_dir = work_dir / "val_files"
+    files_dir.mkdir()
+    for bad in ("", "../evil.py", "/etc/passwd", "a\\b.py", "a//b.py", "./a.py", "a/", "a/\x00b"):
+        try:
+            bs.validate_rel_path(bad, files_dir)
+            raise AssertionError(f"Unsafe path was not rejected: {bad!r}")
+        except SystemExit:
+            pass
+    # Benign filename containing '..' inside a segment is accepted
+    assert bs.validate_rel_path("src/foo..bar.py", files_dir) == (files_dir / "src/foo..bar.py").resolve()
+    # Symlink inside files_dir is rejected
+    outside = work_dir / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    sym = files_dir / "link.txt"
+    sym.symlink_to(outside)
+    try:
+        bs.validate_rel_path("link.txt", files_dir)
+        raise AssertionError("Symlink artifact path was not rejected")
+    except SystemExit:
+        pass
+
+    # 3. CRLF normalization, fence collision, manifest integrity & deterministic roundtrip (in temp dir!)
+    rt_dir = work_dir / "rt"
+    rt_dir.mkdir()
+    fence = "~" * 4
+    sample_md = (
+        "# Preamble\r\n\r\n"
+        f"### 7.1 `AGENTS.md`\r\n\r\n{fence}markdown\r\nhello world\r\n{fence}\r\n\r\n"
+        f"### 8.1 `scripts/verify/tool`\r\n\r\n{fence}python\r\n#!/usr/bin/env python3\r\nprint('ok')\r\n{fence}\r\n\r\n"
+        f"### 8.2 `scripts/verify/_lib.py`\r\n\r\n{fence}python\r\nVAL = 1\r\n{fence}\r\n"
+    )
+    fake_smort = rt_dir / "smort.md"
+    fake_smort.write_bytes(sample_md.encode("utf-8"))
+    src_a = rt_dir / "src_a"
+    mf = bs.extract_to_src(fake_smort, src_dir=src_a)
+    assert mf["artifact_count"] == 3
+    assert stat.S_IMODE((src_a / "files/scripts/verify/tool").stat().st_mode) == 0o755
+    assert stat.S_IMODE((src_a / "files/scripts/verify/_lib.py").stat().st_mode) == 0o644
+
+    compiled1, cnt1 = bs.compile_from_src(src_dir=src_a)
+    assert cnt1 == 3 and "\r\n" not in compiled1
+    assert compiled1 == sample_md.replace("\r\n", "\n")
+
+    # Byte-for-byte check catches CRLF drift (raw bytes != compiled LF bytes)
+    assert fake_smort.read_bytes() != compiled1.encode("utf-8")
+
+    # Re-extract LF compiled output into src_b and recompile -> byte-identical determinism
+    lf_smort = rt_dir / "smort_lf.md"
+    bs.atomic_write(lf_smort, compiled1)
+    src_b = rt_dir / "src_b"
+    bs.extract_to_src(lf_smort, src_dir=src_b)
+    compiled2, cnt2 = bs.compile_from_src(src_dir=src_b)
+    assert cnt2 == 3 and compiled2 == compiled1
+
+    # Fence collision inside source file rejected
+    (src_b / "files/AGENTS.md").write_text(f"bad\n{fence}\nline\n", encoding="utf-8")
+    try:
+        bs.compile_from_src(src_dir=src_b)
+        raise AssertionError("Fence collision was not rejected")
+    except SystemExit as exc:
+        assert fence in str(exc)
+
+    # Restore clean AGENTS.md, then inject a rogue §7 block into preamble -> roundtrip check rejects it
+    (src_b / "files/AGENTS.md").write_text("hello world\n", encoding="utf-8")
+    (src_b / "preamble.md").write_text(
+        f"# Pre\n\n### 7.99 `ROGUE.md`\n\n{fence}markdown\nrogue\n{fence}\n\n",
+        encoding="utf-8",
+    )
+    try:
+        bs.compile_from_src(src_dir=src_b)
+        raise AssertionError("Rogue preamble block was not caught by roundtrip check")
+    except SystemExit:
+        pass
+
+    # Path traversal inside smort.md rejected by extract_to_src before writing
+    evil_md = rt_dir / "evil.md"
+    evil_md.write_text(f"# Pre\n\n### 7.1 `../../pwn.txt`\n\n{fence}text\npwn\n{fence}\n", encoding="utf-8")
+    try:
+        bs.extract_to_src(evil_md, src_dir=rt_dir / "src_evil")
+        raise AssertionError("Traversal in extract_to_src was not rejected")
+    except SystemExit:
+        pass
+    assert not (rt_dir / "pwn.txt").exists()
+
+
+def test_blood_spike_invariants() -> None:
+    text = BLOOD_SPIKE.read_text(encoding="utf-8")
+    # 1. Read-only effect surface: FileSystem + Clock only, no mutating/exec/net effects
+    assert "effect FileSystem {" in text and "effect Clock {" in text
+    for forbidden in ("fn write(", "fn unlink(", "fn exec(", "effect Process", "effect Net"):
+        assert forbidden not in text, f"Mutating effect leaked into read-only blood spike: {forbidden}"
+    # 2. Matches code-index v5 chunks_fts / chunks schema and error propagation
+    assert "FROM chunks_fts" in text and "JOIN chunks c ON c.id = chunks_fts.rowid" in text
+    assert "snippet(chunks_fts, 4," in text
+    assert "-bm25(chunks_fts, 10.0, 5.0, 5.0, 3.0, 1.0)" in text
+    assert ".map_err(|e| IndexError.SqlFailure(e.message()))?" in text
+    # 3. Path safety & deterministic float sorting
+    assert "fn is_safe_rel_path(" in text
+    assert "total_cmp" in text and ".then_with(" in text
+    # 4. Verify FixedClock test epoch arithmetic mathematically matches the asserted (0.49, 0.51) band
+    m_rec = re.search(r"recorded_epoch:\s*(\d+)", text)
+    m_clk = re.search(r'FixedClock\.utc\((\d+),\s*"(\d{4}-\d{2}-\d{2})"\)', text)
+    assert m_rec and m_clk, "Missing recorded_epoch or FixedClock.utc in blood_spike.blood"
+    rec_epoch = int(m_rec.group(1))
+    now_epoch = int(m_clk.group(1))
+    age_days = (now_epoch - rec_epoch) / 86400.0
+    weight = math.pow(0.5, age_days / 14.0)
+    assert 0.49 < weight < 0.51, f"blood_spike.blood test math broken: age_days={age_days:.6f}, weight={weight:.6f}"
 
 
 # =============================================================================
@@ -479,6 +867,45 @@ def _py_check_token(tok: str) -> bool:
     return _py_shannon_entropy(tok) >= 4.2
 
 
+def _py_find_url_scheme_sep(w: str) -> int:
+    if len(w) < 4 or not (("a" <= w[0] <= "z") or ("A" <= w[0] <= "Z")):
+        return -1
+    for idx in range(1, len(w) - 2):
+        ch = w[idx]
+        if ch == ":":
+            return idx if w[idx + 1 : idx + 3] == "//" else -1
+        if not (
+            ("a" <= ch <= "z")
+            or ("A" <= ch <= "Z")
+            or ("0" <= ch <= "9")
+            or ch in "+-."
+        ):
+            return -1
+    return -1
+
+
+def _py_scan_url_word(w: str, sep: int) -> int:
+    auth_start = sep + 3
+    auth_end = len(w)
+    for stop in ("/", "?", "#"):
+        pos = w.find(stop, auth_start)
+        if pos != -1 and pos < auth_end:
+            auth_end = pos
+    at_pos = w.rfind("@", auth_start, auth_end)
+    if at_pos == -1:
+        return 0
+    userinfo = w[auth_start:at_pos]
+    if ":" not in userinfo:
+        return 1 if _py_check_token(userinfo) else 0
+    user, pwd = userinfo.split(":", 1)
+    hits = 0
+    if user and _py_check_token(user):
+        hits += 1
+    if pwd and _py_check_token(pwd):
+        hits += 1
+    return hits
+
+
 def py_entropy_scan_text(text: str) -> int:
     hits = 0
     for line in text.split("\n"):
@@ -493,34 +920,35 @@ def py_entropy_scan_text(text: str) -> int:
             if i - start < 20:
                 continue
             w = line[start:i]
-            sep = w.find("://")
-            if sep > 0 and w[0].isalpha():
-                auth_start = sep + 3
-                auth_end = len(w)
-                for stop in ("/", "?", "#"):
-                    pos = w.find(stop, auth_start)
-                    if pos != -1 and pos < auth_end:
-                        auth_end = pos
-                at_pos = w.find("@", auth_start, auth_end)
-                if at_pos == -1:
-                    continue
-                cred = w[auth_start:at_pos]
-                if ":" in cred:
-                    cred = cred.split(":", 1)[1]
-                if _py_check_token(cred):
-                    hits += 1
+            sep = _py_find_url_scheme_sep(w)
+            if sep != -1:
+                hits += _py_scan_url_word(w, sep)
                 continue
 
-            # Split on ':' and non-trailing '='
-            seg_start = 0
+            eq_pos = w.find("=")
+            colon_pos = w.find(":")
+            first_sep = -1
+            if eq_pos != -1 and (colon_pos == -1 or eq_pos < colon_pos):
+                first_sep = eq_pos
+            elif colon_pos != -1:
+                first_sep = colon_pos
+            if first_sep > 0 and first_sep + 4 < len(w):
+                rhs = w[first_sep + 1 :]
+                rhs_sep = _py_find_url_scheme_sep(rhs)
+                if rhs_sep != -1:
+                    if _py_check_token(w[:first_sep]):
+                        hits += 1
+                    hits += _py_scan_url_word(rhs, rhs_sep)
+                    continue
+
+            # Split on ':' and non-trailing '=' in O(len)
             wlen = len(w)
+            non_eq_end = wlen
+            while non_eq_end > 0 and w[non_eq_end - 1] == "=":
+                non_eq_end -= 1
+            seg_start = 0
             for k in range(wlen + 1):
-                split_here = k == wlen
-                if not split_here and w[k] == ":":
-                    split_here = True
-                elif not split_here and w[k] == "=":
-                    if any(ch != "=" for ch in w[k + 1 :]):
-                        split_here = True
+                split_here = (k == wlen) or (w[k] == ":") or (w[k] == "=" and k < non_eq_end)
                 if split_here:
                     if k > seg_start and _py_check_token(w[seg_start:k]):
                         hits += 1
@@ -701,13 +1129,25 @@ def main() -> int:
         print("[PASS] version JSON")
 
         test_sha256(bin_path, tmp)
-        print("[PASS] sha256 (0/1/55/56/64/128 B + 200 KB binary exact match)")
+        print("[PASS] sha256 (0/1/55/56/63/64/65/119/120/128/65535/65536/65537 B + 200 KB + stdin + error paths)")
 
         test_strip_comments(bin_path)
         print("[PASS] strip-comments (C, Rust nested/lifetimes/raw, Python triple-quotes, SQL, Go/Shell/TF)")
 
+        test_strip_comments_regressions(bin_path, tmp)
+        print("[PASS] strip-comments regressions & code-index parity (C++ L'x'/raw, Rust escapes/UTF-8/NUL, JS regex/.mts, Shell $#, PHP #[, SQL backticks, Ruby =begin)")
+
         test_entropy_scan(bin_path, tmp)
         print("[PASS] entropy-scan (synthetic secrets detected, zero raw secret leak, SHAs/URLs/UUIDs/placeholders ignored)")
+
+        test_entropy_scan_regressions(bin_path, tmp)
+        print("[PASS] entropy-scan regressions (KEY=URL, email@host creds, user:@host, base64 ==, >256 B tokens, O(L) 50k '=' banner)")
+
+        test_build_smort_regressions(tmp)
+        print("[PASS] build_smort.py regressions (atomic_write cleanup/modes, path traversal/symlinks, CRLF drift, fence collisions, roundtrip)")
+
+        test_blood_spike_invariants()
+        print("[PASS] blood_spike.blood invariants (read-only effects, code-index v5 chunks_fts schema, FixedClock math)")
 
         bench = run_ab_benchmark(bin_path, tmp, rounds=5)
         s = bench["summary"]

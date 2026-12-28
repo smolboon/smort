@@ -15,6 +15,8 @@ import runpy
 import selectors
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -313,31 +315,119 @@ def _run_shell_cmd(workdir: Path, cmd: str, timeout_s: int) -> tuple[int, str]:
     if not workdir.is_dir():
         return 125, f"ERROR: verify-red-cmd workdir not found: {workdir}\n"
     bash_bin = shutil.which("bash")
+    use_pg = os.name != "nt" and hasattr(os, "killpg")
     try:
         if bash_bin:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [bash_bin, "-c", cmd],
                 cwd=str(workdir),
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_s,
+                start_new_session=use_pg,
             )
         else:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 shell=True,
                 cwd=str(workdir),
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_s,
+                start_new_session=use_pg,
             )
-        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-    except subprocess.TimeoutExpired:
-        return 124, f"ERROR: verify-red-cmd timed out after {timeout_s}s\n"
+        try:
+            out, err = proc.communicate(timeout=timeout_s)
+            return proc.returncode, (out or "") + (err or "")
+        except subprocess.TimeoutExpired:
+            try:
+                if use_pg:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            return 124, f"ERROR: verify-red-cmd timed out after {timeout_s}s\n"
     except OSError as exc:
         return 125, f"ERROR: verify-red-cmd launch failed: {exc}\n"
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a directory tree even if commands inside created read-only files/directories."""
+    if not path.exists() and not path.is_symlink():
+        return
+
+    def _fix_perms(func, p, _exc_info=None):
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+        try:
+            parent = os.path.dirname(p)
+            if parent:
+                os.chmod(parent, 0o700)
+        except OSError:
+            pass
+        try:
+            func(p)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_fix_perms)
+    else:
+        shutil.rmtree(path, onerror=_fix_perms)
+
+
+def _cleanup_red_worktree(wt_dir: Path, wt_base: Path, registered: bool) -> None:
+    """Cleanly remove a detached red-verification worktree and prune stale git metadata once."""
+    if registered or wt_dir.exists():
+        subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
+    _rmtree_force(wt_base)
+    if registered:
+        subprocess.run(["git", "worktree", "prune"], capture_output=True)
+
+
+def _check_metrics_path_safety(path: Path, repo_root: Path) -> str:
+    """Reject symlinks (leaf or repo-internal parent), directories, and non-regular files for metrics paths."""
+    try:
+        if path.is_symlink():
+            return f"metrics path '{path}' must not be a symlink"
+        if path.exists():
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                return f"metrics path '{path}' must not be a symlink"
+            if stat.S_ISDIR(st.st_mode):
+                return f"metrics path '{path}' must not be a directory"
+            if not stat.S_ISREG(st.st_mode):
+                return f"metrics path '{path}' must be a regular file"
+        abs_lexical = Path(os.path.abspath(str(path)))
+        inside_repo = False
+        try:
+            rel_parts = abs_lexical.relative_to(repo_root).parts
+            inside_repo = True
+        except ValueError:
+            rel_parts = ()
+        if inside_repo:
+            cur = repo_root
+            for seg in rel_parts[:-1]:
+                cur = cur / seg
+                if cur.is_symlink():
+                    return f"metrics path '{path}' traverses symlinked parent '{cur}'"
+            if not path.resolve().is_relative_to(repo_root):
+                return f"metrics path '{path}' escapes repository root"
+    except (OSError, RuntimeError) as exc:
+        return f"metrics path '{path}' invalid ({exc})"
+    return ""
 
 
 def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False, cur_branch: str = "") -> dict:
@@ -411,9 +501,42 @@ def _compute_gate_meta_inproc(requested_base: str, compute_sens: bool = False, c
     }
 
 
+def _scrub_pythonpath_entries(entries: list[str], cwd_res: Path) -> list[str]:
+    """Strip target-repo and target scripts/verify entries so trusted SCRIPT_DIR tools never import target code."""
+    target_verify_res = (cwd_res / "scripts" / "verify").resolve()
+    external_script_dir = not SCRIPT_DIR.is_relative_to(cwd_res)
+    script_dir_str = str(SCRIPT_DIR)
+    out: list[str] = []
+    for entry in entries:
+        if entry in ("", ".", script_dir_str):
+            continue
+        try:
+            ep = Path(entry).resolve()
+        except OSError:
+            out.append(entry)
+            continue
+        if ep == SCRIPT_DIR or ep == cwd_res or ep == target_verify_res:
+            continue
+        if SCRIPT_DIR != target_verify_res and ep.is_relative_to(target_verify_res):
+            continue
+        if external_script_dir and ep.is_relative_to(cwd_res):
+            continue
+        out.append(entry)
+    return out
+
+
 def _invoke_tool(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if _can_run_inproc(tool_path):
+        env["PYTHONSAFEPATH"] = "1"
+        raw_pp = env.get("PYTHONPATH", "")
+        if raw_pp:
+            kept = _scrub_pythonpath_entries(raw_pp.split(os.pathsep), Path.cwd().resolve())
+            if kept:
+                env["PYTHONPATH"] = os.pathsep.join(kept)
+            else:
+                env.pop("PYTHONPATH", None)
     if extra_env:
         env.update(extra_env)
     if tool_path.suffix == ".sh":
@@ -460,22 +583,7 @@ def _invoke_tool_inproc(tool_path: Path, args: list[str], extra_env: dict[str, s
             eff_env.update(extra_env)
 
         cwd_res = Path(saved_cwd).resolve()
-        target_verify_res = (cwd_res / "scripts" / "verify").resolve()
-        script_dir_str = str(SCRIPT_DIR)
-        cleaned_path: list[str] = [script_dir_str]
-        for entry in saved_sys_path:
-            if entry in ("", ".", script_dir_str):
-                continue
-            try:
-                ep = Path(entry).resolve()
-            except OSError:
-                cleaned_path.append(entry)
-                continue
-            if ep == SCRIPT_DIR or ep == cwd_res or ep == target_verify_res:
-                continue
-            if SCRIPT_DIR != target_verify_res and ep.is_relative_to(target_verify_res):
-                continue
-            cleaned_path.append(entry)
+        cleaned_path: list[str] = [str(SCRIPT_DIR), *_scrub_pythonpath_entries(saved_sys_path, cwd_res)]
 
         buf_out = io.StringIO()
         buf_err = io.StringIO()
@@ -507,8 +615,15 @@ def _invoke_tool_inproc(tool_path: Path, args: list[str], extra_env: dict[str, s
             sys.path[:] = saved_sys_path
             sys.stdin = saved_stdin
             sys.dont_write_bytecode = saved_dont_write
-            if os.getcwd() != saved_cwd:
-                os.chdir(saved_cwd)
+            try:
+                cur_cwd = os.getcwd()
+            except OSError:
+                cur_cwd = ""
+            if cur_cwd != saved_cwd:
+                try:
+                    os.chdir(saved_cwd)
+                except OSError:
+                    pass
             for k, old_v in saved_env.items():
                 if old_v is None:
                     os.environ.pop(k, None)
@@ -522,7 +637,7 @@ def _prewarm_gate_git_blobs(base: str, task: str) -> str:
     task_rel = ""
     if task:
         tf = S.find_task_file(task)
-        if tf and tf.is_file():
+        if tf and tf.is_file() and not tf.is_symlink():
             try:
                 task_rel = tf.resolve().relative_to(Path.cwd().resolve()).as_posix()
             except ValueError:
@@ -532,20 +647,20 @@ def _prewarm_gate_git_blobs(base: str, task: str) -> str:
     memo_set = getattr(S, "_git_memo_set", None)
     if not base or not callable(memo_set) or os.environ.get("SMORT_NO_GIT_CACHE") == "1":
         return task_rel
-    specs = [
-        f"{base}:AGENTS.md",
-        f"{base}:PROGRAM.md",
-        f"{base}:PROJECT-MAP.md",
-        f"{base}:verify/review-rules.json",
-        "HEAD:verify/review-rules.json",
-        f"{base}:verify/allowed_signers",
-        f"{base}:scripts/verify/project-checks.sh",
+    pairs: list[tuple[str, str]] = [
+        (base, "AGENTS.md"),
+        (base, "PROGRAM.md"),
+        (base, "PROJECT-MAP.md"),
+        (base, "verify/review-rules.json"),
+        ("HEAD", "verify/review-rules.json"),
+        (base, "verify/allowed_signers"),
+        (base, "scripts/verify/project-checks.sh"),
     ]
     if task_rel:
-        specs.extend([f"{base}:{task_rel}", f"HEAD:{task_rel}"])
+        pairs.extend([(base, task_rel), ("HEAD", task_rel)])
+    specs = [f"{ref}:{rel}" for ref, rel in pairs]
     blobs = S.batch_git_cat_files(specs)
-    for sp in specs:
-        ref, rel = sp.split(":", 1)
+    for (ref, rel), sp in zip(pairs, specs):
         val = blobs.get(sp, "")
         if len(val) <= 2_000_000:
             memo_set("git_show_text", (ref, rel), val)
@@ -572,98 +687,112 @@ def _run_static_jobs_inproc(static_jobs: list[tuple[str, Path, list[str]]]) -> l
     if use_fork:
         sys.stdout.flush()
         sys.stderr.flush()
-        sel = selectors.DefaultSelector()
         kids: dict[int, tuple[int, str]] = {}
         bufs: dict[int, bytearray] = {}
+        fd_to_idx: list[tuple[int, int]] = []
         open_read_fds: list[int] = []
         unforked: list[tuple[int, str, Path, list[str]]] = []
 
-        for idx, name, tp, t_args in heavy:
-            r_fd, w_fd = os.pipe()
-            try:
-                pid = os.fork()
-            except OSError:
-                os.close(r_fd)
-                os.close(w_fd)
-                unforked.append((idx, name, tp, t_args))
-                continue
-            if pid == 0:
-                os.close(r_fd)
-                for pfd in open_read_fds:
-                    try:
-                        os.close(pfd)
-                    except OSError:
-                        pass
-                try:
-                    rc_j, out_j = _invoke_tool_inproc(tp, t_args)
-                    payload = json.dumps({"rc": rc_j, "out": out_j}).encode("utf-8")
-                except BaseException as exc:
-                    payload = json.dumps({"rc": 1, "out": f"ERROR in worker {name}: {exc}\n"}).encode("utf-8")
-                try:
-                    view = memoryview(payload)
-                    off = 0
-                    while off < len(view):
-                        n = os.write(w_fd, view[off:])
-                        if n <= 0:
-                            break
-                        off += n
-                except OSError:
-                    pass
-                finally:
-                    try:
-                        os.close(w_fd)
-                    except OSError:
-                        pass
-                    os._exit(0)
-            os.close(w_fd)
-            os.set_blocking(r_fd, False)
-            sel.register(r_fd, selectors.EVENT_READ, data=idx)
-            open_read_fds.append(r_fd)
-            kids[idx] = (pid, name)
-            bufs[idx] = bytearray()
-
-        for idx, name, tp, t_args in light + unforked:
-            if _can_run_inproc(tp):
-                results[idx] = _invoke_tool_inproc(tp, t_args)
-            else:
-                results[idx] = _invoke_tool(tp, t_args)
-
         try:
-            while sel.get_map():
-                for key, _ in sel.select():
-                    fd = key.fileobj
-                    idx = key.data
+            for idx, name, tp, t_args in heavy:
+                r_fd, w_fd = os.pipe()
+                try:
+                    pid = os.fork()
+                except OSError:
+                    os.close(r_fd)
+                    os.close(w_fd)
+                    unforked.append((idx, name, tp, t_args))
+                    continue
+                if pid == 0:
+                    os.close(r_fd)
+                    for pfd in open_read_fds:
+                        try:
+                            os.close(pfd)
+                        except OSError:
+                            pass
                     try:
-                        chunk = os.read(fd, 65536)
-                    except BlockingIOError:
-                        continue
+                        rc_j, out_j = _invoke_tool_inproc(tp, t_args)
+                        payload = json.dumps({"rc": rc_j, "out": out_j}).encode("utf-8")
+                    except BaseException as exc:
+                        payload = json.dumps({"rc": 1, "out": f"ERROR in worker {name}: {exc}\n"}).encode("utf-8")
+                    try:
+                        view = memoryview(payload)
+                        off = 0
+                        while off < len(view):
+                            n = os.write(w_fd, view[off:])
+                            if n <= 0:
+                                break
+                            off += n
                     except OSError:
-                        chunk = b""
-                    if chunk:
-                        bufs[idx].extend(chunk)
-                    else:
-                        sel.unregister(fd)
-                        os.close(fd)
+                        pass
+                    finally:
+                        try:
+                            os.close(w_fd)
+                        except OSError:
+                            pass
+                        os._exit(0)
+                os.close(w_fd)
+                os.set_blocking(r_fd, False)
+                fd_to_idx.append((r_fd, idx))
+                open_read_fds.append(r_fd)
+                kids[idx] = (pid, name)
+                bufs[idx] = bytearray()
+
+            for idx, name, tp, t_args in light + unforked:
+                if _can_run_inproc(tp):
+                    results[idx] = _invoke_tool_inproc(tp, t_args)
+                else:
+                    results[idx] = _invoke_tool(tp, t_args)
+
+            sel = selectors.DefaultSelector()
+            try:
+                for r_fd, idx in fd_to_idx:
+                    sel.register(r_fd, selectors.EVENT_READ, data=idx)
+                fd_to_idx.clear()
+                while sel.get_map():
+                    for key, _ in sel.select():
+                        fd = key.fileobj
+                        idx = key.data
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
+                        if chunk:
+                            bufs[idx].extend(chunk)
+                        else:
+                            sel.unregister(fd)
+                            os.close(fd)
+            finally:
+                for key in list(sel.get_map().values()):
+                    try:
+                        sel.unregister(key.fileobj)
+                    except Exception:
+                        pass
+                    try:
+                        os.close(key.fileobj)
+                    except OSError:
+                        pass
+                sel.close()
         finally:
-            for key in list(sel.get_map().values()):
+            for r_fd, _ in fd_to_idx:
                 try:
-                    sel.unregister(key.fileobj)
-                except Exception:
-                    pass
-                try:
-                    os.close(key.fileobj)
+                    os.close(r_fd)
                 except OSError:
                     pass
-            sel.close()
-
-        for idx, (pid, name) in kids.items():
-            _, status = os.waitpid(pid, 0)
-            raw = bufs[idx].decode("utf-8", errors="replace")
-            try:
-                data = json.loads(raw)
-                results[idx] = (int(data["rc"]), str(data["out"]))
-            except Exception:
-                results[idx] = (1, f"ERROR: in-process worker for {name} exited abnormally (status={status})\n")
+            for idx, (pid, name) in kids.items():
+                try:
+                    _, status = os.waitpid(pid, 0)
+                except ChildProcessError:
+                    status = -1
+                if idx not in results:
+                    raw = bufs[idx].decode("utf-8", errors="replace")
+                    try:
+                        data = json.loads(raw)
+                        results[idx] = (int(data["rc"]), str(data["out"]))
+                    except Exception:
+                        results[idx] = (1, f"ERROR: in-process worker for {name} exited abnormally (status={status})\n")
     else:
         for idx, name, tp, t_args in indexed:
             if _can_run_inproc(tp):
@@ -1026,6 +1155,9 @@ def main() -> int:
     if lane == "integration" and any(Path("verify/lessons").glob("*.jsonl")):
         queue_static("lessons-reflect", "lessons-reflect", ["--check"])
 
+    if not subprocess_checks:
+        _prewarm_gate_git_blobs(base, task)
+
     if static_jobs:
         if subprocess_checks:
             with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
@@ -1037,9 +1169,7 @@ def main() -> int:
                     rc_j, out_j = fut.result()
                     record_step_result(name, cmd_str, rc_j, out_j)
         else:
-            for name, tp, t_args in static_jobs:
-                cmd_str = " ".join([str(tp)] + t_args)
-                rc_j, out_j = _invoke_static_or_subproc(tp, t_args)
+            for name, cmd_str, rc_j, out_j in _run_static_jobs_inproc(static_jobs):
                 record_step_result(name, cmd_str, rc_j, out_j)
 
     # 4a. Detached-worktree red->green mechanical proof
@@ -1056,19 +1186,22 @@ def main() -> int:
         else:
             red_imm_ok = True
             if lane != "integration":
-                h_names, h_err = S.git_diff_names(base, "HEAD")
+                if S.rev_sha("HEAD") == full_sha:
+                    h_imm = list(immut_hits)
+                    h_err = ""
+                else:
+                    h_names, h_err = S.git_diff_names(base, "HEAD")
+                    h_imm = [p for p in h_names if S.is_policy_or_immutable(p, base_ref=base)] if not h_err else []
                 if h_err:
                     tee_print("[FAIL] verify-red-cmd: immutable check failed for HEAD; refusing to execute red command")
                     log_append(h_err + "\n")
                     fails += 1
                     red_imm_ok = False
-                else:
-                    h_imm = [p for p in h_names if S.is_policy_or_immutable(p, base_ref=base)]
-                    if h_imm:
-                        tee_print("[FAIL] verify-red-cmd: immutable files touched at HEAD; refusing to execute red command")
-                        log_append("\n".join(h_imm) + "\n")
-                        fails += 1
-                        red_imm_ok = False
+                elif h_imm:
+                    tee_print("[FAIL] verify-red-cmd: immutable files touched at HEAD; refusing to execute red command")
+                    log_append("\n".join(h_imm) + "\n")
+                    fails += 1
+                    red_imm_ok = False
                 if red_imm_ok:
                     r_names, r_err = S.git_diff_names(base, red_full, three_dot=True)
                     if r_err:
@@ -1093,19 +1226,22 @@ def main() -> int:
             if red_imm_ok:
                 wt_base = Path(tempfile.mkdtemp(prefix="smort-red-wt."))
                 wt_dir = wt_base / "wt"
+                wt_registered = False
+                wt_cleaned = False
                 try:
                     wt_add = subprocess.run(["git", "worktree", "add", "--detach", str(wt_dir), red_full], capture_output=True, text=True)
                     log_append((wt_add.stdout or "") + (wt_add.stderr or ""))
                     if wt_add.returncode != 0:
+                        wt_registered = True  # prune in case partial admin entry was created
                         tee_print(f"[FAIL] verify-red-cmd: unable to create detached git worktree at {red_full[:7]}")
                         fails += 1
                     else:
+                        wt_registered = True
                         log_append(f"\n=== [verify-red-cmd @ {red_full[:7]}] {verify_red_cmd} ===\n")
                         red_rc, red_out = _run_shell_cmd(wt_dir, verify_red_cmd, red_timeout)
                         log_append(red_out + f"RED_CMD_EXIT_CODE={red_rc}\n")
-                        subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
-                        shutil.rmtree(wt_base, ignore_errors=True)
-                        subprocess.run(["git", "worktree", "prune"], capture_output=True)
+                        _cleanup_red_worktree(wt_dir, wt_base, wt_registered)
+                        wt_cleaned = True
                         if red_rc == 0:
                             tee_print(f"[FAIL] verify-red-cmd: command exited 0 at {red_full[:7]} (check did NOT fail before fix!)")
                             fails += 1
@@ -1131,11 +1267,8 @@ def main() -> int:
                                 fails += 1
                                 steps_summary.append(f"`verify-red-cmd @ HEAD` → {head_rc} (FAIL: must pass green)")
                 finally:
-                    if wt_dir.exists():
-                        subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
-                    if wt_base.exists():
-                        shutil.rmtree(wt_base, ignore_errors=True)
-                    subprocess.run(["git", "worktree", "prune"], capture_output=True)
+                    if not wt_cleaned:
+                        _cleanup_red_worktree(wt_dir, wt_base, wt_registered)
 
     # Resolve policy directly in-process (fail closed on error/invalid policy!)
     policy_tier = "T1"
@@ -1143,17 +1276,19 @@ def main() -> int:
     policy_ext_secret = False
     policy_tighten = False
     policy_auto_ac = 0
+    base_task_txt = ""
     try:
         fm_p, txt_p = {}, ""
         if task:
-            _, fm_p, txt_p = S.read_task_on_ref(base, task) if base else ("", {}, "")
+            _, fm_p, base_task_txt = S.read_task_on_ref(base, task) if base else ("", {}, "")
+            txt_p = base_task_txt
             if not txt_p:
                 tf = S.find_task_file(task)
                 if tf and tf.is_file():
                     txt_p = tf.read_text(encoding="utf-8", errors="replace")
                     if not fm_p:
                         fm_p = S.parse_fm(txt_p)
-        pol = S.resolve_gate_policy(fm_p, base_ref=base, head_ref="HEAD", task_text=txt_p)
+        pol = S.resolve_gate_policy(fm_p, base_ref=base, head_ref="HEAD", changed_files=meta["changed"], task_text=txt_p)
         if not isinstance(pol, dict) or not pol.get("tier"):
             raise ValueError("invalid gate-policy object")
         if pol.get("review_rules_error"):
@@ -1189,7 +1324,7 @@ def main() -> int:
             ac_out = json.dumps({"ok": False, "error": f"invalid base ref '{base}'", "results": []}, indent=2)
             record_step_result(f"acceptance-checks ({task})", cmd_str, 2, ac_out)
         else:
-            _, _, b_txt = S.read_task_on_ref(base, task)
+            b_txt = base_task_txt if base_task_txt else S.read_task_on_ref(base, task)[2]
             if not b_txt:
                 ac_out = json.dumps({"ok": False, "error": f"task '{task}' not found on authoritative base '{base}'", "results": []}, indent=2)
                 record_step_result(f"acceptance-checks ({task})", cmd_str, 2, ac_out)
@@ -1259,28 +1394,46 @@ def main() -> int:
                 steps_summary.append(f"`flaky-quarantine` → 0 (active={flaky_active})")
 
     # 6. Project-specific checks (project-checks.sh)
-    metrics_file = Path(os.environ["SMORT_METRICS_OUT"]) if os.environ.get("SMORT_METRICS_OUT") else (Path.cwd() / f"verify/logs/project-metrics-{ts}-{sha}-{os.getpid()}.json")
+    repo_root_res = Path.cwd().resolve()
+    raw_metrics_env = os.environ.get("SMORT_METRICS_OUT", "").strip()
+    metrics_file = Path(raw_metrics_env) if raw_metrics_env else (Path.cwd() / f"verify/logs/project-metrics-{ts}-{sha}-{os.getpid()}.json")
     default_metrics = Path("verify/logs/project-metrics.json")
-    metrics_symlink_err = False
-    if metrics_file.is_symlink():
-        tee_print(f"[FAIL] ratchet-metrics: metrics path '{metrics_file}' must not be a symlink")
+    metrics_path_err = False
+    mf_err = _check_metrics_path_safety(metrics_file, repo_root_res)
+    if mf_err:
+        tee_print(f"[FAIL] ratchet-metrics: {mf_err}")
         fails += 1
-        metrics_symlink_err = True
-    else:
-        metrics_file.unlink(missing_ok=True)
-    if metrics_file.resolve() != (Path.cwd() / default_metrics).resolve():
-        if default_metrics.is_symlink():
-            tee_print("[FAIL] ratchet-metrics: verify/logs/project-metrics.json must not be a symlink")
-            fails += 1
-            metrics_symlink_err = True
-        else:
-            default_metrics.unlink(missing_ok=True)
+        metrics_path_err = True
+    dm_err = _check_metrics_path_safety(default_metrics, repo_root_res)
+    same_metrics_target = False
+    if not mf_err and not dm_err:
+        try:
+            same_metrics_target = metrics_file.resolve() == (Path.cwd() / default_metrics).resolve()
+        except (OSError, RuntimeError):
+            same_metrics_target = False
+    if dm_err and not (mf_err and os.path.abspath(str(metrics_file)) == os.path.abspath(str(default_metrics))):
+        tee_print(f"[FAIL] ratchet-metrics: {dm_err}")
+        fails += 1
+        metrics_path_err = True
+
+    def _safe_unlink_metrics(target: Path) -> bool:
+        err = _check_metrics_path_safety(target, repo_root_res)
+        if err:
+            return False
+        try:
+            target.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
 
     if fail_fast and (fails > 0 or unverifiable > 0):
         pass
     elif security_guard_failed:
         tee_print("[FAIL] project-checks: skipped because static security guards (fake-work-scan/touch-set-check) failed")
-    elif not metrics_symlink_err:
+    elif not metrics_path_err:
+        _safe_unlink_metrics(metrics_file)
+        if not same_metrics_target:
+            _safe_unlink_metrics(default_metrics)
         pc_tool = SCRIPT_DIR / "project-checks.sh"
         if _is_tool_ready(pc_tool):
             pc_rc, pc_out = _invoke_tool(pc_tool, [f"--{mode}"], extra_env={"SMORT_METRICS_OUT": str(metrics_file)})
@@ -1289,10 +1442,9 @@ def main() -> int:
                     if pc_rc != 1:
                         break
                     tee_print(f"[WARN] flaky-quarantine retry {retry_i}/2: project-checks ({mode}) exited 1 ({flaky_active} active quarantined test(s))")
-                    if not metrics_file.is_symlink():
-                        metrics_file.unlink(missing_ok=True)
-                    if not default_metrics.is_symlink():
-                        default_metrics.unlink(missing_ok=True)
+                    _safe_unlink_metrics(metrics_file)
+                    if not same_metrics_target:
+                        _safe_unlink_metrics(default_metrics)
                     pc_rc, pc_out = _invoke_tool(pc_tool, [f"--{mode}"], extra_env={"SMORT_METRICS_OUT": str(metrics_file)})
             record_step_result(f"project-checks ({mode})", f"{pc_tool} --{mode}", pc_rc, pc_out)
         else:
@@ -1301,16 +1453,20 @@ def main() -> int:
 
     # 7. Metric-fed ratchet & perf-budget enforcement
     active_metrics: Path | None = None
-    if metrics_file.is_symlink():
-        tee_print(f"[FAIL] ratchet-metrics: metrics file '{metrics_file}' is a symlink (forbidden)")
-        fails += 1
-    elif metrics_file.exists():
-        active_metrics = metrics_file
-    elif default_metrics.is_symlink():
-        tee_print("[FAIL] ratchet-metrics: verify/logs/project-metrics.json is a symlink (forbidden)")
-        fails += 1
-    elif default_metrics.exists():
-        active_metrics = default_metrics
+    if not metrics_path_err:
+        post_mf_err = _check_metrics_path_safety(metrics_file, repo_root_res)
+        if post_mf_err:
+            tee_print(f"[FAIL] ratchet-metrics: {post_mf_err} (forbidden)")
+            fails += 1
+        elif metrics_file.exists():
+            active_metrics = metrics_file
+        else:
+            post_dm_err = _check_metrics_path_safety(default_metrics, repo_root_res)
+            if post_dm_err:
+                tee_print(f"[FAIL] ratchet-metrics: {post_dm_err} (forbidden)")
+                fails += 1
+            elif default_metrics.exists():
+                active_metrics = default_metrics
 
     rc_tool = SCRIPT_DIR / "ratchet-check"
     if not security_guard_failed and active_metrics is not None and _is_tool_ready(rc_tool) and (not fail_fast or (fails == 0 and unverifiable == 0)):
@@ -1405,8 +1561,8 @@ def main() -> int:
             ac_summary = "; ".join(parts_ac)
         blast_lines: list[str] = []
         ci_bin = SCRIPT_DIR / "code-index"
-        if Path("verify/code-index.json").is_file() and ci_bin.is_file():
-            diff_files, _ = S.git_diff_names(base, "HEAD")
+        if Path("verify/code-index.json").is_file() and _is_tool_ready(ci_bin):
+            diff_files = list(meta["changed"])
             c_files = [p for p in diff_files if not p.startswith(S.META_PREFIXES) and not p.lower().endswith(".md")]
             for cf in c_files[:8]:
                 prc, pout = _invoke_static_or_subproc(ci_bin, ["affected", cf, "--compact"])

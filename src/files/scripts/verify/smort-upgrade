@@ -16,7 +16,7 @@ import _smort_lib as S
 
 STANDARD_DIRS = (
     "tasks/archive", "changes", "docs/decisions", "handoffs",
-    "verify/conflicts", "verify/logs", "verify/lessons", "verify/events", "scripts/verify",
+    "verify/conflicts", "verify/incidents", "verify/logs", "verify/lessons", "verify/events", "scripts/verify",
 )
 OWNER_SCRIPT_EXCEPTIONS = {"scripts/verify/project-checks.sh"}
 NON_EXEC_SCRIPTS = {
@@ -34,6 +34,8 @@ GITATTRIBUTES_RULES = (
 )
 
 def load_manifest_doc() -> dict:
+    if MANIFEST_PATH.is_symlink():
+        raise ValueError(f"unsafe symlink at {MANIFEST_PATH}")
     if not MANIFEST_PATH.is_file():
         return {}
     try:
@@ -44,33 +46,43 @@ def load_manifest_doc() -> dict:
         raise ValueError(f"corrupt {MANIFEST_PATH}: expected object with 'files' map")
     return data
 
-def load_manifest() -> dict[str, str]:
-    return {str(k): str(v) for k, v in load_manifest_doc().get("files", {}).items()}
+def load_manifest(doc: dict | None = None) -> dict[str, str]:
+    d = load_manifest_doc() if doc is None else doc
+    return {str(k): str(v) for k, v in d.get("files", {}).items()}
 
-def install_identity() -> tuple[str, str]:
+def install_identity(doc: dict | None = None) -> tuple[str, str]:
     """Canonical installed (edition, template version): manifest, else AGENTS.md."""
-    doc = load_manifest_doc()
-    edition = str(doc.get("edition") or "")
-    version = str(doc.get("version") or "")
+    d = load_manifest_doc() if doc is None else doc
+    edition = str(d.get("edition") or "")
+    version = str(d.get("version") or "")
     if not version:
         version = S.read_template_version(Path("AGENTS.md"))
-    if not edition and Path("AGENTS.md").is_file():
+    if not edition and Path("AGENTS.md").is_file() and not Path("AGENTS.md").is_symlink():
         m = re.search(r"smort edition:\s*`?(v\d+)`?", Path("AGENTS.md").read_text(encoding="utf-8", errors="replace"))
         edition = m.group(1) if m else ""
     return edition, version
 
 def validate_rel_target(rel: str, root: Path) -> tuple[str, Path]:
-    """Block absolute paths, backslashes, '.'/'..' segments, symlinks, and any write into .git/; return (norm_rel, target)."""
-    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/") or rel.endswith("/") or ":" in rel.split("/", 1)[0]:
-        raise ValueError(f"unsafe extraction path (absolute/drive/backslash): '{rel}'")
+    """Block absolute paths, backslashes, control chars, '.'/'..' segments, symlinks, file-parents, and .git/ or manifest writes."""
+    if (
+        not rel
+        or any(ord(ch) < 32 for ch in rel)
+        or "\\" in rel
+        or rel.startswith("/")
+        or rel.endswith("/")
+        or ":" in rel.split("/", 1)[0]
+    ):
+        raise ValueError(f"unsafe extraction path (absolute/drive/backslash/control): '{rel}'")
     raw_parts = rel.split("/")
     if any(p in ("", ".", "..") for p in raw_parts) or any(p.lower() == ".git" for p in raw_parts):
         raise ValueError(f"unsafe extraction path (non-canonical segment or .git): '{rel}'")
     cur = root
-    for seg in raw_parts:
+    for i, seg in enumerate(raw_parts):
         cur = cur / seg
         if cur.is_symlink():
             raise ValueError(f"unsafe extraction path (symlink component '{seg}'): '{rel}'")
+        if i < len(raw_parts) - 1 and cur.exists() and not cur.is_dir():
+            raise ValueError(f"unsafe extraction path (non-directory parent '{seg}'): '{rel}'")
     target = cur.resolve()
     if not target.is_relative_to(root):
         raise ValueError(f"unsafe extraction path (escapes repo root): '{rel}'")
@@ -78,19 +90,23 @@ def validate_rel_target(rel: str, root: Path) -> tuple[str, Path]:
     if not rel_parts or any(p.lower() == ".git" for p in rel_parts):
         raise ValueError(f"unsafe extraction path (targets .git or root): '{rel}'")
     norm_rel = target.relative_to(root).as_posix()
+    if norm_rel.lower() == MANIFEST_PATH.as_posix().lower() or norm_rel.lower().endswith(".smort-new"):
+        raise ValueError(f"unsafe extraction path (reserved upgrader path): '{rel}'")
     return norm_rel, target
 
 def parse_smort_blocks(src_text: str) -> tuple[str, list[tuple[str, str]]]:
-    src_text = src_text.replace("\r\n", "\n")
+    src_text = src_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     ver_m = re.search(r"Repo template version:\s*`?([0-9A-Za-z._-]+)`?", src_text)
     tpl_ver = ver_m.group(1).rstrip(".") if ver_m else ""
     fence = chr(126) * 4
-    pat = re.compile(rf"^### [78]\.\d+ `([^`]+)`[^\n]*\n\n{fence}[a-z]*\n(.*?)\n{fence}", re.M | re.S)
-    blocks = [(m.group(1).strip(), m.group(2) + "\n") for m in pat.finditer(src_text)]
+    pat = re.compile(rf"^### [78]\.\d+ `([^`]+)`[^\n]*\n\n{fence}[A-Za-z0-9_+.-]*[ \t]*\n(?:{fence}[ \t]*(?:\n|$)|(.*?)\n{fence}[ \t]*(?:\n|$))", re.M | re.S)
+    blocks = [(m.group(1).strip(), (m.group(2) + "\n") if m.group(2) is not None else "") for m in pat.finditer(src_text)]
     return tpl_ver, blocks
 
 def sync_gitignore(execute: bool) -> list[str]:
     gi = Path(".gitignore")
+    if gi.is_symlink():
+        raise ValueError("unsafe symlink at .gitignore")
     missing = S.gitignore_missing_entries(gi, GITIGNORE_ENTRIES)
     if missing and execute:
         txt = gi.read_text(encoding="utf-8", errors="replace") if gi.is_file() else ""
@@ -101,6 +117,8 @@ def sync_gitignore(execute: bool) -> list[str]:
 
 def sync_gitattributes(execute: bool) -> bool:
     ga = Path(".gitattributes")
+    if ga.is_symlink():
+        raise ValueError("unsafe symlink at .gitattributes")
     txt = ga.read_text(encoding="utf-8", errors="replace") if ga.is_file() else ""
     existing = set(txt.splitlines())
     missing = [r for r in GITATTRIBUTES_RULES if r not in existing]
@@ -113,6 +131,8 @@ def sync_gitattributes(execute: bool) -> bool:
 
 def sync_events_gitkeep(execute: bool) -> bool:
     gk = Path("verify/events/.gitkeep")
+    if gk.is_symlink():
+        raise ValueError("unsafe symlink at verify/events/.gitkeep")
     if gk.is_file():
         return False
     if execute:
@@ -126,7 +146,7 @@ def bump_template_versions(tpl_ver: str, edition: str, execute: bool) -> list[st
     bumped = []
     for name in ("AGENTS.md", "HANDOFF.md"):
         p = Path(name)
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
         new_txt, n = re.subn(
@@ -194,7 +214,7 @@ def main():
     manifest_updated = False
 
     if src_path and not args.cleanup_new:
-        src_text = src_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        src_text = src_path.read_text(encoding="utf-8").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         tpl_ver, blocks = parse_smort_blocks(src_text)
         edition = S.read_repo_edition(src_text)
         if not blocks:
@@ -204,7 +224,8 @@ def main():
             print(f"ERROR: missing or invalid 'Repo template version' in {src_path} (got {tpl_ver!r})", file=sys.stderr)
             sys.exit(1)
         try:
-            inst_edition, inst_ver = install_identity()
+            prev_doc = load_manifest_doc()
+            inst_edition, inst_ver = install_identity(doc=prev_doc)
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -244,26 +265,26 @@ def main():
             return
         root = Path.cwd().resolve()
         validated: list[tuple[str, Path, str]] = []
-        seen_rels: set[str] = set()
+        seen_rels_low: set[str] = set()
         for rel, content in blocks:
             try:
                 norm_rel, target = validate_rel_target(rel, root)
             except ValueError as exc:
                 print(f"SECURITY BLOCK: {exc}", file=sys.stderr)
                 sys.exit(1)
-            if norm_rel in seen_rels:
+            if norm_rel.lower() in seen_rels_low:
                 print(f"SECURITY BLOCK: duplicate extraction path '{norm_rel}' in {src_path}", file=sys.stderr)
                 sys.exit(1)
             if target.exists() and not target.is_file():
                 print(f"ERROR: extraction target exists and is not a regular file: '{norm_rel}'", file=sys.stderr)
                 sys.exit(1)
-            seen_rels.add(norm_rel)
+            new_cand = target.with_name(target.name + ".smort-new")
+            if new_cand.is_symlink():
+                print(f"SECURITY BLOCK: unsafe symlink at staging target '{norm_rel}.smort-new'", file=sys.stderr)
+                sys.exit(1)
+            seen_rels_low.add(norm_rel.lower())
             validated.append((norm_rel, target, content))
-        try:
-            prev_manifest = load_manifest()
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            sys.exit(1)
+        prev_manifest = load_manifest(doc=prev_doc)
         is_pre_manifest = not MANIFEST_PATH.is_file()
         current_rels = {rel for rel, _, _ in validated}
         next_manifest = {k: v for k, v in prev_manifest.items() if k in current_rels}
@@ -278,7 +299,9 @@ def main():
             new_sha = S.sha256_text(content)
             exists = target.is_file()
             cur_bytes = target.read_bytes() if exists else b""
-            same = exists and cur_bytes == content_bytes
+            cur_norm = cur_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n") if exists else ""
+            # Engine scripts require exact LF bytes (fixes broken CRLF shebangs); owner templates match CRLF-equivalently
+            same = exists and (cur_bytes == content_bytes if is_engine else cur_norm == content)
             if same:
                 if should_chmod_x and do_exec:
                     target.chmod(0o755)
@@ -300,7 +323,7 @@ def main():
                     S.atomic_write_text(target, content)
                     if should_chmod_x:
                         target.chmod(0o755)
-            elif prev_manifest.get(rel) and S.sha256_text(cur_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")) == prev_manifest.get(rel):
+            elif prev_manifest.get(rel) and S.sha256_text(cur_norm) == prev_manifest.get(rel):
                 upgraded_unmodified.append(rel)
                 next_manifest[rel] = new_sha
                 if do_exec:
@@ -311,12 +334,12 @@ def main():
                 new_p = target.with_name(target.name + ".smort-new")
                 staged_new.append(f"{rel}.smort-new")
                 if is_pre_manifest and not is_engine:
-                    pre_manifest_existing[rel] = S.sha256_text(cur_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n"))
+                    pre_manifest_existing[rel] = S.sha256_text(cur_norm)
                 if do_exec:
                     if not (new_p.is_file() and new_p.read_bytes() == content_bytes):
                         S.atomic_write_text(new_p, content)
         if do_exec:
-            prev_profile = str(load_manifest_doc().get("profile") or "").strip().lower()
+            prev_profile = str(prev_doc.get("profile") or "").strip().lower()
             manifest_obj: dict = {"edition": final_edition, "version": tpl_ver, "files": dict(sorted(next_manifest.items()))}
             if prev_profile in ("full", "standard", "lite"):
                 manifest_obj["profile"] = prev_profile
@@ -326,9 +349,13 @@ def main():
             if not (MANIFEST_PATH.is_file() and MANIFEST_PATH.read_text(encoding="utf-8") == manifest_body):
                 S.atomic_write_text(MANIFEST_PATH, manifest_body)
                 manifest_updated = True
-        gi_added = sync_gitignore(do_exec)
-        gitkeep_created = sync_events_gitkeep(do_exec)
-        ga_updated = sync_gitattributes(do_exec)
+        try:
+            gi_added = sync_gitignore(do_exec)
+            gitkeep_created = sync_events_gitkeep(do_exec)
+            ga_updated = sync_gitattributes(do_exec)
+        except ValueError as exc:
+            print(f"SECURITY BLOCK: {exc}", file=sys.stderr)
+            sys.exit(1)
         # Auto-refresh active .githooks via install-hooks when core.hooksPath == .githooks
         hp_res = subprocess.run(["git", "config", "--get", "core.hooksPath"], capture_output=True, text=True)
         if hp_res.returncode == 0 and hp_res.stdout.strip() == ".githooks" and Path("scripts/verify/install-hooks").is_file():
@@ -375,6 +402,9 @@ def main():
 
     if args.cleanup_new:
         for p in S.find_smort_new():
+            if p.is_symlink():
+                warnings.append(f"skipped symlink {p.as_posix()} during --cleanup-new")
+                continue
             cleaned.append(p.as_posix())
             if do_exec:
                 p.unlink(missing_ok=True)
@@ -413,7 +443,7 @@ def main():
         )
     else:
         print(
-            f"smort-upgrade ({payload['mode']}, installed={inst_ver or 'none'} latest={tpl_ver or 'n/a'} edition={edition or 'unknown'}): "
+            f"smort-upgrade ({payload['mode']}, installed={inst_ver or 'none'} latest={tpl_ver or 'n/a'} edition={payload['edition'] or 'unknown'}): "
             f"engine={len(upgraded_engine)}, unmodified={len(upgraded_unmodified)}, created={len(created_files)}, "
             f"staged_new={len(staged_new)}, unchanged={len(unchanged)}, "
             f"gitignore_added={len(gi_added)}, bumped={len(bumped)}, cleaned={len(cleaned)}"

@@ -92,7 +92,7 @@ def extract_handoff_highlights(text: str, limit: int = 14) -> tuple[list[str], i
     picked = (tier1 + tier2 + rest)[:limit]
     return picked, max(0, len(all_lines) - len(picked))
 
-def _infer_detached_task_id(agent_slug: str) -> str:
+def _infer_detached_task_id(agent_slug: str, *, known_refs: set[str] | None = None, head_full: str | None = None) -> str:
     """Resolve active task ID on detached HEAD via agent handoff shard or refs pointing at HEAD."""
     if agent_slug:
         hp = Path("handoffs") / f"{agent_slug}.md"
@@ -101,6 +101,14 @@ def _infer_detached_task_id(agent_slug: str) -> str:
             mt = re.search(r"\*\*Task:\*\*\s*`?(T-\d+)`?", txt, re.I)
             if mt:
                 return mt.group(1)
+    if head_full is not None and not head_full:
+        return ""
+    if known_refs is not None and head_full:
+        for ref in sorted(known_refs):
+            m = re.search(r"(?:^|/)smort/(T-\d+)\b", ref)
+            if m and S.rev_sha(ref) == head_full:
+                return m.group(1)
+        return ""
     res = subprocess.run(
         ["git", "for-each-ref", "--points-at", "HEAD", "--format=%(refname:short)", "refs/heads/smort/", "refs/remotes/origin/smort/"],
         capture_output=True, text=True,
@@ -121,8 +129,10 @@ def _parse_usage_alerts(usage_7d: dict, base_ref: str) -> list[str]:
     parts = raw_val.split("/", 1)
     usage_part = parts[0].strip() if parts else ""
     spend_part = parts[1].strip() if len(parts) > 1 else ""
-    # Parse optional numeric token cap (e.g. "500000 tokens", "2M", "500k"; ignore percentages & placeholders)
-    if usage_part and "{{" not in usage_part and "%" not in usage_part:
+    if "$" in usage_part and "$" not in spend_part:
+        usage_part, spend_part = spend_part, usage_part
+    # Parse optional numeric token cap (e.g. "500000 tokens", "2M", "500k"; ignore percentages, USD & placeholders)
+    if usage_part and "{{" not in usage_part and "%" not in usage_part and "$" not in usage_part:
         m_tok = re.search(r"\b(\d+(?:\.\d+)?)\s*([kKmM])?\s*(?:tokens?|tok)?\b", usage_part)
         if m_tok:
             val = float(m_tok.group(1))
@@ -156,6 +166,7 @@ def build_continuation_packet(
     *,
     dirty_cnt: int | None = None,
     head_full: str | None = None,
+    known_refs: set[str] | None = None,
 ) -> dict | None:
     """When checked out on smort/T-nnn (or detached HEAD linked to an agent shard/task), assemble a mid-task Continuation Packet."""
     m = re.match(r"^smort/(T-\d+)", branch or "")
@@ -163,13 +174,19 @@ def build_continuation_packet(
     if m:
         tid = m.group(1)
     elif branch in ("HEAD", "unknown", ""):
-        tid = _infer_detached_task_id(agent_slug)
+        tid = _infer_detached_task_id(agent_slug, known_refs=known_refs, head_full=head_full)
         if not tid:
             return None
         detached = True
     else:
         return None
     tf = S.find_task_file(tid)
+    archived_tf = False
+    if tf is None and Path("tasks/archive").is_dir():
+        arch_hits = S.find_task_files(tid, Path("tasks/archive"))
+        if arch_hits:
+            tf = arch_hits[0]
+            archived_tf = True
     raw = tf.read_text(encoding="utf-8", errors="replace") if (tf and tf.is_file()) else ""
     fm = S.parse_fm(raw) if raw else {}
     ac_checks = S.parse_acceptance_checks(raw) if raw else []
@@ -178,26 +195,31 @@ def build_continuation_packet(
     blocking_f = [f for f in open_f if str(f.get("severity", "")).upper() in ("P0", "P1")]
     unmet_adrs = S.unmet_decision_deps(fm, ref=base_ref) if fm else []
 
+    if head_full is None:
+        head_full = S.rev_sha("HEAD") or ""
     ahead, behind = 0, 0
-    if base_ref and S.ref_exists(base_ref):
-        ab = subprocess.run(["git", "rev-list", "--left-right", "--count", f"{base_ref}...HEAD"], capture_output=True, text=True)
-        if ab.returncode == 0 and len(ab.stdout.split()) == 2:
-            behind, ahead = int(ab.stdout.split()[0]), int(ab.stdout.split()[1])
-    diff_files, _ = S.git_diff_names(base_ref, "HEAD") if base_ref else ([], "")
+    base_sha = S.rev_sha(base_ref) if (base_ref and S.ref_exists(base_ref)) else ""
+    if base_sha and head_full and head_full == base_sha:
+        diff_files: list[str] = []
+    else:
+        if base_sha and head_full:
+            ab = subprocess.run(["git", "rev-list", "--left-right", "--count", f"{base_ref}...HEAD"], capture_output=True, text=True)
+            if ab.returncode == 0 and len(ab.stdout.split()) == 2:
+                behind, ahead = int(ab.stdout.split()[0]), int(ab.stdout.split()[1])
+        diff_files, _ = S.git_diff_names(base_ref, "HEAD") if (base_ref and head_full) else ([], "")
     gate_evs = [e for e in S.load_events(task=tid, event_type="gate_run")]
     last_gate = gate_evs[-1] if gate_evs else None
     last_rc = last_gate.get("rc") if last_gate else None
     last_reason = str(last_gate.get("reason") or "") if last_gate else ""
     last_log = str(last_gate.get("ref") or "") if last_gate else ""
-    if head_full is None:
-        head_full = S.rev_sha("HEAD") or ""
-    head_short = head_full[:7] if head_full else ""
     if dirty_cnt is None:
         dirty_cnt = len(S.is_dirty_tree())
     lg_stale = False
     if last_gate:
         lg_sha = str(last_gate.get("sha") or "").strip()
-        sha_mismatch = bool(lg_sha) and bool(head_full) and not (head_full.startswith(lg_sha) or lg_sha.startswith(head_short))
+        sha_mismatch = bool(lg_sha) and bool(head_full) and not (
+            len(lg_sha) >= 7 and (head_full.startswith(lg_sha) or lg_sha.startswith(head_full))
+        )
         lg_stale = (dirty_cnt > 0) or sha_mismatch
     red_sha = ""
     for gev in reversed(gate_evs):
@@ -206,7 +228,7 @@ def build_continuation_packet(
             red_sha = cand_red
             break
 
-    status = str(fm.get("status") or "claimed").strip().lower()
+    status = "archived" if archived_tf else str(fm.get("status") or "claimed").strip().lower()
     approval = str(fm.get("approval") or "A1").upper()
     if status in ("staged", "merged", "archived", "rejected"):
         next_cmd = f"Task {tid} is terminal ({status}); return to integration base and run scripts/verify/smort-claim"
@@ -254,9 +276,28 @@ def build_continuation_packet(
 def _clean_pr_field(val: object) -> str:
     return S.defang_untrusted(re.sub(r"[\r\n\u2028\u2029\x85]+", " ", S.redact_secrets(str(val or ""))).strip())
 
+_UNTRUSTED_TAG_RE = re.compile(r"(?i)<(/)?untrusted_source(?:\b[^>]*)?>")
+
 def _close_untrusted_if_open(text: str) -> str:
-    if text.lower().count("<untrusted_source>") > text.lower().count("</untrusted_source>"):
-        return text + "\n</untrusted_source>"
+    """Close any unclosed <untrusted_source ...> blocks after truncation and strip partial trailing sentinel fragments."""
+    last_lt = text.rfind("<")
+    if last_lt != -1 and ">" not in text[last_lt:]:
+        tail = text[last_lt:].lower()
+        if (
+            "<untrusted_source".startswith(tail)
+            or "</untrusted_source>".startswith(tail)
+            or tail.startswith("<untrusted_source")
+            or tail.startswith("</untrusted_source")
+        ):
+            text = text[:last_lt]
+    depth = 0
+    for m in _UNTRUSTED_TAG_RE.finditer(text):
+        if m.group(1):
+            depth = max(0, depth - 1)
+        else:
+            depth += 1
+    if depth > 0:
+        return text + ("\n</untrusted_source>" * depth)
     return text
 
 def _seed_branch_refs() -> set[str]:
@@ -332,6 +373,8 @@ def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, st
     old_argv = sys.argv[:]
     old_path = sys.path[:]
     old_dwb = sys.dont_write_bytecode
+    old_pycache = getattr(sys, "pycache_prefix", None)
+    old_cwd = os.getcwd()
     rc = 0
     try:
         sys.argv = [str(script_path), *argv]
@@ -348,12 +391,16 @@ def _run_inproc_script(script_path: Path, argv: list[str]) -> tuple[int, str, st
                     err_buf.write(f"{code}\n")
                     rc = 1
     except Exception:
-        res = subprocess.run([sys.executable, str(script_path), *argv], capture_output=True, text=True)
+        res = subprocess.run([sys.executable, "-B", str(script_path), *argv], capture_output=True, text=True)
         return res.returncode, res.stdout or "", res.stderr or ""
     finally:
         sys.argv = old_argv
         sys.path[:] = old_path
         sys.dont_write_bytecode = old_dwb
+        sys.pycache_prefix = old_pycache
+        with contextlib.suppress(OSError):
+            if os.getcwd() != old_cwd:
+                os.chdir(old_cwd)
     return rc, out_buf.getvalue(), err_buf.getvalue()
 
 def _build_appendix_and_progress(base_ref: str, offline: bool) -> tuple[dict, dict]:
@@ -538,6 +585,9 @@ def main():
                 (base_ref, "PROJECT-MAP.md"),
                 (base_ref, "AUDIT.md"),
                 (base_ref, "verify/flaky.json"),
+                (base_ref, "verify/heal-policy.json"),
+                (base_ref, "verify/events/ci-heal.jsonl"),
+                (base_ref, "verify/events/prod-heal.jsonl"),
             ]
             if args.lane.lower() == "verifier":
                 prefetch_pairs.append((base_ref, "verify/review-rules.json"))
@@ -564,7 +614,10 @@ def main():
         ][:10]
         usage_7d = S.summarize_usage_7d(ref=base_ref)
         usage_alerts = _parse_usage_alerts(usage_7d, base_ref)
-        continuation = build_continuation_packet(branch, base_ref, agent_slug, dirty_cnt=dirty_cnt, head_full=head_full)
+        heal_state = S.summarize_heal_state(base_ref=base_ref)
+        continuation = build_continuation_packet(
+            branch, base_ref, agent_slug, dirty_cnt=dirty_cnt, head_full=head_full, known_refs=known_refs,
+        )
 
         agents_txt = read_file_safe(Path("AGENTS.md"))
         program_txt = read_file_safe(Path("PROGRAM.md"))
@@ -630,6 +683,7 @@ def main():
         "appendix_attention": app_attn,
         "usage_7d": usage_7d,
         "usage_alerts": usage_alerts,
+        "heal_state": heal_state,
         "continuation": continuation,
         "tasks_next": S.redact_secrets(tasks_out),
         "open_prs": clean_prs,
@@ -672,6 +726,27 @@ def main():
             )
         if usage_alerts:
             lines.append("@usage_alert " + " ; ".join(S.compact_escape(a) for a in usage_alerts))
+        heal_active = bool(
+            heal_state.get("policy_errors")
+            or heal_state.get("ci_breaker_open")
+            or heal_state.get("prod_breaker_open")
+            or heal_state.get("prod_cooldown_active")
+            or heal_state.get("open_repair_packets")
+            or heal_state.get("incidents")
+            or heal_state.get("blocked_shas")
+        )
+        if heal_active:
+            pol_err_n = len(heal_state.get("policy_errors") or [])
+            heal_extra = (f" policy_errors={pol_err_n}" if pol_err_n else "") + (
+                " prod_cooldown=1" if heal_state.get("prod_cooldown_active") else ""
+            )
+            lines.append(
+                f"@heal ci={heal_state['ci_mode']} prod={heal_state['prod_mode']} "
+                f"ci_breaker={'OPEN' if heal_state['ci_breaker_open'] else 'closed'} "
+                f"prod_breaker={'OPEN' if heal_state['prod_breaker_open'] else 'closed'} "
+                f"packets={len(heal_state['open_repair_packets'])} incidents={len(heal_state['incidents'])} "
+                f"blocked_shas={len(heal_state['blocked_shas'])}{heal_extra}"
+            )
         if dnt:
             lines.append(f"@dnt {','.join(dnt)}")
         lines += ["@tasks_next", payload["tasks_next"]]
@@ -731,6 +806,26 @@ def main():
         )
         for ua in usage_alerts:
             sections.append(f"- **ALERT:** {ua}")
+    if (
+        heal_state.get("policy_errors")
+        or heal_state.get("ci_breaker_open")
+        or heal_state.get("prod_breaker_open")
+        or heal_state.get("prod_cooldown_active")
+        or heal_state.get("open_repair_packets")
+        or heal_state.get("incidents")
+        or heal_state.get("blocked_shas")
+    ):
+        pol_errs = heal_state.get("policy_errors") or []
+        extra_md = (
+            (f" · policy_errors={len(pol_errs)} ({S.redact_secrets('; '.join(pol_errs[:2]))})" if pol_errs else "")
+            + (" · prod_cooldown=active" if heal_state.get("prod_cooldown_active") else "")
+        )
+        sections.append(
+            f"- **Self-healing:** ci=`{heal_state['ci_mode']}` (breaker={'OPEN' if heal_state['ci_breaker_open'] else 'closed'}) · "
+            f"prod=`{heal_state['prod_mode']}` (breaker={'OPEN' if heal_state['prod_breaker_open'] else 'closed'}) · "
+            f"repair_packets={len(heal_state['open_repair_packets'])} · incidents={len(heal_state['incidents'])} · "
+            f"blocked_shas={len(heal_state['blocked_shas'])}{extra_md}"
+        )
     if dnt:
         sections.append(f"- **DO_NOT_TOUCH:** `{', '.join(dnt)}`")
     sections += [

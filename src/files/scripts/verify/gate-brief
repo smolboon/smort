@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate a secret-redacted 1-screen plain-prose Availability Slot Brief with batched M0 (smort/dev -> main) promotion, PR-count slot cap (--max-prs 5, never starving large cohesive PRs), topological + natural A1 ordering, Risk-Sliced Review Maps for large PRs, counted autonomous ROI, JSON manifest export for slot-apply, and explicit not_shown accounting."""
 from __future__ import annotations
-import argparse, datetime, heapq, json, re, subprocess, sys, time
+import argparse, datetime, heapq, json, os, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -87,6 +88,101 @@ def risk_slice_diff(base: str, ref: str, sensitive_pats: list[str] | tuple[str, 
         "top_files": [{"path": p, "added": a, "deleted": d} for _, p, a, d in per_file[:3]],
     }
 
+def _batch_read_verify_notes(shas: list[str]) -> dict[str, dict | None]:
+    """Read refs/notes/smort-verify notes for multiple commits in at most 2 git subprocesses."""
+    want = {s for s in shas if s}
+    if not want:
+        return {}
+    res = subprocess.run(
+        ["git", "notes", f"--ref={S.ATTEST_NOTES_REF}", "list"],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return {s: None for s in want}
+    commit_to_blob: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[1] in want:
+            commit_to_blob[parts[1]] = parts[0]
+    if not commit_to_blob:
+        return {s: None for s in want}
+    blobs = S.batch_git_cat_files(list(dict.fromkeys(commit_to_blob.values())))
+    out: dict[str, dict | None] = {}
+    for sha in want:
+        bsha = commit_to_blob.get(sha)
+        if not bsha:
+            out[sha] = None
+            continue
+        raw = blobs.get(bsha, "")
+        try:
+            obj = json.loads(raw) if raw else None
+            out[sha] = obj if isinstance(obj, dict) else None
+        except json.JSONDecodeError:
+            out[sha] = None
+    return out
+
+def _security_blockers(
+    target_ref: str,
+    head_ref: str,
+    *,
+    is_m0: bool,
+    dnt: list[str],
+    sens_pats: list[str] | tuple[str, ...],
+    pc_bootstrap: bool,
+) -> list[str]:
+    """Align M0/A1 security pre-flight blockers with slot-apply in a single --raw -z pass (calling symlink resolver only if 120000/160000 present)."""
+    reasons: list[str] = []
+    res = subprocess.run(
+        ["git", *S.GIT_SAFE_DIFF_FLAGS, "diff", "--no-renames", "--raw", "-z", f"{target_ref}...{head_ref}"],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        return [f"diff inspection failed: {err}"]
+    parts = res.stdout.split(b"\0")
+    immut, env_hits, dnt_hits, sens_hits = [], [], [], []
+    has_special_mode = False
+    i = 0
+    while i + 1 < len(parts):
+        hdr = parts[i].decode("utf-8", errors="replace").lstrip(":")
+        f = parts[i + 1].decode("utf-8", errors="replace")
+        i += 2
+        cols = hdr.split()
+        if len(cols) < 5:
+            continue
+        new_mode, st = cols[1], cols[4]
+        if not st.startswith("D") and new_mode in ("120000", "160000"):
+            has_special_mode = True
+        if S.is_policy_or_immutable(f) and not (f == "scripts/verify/project-checks.sh" and pc_bootstrap):
+            immut.append(f)
+        if not st.startswith("D") and S.is_env_file(f):
+            env_hits.append(f)
+        if dnt and any(S.matches_glob(f.lower(), pat.lower()) for pat in dnt):
+            dnt_hits.append(f)
+        if is_m0:
+            hit = S.hits_sensitive_path(f, sens_pats)
+            if hit:
+                sens_hits.append(f"{f} ({hit})")
+    if immut:
+        reasons.append("immutable control-plane/policy file(s): " + ", ".join(immut[:3]))
+    if env_hits:
+        reasons.append("committed .env file(s): " + ", ".join(env_hits[:3]))
+    if dnt_hits:
+        reasons.append("DO_NOT_TOUCH violation(s): " + ", ".join(dnt_hits[:3]))
+    if sens_hits:
+        reasons.append("M0 contains A1 sensitive path(s): " + ", ".join(sens_hits[:3]))
+    if has_special_mode:
+        sym_hits = S.check_symlinks_and_gitlinks(
+            target_ref,
+            head_ref,
+            dnt=dnt,
+            sens=(sens_pats if is_m0 else None),
+            approval=("A0" if is_m0 else ""),
+        )
+        if sym_hits:
+            reasons.append("symlink/gitlink violation(s): " + "; ".join(sym_hits[:2]))
+    return reasons
+
 def load_live_tasks(base: str, local_only: bool = False) -> dict[str, dict]:
     base_sha, head_sha = S.rev_sha(base), S.rev_sha("HEAD")
     if base_sha and head_sha and base_sha != head_sha:
@@ -100,9 +196,12 @@ def load_live_tasks(base: str, local_only: bool = False) -> dict[str, dict]:
                 d = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"))
                 if d.get("id"):
                     tasks[d["id"]] = d
-    for m in S.inspect_live_task_branches(base, with_diff_files=False, with_diff_lines=False, local_only=local_only):
-        if m.get("merged_into_base"):
-            continue
+    live_rows = [
+        m for m in S.inspect_live_task_branches(base, with_diff_files=False, with_diff_lines=False, local_only=local_only)
+        if not m.get("merged_into_base")
+    ]
+    shas_needed: list[str] = []
+    for m in live_rows:
         tid = m["tid"]
         base_t = tasks.get(tid)
         if m["spec"] and m["blob"]:
@@ -128,19 +227,30 @@ def load_live_tasks(base: str, local_only: bool = False) -> dict[str, dict]:
                 tasks[tid] = dict(br_t)
         if tid in tasks:
             tasks[tid]["_ref"] = m["ref"]
-            tasks[tid]["_sha"] = m.get("sha") or S.rev_sha(m["ref"])
-            note = S.read_verify_note(tasks[tid]["_sha"])
-            tasks[tid]["_note"] = note
-            if note and note.get("task") == tid and note.get("source_sha") == tasks[tid]["_sha"]:
-                note_st = str(note.get("status") or "").strip().lower()
-                if note_st in {"awaiting-slot", "verified"} and tasks[tid].get("status") not in {"awaiting-slot", "verified"}:
-                    tasks[tid]["status"] = note_st
-                # Escalate A0 -> A1 when verifier attestation note recorded A1 (fixes --notes-only escalation deadlock)
-                note_appr = str(note.get("approval") or "").strip().upper()
-                if note_appr == "A1" and str(tasks[tid].get("approval") or "").strip().upper() != "A1":
-                    tasks[tid]["approval"] = "A1"
-                    if not str(tasks[tid].get("approval_reason") or "").strip() or str(tasks[tid].get("approval_reason")).strip().lower() == "none":
-                        tasks[tid]["approval_reason"] = "escalated to A1 by verifier attestation"
+            if m.get("blob"):
+                tasks[tid]["_blob"] = m["blob"]
+            sha = m.get("sha") or S.rev_sha(m["ref"])
+            tasks[tid]["_sha"] = sha
+            if sha:
+                shas_needed.append(sha)
+    notes_by_sha = _batch_read_verify_notes(shas_needed)
+    for m in live_rows:
+        tid = m["tid"]
+        if tid not in tasks:
+            continue
+        sha = tasks[tid].get("_sha", "")
+        note = notes_by_sha.get(sha) if sha else None
+        tasks[tid]["_note"] = note
+        if note and note.get("task") == tid and note.get("source_sha") == sha:
+            note_st = str(note.get("status") or "").strip().lower()
+            if note_st in {"awaiting-slot", "verified"} and tasks[tid].get("status") not in {"awaiting-slot", "verified"}:
+                tasks[tid]["status"] = note_st
+            # Escalate A0 -> A1 when verifier attestation note recorded A1 (fixes --notes-only escalation deadlock)
+            note_appr = str(note.get("approval") or "").strip().upper()
+            if note_appr == "A1" and str(tasks[tid].get("approval") or "").strip().upper() != "A1":
+                tasks[tid]["approval"] = "A1"
+                if not str(tasks[tid].get("approval_reason") or "").strip() or str(tasks[tid].get("approval_reason")).strip().lower() == "none":
+                    tasks[tid]["approval_reason"] = "escalated to A1 by verifier attestation"
     return tasks
 
 def latest_signals(draft_inbox: int = 0) -> str:
@@ -275,8 +385,12 @@ def main():
         S.fetch_verify_notes()
 
     main_ref = S.resolve_main_ref()
-    sens_pats = S.load_a1_sensitive_paths(base_ref=main_ref or base)
+    policy_ref = main_ref or base
+    sens_pats = S.load_a1_sensitive_paths(base_ref=policy_ref)
+    dnt_pats = S.load_do_not_touch(base_ref=policy_ref)
+    pc_bootstrap = S.is_project_checks_bootstrap(policy_ref)
     dev_commits, dev_lines, dev_slice, m0_blockers = [], 0, None, ""
+    m0_block_reasons: list[str] = []
     if main_ref and base != main_ref and "smort/dev" in base:
         dev_commits = subprocess.run(
             ["git", "log", "--oneline", f"{main_ref}..{base}"], capture_output=True, text=True,
@@ -286,6 +400,11 @@ def main():
             if args.slice_lines > 0 and dev_lines >= args.slice_lines:
                 dev_slice = dev_sl
             m0_blockers = S.blocking_findings_for_item({"code": "M0", "kind": "m0-staging"}, main_ref, base)
+            if m0_blockers:
+                m0_block_reasons.append(m0_blockers)
+            m0_block_reasons.extend(
+                _security_blockers(main_ref, base, is_m0=True, dnt=dnt_pats, sens_pats=sens_pats, pc_bootstrap=pc_bootstrap)
+            )
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     tasks = load_live_tasks(base, local_only=args.offline)
@@ -310,11 +429,24 @@ def main():
     recent = all_recent[:10]
     commits_clipped = max(0, len(all_recent) - len(recent))
 
+    # Parallel Risk-Sliced diff computation across A1 PRs
+    a1_refs = [d.get("_ref", "") for d in a1_all]
+    a1_slices: list[tuple[int, dict | None]] = [(0, None)] * len(a1_all)
+    ref_indices = [(idx, r) for idx, r in enumerate(a1_refs) if r]
+    if len(ref_indices) > 1:
+        workers = max(1, min(8, os.cpu_count() or 4, len(ref_indices)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for idx, (ln, sl) in zip((i for i, _ in ref_indices), ex.map(lambda ir: risk_slice_diff(base, ir[1], sens_pats), ref_indices)):
+                a1_slices[idx] = (ln, sl)
+    elif len(ref_indices) == 1:
+        idx, r = ref_indices[0]
+        a1_slices[idx] = risk_slice_diff(base, r, sens_pats)
+
     a1_merges, a1_deferred, total_lines = [], [], 0
     deferred_ids: set[str] = set()
     pr_cap = max(1, args.max_prs)
-    for d in a1_all:
-        ln, sl = (risk_slice_diff(base, d["_ref"], sens_pats) if d.get("_ref") else (0, None))
+    for idx, d in enumerate(a1_all):
+        ln, sl = a1_slices[idx]
         d["_code_lines"] = ln
         deps_deferred = any(dep in deferred_ids for dep in S.as_list(d.get("depends_on")))
         within_prs = len(a1_merges) < pr_cap
@@ -334,6 +466,7 @@ def main():
     orphan_items = 0
     unmet_dec_items = 0
     unattested_items = 0
+    m0_unblocked = bool(dev_commits) and not m0_block_reasons
     if dev_commits:
         if m0_blockers:
             blocked_items += 1
@@ -345,27 +478,75 @@ def main():
             "target_ref": S.redact_secrets(main_ref),
             "commit_count": len(dev_commits),
             "code_lines": dev_lines,
-            "verified": not bool(m0_blockers),
+            "verified": not bool(m0_block_reasons),
             "blocking_findings": S.redact_secrets(m0_blockers),
-            "blocked_reasons": [S.redact_secrets(m0_blockers)] if m0_blockers else [],
+            "blocked_reasons": [S.redact_secrets(r) for r in m0_block_reasons],
             "risk_slice": dev_slice,
         })
-    for i, d in enumerate(a1_merges, 1):
-        br_ref = d.get("_ref") or f"smort/{d.get('id', '')}"
+    def _inspect_a1_merge(d: dict) -> tuple[str, str, dict | None, str, list[str], list[str], bool]:
+        tid = str(d.get("id") or "")
+        br_ref = d.get("_ref") or f"smort/{tid}"
         br_sha = d.get("_sha") or (S.rev_sha(br_ref) if S.ref_exists(br_ref) else "")
         note = d.get("_note") if "_note" in d else (S.read_verify_note(br_sha) if br_sha else None)
-        valid_note = bool(note and note.get("task") == d.get("id") and note.get("source_sha") == br_sha)
-        block_msg = S.blocking_findings_for_item({"task_id": d.get("id", "")}, base, br_sha, note=note) if br_sha else ""
-        unmet_adrs = S.unmet_decision_deps(d, ref=base)
+        blob_txt = d.get("_blob")
+        has_note_findings = bool(isinstance(note, dict) and isinstance(note.get("findings"), list) and note["findings"])
+        if not br_sha:
+            block_msg = ""
+        elif blob_txt is not None and "## Findings" not in blob_txt and not has_note_findings:
+            block_msg = ""
+        else:
+            block_msg = S.blocking_findings_for_item({"task_id": tid}, base, br_sha, note=(note if note is not None else {}))
+        unmet_adrs = S.unmet_decision_deps(d, ref=policy_ref)
+        if unmet_adrs and m0_unblocked and policy_ref != base:
+            unmet_adrs = [u for u in unmet_adrs if S.decision_status(u.split("(", 1)[0], ref=base) != "accepted"]
         block_reasons: list[str] = []
         if block_msg:
             block_reasons.append(block_msg)
-            blocked_items += 1
         if unmet_adrs:
             block_reasons.append("unmet decision dep(s): " + ", ".join(unmet_adrs))
+        valid_note = False
+        if br_sha:
+            if note is None:
+                block_reasons.append("missing attestation note (refs/notes/smort-verify)")
+            else:
+                claim_str = str(d.get("claim") or "").strip()
+                v_hash = str(d.get("verified_code_hash") or "").strip()
+                ok_att, att_err, _ = S.verify_attestation(
+                    br_sha,
+                    tid,
+                    expected_approval="A1",
+                    base_ref=base,
+                    main_ref=main_ref,
+                    enforce_policy=True,
+                    target_ref=policy_ref,
+                    claimant=claim_str,
+                    require_note=True,
+                    fallback_hash=v_hash,
+                )
+                if ok_att:
+                    valid_note = True
+                else:
+                    if att_err and att_err not in block_reasons:
+                        block_reasons.append(att_err)
+            for sec_r in _security_blockers(policy_ref, br_sha, is_m0=False, dnt=dnt_pats, sens_pats=sens_pats, pc_bootstrap=pc_bootstrap):
+                if sec_r not in block_reasons:
+                    block_reasons.append(sec_r)
+        return br_ref, br_sha, note, block_msg, unmet_adrs, block_reasons, valid_note
+
+    if len(a1_merges) > 1:
+        a1_workers = max(1, min(8, os.cpu_count() or 4, len(a1_merges)))
+        with ThreadPoolExecutor(max_workers=a1_workers) as ex:
+            a1_inspected = list(ex.map(_inspect_a1_merge, a1_merges))
+    else:
+        a1_inspected = [_inspect_a1_merge(d) for d in a1_merges]
+
+    for i, (d, (br_ref, br_sha, note, block_msg, unmet_adrs, block_reasons, valid_note)) in enumerate(zip(a1_merges, a1_inspected), 1):
+        tid = str(d.get("id") or "")
+        if block_msg:
+            blocked_items += 1
+        if unmet_adrs:
             unmet_dec_items += 1
         if br_sha and not valid_note:
-            block_reasons.append("missing attestation note (refs/notes/smort-verify)")
             unattested_items += 1
         d["_blocking_findings"] = block_msg
         d["_block_reasons"] = block_reasons
@@ -377,12 +558,12 @@ def main():
         manifest_merges.append({
             "code": f"M{i}",
             "kind": "a1-pr",
-            "task_id": d.get("id", ""),
+            "task_id": tid,
             "title": S.redact_secrets(d.get("title", "")),
             "feature": S.redact_secrets(str(d.get("feature", ""))),
             "branch": S.redact_secrets(br_ref),
             "head_sha": br_sha,
-            "target_ref": S.redact_secrets(main_ref or base),
+            "target_ref": S.redact_secrets(policy_ref),
             "pr": S.redact_secrets(str(d.get("pr", "none"))),
             "status": d.get("status", ""),
             "verified": d.get("status", "") in {"awaiting-slot", "verified"},
@@ -414,6 +595,24 @@ def main():
     draft_inbox = int((dyn_prog.get("tasks") or {}).get("draft_inbox") or 0)
     usage_7d = S.summarize_usage_7d(ref=base) if hasattr(S, "summarize_usage_7d") else {}
     usage_line = _format_usage_line(usage_7d)
+    heal_state = S.summarize_heal_state(base_ref=base) if hasattr(S, "summarize_heal_state") else {}
+    heal_has_activity = bool(
+        heal_state
+        and (
+            heal_state.get("ci_reruns")
+            or heal_state.get("ci_fixes")
+            or heal_state.get("ci_reverts")
+            or heal_state.get("ci_escalations")
+            or heal_state.get("prod_mitigations")
+            or heal_state.get("prod_escalations")
+            or heal_state.get("ci_breaker_open")
+            or heal_state.get("prod_breaker_open")
+            or heal_state.get("prod_cooldown_active")
+            or heal_state.get("incidents")
+            or heal_state.get("open_repair_packets")
+            or heal_state.get("policy_errors")
+        )
+    )
     not_shown_map = {
         "a1_overflow_deferred": len(a1_deferred),
         "commits_clipped": commits_clipped,
@@ -423,18 +622,19 @@ def main():
         "blocked_by_missing_attestation": unattested_items,
         "missing_branch_tasks": orphan_items,
     }
-    manifest = {
+    manifest = S._redact_obj({
         "schema_version": 1,
-        "slot": S.redact_secrets(args.slot),
+        "slot": args.slot,
         "generated_at_utc": now,
-        "base": S.redact_secrets(base),
-        "main": S.redact_secrets(main_ref),
+        "base": base,
+        "main": main_ref,
         "draft_inbox": draft_inbox,
         "usage_7d": usage_7d if usage_line else None,
+        "heal_state": heal_state if heal_state else None,
         "merges": manifest_merges,
         "decisions": manifest_decisions,
         "not_shown": not_shown_map,
-    }
+    })
     if args.json_out:
         S.atomic_write_text(Path(args.json_out), json.dumps(manifest, indent=2) + "\n")
     if args.json:
@@ -468,6 +668,27 @@ def main():
     ]
     if usage_line:
         buf.append(f"- **Usage (7d):** {usage_line}")
+    if heal_has_activity:
+        breakers = [k for k, v in (("ci", heal_state.get("ci_breaker_open")), ("prod", heal_state.get("prod_breaker_open"))) if v]
+        extras_h: list[str] = []
+        if heal_state.get("ci_escalations"):
+            extras_h.append(f"ci_escalations={heal_state.get('ci_escalations', 0)}")
+        if heal_state.get("prod_escalations"):
+            extras_h.append(f"prod_escalations={heal_state.get('prod_escalations', 0)}")
+        if heal_state.get("open_repair_packets"):
+            extras_h.append(f"repair_packets={len(heal_state.get('open_repair_packets') or [])}")
+        if heal_state.get("prod_cooldown_active"):
+            extras_h.append("prod_cooldown=active")
+        if heal_state.get("policy_errors"):
+            extras_h.append(f"policy_errors={len(heal_state.get('policy_errors') or [])}")
+        if breakers:
+            extras_h.append(f"**BREAKER OPEN:** {','.join(breakers)}")
+        ext_s = (" · " + " · ".join(extras_h)) if extras_h else ""
+        buf.append(
+            f"- **Self-healing (7d):** CI reruns={heal_state.get('ci_reruns', 0)}, fixes={heal_state.get('ci_fixes', 0)}, "
+            f"reverts={heal_state.get('ci_reverts', 0)} · Prod mitigations={heal_state.get('prod_mitigations', 0)}, "
+            f"incidents={len(heal_state.get('incidents') or [])}{ext_s}"
+        )
     buf += [
         f"- **One-line reply template:** `{reply_hint}`\n",
         f"## 1. Merges awaiting your slot (A1 PRs: {len(a1_merges)}/{pr_cap} max, code diff: {total_lines} lines; staged smort/dev: {len(dev_commits)} commit(s))",
@@ -475,7 +696,7 @@ def main():
     if dev_commits or a1_merges:
         buf += ["| Code | Task / Branch | Feature | Code lines | PR | Why owner review focus |", "|---|---|---|---|---|---|"]
         if dev_commits:
-            m0_why = f"BLOCKED ({m0_blockers})" if m0_blockers else f"Autonomous A0 staging promotion to `{main_ref}`"
+            m0_why = f"BLOCKED ({'; '.join(m0_block_reasons)})" if m0_block_reasons else f"Autonomous A0 staging promotion to `{main_ref}`"
             buf.append(f"| `M0` | `{_md_cell(base)} -> {_md_cell(main_ref)}` | {len(dev_commits)} staged A0 commit(s) | {dev_lines} | batched | {_md_cell(m0_why)} |")
         for i, d in enumerate(a1_merges, 1):
             why = d.get("approval_reason", "A1 review")

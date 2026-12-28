@@ -11,9 +11,9 @@ Repo template version: 2026-12-13.v26
 > - **BOOTSTRAP** — zero markers: §3 → §4.1 (optional non-mergeable `spike/<slug>`, §4.3).
 
 > **TOKEN-BUDGET DIRECTIVE — STOP READING AT `## 7. Repo templates`:**
-> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 44`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
+> Read `§0–§6` only (**never** load `§7–§8`). Stop at `<!-- SMORT-STOP-READING-HERE -->`. The read-first manual has no byte ceiling (reported, not capped). BOOTSTRAP runs §4.1 from disk (`assert count == 47`); RESUME/UPGRADE use `scripts/verify/smort-resume`.
 
-Single-file, zero-dependency OS (44 artifacts, 29 scripts/lib) for gated multi-agent engineering. `main` stays untouched between slots.
+Single-file, zero-dependency OS (47 artifacts, 31 scripts/lib) for gated multi-agent engineering. `main` stays untouched between slots.
 
 > **EXECUTION LAW — AUTONOMOUS-FIRST, ZERO-WAIT:**
 > 1. **Never pause in chat** to ask for approval, settings, or *"Should I proceed?"*.
@@ -93,7 +93,7 @@ Replace per-entry `{{…}}` once real rows exist; delete inapplicable preset pro
 ## 4. Install, upgrade, and spikes
 
 ### 4.1 Self-extracting bootstrap & file layout
-**BOOTSTRAP only.** Extracts 44 files (`SMORT_PROFILE=full` default; or `SMORT_PROFILE=lite` for low-footprint Day-0 intelligence + gate + MCP with only `AGENTS.md`/`HANDOFF.md` at root, or `standard` for solo/small teams) + `verify/smort-manifest.json`, `verify/events/.gitkeep`, and `.gitattributes` (`verify/events/*.jsonl merge=union` + `scripts/verify/** linguist-vendored`). Exits cleanly on existing markers (`RESUME`/`UPGRADE`, or `STOP` exit 1 if newer). Collisions write `<file>.smort-new`. `SMORT_UPGRADE_FILL=1` creates only missing paths (including promoting `lite`/`standard` → `full`).
+**BOOTSTRAP only.** Extracts 47 files (`SMORT_PROFILE=full` default; or `SMORT_PROFILE=lite` for low-footprint Day-0 intelligence + gate + MCP with only `AGENTS.md`/`HANDOFF.md` at root, or `standard` for solo/small teams) + `verify/smort-manifest.json`, `verify/events/.gitkeep`, and `.gitattributes` (`verify/events/*.jsonl merge=union` + `scripts/verify/** linguist-vendored`). Exits cleanly on existing markers (`RESUME`/`UPGRADE`, or `STOP` exit 1 if newer). Collisions write `<file>.smort-new`. `SMORT_UPGRADE_FILL=1` creates only missing paths (including promoting `lite`/`standard` → `full`).
 
 ```bash
 SMORT_FILE="${SMORT_FILE:-smort.md}" python3 - <<'PY'
@@ -108,7 +108,7 @@ profile = (os.environ.get("SMORT_PROFILE") or "full").strip().lower()
 if profile not in ("full", "standard", "lite"):
     raise SystemExit(f"ERROR: invalid SMORT_PROFILE='{profile}' (expected full|standard|lite)")
 LITE_NON_SCRIPTS = {"AGENTS.md", "HANDOFF.md", "verify/budgets.json"}
-STD_NON_SCRIPTS = LITE_NON_SCRIPTS | {"PROGRAM.md", "PROJECT-MAP.md", "TASKS.md", "verify/ratchet.json", "verify/claims.json"}
+STD_NON_SCRIPTS = LITE_NON_SCRIPTS | {"PROGRAM.md", "PROJECT-MAP.md", "TASKS.md", "verify/ratchet.json", "verify/claims.json", "verify/heal-policy.json"}
 def _in_profile(rel):
     if profile == "full" or rel.startswith("scripts/verify/"):
         return True
@@ -158,7 +158,7 @@ if hits and not fill:
     print(f"{mode}: installed={stamp or 'none'} latest={tpl} edition={edition}; refusing to bootstrap or overwrite project state")
     raise SystemExit(0)
 root = Path.cwd().resolve()
-dirs = ("verify/logs","verify/events","scripts/verify") if profile == "lite" else ("tasks/archive","changes","docs/decisions","handoffs","verify/conflicts","verify/logs","verify/lessons","verify/events","scripts/verify")
+dirs = ("verify/logs","verify/events","scripts/verify") if profile == "lite" else ("tasks/archive","changes","docs/decisions","handoffs","verify/conflicts","verify/incidents","verify/logs","verify/lessons","verify/events","scripts/verify")
 for d in dirs:
     Path(d).mkdir(parents=True, exist_ok=True)
 gk = Path("verify/events/.gitkeep")
@@ -194,7 +194,7 @@ for m in pat.finditer(src):
     if not existed and (not rel.startswith("scripts/verify/") or rel == "scripts/verify/project-checks.sh"):
         manifest[rel] = hashlib.sha256(body.encode()).hexdigest()
     written += 1
-assert count == 44, f"expected 44 blocks, found {count}"
+assert count == 47, f"expected 47 blocks, found {count}"
 if manifest and (not mf.exists() or fill):
     prev_files = {}
     if mf.is_file():
@@ -226,7 +226,7 @@ PY
 Run `smort-upgrade --from <smort.md> --dry-run` then `--execute --bump-version` (updates scripts, auto-upgrades unmodified templates matching manifest hash, stages customized templates as `*.smort-new`, refreshes `TASKS.md` + active `.githooks`, seeds `verify/events/.gitkeep` & `.gitattributes`). Use `--repair` to restore missing scripts/dirs after a `noop` (`--force` to bump with `*.smort-new` pending). Newer install → stop; never downgrade. Missing `smort-upgrade`: §4.1 `SMORT_UPGRADE_FILL=1`, upgrade, `--cleanup-new --execute`, `smort-doctor`.
 
 **Upgrade notes** (`YYYY-MM-DD.vN`; `v18–v25` in `README.md`):
-- **2026-12-13.v26** — Closed-loop SDLC + native zero-dep codebase intelligence (44 artifacts / 29 scripts/lib): uncapped `.md` files; `SMORT_PROFILE=lite|standard|full` + `scripts/verify/** linguist-vendored`; pure-Python cross-platform `gate`; modular `_smort_lib.py` + `_smort_deps.py` + `_smort_truth.py`; `resolve_gate_policy()` (T1–T3, 13-manifest new-dep `A1`, dep-scoped `D-nnn`, fail-closed `decision_status()`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file`, `baseline.json`, `flaky.json`, `gate --emit-pr`); isolated-clone `smort-verify` (schema-v2 Git Notes) + `base_sha` contract invalidation; union-merged `verify/events/*.jsonl`; `@continue`, `@appendix`, O(1) batched `compute_constituent_freshness()`, `project-map --progress`/`--sync-status`/`--appendix [--html]`/`--bootstrap`; SQLite WAL + FTS5 `_smort_graph.py` & `code-index` v5 (`search --format leane [--graph]`, glossary synonym expansion, `def`, FTS5-prefiltered `callers [lexical-only]`, cross-artifact `affected`, Louvain clustering, Tarjan bridges/surprises, hub-penalized `path`, `explain`, Day-0 `map --html`, incremental SQLite `corpus` w/ SPDX License Wall, active optional `--parser tree-sitter`, hardened `--backend xerj`); `_smort_viz.py` (zero-CDN CSP-hardened Canvas 2D explorer, unified `smort dashboard` & Mermaid); thin `scripts/verify/smort` facade + warm in-process read-only zero-dep stdio `smort mcp` (≤8 tools); `install-hooks --refresh-index`/`--agents` (+ wildcard Git Notes fetch); `smort-doctor --sync-audit` + `codebase_freshness`; `smort-triage`.
+- **2026-12-13.v26** — Closed-loop SDLC + native zero-dep codebase intelligence + Self-Fixing CI & Self-Healing Prod (47 artifacts / 31 scripts/lib): uncapped `.md` files; `SMORT_PROFILE=lite|standard|full` + `scripts/verify/** linguist-vendored`; pure-Python cross-platform `gate`; modular `_smort_lib.py` + `_smort_deps.py` + `_smort_truth.py`; `resolve_gate_policy()` (T1–T3, 13-manifest new-dep `A1`, dep-scoped `D-nnn`, fail-closed `decision_status()`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file`, `baseline.json`, `flaky.json`, `gate --emit-pr`); isolated-clone `smort-verify` (schema-v2 Git Notes) + `base_sha` contract invalidation; union-merged `verify/events/*.jsonl`; `@continue`, `@appendix`, `@heal`, O(1) batched `compute_constituent_freshness()`, `project-map --progress`/`--sync-status`/`--appendix [--html]`/`--bootstrap`; SQLite WAL + FTS5 `_smort_graph.py` & `code-index` v5 (`search --format leane [--graph]`, glossary synonym expansion, `def`, FTS5-prefiltered `callers [lexical-only]`, cross-artifact `affected`, Louvain clustering, Tarjan bridges/surprises, hub-penalized `path`, `explain`, Day-0 `map --html`, incremental SQLite `corpus` w/ SPDX License Wall, active optional `--parser tree-sitter`, hardened `--backend xerj`); `_smort_viz.py` (zero-CDN CSP-hardened Canvas 2D explorer, unified `smort dashboard` & Mermaid); thin `scripts/verify/smort` facade + warm in-process read-only zero-dep stdio `smort mcp` (≤8 tools); `install-hooks --refresh-index`/`--agents` (+ wildcard Git Notes fetch); `smort-doctor --sync-audit` + `codebase_freshness` + `heal_policy`/`heal_breakers`; `smort-triage` (7 triggers); `verify/heal-policy.json` + `smort-ci-heal` + `ci-guard --diff-base` + `smort-prod-heal`.
 
 ### 4.3 Path A (new + Spike) & 4.4 Path B (existing, zero markers)
 - *Spike:* Timeboxed non-mergeable `spike/<slug>` → prove/falsify → delete → Path A/B.

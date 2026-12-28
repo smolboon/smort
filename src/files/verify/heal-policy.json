@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "ci_healing": {
+    "mode": "observe",
+    "max_infra_reruns": 2,
+    "max_fix_attempts_per_fingerprint": 2,
+    "max_fix_attempts_per_pr": 3,
+    "flaky_quarantine_ttl_days": 7,
+    "allow_auto_revert_branches": [
+      "smort/dev"
+    ],
+    "allow_workflow_edits": false,
+    "breaker": {
+      "window_minutes": 60,
+      "max_actions": 6
+    }
+  },
+  "prod_healing": {
+    "mode": "observe",
+    "deploy_window_hours": 6,
+    "quorum": {
+      "consecutive_failures": 3,
+      "interval_seconds": 30,
+      "min_duration_seconds": 180
+    },
+    "cooldown_minutes": 30,
+    "post_verify_seconds": 120,
+    "migration_paths": [
+      "migrations/**",
+      "alembic/**",
+      "prisma/migrations/**",
+      "db/migrate/**",
+      "sql/migrations/**"
+    ],
+    "probes": [],
+    "actions": {
+      "disable_feature_flag": {
+        "tier": "H1",
+        "adapter": "webhook",
+        "url_env": "SMORT_FLAG_HOOK_URL",
+        "token_env": "SMORT_FLAG_TOKEN",
+        "timeout_seconds": 15
+      },
+      "rollback_release": {
+        "tier": "H1",
+        "adapter": "webhook",
+        "url_env": "SMORT_ROLLBACK_HOOK_URL",
+        "token_env": "SMORT_ROLLBACK_TOKEN",
+        "require_migration_safe": true,
+        "timeout_seconds": 30
+      },
+      "halt_canary": {
+        "tier": "H1",
+        "adapter": "webhook",
+        "url_env": "SMORT_CANARY_HOOK_URL",
+        "token_env": "SMORT_CANARY_TOKEN",
+        "timeout_seconds": 15
+      },
+      "restart_service": {
+        "tier": "H2",
+        "adapter": "webhook",
+        "url_env": "SMORT_RESTART_HOOK_URL",
+        "token_env": "SMORT_RESTART_TOKEN",
+        "max_per_window": 1,
+        "timeout_seconds": 30
+      }
+    },
+    "breaker": {
+      "window_minutes": 60,
+      "max_mitigations": 2
+    }
+  }
+}

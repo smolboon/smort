@@ -2,7 +2,7 @@
 """Zero-dependency multi-manifest runtime dependency parser & new-dependency detector for smort.
 Re-exported via _smort_lib.py so all scripts keep stable `import _smort_lib as S` compatibility."""
 from __future__ import annotations
-import json, re, subprocess, sys
+import json, posixpath, re, subprocess, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -35,9 +35,19 @@ def _lib():
 def norm_rel_path(path: str) -> str:
     """Normalize a repository-relative POSIX path without stripping leading dots from dotfiles."""
     p = (path or "").strip().replace("\\", "/")
+    if not p:
+        return ""
+    trail = p.endswith("/")
     while p.startswith("./"):
         p = p[2:]
-    return p.lstrip("/")
+    p = p.lstrip("/")
+    if not p:
+        return ""
+    np = posixpath.normpath(p)
+    if np == ".":
+        return "" if trail else "."
+    np = np.lstrip("/")
+    return (np + "/") if (trail and not np.endswith("/")) else np
 
 def _is_dep_manifest(path: str) -> bool:
     norm = norm_rel_path(path).lower()
@@ -93,14 +103,44 @@ def _strip_jsonc(text: str) -> str:
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
             i += 2
+            out.append(" ")
             while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
                 i += 1
-            i += 2
+            i = min(n, i + 2)
             continue
         out.append(ch)
         i += 1
     cleaned = "".join(out)
-    return re.sub(r",(\s*[}\]])", r"\1", cleaned)
+    res: list[str] = []
+    i, n = 0, len(cleaned)
+    in_str = False
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            res.append(ch)
+            if ch == "\\" and i + 1 < n:
+                res.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            res.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j].isspace():
+                j += 1
+            if j < n and cleaned[j] in ("}", "]"):
+                i += 1
+                continue
+        res.append(ch)
+        i += 1
+    return "".join(res)
 
 def _strip_toml_comment(line: str) -> str:
     in_q = ""
@@ -177,6 +217,7 @@ def _parse_pyproject_fallback(text: str) -> set[str]:
     array_mode = False
     array_depth = 0
     array_buf: list[str] = []
+    brace_depth = 0
     def _flush_array():
         nonlocal array_mode, array_depth, array_buf
         for s_item in _scan_toml_array_strings("\n".join(array_buf)):
@@ -195,6 +236,9 @@ def _parse_pyproject_fallback(text: str) -> set[str]:
             array_depth += _bracket_delta_outside_strings(s)
             if array_depth <= 0:
                 _flush_array()
+            continue
+        if brace_depth > 0:
+            brace_depth = max(0, brace_depth + _brace_delta_outside_strings(s))
             continue
         if s.startswith("[") and s.endswith("]") and not s.startswith("[["):
             section = re.sub(r"\s+", "", s[1:-1]).strip().lower()
@@ -223,43 +267,90 @@ def _parse_pyproject_fallback(text: str) -> set[str]:
                 if array_depth <= 0:
                     _flush_array()
                 continue
-            km = re.match(r"""^(?:["']([^"']+)["']|([A-Za-z0-9._-]+))\s*=""", s)
+            km = re.match(r"""^(?:["']([^"']+)["']|([A-Za-z0-9_-]+)(?:\.[A-Za-z0-9._-]+)?)\s*=""", s)
             if km:
                 k = (km.group(1) or km.group(2) or "").strip().lower()
                 if k and k != "python":
                     deps.add(k)
+                rhs = s.split("=", 1)[1]
+                brace_depth = max(0, _brace_delta_outside_strings(rhs))
     if array_mode and array_buf:
         _flush_array()
     return deps
 
+def _split_toml_table_key(hdr: str) -> list[str]:
+    """Split a TOML table header (without surrounding []) on dots outside single/double quotes."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_q = ""
+    i, n = 0, len(hdr)
+    while i < n:
+        ch = hdr[i]
+        if in_q == '"':
+            if ch == "\\" and i + 1 < n:
+                cur.append(hdr[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_q = ""
+            else:
+                cur.append(ch)
+        elif in_q == "'":
+            if ch == "'":
+                in_q = ""
+            else:
+                cur.append(ch)
+        elif ch in ('"', "'"):
+            in_q = ch
+        elif ch == ".":
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tok = "".join(cur).strip()
+    if tok:
+        parts.append(tok)
+    return parts
+
 def _parse_cargo_fallback(text: str) -> set[str]:
     deps: set[str] = set()
     in_dep_table = False
+    brace_depth = 0
     for raw in text.splitlines():
         s = _strip_toml_comment(raw).strip()
         if not s:
             continue
+        if brace_depth > 0:
+            brace_depth = max(0, brace_depth + _brace_delta_outside_strings(s))
+            continue
         if s.startswith("[") and s.endswith("]") and not s.startswith("[["):
-            hdr = re.sub(r"\s+", "", s[1:-1]).strip()
-            hdr_l = hdr.lower()
+            parts = _split_toml_table_key(s[1:-1].strip())
+            parts_l = [p.lower() for p in parts]
             in_dep_table = False
-            if hdr_l in ("dependencies", "build-dependencies", "workspace.dependencies"):
+            if parts_l in (["dependencies"], ["build-dependencies"], ["workspace", "dependencies"]):
                 in_dep_table = True
-            elif re.fullmatch(r"target\.[^.]+\.(?:dependencies|build-dependencies)", hdr_l):
+            elif len(parts_l) == 3 and parts_l[0] == "target" and parts_l[2] in ("dependencies", "build-dependencies"):
                 in_dep_table = True
-            else:
-                sm = re.match(r"""^(?:(?:workspace|target\.[^.]+)\.)?(?:dependencies|build-dependencies)\.(?:["']([^"']+)["']|([A-Za-z0-9._-]+))$""", hdr, re.I)
-                if sm:
-                    crate = (sm.group(1) or sm.group(2) or "").strip().lower()
-                    if crate:
-                        deps.add(crate)
+            elif (
+                (len(parts_l) == 2 and parts_l[0] in ("dependencies", "build-dependencies"))
+                or (len(parts_l) == 3 and parts_l[0] == "workspace" and parts_l[1] == "dependencies")
+                or (len(parts_l) == 4 and parts_l[0] == "target" and parts_l[2] in ("dependencies", "build-dependencies"))
+            ):
+                crate = parts[-1].strip().lower()
+                if crate:
+                    deps.add(crate)
             continue
         if in_dep_table:
-            km = re.match(r"""^(?:["']([^"']+)["']|([A-Za-z0-9._-]+))\s*=""", s)
+            km = re.match(r"""^(?:["']([^"']+)["']|([A-Za-z0-9_-]+)(?:\.[A-Za-z0-9._-]+)?)\s*=""", s)
             if km:
                 crate = (km.group(1) or km.group(2) or "").strip().lower()
                 if crate:
                     deps.add(crate)
+                rhs = s.split("=", 1)[1]
+                brace_depth = max(0, _brace_delta_outside_strings(rhs))
     return deps
 
 _BLOOD_RUNTIME_SECTIONS = frozenset({"deps", "dependencies"})
@@ -322,7 +413,7 @@ def _strip_blood_comments(text: str, *, strip_hash: bool = True, toml_literal_si
                     out.append(text[i : i + 2])
                     i += 2
                     continue
-                if text[i : i + 3] == q3:
+                if text[i : i + 3] == q3 and text[i + 3 : i + 4] != ch:
                     out.append(q3)
                     i += 3
                     break
@@ -389,7 +480,7 @@ def _tokenize_blood(text: str) -> list[tuple[str, str]]:
                     buf.append(cleaned[i + 1])
                     i += 2
                     continue
-                if cleaned[i : i + 3] == q3:
+                if cleaned[i : i + 3] == q3 and cleaned[i + 3 : i + 4] != ch:
                     i += 3
                     break
                 buf.append(cleaned[i])
@@ -739,9 +830,12 @@ def _parse_blood_dsl(text: str) -> set[str]:
                         m = _skip_balanced_tokens(toks, m, "[", "]")
                     else:
                         m += 1
-                if m < n and toks[m] == ("SYM", "{"):
+                m_nl = m
+                while m_nl < n and toks[m_nl][0] == "NL":
+                    m_nl += 1
+                if m_nl < n and toks[m_nl] == ("SYM", "{"):
                     block_stack.append("root")
-                    i = m + 1
+                    i = m_nl + 1
                     continue
                 i = m
                 continue
@@ -848,7 +942,7 @@ def _tokenize_zig_zon(text: str) -> list[tuple[str, str]]:
 
 def _parse_zig_zon(text: str) -> set[str]:
     """Extract top-level dependency keys inside `.dependencies = .{ ... }` of build.zig.zon."""
-    toks = _tokenize_zig_zon(text)
+    toks = _tokenize_zig_zon((text or "").lstrip("\ufeff"))
     deps: set[str] = set()
     n = len(toks)
     if not n:
@@ -953,6 +1047,7 @@ def _parse_ftlc_fallback(text: str) -> set[str]:
 
 def _extract_manifest_deps(path: str, text: str) -> set[str]:
     """Extract direct runtime dependency names from all 13+ ecosystem manifests (stdlib only)."""
+    text = (text or "").lstrip("\ufeff")
     if not text.strip():
         return set()
     norm = norm_rel_path(path).lower()
@@ -1087,10 +1182,42 @@ def _extract_manifest_deps(path: str, text: str) -> set[str]:
         else:
             deps |= _parse_cargo_fallback(text)
     elif name == "go.mod":
+        def _unq_go(tok: str) -> str:
+            t = tok.strip()
+            if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "`"):
+                return t[1:-1].strip().lower()
+            return t.lower()
+        def _add_go_entry(kind: str, body: str) -> None:
+            b = body.strip()
+            if not b:
+                return
+            if kind == "require":
+                parts = b.split()
+                if parts:
+                    nm = _unq_go(parts[0])
+                    if nm:
+                        deps.add(nm)
+            elif kind == "replace":
+                if "=>" in b:
+                    lhs, rhs = b.split("=>", 1)
+                    lt = lhs.strip().split()
+                    rt = rhs.strip().split()
+                    if lt and rt:
+                        deps.add(f"replace:{_unq_go(lt[0])}->{_unq_go(rt[0])}")
+            elif kind == "tool":
+                parts = b.split()
+                if parts:
+                    nm = _unq_go(parts[0])
+                    if nm:
+                        deps.add(f"tool:{nm}")
         block = ""
         for raw in text.splitlines():
             s = raw.split("//", 1)[0].strip()
             if not s:
+                continue
+            m_one = re.match(r"^(require|replace|tool)\s*\((.+)\)$", s)
+            if m_one:
+                _add_go_entry(m_one.group(1), m_one.group(2))
                 continue
             m_blk = re.match(r"^(require|replace|tool)\s*\($", s)
             if m_blk:
@@ -1100,45 +1227,29 @@ def _extract_manifest_deps(path: str, text: str) -> set[str]:
                 if s.startswith(")"):
                     block = ""
                     continue
-                if block == "require":
-                    parts = s.split()
-                    if parts:
-                        deps.add(parts[0].lower())
-                elif block == "replace":
-                    if "=>" in s:
-                        lhs, rhs = s.split("=>", 1)
-                        lt = lhs.strip().split()
-                        rt = rhs.strip().split()
-                        if lt and rt:
-                            deps.add(f"replace:{lt[0].lower()}->{rt[0].lower()}")
-                elif block == "tool":
-                    parts = s.split()
-                    if parts:
-                        deps.add(f"tool:{parts[0].lower()}")
+                _add_go_entry(block, s)
                 continue
-            m_req = re.match(r"^require\s+(\S+)", s)
+            m_req = re.match(r"^require\s+(.+)$", s)
             if m_req:
-                deps.add(m_req.group(1).lower())
+                _add_go_entry("require", m_req.group(1))
                 continue
-            m_rep = re.match(r"^replace\s+(.+?)=>(.+)$", s)
+            m_rep = re.match(r"^replace\s+(.+)$", s)
             if m_rep:
-                lt = m_rep.group(1).strip().split()
-                rt = m_rep.group(2).strip().split()
-                if lt and rt:
-                    deps.add(f"replace:{lt[0].lower()}->{rt[0].lower()}")
+                _add_go_entry("replace", m_rep.group(1))
                 continue
-            m_tool = re.match(r"^tool\s+(\S+)", s)
+            m_tool = re.match(r"^tool\s+(.+)$", s)
             if m_tool:
-                deps.add(f"tool:{m_tool.group(1).lower()}")
+                _add_go_entry("tool", m_tool.group(1))
     elif name.endswith(".csproj") or name == "directory.packages.props":
-        for m in re.finditer(r"""<(?:PackageReference|PackageVersion)\b[^>]*\b(?:Include|Update)\s*=\s*(["'])([^"']+)\1""", text, re.I):
+        no_cmt = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+        for m in re.finditer(r"""<(?:PackageReference|PackageVersion)\b[^>]*\b(?:Include|Update)\s*=\s*(["'])([^"']+)\1""", no_cmt, re.I):
             val = m.group(2).strip().lower()
             if val:
                 deps.add(val)
     elif name == "pom.xml":
         no_cmt = re.sub(r"<!--.*?-->", "", text, flags=re.S)
         for dm in re.finditer(r"<dependency\b[^>]*>(.*?)</dependency>", no_cmt, re.S | re.I):
-            blk = dm.group(1)
+            blk = re.sub(r"<exclusions\b[^>]*>.*?</exclusions>", "", dm.group(1), flags=re.S | re.I)
             sc = re.search(r"<scope>\s*([^<\s]+)\s*</scope>", blk, re.I)
             if sc and sc.group(1).strip().lower() == "test":
                 continue
@@ -1157,26 +1268,45 @@ def _extract_manifest_deps(path: str, text: str) -> set[str]:
             deps.add(f"{parts[0]}:{parts[1]}" if len(parts) >= 2 else coord)
         for m in re.finditer(cfg_pat + r"""\s*(?:\(\s*|\s+)libs\.([A-Za-z0-9._-]+)""", no_cmt):
             deps.add("libs." + m.group(1).strip().lower())
-        for m in re.finditer(cfg_pat + r"""\s*\(?[^;\n]*\bgroup\s*[:=]\s*(["'])([^"']+)\1[^;\n]*\bname\s*[:=]\s*(["'])([^"']+)\3""", no_cmt):
-            deps.add(f"{m.group(2).strip().lower()}:{m.group(4).strip().lower()}")
+        cfg_re = re.compile(cfg_pat)
+        grp_re = re.compile(r"""\bgroup\s*[:=]\s*(["'])([^"']+)\1""")
+        nam_re = re.compile(r"""\bname\s*[:=]\s*(["'])([^"']+)\1""")
+        for stmt in re.split(r"[\n;]", no_cmt):
+            mc = cfg_re.search(stmt)
+            if not mc:
+                continue
+            tail = stmt[mc.end():]
+            mg = grp_re.search(tail)
+            mn = nam_re.search(tail)
+            if mg and mn:
+                deps.add(f"{mg.group(2).strip().lower()}:{mn.group(2).strip().lower()}")
     elif name == "gemfile":
         dev_depth = 0
         for raw in text.splitlines():
             s = _strip_toml_comment(raw).strip()
             if not s:
                 continue
+            if dev_depth > 0:
+                if re.match(r"^end\b", s):
+                    dev_depth = max(0, dev_depth - 1)
+                elif re.search(r"\bdo\b(?:\s*\|[^|]*\|)?\s*$", s) or (
+                    re.match(r"^(?:if|unless|case|begin|while|until|for|def|class|module)\b", s)
+                    and not re.search(r"\bend\s*$", s)
+                ):
+                    dev_depth += 1
+                continue
             if re.match(r"^group\b.*\bdo\b", s):
                 if re.search(r":(?:development|test)\b|['\"](?:development|test)['\"]", s) and not re.search(r":production\b|['\"]production['\"]", s):
                     dev_depth += 1
                 continue
-            if dev_depth > 0:
-                if re.search(r"\bdo\b(?:\s*\|[^|]*\|)?\s*$", s):
-                    dev_depth += 1
-                elif re.match(r"^end\b", s):
-                    dev_depth = max(0, dev_depth - 1)
-                continue
-            gm = re.match(r"""^gem\s*\(?\s*(["'])([^"']+)\1""", s)
+            gm = re.match(r"""^gem\s*\(?\s*(["'])([^"']+)\1(.*)$""", s)
             if gm:
+                tail = gm.group(3)
+                m_grp = re.search(r"""(?:^|,)\s*(?::groups?\s*=>|groups?\s*:)\s*(\[[^\]]*\]|:[A-Za-z0-9_]+|["'][^"']+["'])""", tail)
+                if m_grp:
+                    g_spec = m_grp.group(1)
+                    if re.search(r":(?:development|test)\b|['\"](?:development|test)['\"]", g_spec) and not re.search(r":production\b|['\"]production['\"]", g_spec):
+                        continue
                 gname = gm.group(2).strip().lower()
                 if gname:
                     deps.add(gname)
@@ -1276,7 +1406,7 @@ def detect_new_runtime_deps(base: str, head: str = "HEAD", changed_files: list[s
         files, err = _lib().git_diff_names(base, head)
         if err:
             return [f"<git-diff-error>:{err}"]
-    manifests = [p for p in files if _is_dep_manifest(p)]
+    manifests = list(dict.fromkeys(norm_rel_path(p) for p in files if _is_dep_manifest(p) and norm_rel_path(p)))
     if not manifests:
         return []
     compare_base = base

@@ -74,14 +74,27 @@ def validate_confidence(val: str) -> str:
             return ""
     return f"invalid Confidence '{val}' (use EXTRACTED, INFERRED (0.55|0.65|0.75|0.85|0.95), or AMBIGUOUS)"
 
+def _skip_yaml_frontmatter_idx(lines: list[str]) -> int:
+    if not lines or lines[0].strip() != "---":
+        return 0
+    for idx in range(1, min(len(lines), 200)):
+        s = lines[idx].strip()
+        if s == "---":
+            return idx + 1
+        if s and not s.startswith("#") and ":" not in s and not s.startswith("- "):
+            return 0
+    return 0
+
 def parse_headings(lines: list[str]) -> list[tuple[int, int, str]]:
     out, fence_ch, fence_len = [], "", 0
-    for idx, line in enumerate(lines):
+    start_scan = _skip_yaml_frontmatter_idx(lines)
+    for idx in range(start_scan, len(lines)):
+        line = lines[idx]
         fence_ch, fence_len, toggled = S.step_fence(line, fence_ch, fence_len)
         if toggled or fence_ch:
             continue
-        # Only strip optional closing ATX hashes when preceded by whitespace (preserves '## 1. C#')
-        hm = re.match(r"^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$", line)
+        # CommonMark §4.2: 0-3 leading spaces; only strip closing ATX hashes preceded by whitespace (preserves '## 1. C#')
+        hm = re.match(r"^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+)?\s*$", line)
         if hm:
             out.append((idx + 1, len(hm.group(1)), hm.group(2).strip()))
     return out
@@ -203,6 +216,9 @@ def _escape_md_cell(cell: str) -> str:
             out.append(ch)
     return "".join(out)
 
+def _clean_md_cell(val: str) -> str:
+    return _escape_md_cell(re.sub(r"[\r\n\u2028\u2029\x85]+", " ", str(val or "")).strip())
+
 def build_bootstrap_project_map(root_dir: Path) -> str:
     """Synthesize a Day-0 Path B draft PROJECT-MAP.md from Louvain communities, manifests & SPDX license detection."""
     dbp = S.resolve_code_index_db_path()
@@ -212,17 +228,26 @@ def build_bootstrap_project_map(root_dir: Path) -> str:
             subprocess.run([sys.executable, "-B", str(ci_script), "build", "--quiet"], capture_output=True)
     comms, edges_m, manifests = [], [], {}
     if dbp.is_file():
-        conn = G.open_db(dbp, create=False)
-        struct = G.analyze_graph_structure(conn)
-        comms = struct.get("communities") or []
-        node_c = {r["id"]: r["community_id"] for r in conn.execute("SELECT id, community_id FROM nodes WHERE node_type = 'code'").fetchall()}
-        ce_seen: set[tuple[int, int]] = set()
-        for e in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
-            cu, cv = node_c.get(e["src"], -1), node_c.get(e["dst"], -1)
-            if cu >= 0 and cv >= 0 and cu != cv and (cu, cv) not in ce_seen:
-                ce_seen.add((cu, cv))
-                edges_m.append((cu, cv))
-        conn.close()
+        conn = None
+        try:
+            conn = G.open_db(dbp, create=False, read_only=True)
+            struct = G.analyze_graph_structure(conn)
+            comms = struct.get("communities") or []
+            node_c = {r["id"]: r["community_id"] for r in conn.execute("SELECT id, community_id FROM nodes WHERE node_type = 'code'").fetchall()}
+            ce_seen: set[tuple[int, int]] = set()
+            for e in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
+                cu, cv = node_c.get(e["src"], -1), node_c.get(e["dst"], -1)
+                if cu >= 0 and cv >= 0 and cu != cv and (cu, cv) not in ce_seen:
+                    ce_seen.add((cu, cv))
+                    edges_m.append((cu, cv))
+        except Exception:
+            comms, edges_m = [], []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     ci_json = S.find_existing_code_index_path()
     if ci_json and ci_json.is_file():
         try:
@@ -230,39 +255,100 @@ def build_bootstrap_project_map(root_dir: Path) -> str:
         except Exception:
             manifests = {}
     spdx, _ = S.detect_spdx_license(root_dir)
-    proj_name = root_dir.name or "project"
-    roots_top = sorted({Path(m).parts[0] for c in comms for m in c.get("members", []) if len(Path(m).parts) > 1}) or ["src"]
+    proj_name = _clean_md_cell(root_dir.name or "project")
+    selected_comms = comms[:12]
+    roots_top = sorted({Path(m).parts[0] for c in selected_comms for m in c.get("members", []) if len(Path(m).parts) > 1})
+    has_roots_on_disk = bool(roots_top) and all((root_dir / r).exists() for r in roots_top[:3])
+    if not roots_top:
+        roots_top = ["src"]
+        has_roots_on_disk = (root_dir / "src").exists()
 
+    cids = [(c["id"], f"S1.C{idx}") for idx, c in enumerate(selected_comms, 1)]
+    cid_map = dict(cids)
+
+    # Break any community import cycles so emitted runtime edges form a strict DAG, then assign topological layers (L0=leaf)
+    runtime_deps: dict[int, set[int]] = {cu: set() for cu in cid_map}
+    emitted_edges: list[tuple[int, int, str]] = []
+    omitted_cycles: list[tuple[str, str]] = []
+
+    def _reaches(start: int, target: int) -> bool:
+        seen_r: set[int] = set()
+        stack_r = [start]
+        while stack_r:
+            cur = stack_r.pop()
+            if cur == target:
+                return True
+            if cur in seen_r:
+                continue
+            seen_r.add(cur)
+            stack_r.extend(runtime_deps.get(cur, ()))
+        return False
+
+    for cu, cv in sorted(edges_m):
+        if cu not in cid_map or cv not in cid_map or cu == cv:
+            continue
+        if _reaches(cv, cu):
+            emitted_edges.append((cu, cv, "deferred"))
+        else:
+            runtime_deps[cu].add(cv)
+            emitted_edges.append((cu, cv, "runtime"))
+
+    layer_memo: dict[int, int] = {}
+
+    def _layer_of(cu: int) -> int:
+        if cu in layer_memo:
+            return layer_memo[cu]
+        deps_cu = runtime_deps.get(cu) or set()
+        lvl = 0 if not deps_cu else 1 + max(_layer_of(cv) for cv in deps_cu)
+        layer_memo[cu] = lvl
+        return lvl
+
+    comp_rows: list[str] = []
+    comp_statuses: list[str] = []
+    for c, (_, cid) in zip(selected_comms, cids):
+        layer = f"L{_layer_of(c['id'])}"
+        members = c.get("members") or []
+        dirs = sorted({Path(m).parent.as_posix() for m in members if Path(m).parent.as_posix() != "."})
+        src_list = dirs if dirs else list(members[:6])
+        if len(src_list) > 6:
+            collapsed = sorted({Path(d).parts[0] for d in src_list if Path(d).parts})
+            src_list = collapsed if collapsed else src_list[:6]
+        if not src_list:
+            src_list = ["src"]
+        paths_ok = all((root_dir / sp).exists() for sp in src_list)
+        st = "in-progress" if paths_ok else "planned"
+        comp_statuses.append(st)
+        src_p = ", ".join(f"`{_clean_md_cell(d)}`" for d in src_list)
+        comp_rows.append(f"| {cid} | {_clean_md_cell(c['label'])} | Component | {layer} | backend | {st} | {src_p} | `tests` | FR-001 |")
+
+    if not cids:
+        cids = [(0, "S1.C1")]
+        cid_map = dict(cids)
+        comp_statuses = ["planned"]
+        comp_rows.append("| S1.C1 | Core Module | Component | L0 | backend | planned | `src` | `tests` | FR-001 |")
+
+    inv_rank = {v: k for k, v in STATUS_RANK.items()}
+    min_child_st = inv_rank[min(STATUS_RANK[s] for s in comp_statuses)]
+    s1_status = min_child_st if has_roots_on_disk else "planned"
     const_rows = [
         "| ID | Name | Level | Layer | Lane | Status | Source path | Tests | Requirements |",
         "|---|---|---|---|---|---|---|---|---|",
-        f"| S1 | {proj_name} Core | Subsystem | L0 | backend | in-progress | `{','.join(roots_top[:3])}` | `tests` | FR-001 |",
+        f"| S1 | {proj_name} Core | Subsystem | L0 | backend | {s1_status} | `{','.join(_clean_md_cell(r) for r in roots_top[:3])}` | `tests` | FR-001 |",
+        *comp_rows,
     ]
-    cids = []
-    out_cnt: dict[int, int] = {c["id"]: 0 for c in comms}
-    for cu, _ in edges_m:
-        out_cnt[cu] = out_cnt.get(cu, 0) + 1
-    for idx, c in enumerate(comms[:12], 1):
-        cid = f"S1.C{idx}"
-        cids.append((c["id"], cid))
-        layer = "L0" if out_cnt.get(c["id"], 0) == 0 else ("L1" if out_cnt.get(c["id"], 0) <= 2 else "L2")
-        dirs = sorted({Path(m).parent.as_posix() for m in c.get("members", []) if Path(m).parent.as_posix() != "."}) or c.get("members", [])[:2]
-        src_p = ", ".join(f"`{d}`" for d in dirs[:3]) or "`src`"
-        const_rows.append(f"| {cid} | {c['label']} | Component | {layer} | backend | in-progress | {src_p} | `tests` | FR-001 |")
-    if not cids:
-        cids = [(0, "S1.C1")]
-        const_rows.append("| S1.C1 | Core Module | Component | L0 | backend | planned | `src` | `tests` | FR-001 |")
 
-    cid_map = dict(cids)
     edge_rows = [
         "| Edge | From | To | Type | Confidence | Interface | Failure behaviour | Required |",
         "|---|---|---|---|---|---|---|---|",
     ]
     e_num = 1
-    for cu, cv in sorted(edges_m):
-        if cu in cid_map and cv in cid_map and cid_map[cu] != cid_map[cv]:
-            edge_rows.append(f"| E-{e_num:03d} | {cid_map[cu]} | {cid_map[cv]} | runtime | EXTRACTED | module import | typed error | yes |")
-            e_num += 1
+    for cu, cv, etype in emitted_edges:
+        lu, lv = _layer_of(cu), _layer_of(cv)
+        if etype == "deferred" and lu < lv:
+            omitted_cycles.append((cid_map[cu], cid_map[cv]))
+            continue
+        edge_rows.append(f"| E-{e_num:03d} | {cid_map[cu]} | {cid_map[cv]} | {etype} | EXTRACTED | module import | typed error | yes |")
+        e_num += 1
 
     ext_rows = [
         "| Ext | Name | Kind | Pin | License | Allowed? | Purpose | Used by | Exit / update plan |",
@@ -271,9 +357,15 @@ def build_bootstrap_project_map(root_dir: Path) -> str:
     x_num = 1
     for mf, deps in sorted(manifests.items()):
         for dep in deps[:15]:
-            ext_rows.append(f"| X-{x_num:03d} | `{dep}` | library | pinned | {spdx} | yes | manifest dep ({mf}) | {cids[0][1]} | patch weekly |")
+            ext_rows.append(f"| X-{x_num:03d} | `{_clean_md_cell(dep)}` | library | pinned | {_clean_md_cell(spdx)} | yes | manifest dep ({_clean_md_cell(mf)}) | {cids[0][1]} | patch weekly |")
             x_num += 1
 
+    cycle_note = (
+        f"\n<!-- bootstrap omitted cyclic back-edge(s) requiring ADR review: {', '.join(f'{a}->{b}' for a, b in omitted_cycles)} -->\n"
+        if omitted_cycles
+        else ""
+    )
+    entry_code = _clean_md_cell(selected_comms[0]["hub_node"]) if selected_comms else "src"
     return (
         f"# PROJECT-MAP.md: {proj_name} (Draft Bootstrap)\n\n"
         f"<!-- PROJECT-MAP:ROOTS: {','.join(roots_top)} -->\n\n"
@@ -281,12 +373,13 @@ def build_bootstrap_project_map(root_dir: Path) -> str:
         f"{F_START}\n"
         "| Feature | Name | MoSCoW | PRD Reqs | Constituents | Entry code | Status |\n"
         "|---|---|---|---|---|---|---|\n"
-        f"| F-001 | Core Capabilities | Must | FR-001 | {', '.join(cid for _, cid in cids)} | `{comms[0]['hub_node'] if comms else 'src'}` | in-progress |\n"
+        f"| F-001 | Core Capabilities | Must | FR-001 | {', '.join(cid for _, cid in cids)} | `{entry_code}` | {s1_status} |\n"
         f"{F_END}\n\n"
         f"{C_START}\n" + "\n".join(const_rows) + f"\n{C_END}\n\n"
         f"{T_START}\n{T_END}\n\n"
         "## 2. Dependencies\n\n"
-        f"{E_START}\n" + "\n".join(edge_rows) + f"\n{E_END}\n\n"
+        f"{E_START}\n" + "\n".join(edge_rows) + f"\n{E_END}\n"
+        f"{cycle_note}\n"
         "### 2.2 External dependencies and licenses\n\n"
         + "\n".join(ext_rows) + "\n\n"
         "## 3. Build order\n\n"
@@ -482,7 +575,7 @@ def main():
             return doc_txt[: m_t.start()] + repl + doc_txt[m_t.end() :], changes
 
         c_map = {cid: v["derived_status"] for cid, v in dyn["constituents"].items() if v.get("tasks_total", 0) > 0}
-        f_map = {fid: v["derived_status"] for fid, v in dyn["features"].items() if v.get("tasks_total", 0) > 0}
+        f_map = {fid: v["derived_status"] for fid, v in dyn["features"].items() if v.get("tasks_total", 0) > 0 or v.get("status_drift")}
         # Compute effective post-sync child statuses first, then propagate monotonic child minimum bottom-up to parents
         raw_consts = {r["ID"]: r for r in S.parse_pm_table(text, C_START, C_END, optional=True) if r.get("ID")}
         ch_map = _build_children_map(raw_consts)
@@ -564,33 +657,39 @@ def main():
         return
 
     if not args.force:
-        ref_txt = ""
+        ref_txts: list[str] = []
         if args.base:
             if not S.ref_exists(args.base):
                 print(f"ERROR: invalid or missing --base ref '{args.base}'", file=sys.stderr)
                 sys.exit(2)
-            ref_txt = S.git_show_text(args.base, "PROJECT-MAP.md")
+            bt = S.git_show_text(args.base, "PROJECT-MAP.md")
+            if bt:
+                ref_txts.append(bt)
         else:
             head_txt = S.git_show_text("HEAD", "PROJECT-MAP.md")
-            # When working tree equals HEAD (e.g. inside clean-tree `gate --check`), compare against integration base!
-            if head_txt and head_txt == orig_text:
-                try:
-                    base_ref = S.resolve_base_ref("")
-                    if base_ref and S.rev_sha(base_ref) != S.rev_sha("HEAD"):
-                        ref_txt = S.git_show_text(base_ref, "PROJECT-MAP.md")
-                except ValueError:
-                    pass
-            else:
-                ref_txt = head_txt
-        if ref_txt:
-            old_feats = S.parse_pm_table(ref_txt, F_START, F_END, optional=True)
-            old_consts = S.parse_pm_table(ref_txt, C_START, C_END, optional=True)
-            old_f_ids = {r.get("Feature", "").strip() for r in old_feats if r.get("Feature", "").strip()}
+            if head_txt:
+                ref_txts.append(head_txt)
+            # Also compare against integration base whenever HEAD diverges from base (prevents commit+dirty-tree bypass!)
+            try:
+                base_ref = S.resolve_base_ref("")
+                if base_ref and S.rev_sha(base_ref) != S.rev_sha("HEAD"):
+                    base_txt = S.git_show_text(base_ref, "PROJECT-MAP.md")
+                    if base_txt and base_txt not in ref_txts:
+                        ref_txts.append(base_txt)
+            except ValueError:
+                pass
+        if ref_txts:
+            old_f_ids: set[str] = set()
+            old_c_ids: set[str] = set()
+            for rtxt in ref_txts:
+                old_feats = S.parse_pm_table(rtxt, F_START, F_END, optional=True)
+                old_consts = S.parse_pm_table(rtxt, C_START, C_END, optional=True)
+                old_f_ids |= {r.get("Feature", "").strip() for r in old_feats if r.get("Feature", "").strip()}
+                old_c_ids |= {r.get("ID", "").strip() for r in old_consts if r.get("ID", "").strip()}
             cur_f_ids = {r.get("Feature", "").strip() for r in features if r.get("Feature", "").strip()}
             dropped_f = sorted(old_f_ids - cur_f_ids, key=nat_key)
             if dropped_f:
                 shrink_errors.append(f"SHRINK-GUARD: Features dropped/renumbered ({', '.join(dropped_f)}); deprecate instead or pass --force")
-            old_c_ids = {r.get("ID", "").strip() for r in old_consts if r.get("ID", "").strip()}
             dropped_c = sorted(old_c_ids - set(constituents), key=nat_key)
             if dropped_c:
                 shrink_errors.append(f"SHRINK-GUARD: Constituents dropped/renumbered ({', '.join(dropped_c)}); deprecate instead or pass --force")

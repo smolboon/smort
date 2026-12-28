@@ -23,6 +23,7 @@ Owner: {{OWNER}} (settings change only with owner approval). All times in {{OWNE
 | Channels | Briefs: {{BRIEF_CHANNEL}} · `A2`: {{ESCALATION_CHANNEL}} (quiet {{QUIET_HOURS}}) |
 | Usage cap / Weekly spend cap | {{USAGE_CAP}} (70%; `docs/OPERATIONS.md §6.7`) / {{SPEND_CAP}} (\$0 until Mon plan) |
 | Release freeze | {{off / on since YYYY-MM-DD HH:MM}} (`docs/OPERATIONS.md §6.6`) |
+| Self-healing policy | `verify/heal-policy.json` (immutable CI/prod modes, breakers, allowlists; `docs/OPERATIONS.md §4.8–§4.9`) |
 | Scheduled jobs | {{SCHEDULER}} (`manual` or cron/CI; `docs/OPERATIONS.md §2`) |
 
 ### 0.2 Agent roster & delegation matrix

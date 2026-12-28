@@ -5,21 +5,32 @@ Integration/Solo rollup mode (--rollup): synthesizes all handoffs/*.md shards + 
 parity with AGENTS.md into atomic root HANDOFF.md (no byte or line ceiling), optionally pruning stale shards (--prune-hours).
 Exit codes: 0 ok, 1 error/unsafe-path, 2 usage."""
 from __future__ import annotations
-import argparse, datetime, json, re, subprocess, sys, time
+import argparse, datetime, json, math, re, subprocess, sys, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
 
+def _nat_id_key(tid: str) -> tuple:
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", str(tid or "")))
+
 def detect_tpl_version() -> str:
     return S.read_template_version(Path("AGENTS.md")) or "unknown"
 
-def git_meta() -> tuple[str, str, int]:
+def git_meta() -> tuple[str, str, int, str, list[str]]:
+    snap = S.git_repo_snapshot() if hasattr(S, "git_repo_snapshot") else {"ok": False}
+    if snap.get("ok"):
+        branch = snap.get("branch") or "unknown"
+        head_full = snap.get("head_sha") or ""
+        sha = head_full[:7] if head_full else "no-git"
+        dirty_list = list(snap.get("dirty_files") or [])
+        return branch, sha, len(dirty_list), head_full, dirty_list
     branch = S.current_branch() or "unknown"
-    sha = S.short_sha("HEAD", 7) or "no-git"
-    dirty = len(S.is_dirty_tree())
-    return branch, sha, dirty
+    head_full = S.rev_sha("HEAD") or ""
+    sha = head_full[:7] if head_full else "no-git"
+    dirty_list = S.is_dirty_tree()
+    return branch, sha, len(dirty_list), head_full, dirty_list
 
 def infer_task(branch: str, explicit: str) -> str:
     if explicit:
@@ -31,18 +42,29 @@ def clean_single_line(val: str) -> str:
     return re.sub(r"[\r\n\u2028\u2029\x85]+", " ", S.redact_secrets(str(val or ""))).strip()
 
 def shard_timestamp_epoch(path: Path, text: str | None = None) -> float:
-    """Parse 'Updated: YYYY-MM-DD HH:MM UTC' or ISO-8601 header first (immune to git mtime resets), falling back to st_mtime."""
+    """Parse 'Updated: YYYY-MM-DD HH:MM[:SS] UTC' or ISO-8601 header first (immune to git mtime resets), falling back to st_mtime."""
     try:
         head = (text if text is not None else path.read_text(encoding="utf-8", errors="replace"))[:400]
-        m_iso = re.search(r"Updated:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))", head)
+        m_iso = re.search(
+            r"Updated(?:\*\*)?:\s*`?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?)`?",
+            head,
+        )
         if m_iso:
-            dt = datetime.datetime.fromisoformat(m_iso.group(1).replace("Z", "+00:00"))
+            raw_iso = m_iso.group(1)
+            if raw_iso.endswith(("Z", "z")):
+                raw_iso = raw_iso[:-1] + "+00:00"
+            raw_iso = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", raw_iso)
+            # Python 3.10 fromisoformat accepts 3 or 6 fractional digits; normalize arbitrary fractional length to 6
+            raw_iso = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1)[:6].ljust(6, "0")), raw_iso)
+            dt = datetime.datetime.fromisoformat(raw_iso)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=datetime.timezone.utc)
-            return dt.timestamp()
-        m = re.search(r"Updated:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s*UTC", head)
+            return dt.astimezone(datetime.timezone.utc).timestamp()
+        m = re.search(r"Updated(?:\*\*)?:\s*`?(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\s*UTC`?", head)
         if m:
-            dt = datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=datetime.timezone.utc)
+            s_dt = m.group(1)
+            fmt = "%Y-%m-%d %H:%M:%S" if s_dt.count(":") == 2 else "%Y-%m-%d %H:%M"
+            dt = datetime.datetime.strptime(s_dt, fmt).replace(tzinfo=datetime.timezone.utc)
             return dt.timestamp()
     except Exception:
         pass
@@ -70,58 +92,96 @@ def summarize_shard(path: Path, text: str | None = None) -> str:
     first = next((l.strip("# -").strip() for l in txt.splitlines() if l.strip() and not l.startswith("<!--")), "empty")
     return f"- `{agent}`: {first[:140]}"
 
-def collect_checkpoint(task_id: str, branch: str, sha: str, dirty: int, explicit_red: str = "", explicit_resume: str = "") -> dict:
+def collect_checkpoint(
+    task_id: str,
+    branch: str,
+    sha: str,
+    dirty: int,
+    explicit_red: str = "",
+    explicit_resume: str = "",
+    *,
+    head_full: str | None = None,
+    dirty_files_all: list[str] | None = None,
+) -> dict:
     """Auto-collect structured operational checkpoint for crash-safe continuation."""
     try:
-        base = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True)
+        base = S.resolve_base_ref("", for_new_task=True, allow_head_fallback=True, cur_branch=branch)
     except ValueError:
         base = ""
+    if head_full is None:
+        head_full = S.rev_sha("HEAD") or ""
     ahead, behind = 0, 0
-    if base and S.ref_exists(base):
+    base_sha = S.rev_sha(base) if (base and S.ref_exists(base)) else ""
+    if base_sha and head_full and head_full != base_sha:
         ab = subprocess.run(["git", "rev-list", "--left-right", "--count", f"{base}...HEAD"], capture_output=True, text=True)
         if ab.returncode == 0 and len(ab.stdout.split()) == 2:
             behind, ahead = int(ab.stdout.split()[0]), int(ab.stdout.split()[1])
-    dirty_files = S.is_dirty_tree()[:15]
+    dirty_all = list(dirty_files_all) if dirty_files_all is not None else S.is_dirty_tree()
+    dirty_files = dirty_all[:15]
     # Skip global gate_run lookup when task_id == "none" (prevents detached-HEAD cross-task contamination!)
     gate_evs = [e for e in S.load_events(task=task_id, event_type="gate_run")] if task_id != "none" else []
     last_gate = gate_evs[-1] if gate_evs else None
     last_rc = last_gate.get("rc") if last_gate else None
     last_reason = str(last_gate.get("reason") or "") if last_gate else ""
     last_log = str(last_gate.get("ref") or "") if last_gate else ""
-    head_full = S.rev_sha("HEAD") or ""
     last_gate_stale = False
     if last_gate:
         lg_sha = str(last_gate.get("sha") or "").strip()
-        sha_mismatch = bool(lg_sha) and bool(head_full) and not (head_full.startswith(lg_sha) or lg_sha.startswith(sha))
+        sha_mismatch = bool(lg_sha) and bool(head_full) and not (
+            len(lg_sha) >= 7 and (head_full.startswith(lg_sha) or lg_sha.startswith(head_full))
+        )
         last_gate_stale = (dirty > 0) or sha_mismatch
     # Scan backwards through recent gate_run events to preserve red_sha even when a later run omitted --red-sha
-    red_sha = explicit_red.strip()
+    red_sha = clean_single_line(explicit_red)
     if not red_sha:
         for gev in reversed(gate_evs):
-            cand_red = str((gev.get("extra") or {}).get("red_sha") or "").strip()
+            cand_red = clean_single_line(str((gev.get("extra") or {}).get("red_sha") or ""))
             if cand_red:
                 red_sha = cand_red
                 break
 
-    ac_total, ac_auto, open_f = 0, 0, 0
+    ac_total, ac_auto, open_f, blocking_f = 0, 0, 0, 0
     task_status = ""
+    approval = "A1"
     if task_id != "none":
         tf = S.find_task_file(task_id)
+        archived_tf = False
+        if tf is None and Path("tasks/archive").is_dir():
+            arch_hits = S.find_task_files(task_id, Path("tasks/archive"))
+            if arch_hits:
+                tf = arch_hits[0]
+                archived_tf = True
         if tf and tf.is_file():
             raw_t = tf.read_text(encoding="utf-8", errors="replace")
-            task_status = str(S.parse_fm(raw_t).get("status") or "").strip().lower()
+            fm = S.parse_fm(raw_t)
+            task_status = "archived" if archived_tf else str(fm.get("status") or "").strip().lower()
+            approval = str(fm.get("approval") or "A1").strip().upper()
             acs = S.parse_acceptance_checks(raw_t)
             ac_total, ac_auto = len(acs), sum(1 for c in acs if c.get("type") == "auto")
-            open_f = sum(1 for f in S.parse_findings_block(raw_t) if str(f.get("status", "open")).lower() == "open")
+            findings = S.parse_findings_block(raw_t)
+            open_list = [f for f in findings if str(f.get("status", "open")).lower() == "open"]
+            open_f = len(open_list)
+            blocking_f = sum(1 for f in open_list if str(f.get("severity", "")).upper() in ("P0", "P1"))
 
-    resume_cmd = explicit_resume.strip()
+    resume_cmd = clean_single_line(explicit_resume)
     if not resume_cmd:
-        if open_f > 0:
-            resume_cmd = f"Fix {open_f} open finding(s) then run scripts/verify/gate --fast --task {task_id} --emit-pow"
+        if task_status in ("staged", "merged", "archived", "rejected") and task_id != "none":
+            resume_cmd = f"Task {task_id} is terminal ({task_status}); return to integration base and run scripts/verify/smort-claim"
+        elif task_status == "awaiting-slot" and task_id != "none":
+            resume_cmd = f"Task {task_id} ({approval}) is awaiting-slot; generate slot brief via scripts/verify/gate-brief"
+        elif blocking_f > 0:
+            resume_cmd = f"Fix {blocking_f} open P0/P1 finding(s) then run scripts/verify/gate --fast --task {task_id} --emit-pow"
         elif last_rc is not None and last_rc != 0:
             resume_cmd = f"Fix gate failure ({last_reason}) then re-run scripts/verify/gate --fast --task {task_id}"
+        elif behind > 0 and base and task_id != "none":
+            resume_cmd = f"git rebase {base} && scripts/verify/gate --fast --task {task_id} --emit-pow"
         elif task_status == "in-review" and task_id != "none" and not last_gate_stale:
             resume_cmd = f"scripts/verify/smort-verify {task_id} --verifier <id> --init-review-manifest verify/logs/review-{task_id}.json"
+        elif task_status == "verified" and task_id != "none":
+            if approval == "A0":
+                resume_cmd = f"scripts/verify/smort-integrate {task_id} --execute --push"
+            else:
+                resume_cmd = f"Task {task_id} ({approval}) verified; queue for slot via scripts/verify/gate-brief"
         elif task_id != "none":
             red_arg = f" --red-sha {red_sha}" if red_sha else ""
             resume_cmd = f"scripts/verify/gate --fast --task {task_id}{red_arg} --emit-pow"
@@ -129,7 +189,7 @@ def collect_checkpoint(task_id: str, branch: str, sha: str, dirty: int, explicit
             resume_cmd = "scripts/verify/smort-resume --compact && scripts/verify/smort-claim"
 
     return {
-        "base": base, "ahead": ahead, "behind": behind, "dirty_files": dirty_files,
+        "base": base, "ahead": ahead, "behind": behind, "dirty_total": dirty, "dirty_files": dirty_files,
         "last_gate_rc": last_rc, "last_gate_reason": last_reason, "last_gate_log": last_log,
         "last_gate_stale": last_gate_stale,
         "red_sha": red_sha, "ac_auto": ac_auto, "ac_total": ac_total, "open_findings": open_f,
@@ -163,7 +223,8 @@ def collect_repo_rollup_summary() -> list[str]:
         c = subprocess.run(["git", "rev-list", "--count", f"{main_ref}..{dev_ref}"], capture_output=True, text=True)
         if c.returncode == 0 and c.stdout.strip().isdigit():
             lines.append(f"- **Staging (`{dev_ref}`):** {c.stdout.strip()} commit(s) ahead of `{main_ref}` awaiting M0")
-    ref_glob = "refs/remotes/origin/smort/T-*" if S.has_origin() else "refs/heads/smort/T-*"
+    origin_ok = S.has_origin()
+    ref_glob = "refs/remotes/origin/smort/T-*" if origin_ok else "refs/heads/smort/T-*"
     cmd = ["git", "for-each-ref", "--format=%(refname:short)"]
     merge_filter_ref = dev_ref or main_ref
     if merge_filter_ref:
@@ -172,8 +233,8 @@ def collect_repo_rollup_summary() -> list[str]:
     refs_r = subprocess.run(cmd, capture_output=True, text=True)
     live_t = [r.strip().split("/")[-1] for r in refs_r.stdout.splitlines() if r.strip()] if refs_r.returncode == 0 else []
     if live_t:
-        label = "Live remote task branches" if S.has_origin() else "Live local task branches"
-        lines.append(f"- **{label}:** {', '.join(sorted(live_t)[:10])}" + (f" (+{len(live_t)-10} more)" if len(live_t) > 10 else ""))
+        label = "Live remote task branches" if origin_ok else "Live local task branches"
+        lines.append(f"- **{label}:** {', '.join(sorted(live_t, key=_nat_id_key)[:10])}" + (f" (+{len(live_t)-10} more)" if len(live_t) > 10 else ""))
     return lines
 
 def main():
@@ -198,8 +259,11 @@ def main():
     if bool(args.agent) == bool(args.rollup):
         print("USAGE: pass either --agent <slug> (builder shard) OR --rollup (integration/solo HANDOFF.md), not both/neither", file=sys.stderr)
         sys.exit(2)
+    if not math.isfinite(args.prune_hours) or args.prune_hours < 0:
+        print(f"USAGE: --prune-hours must be a finite number >= 0, got {args.prune_hours!r}", file=sys.stderr)
+        sys.exit(2)
 
-    branch, sha, dirty = git_meta()
+    branch, sha, dirty, head_full, dirty_files_all = git_meta()
     branch = clean_single_line(branch)
     now_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     tpl_ver = detect_tpl_version()
@@ -213,6 +277,9 @@ def main():
     to_prune: list[Path] = []
     if args.rollup:
         out_path = Path("HANDOFF.md")
+        if out_path.is_symlink():
+            print("ERROR: refusing to write symlinked HANDOFF.md", file=sys.stderr)
+            sys.exit(1)
         header = [
             "# HANDOFF.md — crash-safe resume rollup",
             "<!-- Generated by scripts/verify/smort-handoff --rollup (no byte or line ceiling). -->",
@@ -231,9 +298,9 @@ def main():
 
         hdir = Path("handoffs")
         shard_records: list[tuple[Path, str, float]] = []
-        if hdir.is_dir():
+        if hdir.is_dir() and not hdir.is_symlink():
             for p in hdir.glob("*.md"):
-                if not p.is_file():
+                if p.is_symlink() or not p.is_file():
                     continue
                 stxt = p.read_text(encoding="utf-8", errors="replace")
                 shard_records.append((p, stxt, shard_timestamp_epoch(p, text=stxt)))
@@ -265,6 +332,9 @@ def main():
             sys.exit(2)
         slug = S.safe_shard_slug(raw_agent)
         out_path = Path("handoffs") / f"{slug}.md"
+        if Path("handoffs").is_symlink() or out_path.is_symlink():
+            print(f"ERROR: refusing to write symlinked handoff path: {out_path}", file=sys.stderr)
+            sys.exit(1)
         header = [
             f"# Handoff shard: `{slug}`",
             f"Updated: {now_s} · Branch: `{branch}` @ `{sha}` (dirty={dirty}) · Mode: {mode_s} · Template version: `{tpl_ver}`",
@@ -278,13 +348,16 @@ def main():
             f"- **Blocker:** {blocker_s}",
         ]
         if args.auto or args.red_sha or args.resume_cmd:
-            cp = collect_checkpoint(task_id, branch, sha, dirty, args.red_sha, args.resume_cmd)
+            cp = collect_checkpoint(
+                task_id, branch, sha, dirty, args.red_sha, args.resume_cmd,
+                head_full=head_full, dirty_files_all=dirty_files_all,
+            )
             stale_tag = " [STALE]" if cp.get("last_gate_stale") else ""
             lg_str = f"exit={cp['last_gate_rc']} ({cp['last_gate_reason']}, {cp['last_gate_log']}){stale_tag}" if cp["last_gate_rc"] is not None else "none"
             body.extend([
                 "",
                 "## Checkpoint",
-                f"- **Delta vs base:** +{cp['ahead']}/-{cp['behind']} (`{cp['base'] or 'unknown'}`) · dirty={len(cp['dirty_files'])}",
+                f"- **Delta vs base:** +{cp['ahead']}/-{cp['behind']} (`{cp['base'] or 'unknown'}`) · dirty={cp['dirty_total']}",
                 f"- **Last gate:** {lg_str}",
                 f"- **Red SHA:** `{cp['red_sha'] or 'none'}`",
                 f"- **AC progress:** {cp['ac_auto']} auto / {cp['ac_total']} total",
@@ -292,7 +365,8 @@ def main():
                 f"- **Resume cmd:** `{cp['resume_cmd']}`",
             ])
             if cp["dirty_files"]:
-                body.append(f"- **Dirty files:** {', '.join(f'`{f}`' for f in cp['dirty_files'][:10])}")
+                extra_dirty = f" (+{cp['dirty_total'] - 10} more)" if cp["dirty_total"] > 10 else ""
+                body.append(f"- **Dirty files:** {', '.join(f'`{f}`' for f in cp['dirty_files'][:10])}{extra_dirty}")
         if args.note:
             body.extend(["", "## Notes"])
             for n in args.note:
