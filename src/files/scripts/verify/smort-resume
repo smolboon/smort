@@ -538,6 +538,7 @@ def main():
                 (base_ref, "PROJECT-MAP.md"),
                 (base_ref, "AUDIT.md"),
                 (base_ref, "verify/flaky.json"),
+                (base_ref, "verify/heal-policy.json"),
             ]
             if args.lane.lower() == "verifier":
                 prefetch_pairs.append((base_ref, "verify/review-rules.json"))
@@ -564,6 +565,7 @@ def main():
         ][:10]
         usage_7d = S.summarize_usage_7d(ref=base_ref)
         usage_alerts = _parse_usage_alerts(usage_7d, base_ref)
+        heal_state = S.summarize_heal_state(base_ref=base_ref)
         continuation = build_continuation_packet(branch, base_ref, agent_slug, dirty_cnt=dirty_cnt, head_full=head_full)
 
         agents_txt = read_file_safe(Path("AGENTS.md"))
@@ -630,6 +632,7 @@ def main():
         "appendix_attention": app_attn,
         "usage_7d": usage_7d,
         "usage_alerts": usage_alerts,
+        "heal_state": heal_state,
         "continuation": continuation,
         "tasks_next": S.redact_secrets(tasks_out),
         "open_prs": clean_prs,
@@ -672,6 +675,22 @@ def main():
             )
         if usage_alerts:
             lines.append("@usage_alert " + " ; ".join(S.compact_escape(a) for a in usage_alerts))
+        heal_active = bool(
+            heal_state.get("policy_errors")
+            or heal_state.get("ci_breaker_open")
+            or heal_state.get("prod_breaker_open")
+            or heal_state.get("open_repair_packets")
+            or heal_state.get("incidents")
+            or heal_state.get("blocked_shas")
+        )
+        if heal_active:
+            lines.append(
+                f"@heal ci={heal_state['ci_mode']} prod={heal_state['prod_mode']} "
+                f"ci_breaker={'OPEN' if heal_state['ci_breaker_open'] else 'closed'} "
+                f"prod_breaker={'OPEN' if heal_state['prod_breaker_open'] else 'closed'} "
+                f"packets={len(heal_state['open_repair_packets'])} incidents={len(heal_state['incidents'])} "
+                f"blocked_shas={len(heal_state['blocked_shas'])}"
+            )
         if dnt:
             lines.append(f"@dnt {','.join(dnt)}")
         lines += ["@tasks_next", payload["tasks_next"]]
@@ -731,6 +750,20 @@ def main():
         )
         for ua in usage_alerts:
             sections.append(f"- **ALERT:** {ua}")
+    if (
+        heal_state.get("policy_errors")
+        or heal_state.get("ci_breaker_open")
+        or heal_state.get("prod_breaker_open")
+        or heal_state.get("open_repair_packets")
+        or heal_state.get("incidents")
+        or heal_state.get("blocked_shas")
+    ):
+        sections.append(
+            f"- **Self-healing:** ci=`{heal_state['ci_mode']}` (breaker={'OPEN' if heal_state['ci_breaker_open'] else 'closed'}) · "
+            f"prod=`{heal_state['prod_mode']}` (breaker={'OPEN' if heal_state['prod_breaker_open'] else 'closed'}) · "
+            f"repair_packets={len(heal_state['open_repair_packets'])} · incidents={len(heal_state['incidents'])} · "
+            f"blocked_shas={len(heal_state['blocked_shas'])}"
+        )
     if dnt:
         sections.append(f"- **DO_NOT_TOUCH:** `{', '.join(dnt)}`")
     sections += [

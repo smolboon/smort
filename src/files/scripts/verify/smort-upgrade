@@ -16,7 +16,7 @@ import _smort_lib as S
 
 STANDARD_DIRS = (
     "tasks/archive", "changes", "docs/decisions", "handoffs",
-    "verify/conflicts", "verify/logs", "verify/lessons", "verify/events", "scripts/verify",
+    "verify/conflicts", "verify/incidents", "verify/logs", "verify/lessons", "verify/events", "scripts/verify",
 )
 OWNER_SCRIPT_EXCEPTIONS = {"scripts/verify/project-checks.sh"}
 NON_EXEC_SCRIPTS = {

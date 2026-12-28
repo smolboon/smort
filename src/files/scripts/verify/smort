@@ -42,6 +42,8 @@ VERB_MAP: dict[str, tuple[str, list[str]]] = {
     "handoff": ("smort-handoff", []),
     "integrate": ("smort-integrate", []),
     "triage": ("smort-triage", []),
+    "ci-heal": ("smort-ci-heal", []),
+    "prod-heal": ("smort-prod-heal", []),
     "doctor": ("smort-doctor", []),
     "upgrade": ("smort-upgrade", []),
     "gate": ("gate", []),

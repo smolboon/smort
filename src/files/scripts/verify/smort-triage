@@ -1026,6 +1026,141 @@ def scan_trigger_dep_cves(audit_json_path: str, sens: list[str]) -> list[dict]:
         })
     return items
 
+def scan_trigger_ci_heal(leaves: dict, sens: list[str], scan_ref: str = "HEAD") -> list[dict]:
+    """Trigger #6: synthesize P0/P1 tasks from ci_revert, recurring ci_flake, and ci_escalation events."""
+    items: list[dict] = []
+    ev_ref = scan_ref if scan_ref != "HEAD" else ""
+    evs = S.load_events(since_days=14.0, ref=ev_ref, include_local_log=False)
+    for ev in evs:
+        et = str(ev.get("type") or "")
+        if et not in ("ci_revert", "ci_flake", "ci_escalation"):
+            continue
+        ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+        fp_src = str(ex.get("fingerprint") or ev.get("id") or "").strip()
+        if not fp_src:
+            continue
+        files = [S.norm_rel_path(str(p)) for p in (ex.get("failing_files") or ex.get("files") or []) if str(p).strip()]
+        non_meta = [p for p in files if p and not p.startswith(S.META_PREFIXES)]
+        touch = non_meta[:20] or ["src/**"]
+        consts = sorted({c for p in non_meta if (c := S.file_to_leaf(p, leaves))})
+        lane = str(leaves[consts[0]].get("Lane", "backend")).strip().lower() if consts and consts[0] in leaves else "backend"
+        if et == "ci_revert":
+            csha = str(ex.get("culprit_sha") or ev.get("sha") or "")[:12]
+            appr, areason = classify_approval(touch, sens)
+            items.append({
+                "trigger": "ci_regression",
+                "fingerprint": fingerprint("ci_regression", f"ci_revert|{csha or fp_src}"),
+                "title": f"Fix root cause of CI-reverted commit {csha[:7] or fp_src[:7]}"[:70],
+                "feature": "infra",
+                "constituents": consts,
+                "domain": "1 Correctness & Soundness",
+                "traces_to": [csha or fp_src],
+                "lane": lane or "backend",
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P0",
+                "estimate": "M",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"Self-fixing CI reverted culprit `{csha}` on `{ev.get('branch') or 'smort/dev'}` (fingerprint `{fp_src}`, reason: {ev.get('reason') or 'ci failure'}). Add failing-first regression test and root-cause fix.",
+                "ac": [{"id": "AC-1", "criterion": f"Root cause of reverted commit {csha[:7] or fp_src[:7]} fixed with failing-first test", "check": f"Add failing-first regression test covering {csha[:7] or fp_src[:7]}", "expected": "exit 0", "type": "manual"}],
+            })
+        elif et == "ci_flake":
+            ftests = [str(t).strip() for t in (ex.get("failing_tests") or []) if str(t).strip()]
+            tlabel = ftests[0] if ftests else fp_src[:10]
+            appr, areason = classify_approval(touch, sens)
+            items.append({
+                "trigger": "ci_regression",
+                "fingerprint": fingerprint("ci_regression", f"ci_flake|{tlabel}"),
+                "title": f"De-flake non-deterministic CI test: {tlabel}"[:70],
+                "feature": "infra",
+                "constituents": consts,
+                "domain": "6 Verifiability & Rigor",
+                "traces_to": [fp_src],
+                "lane": lane or "backend",
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P1",
+                "estimate": "S",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"CI recorded flaky test `{tlabel}` (fingerprint `{fp_src}`). Fix underlying race/determinism issue — never skip or delete the test.",
+                "ac": [{"id": "AC-1", "criterion": f"Test {tlabel} passes 5 consecutive deterministic runs", "check": f"Run {tlabel} 5x cleanly without skipping assertions", "expected": "exit 0", "type": "manual"}],
+            })
+        elif et == "ci_escalation":
+            cat = str(ex.get("category") or ev.get("reason") or "ci_failure")
+            def_appr = "A1" if "WORKFLOW" in cat.upper() or "POLICY" in cat.upper() else "A0"
+            def_reason = "CI workflow/policy escalation" if def_appr == "A1" else "none"
+            appr, areason = classify_approval(touch, sens, default_appr=def_appr, default_reason=def_reason)
+            items.append({
+                "trigger": "ci_regression",
+                "fingerprint": fingerprint("ci_regression", f"ci_escalation|{fp_src}"),
+                "title": f"Resolve escalated CI failure ({cat[:28]}): {fp_src[:8]}"[:70],
+                "feature": "infra",
+                "constituents": consts,
+                "domain": "8 Delivery & Coordination",
+                "traces_to": [fp_src],
+                "lane": "integration" if def_appr == "A1" else (lane or "backend"),
+                "approval": appr,
+                "approval_reason": areason,
+                "priority": "P0",
+                "estimate": "M",
+                "depends_on": [],
+                "touch_set": touch,
+                "context": f"Escalated CI failure `{cat}` on `{ev.get('branch') or 'unknown'}` (fingerprint `{fp_src}`, reason: {ev.get('reason') or 'cap_or_breaker'}).",
+                "ac": [{"id": "AC-1", "criterion": f"Escalated CI failure {fp_src[:8]} resolved and gate passes green", "check": f"Reproduce and fix CI failure {fp_src[:8]}", "expected": "exit 0", "type": "manual"}],
+            })
+    return items
+
+def scan_trigger_prod_incidents(leaves: dict, sens: list[str], scan_ref: str = "HEAD") -> list[dict]:
+    """Trigger #7: synthesize P0 hotfix/regression tasks from prod_incident_opened, prod_mitigation, and prod_escalation events."""
+    items: list[dict] = []
+    ev_ref = scan_ref if scan_ref != "HEAD" else ""
+    evs = S.load_events(since_days=14.0, ref=ev_ref, include_local_log=False)
+    for ev in evs:
+        et = str(ev.get("type") or "")
+        if et not in ("prod_incident_opened", "prod_mitigation", "prod_escalation"):
+            continue
+        ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+        inc_id = str(ex.get("incident_id") or "").strip()
+        fp_src = str(ex.get("fingerprint") or inc_id or ev.get("id") or "").strip()
+        if not fp_src:
+            continue
+        culprit_sha = str(ex.get("blocked_sha") or ex.get("culprit_sha") or ev.get("sha") or "")[:12]
+        files = [S.norm_rel_path(str(p)) for p in (ex.get("files") or ex.get("suspect_files") or []) if str(p).strip()]
+        if not files and culprit_sha and S.ref_exists(culprit_sha) and S.ref_exists(f"{culprit_sha}~1"):
+            df, _ = S.git_diff_names(f"{culprit_sha}~1", culprit_sha, three_dot=False)
+            files = [p for p in df if not p.startswith(S.META_PREFIXES)]
+        non_meta = [p for p in files if p and not p.startswith(S.META_PREFIXES)]
+        touch = non_meta[:20] or ["src/**"]
+        consts = [str(c).strip() for c in (ex.get("constituents") or []) if str(c).strip()]
+        if not consts:
+            consts = sorted({c for p in non_meta if (c := S.file_to_leaf(p, leaves))})
+        lane = str(leaves[consts[0]].get("Lane", "backend")).strip().lower() if consts and consts[0] in leaves else "backend"
+        service = str(ex.get("service") or "prod").strip()
+        title_hint = str(ex.get("title") or ev.get("reason") or service).strip()
+        appr, areason = classify_approval(touch, sens, default_appr="A1", default_reason="production incident hotfix")
+        dossier = str(ex.get("dossier") or ev.get("ref") or "").strip()
+        items.append({
+            "trigger": "prod_incident",
+            "fingerprint": fingerprint("prod_incident", f"{inc_id or fp_src}"),
+            "title": f"Fix P0 prod incident {inc_id or fp_src[:8]}: {title_hint}"[:70],
+            "feature": "infra",
+            "constituents": consts,
+            "domain": "7 Operational Readiness & UX",
+            "traces_to": [x for x in (inc_id, culprit_sha) if x] or [fp_src],
+            "lane": lane or "backend",
+            "approval": appr,
+            "approval_reason": areason,
+            "priority": "P0",
+            "estimate": "M",
+            "depends_on": [],
+            "touch_set": touch,
+            "context": f"Production incident `{inc_id or fp_src}` ({et}, service=`{service}`, culprit=`{culprit_sha or 'unknown'}`, dossier=`{dossier or 'none'}`): {title_hint}. Write a failing-first reproducer matching the incident before implementing the fix.",
+            "ac": [{"id": "AC-1", "criterion": f"Production incident {inc_id or fp_src[:8]} reproduced failing-first and fixed", "check": f"Add failing-first regression test reproducing {inc_id or fp_src[:8]}", "expected": "exit 0", "type": "manual"}],
+        })
+    return items
+
 def cmd_scan(args) -> None:
     try:
         base = S.resolve_base_ref(args.base, for_new_task=True, allow_head_fallback=True)
@@ -1043,6 +1178,8 @@ def cmd_scan(args) -> None:
     candidates.extend(scan_trigger_regressions(leaves, sens, scan_ref=scan_ref))
     candidates.extend(scan_trigger_stale_flags(args.flag_max_days, leaves, sens, verify_code_flags=args.verify_code_flags, scan_ref=scan_ref))
     candidates.extend(scan_trigger_dep_cves(args.audit_json, sens))
+    candidates.extend(scan_trigger_ci_heal(leaves, sens, scan_ref=scan_ref))
+    candidates.extend(scan_trigger_prod_incidents(leaves, sens, scan_ref=scan_ref))
 
     lane_filter = (args.lane or "").strip().lower()
     if lane_filter:

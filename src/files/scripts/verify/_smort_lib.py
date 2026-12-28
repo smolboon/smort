@@ -3370,7 +3370,7 @@ def append_event(
     except OSError:
         return None
 
-_SHARED_EVENT_SHARDS = frozenset({"slot.jsonl", "triage.jsonl", "repo.jsonl", "gate-roi.jsonl"})
+_SHARED_EVENT_SHARDS = frozenset({"slot.jsonl", "triage.jsonl", "repo.jsonl", "gate-roi.jsonl", "ci-heal.jsonl", "prod-heal.jsonl", "deploy.jsonl"})
 
 def _event_shard_selected(filename: str, task: str) -> bool:
     if not task:
@@ -3531,6 +3531,510 @@ def append_task_log_entry(task_text: str, entry: str) -> str:
     return "\n".join(new_lines) + "\n"
 
 # ---------------------------------------------------------------------------
+# Self-Fixing CI & Self-Healing Prod shared policy, framing & circuit breaker
+# ---------------------------------------------------------------------------
+HEAL_POLICY_PATH = "verify/heal-policy.json"
+VALID_CI_HEAL_MODES = frozenset({"observe", "pr-autofix", "full"})
+VALID_PROD_HEAL_MODES = frozenset({"observe", "owner-confirm", "mitigate-reversible"})
+VALID_HEAL_TIERS = frozenset({"H0", "H1", "H2"})
+VALID_HEAL_ADAPTERS = frozenset({"webhook", "argv"})
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}$")
+_SHELL_META_RE = re.compile(r"[;&|`$<>\n\r]")
+_DISALLOWED_ARGV_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "cmd", "cmd.exe", "powershell", "pwsh", "eval", "exec"})
+
+def default_heal_policy() -> dict:
+    """Return a fresh, safe Day-0 observe-only healing policy."""
+    return {
+        "schema_version": 1,
+        "ci_healing": {
+            "mode": "observe",
+            "max_infra_reruns": 2,
+            "max_fix_attempts_per_fingerprint": 2,
+            "max_fix_attempts_per_pr": 3,
+            "flaky_quarantine_ttl_days": 7,
+            "allow_auto_revert_branches": ["smort/dev"],
+            "allow_workflow_edits": False,
+            "breaker": {"window_minutes": 60, "max_actions": 6},
+        },
+        "prod_healing": {
+            "mode": "observe",
+            "deploy_window_hours": 6,
+            "quorum": {"consecutive_failures": 3, "interval_seconds": 30, "min_duration_seconds": 180},
+            "cooldown_minutes": 30,
+            "post_verify_seconds": 120,
+            "migration_paths": [
+                "migrations/**",
+                "alembic/**",
+                "prisma/migrations/**",
+                "db/migrate/**",
+                "sql/migrations/**",
+            ],
+            "probes": [],
+            "actions": {},
+            "breaker": {"window_minutes": 60, "max_mitigations": 2},
+        },
+    }
+
+def _check_int_range(val: object, field: str, lo: int, hi: int, errs: list[str], default: int) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
+        errs.append(f"{field}: expected integer in [{lo}, {hi}], got {val!r}")
+        return default
+    return val
+
+def validate_heal_policy(raw: object) -> tuple[dict, list[str]]:
+    """Fail-closed validator for verify/heal-policy.json. Rejects literal secrets and shell-eval adapters."""
+    errs: list[str] = []
+    out = default_heal_policy()
+    if not isinstance(raw, dict):
+        return out, ["heal-policy root must be a JSON object"]
+    sv = raw.get("schema_version")
+    if sv != 1 or isinstance(sv, bool):
+        errs.append(f"schema_version: expected 1, got {sv!r}")
+
+    ci_raw = raw.get("ci_healing")
+    if ci_raw is not None:
+        if not isinstance(ci_raw, dict):
+            errs.append("ci_healing must be a JSON object")
+        else:
+            ci = out["ci_healing"]
+            mode = str(ci_raw.get("mode", ci["mode"])).strip()
+            if mode not in VALID_CI_HEAL_MODES:
+                errs.append(f"ci_healing.mode: invalid '{mode}' (expected one of {sorted(VALID_CI_HEAL_MODES)})")
+            else:
+                ci["mode"] = mode
+            ci["max_infra_reruns"] = _check_int_range(ci_raw.get("max_infra_reruns"), "ci_healing.max_infra_reruns", 0, 10, errs, ci["max_infra_reruns"])
+            ci["max_fix_attempts_per_fingerprint"] = _check_int_range(
+                ci_raw.get("max_fix_attempts_per_fingerprint"), "ci_healing.max_fix_attempts_per_fingerprint", 0, 10, errs, ci["max_fix_attempts_per_fingerprint"]
+            )
+            ci["max_fix_attempts_per_pr"] = _check_int_range(
+                ci_raw.get("max_fix_attempts_per_pr"), "ci_healing.max_fix_attempts_per_pr", 0, 20, errs, ci["max_fix_attempts_per_pr"]
+            )
+            ci["flaky_quarantine_ttl_days"] = _check_int_range(
+                ci_raw.get("flaky_quarantine_ttl_days"), "ci_healing.flaky_quarantine_ttl_days", 1, 90, errs, ci["flaky_quarantine_ttl_days"]
+            )
+            awe = ci_raw.get("allow_workflow_edits", False)
+            if not isinstance(awe, bool):
+                errs.append(f"ci_healing.allow_workflow_edits: expected boolean, got {awe!r}")
+            else:
+                ci["allow_workflow_edits"] = awe
+            brs = ci_raw.get("allow_auto_revert_branches")
+            if brs is not None:
+                if not isinstance(brs, list):
+                    errs.append("ci_healing.allow_auto_revert_branches must be a list of branch names")
+                else:
+                    clean_brs: list[str] = []
+                    for b in brs:
+                        bs = str(b or "").strip()
+                        if not bs or not _SAFE_BRANCH_RE.fullmatch(bs) or ".." in bs or bs.startswith("-"):
+                            errs.append(f"ci_healing.allow_auto_revert_branches: unsafe branch name {b!r}")
+                        else:
+                            clean_brs.append(bs)
+                    ci["allow_auto_revert_branches"] = clean_brs
+            brk = ci_raw.get("breaker")
+            if brk is not None:
+                if not isinstance(brk, dict):
+                    errs.append("ci_healing.breaker must be a JSON object")
+                else:
+                    ci["breaker"] = {
+                        "window_minutes": _check_int_range(brk.get("window_minutes"), "ci_healing.breaker.window_minutes", 1, 1440, errs, 60),
+                        "max_actions": _check_int_range(brk.get("max_actions"), "ci_healing.breaker.max_actions", 1, 100, errs, 6),
+                    }
+
+    pr_raw = raw.get("prod_healing")
+    if pr_raw is not None:
+        if not isinstance(pr_raw, dict):
+            errs.append("prod_healing must be a JSON object")
+        else:
+            pr = out["prod_healing"]
+            mode = str(pr_raw.get("mode", pr["mode"])).strip()
+            if mode not in VALID_PROD_HEAL_MODES:
+                errs.append(f"prod_healing.mode: invalid '{mode}' (expected one of {sorted(VALID_PROD_HEAL_MODES)})")
+            else:
+                pr["mode"] = mode
+            pr["deploy_window_hours"] = _check_int_range(pr_raw.get("deploy_window_hours"), "prod_healing.deploy_window_hours", 1, 168, errs, pr["deploy_window_hours"])
+            pr["cooldown_minutes"] = _check_int_range(pr_raw.get("cooldown_minutes"), "prod_healing.cooldown_minutes", 1, 1440, errs, pr["cooldown_minutes"])
+            pr["post_verify_seconds"] = _check_int_range(pr_raw.get("post_verify_seconds"), "prod_healing.post_verify_seconds", 0, 1800, errs, pr["post_verify_seconds"])
+            q_raw = pr_raw.get("quorum")
+            if q_raw is not None:
+                if not isinstance(q_raw, dict):
+                    errs.append("prod_healing.quorum must be a JSON object")
+                else:
+                    pr["quorum"] = {
+                        "consecutive_failures": _check_int_range(q_raw.get("consecutive_failures"), "prod_healing.quorum.consecutive_failures", 1, 20, errs, 3),
+                        "interval_seconds": _check_int_range(q_raw.get("interval_seconds"), "prod_healing.quorum.interval_seconds", 1, 600, errs, 30),
+                        "min_duration_seconds": _check_int_range(q_raw.get("min_duration_seconds"), "prod_healing.quorum.min_duration_seconds", 0, 3600, errs, 180),
+                    }
+            mpaths = pr_raw.get("migration_paths")
+            if mpaths is not None:
+                if not isinstance(mpaths, list) or not all(isinstance(x, str) and x.strip() for x in mpaths):
+                    errs.append("prod_healing.migration_paths must be a list of non-empty glob strings")
+                else:
+                    pr["migration_paths"] = [x.strip() for x in mpaths]
+            probes = pr_raw.get("probes")
+            if probes is not None:
+                if not isinstance(probes, list):
+                    errs.append("prod_healing.probes must be a list")
+                else:
+                    clean_probes: list[dict] = []
+                    for idx, pb in enumerate(probes):
+                        if not isinstance(pb, dict):
+                            errs.append(f"prod_healing.probes[{idx}] must be an object")
+                            continue
+                        pname = str(pb.get("name") or "").strip()
+                        purl = str(pb.get("url") or "").strip()
+                        purl_env = str(pb.get("url_env") or "").strip()
+                        if not pname:
+                            errs.append(f"prod_healing.probes[{idx}].name is required")
+                        if purl and not purl.startswith(("https://", "http://")):
+                            errs.append(f"prod_healing.probes[{idx}].url must start with https:// or http://")
+                        if purl_env and not _ENV_NAME_RE.fullmatch(purl_env):
+                            errs.append(f"prod_healing.probes[{idx}].url_env must be an uppercase env var name")
+                        if not purl and not purl_env:
+                            errs.append(f"prod_healing.probes[{idx}] requires 'url' or 'url_env'")
+                        if "token" in pb or "secret" in pb or "password" in pb or "authorization" in pb:
+                            errs.append(f"prod_healing.probes[{idx}]: literal credentials forbidden; use token_env")
+                        tok_env = str(pb.get("token_env") or "").strip()
+                        if tok_env and not _ENV_NAME_RE.fullmatch(tok_env):
+                            errs.append(f"prod_healing.probes[{idx}].token_env must be an uppercase env var name")
+                        exp_status = _check_int_range(pb.get("expect_status"), f"prod_healing.probes[{idx}].expect_status", 100, 599, errs, 200)
+                        max_ms = _check_int_range(pb.get("max_latency_ms"), f"prod_healing.probes[{idx}].max_latency_ms", 50, 60000, errs, 5000)
+                        t_sec = _check_int_range(pb.get("timeout_seconds"), f"prod_healing.probes[{idx}].timeout_seconds", 1, 60, errs, 10)
+                        allow_loop = bool(pb.get("allow_loopback", False))
+                        clean_probes.append({
+                            "name": pname,
+                            "url": purl,
+                            "url_env": purl_env,
+                            "token_env": tok_env,
+                            "expect_status": exp_status,
+                            "expect_json_key": str(pb.get("expect_json_key") or "").strip(),
+                            "expect_json_value": pb.get("expect_json_value"),
+                            "max_latency_ms": max_ms,
+                            "timeout_seconds": t_sec,
+                            "allow_loopback": allow_loop,
+                        })
+                    pr["probes"] = clean_probes
+            acts = pr_raw.get("actions")
+            if acts is not None:
+                if not isinstance(acts, dict):
+                    errs.append("prod_healing.actions must be a JSON object")
+                else:
+                    clean_acts: dict[str, dict] = {}
+                    for aname, acfg in acts.items():
+                        if not isinstance(aname, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", aname):
+                            errs.append(f"prod_healing.actions: invalid action name {aname!r}")
+                            continue
+                        if not isinstance(acfg, dict):
+                            errs.append(f"prod_healing.actions.{aname} must be a JSON object")
+                            continue
+                        for forbidden_k in ("token", "secret", "password", "api_key", "authorization", "shell", "cmd"):
+                            if forbidden_k in acfg:
+                                errs.append(f"prod_healing.actions.{aname}.{forbidden_k}: forbidden key (use *_env or allowlisted argv)")
+                        tier = str(acfg.get("tier") or "H2").strip().upper()
+                        if tier not in VALID_HEAL_TIERS:
+                            errs.append(f"prod_healing.actions.{aname}.tier: invalid '{tier}' (expected H0|H1|H2)")
+                        adapter = str(acfg.get("adapter") or "webhook").strip().lower()
+                        if adapter not in VALID_HEAL_ADAPTERS:
+                            errs.append(f"prod_healing.actions.{aname}.adapter: invalid '{adapter}' (expected webhook|argv)")
+                        entry: dict = {
+                            "tier": tier,
+                            "adapter": adapter,
+                            "timeout_seconds": _check_int_range(acfg.get("timeout_seconds"), f"prod_healing.actions.{aname}.timeout_seconds", 1, 120, errs, 30),
+                            "require_migration_safe": bool(acfg.get("require_migration_safe", aname == "rollback_release")),
+                            "allow_loopback": bool(acfg.get("allow_loopback", False)),
+                        }
+                        if "max_per_window" in acfg:
+                            entry["max_per_window"] = _check_int_range(acfg.get("max_per_window"), f"prod_healing.actions.{aname}.max_per_window", 1, 10, errs, 1)
+                        if adapter == "webhook":
+                            url_env = str(acfg.get("url_env") or "").strip()
+                            url_lit = str(acfg.get("url") or "").strip()
+                            tok_env = str(acfg.get("token_env") or "").strip()
+                            if not url_env and not url_lit:
+                                errs.append(f"prod_healing.actions.{aname}: webhook requires url_env (or url)")
+                            if url_env and not _ENV_NAME_RE.fullmatch(url_env):
+                                errs.append(f"prod_healing.actions.{aname}.url_env must be an uppercase env var name")
+                            if url_lit and not url_lit.startswith(("https://", "http://")):
+                                errs.append(f"prod_healing.actions.{aname}.url must start with https:// or http://")
+                            if tok_env and not _ENV_NAME_RE.fullmatch(tok_env):
+                                errs.append(f"prod_healing.actions.{aname}.token_env must be an uppercase env var name")
+                            entry["url_env"] = url_env
+                            entry["url"] = url_lit
+                            entry["token_env"] = tok_env
+                        elif adapter == "argv":
+                            argv = acfg.get("argv")
+                            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x.strip() for x in argv):
+                                errs.append(f"prod_healing.actions.{aname}.argv must be a non-empty list of strings")
+                            else:
+                                bin_name = Path(argv[0].strip()).name.lower()
+                                if bin_name in _DISALLOWED_ARGV_BINS:
+                                    errs.append(f"prod_healing.actions.{aname}.argv: shell interpreter '{bin_name}' forbidden")
+                                for aidx, tok in enumerate(argv):
+                                    if _SHELL_META_RE.search(tok):
+                                        errs.append(f"prod_healing.actions.{aname}.argv[{aidx}]: shell metacharacters forbidden")
+                                entry["argv"] = [x.strip() for x in argv]
+                            env_allow = acfg.get("env_vars", [])
+                            if not isinstance(env_allow, list) or not all(isinstance(x, str) and _ENV_NAME_RE.fullmatch(x.strip()) for x in env_allow):
+                                errs.append(f"prod_healing.actions.{aname}.env_vars must be a list of uppercase env var names")
+                            else:
+                                entry["env_vars"] = [x.strip() for x in env_allow]
+                        clean_acts[aname] = entry
+                    pr["actions"] = clean_acts
+            brk = pr_raw.get("breaker")
+            if brk is not None:
+                if not isinstance(brk, dict):
+                    errs.append("prod_healing.breaker must be a JSON object")
+                else:
+                    pr["breaker"] = {
+                        "window_minutes": _check_int_range(brk.get("window_minutes"), "prod_healing.breaker.window_minutes", 1, 1440, errs, 60),
+                        "max_mitigations": _check_int_range(brk.get("max_mitigations"), "prod_healing.breaker.max_mitigations", 1, 20, errs, 2),
+                    }
+
+    return out, errs
+
+def load_heal_policy(base_ref: str = "", path: str = HEAL_POLICY_PATH) -> tuple[dict, list[str], str]:
+    """Load and validate verify/heal-policy.json from authoritative base_ref (or local file if base_ref omitted)."""
+    raw_txt = ""
+    source = "default"
+    if base_ref:
+        if not ref_exists(base_ref):
+            return default_heal_policy(), [f"invalid base ref '{base_ref}' for heal-policy"], "error"
+        raw_txt = git_show_text(base_ref, path)
+        if raw_txt:
+            source = f"{base_ref}:{path}"
+    else:
+        p = Path(path)
+        if p.is_symlink():
+            return default_heal_policy(), [f"{path}: symlink rejected for immutable heal-policy"], "error"
+        if p.is_file():
+            try:
+                raw_txt = p.read_text(encoding="utf-8")
+                source = p.as_posix()
+            except OSError as exc:
+                return default_heal_policy(), [f"failed to read {path}: {exc}"], "error"
+    if not raw_txt.strip():
+        return default_heal_policy(), [], source
+    try:
+        parsed = json.loads(raw_txt)
+    except json.JSONDecodeError as exc:
+        return default_heal_policy(), [f"{source}: invalid JSON ({exc})"], source
+    pol, errs = validate_heal_policy(parsed)
+    return pol, errs, source
+
+def frame_untrusted_evidence(text: str, source: str, *, max_bytes: int = 16384) -> str:
+    """Redact secrets, bound size, defang prompt-injection sentinels, and frame in <untrusted_source>."""
+    safe_src = re.sub(r'[^A-Za-z0-9._:/@#+-]+', "_", str(source or "external")).strip("_") or "external"
+    redacted = redact_secrets(str(text or ""))
+    raw_bytes = redacted.encode("utf-8", errors="replace")
+    truncated = False
+    if max_bytes > 0 and len(raw_bytes) > max_bytes:
+        raw_bytes = raw_bytes[:max_bytes]
+        redacted = raw_bytes.decode("utf-8", errors="ignore")
+        truncated = True
+    digest = hashlib.sha256(redacted.encode("utf-8", errors="replace")).hexdigest()[:16]
+    defanged = defang_untrusted(redacted)
+    if truncated:
+        defanged = defanged.rstrip() + "\n[truncated to max_bytes]"
+    return f'<untrusted_source source="{safe_src}" sha256="{digest}">\n{defanged}\n</untrusted_source>'
+
+def _parse_iso_utc(ts: str) -> datetime.datetime | None:
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+def eval_circuit_breaker(
+    shard: str,
+    *,
+    window_minutes: int,
+    max_actions: int,
+    action_types: tuple[str, ...] | set[str] | frozenset[str],
+    fingerprint: str = "",
+    max_per_fingerprint: int = 0,
+    cooldown_minutes: int = 0,
+    now_utc: datetime.datetime | None = None,
+    ref: str = "",
+    events_dir: Path | None = None,
+) -> dict:
+    """Evaluate sliding-window circuit breaker, per-fingerprint attempt cap, and cooldown over verify/events/<shard>.jsonl."""
+    now = (now_utc or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    cutoff = now - datetime.timedelta(minutes=max(1, int(window_minutes)))
+    atypes = set(action_types)
+    evs: list[dict] = []
+    safe_shard = re.sub(r"[^A-Za-z0-9._-]+", "-", str(shard or "repo")).strip("-.") or "repo"
+    target_name = f"{safe_shard}.jsonl"
+    if events_dir is not None:
+        jf = Path(events_dir) / target_name
+        if jf.is_file():
+            for ln in jf.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type"):
+                    evs.append(obj)
+    else:
+        all_evs = load_events(ref=ref, include_local_log=False)
+        evs = [e for e in all_evs if str(e.get("type") or "") in atypes]
+
+    matched: list[tuple[datetime.datetime, dict]] = []
+    for ev in evs:
+        if str(ev.get("type") or "") not in atypes:
+            continue
+        dt = _parse_iso_utc(str(ev.get("ts") or ""))
+        if dt is None:
+            continue
+        matched.append((dt, ev))
+    matched.sort(key=lambda pair: pair[0])
+
+    window_events = [(dt, ev) for dt, ev in matched if cutoff <= dt <= now + datetime.timedelta(seconds=60)]
+    window_count = len(window_events)
+    breaker_open = window_count >= max(1, int(max_actions))
+
+    fp_norm = str(fingerprint or "").strip().lower()
+    fp_count = 0
+    if fp_norm:
+        for _, ev in matched:
+            ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+            ev_fp = str(ex.get("fingerprint") or "").strip().lower()
+            if ev_fp == fp_norm:
+                fp_count += 1
+    fp_exhausted = bool(fp_norm and max_per_fingerprint > 0 and fp_count >= max_per_fingerprint)
+
+    cooldown_active = False
+    cooldown_remaining_s = 0
+    if cooldown_minutes > 0 and matched:
+        last_dt = matched[-1][0]
+        elapsed_s = (now - last_dt).total_seconds()
+        need_s = float(cooldown_minutes) * 60.0
+        if 0 <= elapsed_s < need_s:
+            cooldown_active = True
+            cooldown_remaining_s = int(need_s - elapsed_s + 0.999)
+
+    blocked_reasons: list[str] = []
+    if breaker_open:
+        blocked_reasons.append(f"circuit_breaker_open ({window_count}/{max_actions} actions in {window_minutes}m)")
+    if fp_exhausted:
+        blocked_reasons.append(f"attempt_cap_reached ({fp_count}/{max_per_fingerprint} for fingerprint {fp_norm})")
+    if cooldown_active:
+        blocked_reasons.append(f"cooldown_active ({cooldown_remaining_s}s remaining of {cooldown_minutes}m)")
+
+    return {
+        "allowed": not blocked_reasons,
+        "breaker_open": breaker_open,
+        "window_count": window_count,
+        "window_limit": int(max_actions),
+        "window_minutes": int(window_minutes),
+        "fingerprint": fp_norm,
+        "fingerprint_count": fp_count,
+        "fingerprint_limit": int(max_per_fingerprint),
+        "fingerprint_exhausted": fp_exhausted,
+        "cooldown_active": cooldown_active,
+        "cooldown_remaining_s": cooldown_remaining_s,
+        "blocked_reasons": blocked_reasons,
+    }
+
+def format_a2_escalation(
+    project: str,
+    what: str,
+    impact: str,
+    done_so_far: str,
+    need: str,
+    *,
+    since_hhmm: str = "",
+) -> str:
+    """Format a secret-redacted single-line A2 [ESCALATION] message per docs/OPERATIONS.md §6.3."""
+    def _one(s: str) -> str:
+        return _UNICODE_NL_RE.sub(" ", redact_secrets(str(s or ""))).strip()
+    hhmm = _one(since_hhmm) or datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M UTC")
+    return (
+        f"[ESCALATION] {_one(project) or 'repo'}: {_one(what)} since {hhmm}. "
+        f"Impact: {_one(impact)}. Done so far: {_one(done_so_far)}. Need: {_one(need)}."
+    )
+
+def summarize_heal_state(
+    *,
+    base_ref: str = "",
+    events_dir: Path | None = None,
+    since_days: float = 7.0,
+) -> dict:
+    """Summarize CI/Prod self-healing policy modes, recent recovery counts, open breakers, and active packets/incidents."""
+    pol, pol_errs, pol_src = load_heal_policy(base_ref=base_ref)
+    ci_cfg = pol["ci_healing"]
+    pr_cfg = pol["prod_healing"]
+    evs = load_events(since_days=since_days, ref=("" if events_dir is not None else base_ref), include_local_log=False, events_dir=events_dir)
+    ci_reruns = ci_fixes = ci_reverts = ci_escalations = 0
+    prod_mitigations = prod_escalations = 0
+    blocked_shas: list[str] = []
+    for ev in evs:
+        et = str(ev.get("type") or "")
+        if et == "ci_rerun":
+            ci_reruns += 1
+        elif et in ("ci_healed", "ci_repair_packet", "ci_rebased"):
+            ci_fixes += 1
+        elif et == "ci_revert":
+            ci_reverts += 1
+        elif et == "ci_escalation":
+            ci_escalations += 1
+        elif et == "prod_mitigation":
+            prod_mitigations += 1
+            ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+            bsha = str(ex.get("blocked_sha") or ev.get("sha") or "").strip()
+            if bsha and bsha not in blocked_shas:
+                blocked_shas.append(bsha)
+        elif et == "prod_escalation":
+            prod_escalations += 1
+    ci_brk = eval_circuit_breaker(
+        "ci-heal",
+        window_minutes=ci_cfg["breaker"]["window_minutes"],
+        max_actions=ci_cfg["breaker"]["max_actions"],
+        action_types=("ci_rerun", "ci_healed", "ci_revert", "ci_rebased"),
+        ref=("" if events_dir is not None else base_ref),
+        events_dir=events_dir,
+    )
+    pr_brk = eval_circuit_breaker(
+        "prod-heal",
+        window_minutes=pr_cfg["breaker"]["window_minutes"],
+        max_actions=pr_cfg["breaker"]["max_mitigations"],
+        action_types=("prod_mitigation",),
+        cooldown_minutes=pr_cfg["cooldown_minutes"],
+        ref=("" if events_dir is not None else base_ref),
+        events_dir=events_dir,
+    )
+    repair_packets = sorted(p.as_posix() for p in Path("handoffs").glob("ci-heal-*.md")) if Path("handoffs").is_dir() else []
+    incidents = sorted(p.as_posix() for p in Path("verify/incidents").glob("INC-*.md")) if Path("verify/incidents").is_dir() else []
+    return {
+        "policy_source": pol_src,
+        "policy_errors": pol_errs,
+        "ci_mode": ci_cfg["mode"],
+        "prod_mode": pr_cfg["mode"],
+        "ci_reruns": ci_reruns,
+        "ci_fixes": ci_fixes,
+        "ci_reverts": ci_reverts,
+        "ci_escalations": ci_escalations,
+        "ci_breaker_open": ci_brk["breaker_open"],
+        "prod_mitigations": prod_mitigations,
+        "prod_escalations": prod_escalations,
+        "prod_breaker_open": pr_brk["breaker_open"],
+        "prod_cooldown_active": pr_brk["cooldown_active"],
+        "blocked_shas": blocked_shas,
+        "open_repair_packets": repair_packets,
+        "incidents": incidents,
+    }
+
+# ---------------------------------------------------------------------------
 # Lazy PEP 562 re-exports from focused sub-modules (keeps `import _smort_lib as S`
 # 100% stable without eager-import startup overhead or circular-import failures)
 # ---------------------------------------------------------------------------
@@ -3605,6 +4109,7 @@ def main():
     ap.add_argument("--gate-policy", default=None, help="Print JSON GatePolicy for task ID (or '' for repo-level) vs --base")
     ap.add_argument("--run-ac", default=None, help="Run auto Acceptance checks for task ID (authoritative on --base when given) and print JSON results")
     ap.add_argument("--check-flaky", action="store_true", help="Validate verify/flaky.json quarantine ledger vs --base")
+    ap.add_argument("--heal-policy", action="store_true", help="Validate & print verify/heal-policy.json vs --base")
     ap.add_argument("--log-event", default=None, help="Append JSON event payload (JSON string) into verify/events/ (or --events-dir)")
     ap.add_argument("--events-dir", default="", help="Optional target directory for --log-event (e.g. verify/logs)")
     ap.add_argument("--progress", action="store_true", help="Print JSON dynamic progress rollup")
@@ -3615,6 +4120,10 @@ def main():
         active_q, q_errs = _resolve_lazy("check_flaky_quarantine")("verify/flaky.json", base_ref=args.base)
         print(json.dumps({"ok": not q_errs, "active": len(active_q), "entries": active_q, "errors": q_errs}, indent=2))
         sys.exit(1 if q_errs else 0)
+    if args.heal_policy:
+        pol, p_errs, p_src = load_heal_policy(base_ref=args.base)
+        print(json.dumps({"ok": not p_errs, "source": p_src, "errors": p_errs, "policy": pol}, indent=2))
+        sys.exit(1 if p_errs else 0)
     if args.gate_policy is not None:
         base_r = args.base
         if not base_r:

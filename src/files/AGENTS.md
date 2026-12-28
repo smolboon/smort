@@ -56,6 +56,8 @@ scripts/verify/smort handoff --agent <slug> --auto --state "..." --next "..."
 scripts/verify/smort verify T-nnn --verifier <id> --init-review-manifest verify/logs/review-T-nnn.json
 scripts/verify/smort verify T-nnn --verifier <id> --review-manifest verify/logs/review-T-nnn.json --red-sha <sha> --verify-red-cmd "<cmd>" --execute --push
 scripts/verify/smort integrate T-nnn --execute --push            # also: brief | slot | triage | conflicts | doctor [--strict] | upgrade
+scripts/verify/smort ci-heal status|plan|execute|revert          # Self-Fixing CI (policy: verify/heal-policy.json; --dry-run default)
+scripts/verify/smort prod-heal status|probe|correlate|mitigate   # Self-Healing Prod (H0/H1/H2 allowlist, migration guard, P0 close-loop)
 ```
 
 *Fleets & T3 signing:* set `SMORT_ALLOWED_IDENT`, pass `--worktree isolated|shared`, and sign `refs/notes/smort-verify` via `verify/allowed_signers` + `SMORT_SIGN_KEY` at `hardened` (`T3`).

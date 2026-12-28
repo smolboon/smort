@@ -414,6 +414,22 @@ def main():
     draft_inbox = int((dyn_prog.get("tasks") or {}).get("draft_inbox") or 0)
     usage_7d = S.summarize_usage_7d(ref=base) if hasattr(S, "summarize_usage_7d") else {}
     usage_line = _format_usage_line(usage_7d)
+    heal_state = S.summarize_heal_state(base_ref=base) if hasattr(S, "summarize_heal_state") else {}
+    heal_has_activity = bool(
+        heal_state
+        and (
+            heal_state.get("ci_reruns")
+            or heal_state.get("ci_fixes")
+            or heal_state.get("ci_reverts")
+            or heal_state.get("ci_escalations")
+            or heal_state.get("prod_mitigations")
+            or heal_state.get("prod_escalations")
+            or heal_state.get("ci_breaker_open")
+            or heal_state.get("prod_breaker_open")
+            or heal_state.get("incidents")
+            or heal_state.get("open_repair_packets")
+        )
+    )
     not_shown_map = {
         "a1_overflow_deferred": len(a1_deferred),
         "commits_clipped": commits_clipped,
@@ -431,6 +447,7 @@ def main():
         "main": S.redact_secrets(main_ref),
         "draft_inbox": draft_inbox,
         "usage_7d": usage_7d if usage_line else None,
+        "heal_state": heal_state if heal_state else None,
         "merges": manifest_merges,
         "decisions": manifest_decisions,
         "not_shown": not_shown_map,
@@ -468,6 +485,14 @@ def main():
     ]
     if usage_line:
         buf.append(f"- **Usage (7d):** {usage_line}")
+    if heal_has_activity:
+        breakers = [k for k, v in (("ci", heal_state.get("ci_breaker_open")), ("prod", heal_state.get("prod_breaker_open"))) if v]
+        brk_s = f" · **BREAKER OPEN:** {','.join(breakers)}" if breakers else ""
+        buf.append(
+            f"- **Self-healing (7d):** CI reruns={heal_state['ci_reruns']}, fixes={heal_state['ci_fixes']}, "
+            f"reverts={heal_state['ci_reverts']} · Prod mitigations={heal_state['prod_mitigations']}, "
+            f"incidents={len(heal_state['incidents'])}{brk_s}"
+        )
     buf += [
         f"- **One-line reply template:** `{reply_hint}`\n",
         f"## 1. Merges awaiting your slot (A1 PRs: {len(a1_merges)}/{pr_cap} max, code diff: {total_lines} lines; staged smort/dev: {len(dev_commits)} commit(s))",

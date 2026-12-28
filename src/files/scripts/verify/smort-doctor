@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """1-command read-only health, installation & environment diagnostic for smort repos.
-Checks Python/Git/Bash versions, optional gh/gitleaks, optional native accelerators, all 29 shipped scripts/lib & 3 JSON configs, verify/smort-manifest.json
+Checks Python/Git/Bash versions, optional gh/gitleaks, optional native accelerators, all 31 shipped scripts/lib & 4 JSON configs, verify/smort-manifest.json
 validity, pycache hygiene, leftover *.smort-new files, .gitignore cache entries, project-checks.sh wiring, .githooks status,
 hot-set size checks, Template version parity, and code-index freshness. Exit codes: 0 healthy, 1 errors, 2 warnings under --strict."""
 from __future__ import annotations
@@ -19,8 +19,9 @@ EXPECTED_SCRIPTS = (
     "lessons-reflect", "ci-guard", "claim-check", "project-checks.sh",
     "smort-resume", "slot-apply", "install-hooks", "smort-claim", "smort-doctor",
     "smort-handoff", "smort-integrate", "smort-verify", "smort-upgrade", "smort-triage",
+    "smort-ci-heal", "smort-prod-heal",
 )
-EXPECTED_CONFIGS = ("verify/ratchet.json", "verify/claims.json", "verify/budgets.json")
+EXPECTED_CONFIGS = ("verify/ratchet.json", "verify/claims.json", "verify/budgets.json", "verify/heal-policy.json")
 
 def parse_git_version() -> tuple[int, int, str]:
     try:
@@ -579,6 +580,27 @@ def main():
             add("flaky_quarantine", "info", f"{len(active_flaky)} active quarantined test(s)")
         else:
             add("flaky_quarantine", "ok", "0 quarantined tests")
+
+    heal_state = S.summarize_heal_state(base_ref=base_ref if in_git_repo else "")
+    if heal_state["policy_errors"]:
+        add("heal_policy", "error", "; ".join(heal_state["policy_errors"][:3]))
+    else:
+        add(
+            "heal_policy",
+            "ok",
+            f"ci={heal_state['ci_mode']} prod={heal_state['prod_mode']} ({heal_state['policy_source']})",
+        )
+    if heal_state["ci_breaker_open"] or heal_state["prod_breaker_open"]:
+        open_list = [k for k, v in (("ci", heal_state["ci_breaker_open"]), ("prod", heal_state["prod_breaker_open"])) if v]
+        add("heal_breakers", "warn", f"circuit breaker OPEN ({','.join(open_list)}); escalate A2 or clear cooldown")
+    elif heal_state["incidents"] or heal_state["open_repair_packets"]:
+        add(
+            "heal_breakers",
+            "info",
+            f"closed (repair_packets={len(heal_state['open_repair_packets'])}, incidents={len(heal_state['incidents'])})",
+        )
+    else:
+        add("heal_breakers", "ok", "closed (0 open repair packets/incidents)")
 
     pyc_dir = Path("scripts/verify/__pycache__")
     add("pycache_hygiene", "warn" if pyc_dir.exists() else "ok", "remove scripts/verify/__pycache__" if pyc_dir.exists() else "clean (0 bytecode dirs)")

@@ -46,7 +46,7 @@ jobs:
                   if m.group(1).startswith("scripts/verify/") and not m.group(1).endswith(".py"):
                       out.chmod(out.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                   cnt += 1
-              assert cnt == 44, f"Expected 44 blocks, got {cnt}"
+              assert cnt == 47, f"Expected 47 blocks, got {cnt}"
               subprocess.run(
                   [sys.executable, str(tdp / "scripts/verify/ci-guard"), "--dir", ".github/workflows", "--require-workflows"],
                   check=True,

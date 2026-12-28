@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "artifact_count": 44,
+  "artifact_count": 47,
   "default_after": "\n\n",
   "blocks": [
     {
@@ -222,6 +222,21 @@
     {
       "heading": "### 8.32 `scripts/verify/_smort_truth.py`",
       "path": "scripts/verify/_smort_truth.py",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.33 `verify/heal-policy.json`",
+      "path": "verify/heal-policy.json",
+      "lang": "json"
+    },
+    {
+      "heading": "### 8.34 `scripts/verify/smort-ci-heal`",
+      "path": "scripts/verify/smort-ci-heal",
+      "lang": "python"
+    },
+    {
+      "heading": "### 8.35 `scripts/verify/smort-prod-heal`",
+      "path": "scripts/verify/smort-prod-heal",
       "lang": "python",
       "after": "\n"
     }

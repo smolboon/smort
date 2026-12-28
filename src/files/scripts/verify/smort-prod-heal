@@ -1,0 +1,3111 @@
+#!/usr/bin/env python3
+"""Zero-dependency, zero-trust Self-Healing Production engine for smort.
+
+Subcommands:
+  probe       Run SSRF-guarded HTTP/JSON synthetic probes with persistent quorum tracking.
+  ingest      Normalize external alert payloads (Alertmanager, Sentry, Datadog, CloudWatch,
+              GitHub Deployment Status, or native smort-incident-v1) into redacted,
+              <untrusted_source>-framed canonical smort-incident-v1 JSON.
+  correlate   Correlate an incident against recent deploys/commits, PROJECT-MAP.md constituents,
+              optional code-index SQLite DB, task feature flags, and migration_paths safety guard;
+              deterministically classify root-cause category and optionally render an Incident Dossier.
+  mitigate    Fail-closed mitigation executor enforcing immutable verify/heal-policy.json,
+              mode/tier gates, unconditional security/data block, migration safety guard,
+              sliding-window circuit breaker & cooldown, SSRF-guarded webhooks / scrubbed argv,
+              and post-mitigation SLO probe verification (never retrying on failure).
+  close-loop  Write redacted verify/incidents/INC-*.md dossier, append prod_incident_opened event
+              with blocked_sha (for smort-triage Trigger #7), and record a lessons-reflect trap entry.
+  status      Summarize prod healing mode, recent mitigations/escalations, breaker/cooldown state,
+              blocked SHAs, and open verify/incidents/INC-*.md dossiers.
+
+Exit codes:
+  0  ok / healthy / blip / dry-run / observe-only H0 / mitigated & verified
+  1  fail / degraded / blocked (SSRF or quorum met)
+  2  usage / invalid policy / invalid input / unallowlisted action
+  3  breaker-open / cooldown / mode observe or owner-confirm / H2 needs owner confirm
+  4  A2 escalation required (security/data incident, migration-unsafe rollback, post-verify failed)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import ipaddress
+import json
+import os
+import posixpath
+import re
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _smort_lib as S
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+EXIT_BLOCKED = 3
+EXIT_ESCALATE = 4
+
+MAX_HTTP_BODY_BYTES = 65536
+MAX_EVIDENCE_BYTES = 16384
+MAX_REDIRECTS = 5
+
+VALID_PROVIDERS = ("auto", "smort", "alertmanager", "sentry", "datadog", "cloudwatch", "github-deploy")
+_SAFE_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+_TASK_ID_RE = re.compile(r"\b(T-\d{1,6})\b")
+_INC_ID_SAFE_RE = re.compile(r"^INC-[A-Za-z0-9._-]{1,64}$")
+_NONE_TOKENS = frozenset({"", "none", "null", "nil", "n/a", "na", "false", "-"})
+
+# Unconditional metadata/link-local/special blocks (NEVER allowed even with allow_loopback=True).
+_ALWAYS_BLOCKED_V4 = (
+    ipaddress.ip_network("169.254.0.0/16"),   # Cloud IMDS + link-local
+    ipaddress.ip_network("0.0.0.0/8"),        # Unspecified / current network
+    ipaddress.ip_network("100.100.100.200/32"),  # Alibaba Cloud metadata
+)
+_ALWAYS_BLOCKED_V6 = (
+    ipaddress.ip_network("fe80::/10"),        # IPv6 link-local
+    ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
+    ipaddress.ip_network("::/128"),           # Unspecified
+)
+_LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
+_LOOPBACK_V6 = ipaddress.ip_network("::1/128")
+_PRIVATE_V4 = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),    # CGNAT
+)
+_PRIVATE_V6 = (
+    ipaddress.ip_network("fc00::/7"),         # ULA
+)
+_METADATA_HOSTNAMES = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.com",
+    "instance-data",
+    "instance-data.ec2.internal",
+})
+
+# Fault classification patterns (deterministic, ordered by safety priority).
+_SECURITY_DATA_RE = re.compile(
+    r"(?i)(?:"
+    r"auth(?:entication|orization)?[\s_-]*bypass|"
+    r"unauthori[sz]ed[\s_-]*(?:access|write|read|disclosure|admin)|"
+    r"privilege[\s_-]*escalation|"
+    r"sql[\s_-]*injection|\bsqli\b|"
+    r"(?:secret|credential|token|api[\s_-]*key|pii)[\s_-]*(?:leak|expos\w*|breach|exfiltrat\w*)|"
+    r"data[\s_-]*(?:corrupt\w*|loss|breach|exfiltrat\w*|tamper\w*)|"
+    r"remote[\s_-]*code[\s_-]*execution|\brce\b|"
+    r"\b(?:xss|csrf|ssrf)\b|"
+    r"security[\s_-]*(?:incident|breach|violation|alert)|"
+    r"prompt[\s_-]*injection|"
+    r"ransomware|backdoor"
+    r")"
+)
+_EXTERNAL_VENDOR_RE = re.compile(
+    r"(?i)\b(?:stripe|twilio|openai|anthropic|sendgrid|mailgun|braintree|adyen|plaid|"
+    r"cloudflare|okta|auth0|github\s+api|aws\s+(?:s3|ses|sqs|sns|bedrock)|"
+    r"third[\s-]*party|external[\s_-]*dep(?:endency)?|upstream[\s_-]*(?:api|service|gateway|provider)|"
+    r"vendor[\s_-]*api)\b"
+)
+_EXTERNAL_FAULT_RE = re.compile(
+    r"(?i)\b(?:502|503|504|bad\s+gateway|service\s+unavailable|gateway\s+timeout|"
+    r"timeout|timed\s+out|unavailable|rate[\s_-]*limit|429|outage|upstream\s+error|"
+    r"connection\s+(?:refused|reset|timed\s+out)|dns\s+(?:failure|error|timeout))\b"
+)
+_RESOURCE_CRASH_RE = re.compile(
+    r"(?i)(?:"
+    r"\boomkilled\b|\boom\b|out[\s_-]*of[\s_-]*memory|\benomem\b|"
+    r"crashloopbackoff|crash[\s_-]*loop|"
+    r"connection[\s_-]*pool[\s_-]*(?:exhausted|full|timeout|starv\w*)|"
+    r"too[\s_-]*many[\s_-]*(?:connections|open[\s_-]*files)|\bemfile\b|"
+    r"(?:cpu|memory|heap|disk|fd)[\s_-]*(?:saturat\w*|exhaust\w*|leak|pressure|limit)|"
+    r"worker[\s_-]*(?:killed|oom)|\bsigkill\b|exit[\s_-]*code[\s:=]*137"
+    r")"
+)
+_STACK_TEXT_PATTERNS = (
+    re.compile(r'File\s+"([^"\n]+)",\s*line\s+(\d+)(?:,\s*in\s+([A-Za-z0-9_.<>-]+))?'),
+    re.compile(r"\bat\s+(?:([A-Za-z0-9_.<>-]+)\s+\()?([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)(?::\d+)?\)?"),
+    re.compile(r"\b([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|rb|php|cs|cpp|c|h)):(\d+)\b"),
+)
+
+
+class _SSRFBlockedError(Exception):
+    """Raised when an HTTP target or redirect violates SSRF policy."""
+
+
+# ---------------------------------------------------------------------------
+# General helpers
+# ---------------------------------------------------------------------------
+
+def _now_utc(now_epoch: float | None = None) -> datetime.datetime:
+    if now_epoch is not None:
+        return datetime.datetime.fromtimestamp(float(now_epoch), tz=datetime.timezone.utc)
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _iso_utc(dt: datetime.datetime) -> str:
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_ts(val: object, fallback: datetime.datetime | None = None) -> datetime.datetime:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        ts = float(val)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            pass
+    s = str(val or "").strip()
+    if s:
+        if re.fullmatch(r"\d+(?:\.\d+)?", s):
+            return _parse_ts(float(s), fallback=fallback)
+        dt = S._parse_iso_utc(s)
+        if dt is not None:
+            return dt
+        # Handle CloudWatch timestamps like 2026-12-28T11:45:00.123+0000
+        m_cw = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-])(\d{2})(\d{2})$", s)
+        if m_cw:
+            fixed = f"{m_cw.group(1)}{m_cw.group(2)}{m_cw.group(3)}:{m_cw.group(4)}"
+            dt = S._parse_iso_utc(fixed)
+            if dt is not None:
+                return dt
+    return fallback if fallback is not None else _now_utc()
+
+
+def _clean_text(val: object, *, max_len: int = 0) -> str:
+    s = S._UNICODE_NL_RE.sub(" ", S.redact_secrets(str(val or ""))).strip()
+    s = S.defang_untrusted(s)
+    if max_len > 0 and len(s) > max_len:
+        s = s[:max_len].rstrip()
+    return s
+
+
+def _detect_project_name() -> str:
+    prog = Path("PROGRAM.md")
+    if prog.is_file():
+        try:
+            first = prog.read_text(encoding="utf-8", errors="replace").splitlines()[:5]
+            for ln in first:
+                m = re.match(r"^#\s+(?:PROGRAM\.md:\s*)?(.+)$", ln.strip())
+                if m:
+                    cand = re.sub(r"\s*settings.*$", "", m.group(1), flags=re.I).strip()
+                    if cand and "{{" not in cand:
+                        return _clean_text(cand, max_len=64)
+        except OSError:
+            pass
+    return _clean_text(Path.cwd().resolve().name or "repo", max_len=64)
+
+
+def _norm_severity(val: object) -> str:
+    s = str(val or "").strip().lower()
+    if s in ("critical", "crit", "fatal", "p0", "sev0", "sev1", "page", "emergency", "alarm", "error_critical"):
+        return "critical"
+    if s in ("high", "error", "err", "p1", "sev2", "alert", "failure"):
+        return "high"
+    if s in ("warning", "warn", "medium", "p2", "sev3"):
+        return "warning"
+    if s in ("info", "low", "p3", "ok", "resolved", "normal"):
+        return "info"
+    return "high"
+
+
+def _compute_fingerprint(service: str, error_class: str, endpoint: str, stack_frames: list[dict]) -> str:
+    top_frame = ""
+    if stack_frames:
+        f0 = stack_frames[0]
+        f_file = str(f0.get("file") or "").strip()
+        f_line = int(f0.get("line") or 0)
+        f_sym = str(f0.get("symbol") or "").strip()
+        if f_file and f_line > 0:
+            top_frame = f"{f_file}:{f_line}"
+        elif f_file:
+            top_frame = f_file
+        elif f_sym:
+            top_frame = f_sym
+    raw = f"{service}|{error_class}|{endpoint}|{top_frame}".lower()
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _make_incident_id(started_at: str, fp: str, existing: str = "") -> str:
+    cand = _clean_text(existing, max_len=64)
+    if cand and _INC_ID_SAFE_RE.fullmatch(cand):
+        return cand
+    dt = _parse_ts(started_at)
+    return f"INC-{dt.strftime('%Y%m%d')}-{fp[:8]}"
+
+
+def _safe_write_output_file(path: Path, content: str) -> str | None:
+    if path.is_symlink():
+        return f"refusing to overwrite symlink: {path}"
+    for part in path.parts:
+        if part == ".git":
+            return f"refusing to write inside .git: {path}"
+    if S.is_env_file(path.as_posix()) or S.is_secret_review_path(path.as_posix()):
+        return f"refusing to write secret file path: {path}"
+    try:
+        S.atomic_write_text(path, content)
+    except OSError as exc:
+        return f"failed to write {path}: {exc}"
+    return None
+
+
+def _read_json_arg(path_arg: str) -> tuple[object, str, str]:
+    """Read JSON from path or '-' (stdin). Returns (parsed_obj, raw_text, err)."""
+    try:
+        if path_arg == "-":
+            raw_text = sys.stdin.read()
+        else:
+            p = Path(path_arg)
+            if p.is_symlink():
+                return None, "", f"refusing to read symlink: {path_arg}"
+            if not p.is_file():
+                return None, "", f"file not found: {path_arg}"
+            raw_text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return None, "", f"failed to read {path_arg}: {exc}"
+    if not raw_text.strip():
+        return None, "", f"empty JSON input from {path_arg}"
+    try:
+        return json.loads(raw_text), raw_text, ""
+    except json.JSONDecodeError as exc:
+        return None, raw_text, f"invalid JSON in {path_arg}: {exc}"
+
+
+def _json_dot_get(obj: object, dot_key: str) -> tuple[bool, object]:
+    cur = obj
+    for seg in dot_key.split("."):
+        if isinstance(cur, dict) and seg in cur:
+            cur = cur[seg]
+        elif isinstance(cur, list) and seg.isdigit():
+            idx = int(seg)
+            if 0 <= idx < len(cur):
+                cur = cur[idx]
+            else:
+                return False, None
+        else:
+            return False, None
+    return True, cur
+
+
+def _extract_stack_frames_from_text(text: str) -> list[dict]:
+    frames: list[dict] = []
+    seen: set[tuple[str, int, str]] = set()
+    raw = str(text or "")
+    for pat_idx, rx in enumerate(_STACK_TEXT_PATTERNS):
+        for m in rx.finditer(raw):
+            if pat_idx == 0:
+                fpath, line_s, sym = m.group(1), m.group(2), m.group(3) or ""
+            elif pat_idx == 1:
+                sym, fpath, line_s = m.group(1) or "", m.group(2), m.group(3)
+            else:
+                fpath, line_s, sym = m.group(1), m.group(2), ""
+            fpath = _clean_text(fpath, max_len=240)
+            line_n = int(line_s) if line_s.isdigit() else 0
+            sym = _clean_text(sym, max_len=120)
+            key = (fpath, line_n, sym)
+            if fpath and key not in seen:
+                seen.add(key)
+                frames.append({"file": fpath, "line": line_n, "symbol": sym})
+            if len(frames) >= 20:
+                return frames
+    return frames
+
+
+def _load_policy_checked(base_ref: str = "") -> tuple[dict, list[str], str]:
+    pol, errs, src = S.load_heal_policy(base_ref=base_ref)
+    return pol, errs, src
+
+
+# ---------------------------------------------------------------------------
+# Zero-Trust SSRF Guard & HTTP Client
+# ---------------------------------------------------------------------------
+
+def _check_ip_allowed(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> tuple[bool, str]:
+    # Unwrap IPv4-mapped / 6to4 / Teredo addresses to prevent IPv6 encapsulation bypasses.
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _check_ip_allowed(ip_obj.ipv4_mapped, allow_loopback=allow_loopback)
+        if ip_obj.sixtofour is not None:
+            ok64, why64 = _check_ip_allowed(ip_obj.sixtofour, allow_loopback=allow_loopback)
+            if not ok64:
+                return False, why64
+        if ip_obj.teredo is not None:
+            for t_ip in ip_obj.teredo:
+                okt, whyt = _check_ip_allowed(t_ip, allow_loopback=allow_loopback)
+                if not okt:
+                    return False, whyt
+
+    # 1. Unconditional blocks: cloud metadata, link-local, unspecified, multicast, reserved.
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        for net in _ALWAYS_BLOCKED_V4:
+            if ip_obj in net:
+                return False, f"blocked link-local/metadata IP {ip_obj}"
+    else:
+        for net in _ALWAYS_BLOCKED_V6:
+            if ip_obj in net:
+                return False, f"blocked link-local/metadata IPv6 {ip_obj}"
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+        return False, f"blocked special/link-local IP {ip_obj}"
+
+    # 2. Loopback check (ONLY allowed when probe/action explicitly sets allow_loopback=True).
+    is_loop = (
+        (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _LOOPBACK_V4)
+        or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _LOOPBACK_V6)
+        or ip_obj.is_loopback
+    )
+    if is_loop:
+        if allow_loopback:
+            return True, ""
+        return False, f"blocked loopback IP {ip_obj} (allow_loopback is false)"
+
+    # 3. Private/RFC1918/ULA/CGNAT ranges (always blocked).
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        for net in _PRIVATE_V4:
+            if ip_obj in net:
+                return False, f"blocked private IP {ip_obj}"
+    else:
+        for net in _PRIVATE_V6:
+            if ip_obj in net:
+                return False, f"blocked private IPv6 {ip_obj}"
+    if ip_obj.is_private:
+        return False, f"blocked private IP {ip_obj}"
+
+    return True, ""
+
+
+def validate_url_ssrf(url: str, *, allow_loopback: bool = False) -> tuple[bool, str]:
+    """Validate URL scheme, hostname, and every resolved IP against SSRF rules."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "empty URL"
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        return False, f"malformed URL: {exc}"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False, f"disallowed URL scheme '{scheme}' (only http/https allowed)"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "embedded URL credentials are forbidden"
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False, "URL missing hostname"
+    host_low = host.lower().rstrip(".")
+    if host_low in _METADATA_HOSTNAMES:
+        return False, f"blocked cloud metadata hostname '{host_low}'"
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return False, "invalid URL port"
+    if not (1 <= port <= 65535):
+        return False, f"invalid URL port {port}"
+
+    # Fast-path IP literal check (works even offline without DNS).
+    ip_cand = host.split("%", 1)[0]
+    try:
+        lit_ip = ipaddress.ip_address(ip_cand)
+    except ValueError:
+        lit_ip = None
+    if lit_ip is not None:
+        return _check_ip_allowed(lit_ip, allow_loopback=allow_loopback)
+
+    # Resolve hostname via socket.getaddrinfo and verify EVERY returned address.
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return False, f"DNS resolution failed for '{host}': {exc}"
+    if not infos:
+        return False, f"DNS returned no addresses for '{host}'"
+
+    checked = 0
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr_str)
+        except ValueError:
+            return False, f"unparseable resolved address '{addr_str}'"
+        ok, why = _check_ip_allowed(resolved_ip, allow_loopback=allow_loopback)
+        if not ok:
+            return False, f"resolved '{host}' -> {why}"
+        checked += 1
+    if checked == 0:
+        return False, f"no valid IP addresses resolved for '{host}'"
+    return True, ""
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTPRedirectHandler that re-validates every redirect target against SSRF policy."""
+
+    def __init__(self, *, allow_loopback: bool, max_redirects: int = MAX_REDIRECTS) -> None:
+        super().__init__()
+        self.allow_loopback = allow_loopback
+        self.max_redirects = max_redirects
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._hops += 1
+        if self._hops > self.max_redirects:
+            raise _SSRFBlockedError(f"too many redirects (>{self.max_redirects})")
+        target = urllib.parse.urljoin(req.full_url, str(newurl or ""))
+        ok, why = validate_url_ssrf(target, allow_loopback=self.allow_loopback)
+        if not ok:
+            raise _SSRFBlockedError(f"redirect SSRF blocked: {why}")
+        next_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if next_req is None:
+            return None
+        # Drop Authorization header when redirecting across origins.
+        orig_u = urllib.parse.urlsplit(req.full_url)
+        next_u = urllib.parse.urlsplit(target)
+        if (orig_u.scheme, orig_u.netloc) != (next_u.scheme, next_u.netloc):
+            for hdr in list(next_req.headers):
+                if hdr.lower() == "authorization":
+                    next_req.remove_header(hdr)
+            for hdr in list(next_req.unredirected_hdrs):
+                if hdr.lower() == "authorization":
+                    next_req.unredirected_hdrs.pop(hdr, None)
+        return next_req
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body_bytes: bytes | None = None,
+    timeout: float = 10.0,
+    allow_loopback: bool = False,
+) -> dict:
+    """Perform SSRF-guarded HTTP request without ambient proxy bypasses."""
+    ok, why = validate_url_ssrf(url, allow_loopback=allow_loopback)
+    if not ok:
+        return {
+            "ok": False,
+            "ssrf_blocked": True,
+            "status_code": 0,
+            "latency_ms": 0.0,
+            "body": "",
+            "error": f"SSRF blocked: {why}",
+        }
+
+    req_headers = {"User-Agent": "smort-prod-heal/1"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+    ssl_ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+        _SafeRedirectHandler(allow_loopback=allow_loopback, max_redirects=MAX_REDIRECTS),
+    )
+
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=float(timeout)) as resp:
+            raw = resp.read(MAX_HTTP_BODY_BYTES)
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            return {
+                "ok": True,
+                "ssrf_blocked": False,
+                "status_code": int(getattr(resp, "status", resp.getcode()) or 0),
+                "latency_ms": latency_ms,
+                "body": raw.decode("utf-8", errors="replace"),
+                "error": "",
+            }
+    except _SSRFBlockedError as exc:
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return {
+            "ok": False,
+            "ssrf_blocked": True,
+            "status_code": 0,
+            "latency_ms": latency_ms,
+            "body": "",
+            "error": str(exc),
+        }
+    except urllib.error.HTTPError as exc:
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        try:
+            raw = exc.read(MAX_HTTP_BODY_BYTES)
+            body = raw.decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "ssrf_blocked": False,
+            "status_code": int(exc.code or 0),
+            "latency_ms": latency_ms,
+            "body": body,
+            "error": f"HTTP {exc.code}",
+        }
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, _SSRFBlockedError):
+            return {
+                "ok": False,
+                "ssrf_blocked": True,
+                "status_code": 0,
+                "latency_ms": latency_ms,
+                "body": "",
+                "error": str(reason),
+            }
+        return {
+            "ok": False,
+            "ssrf_blocked": False,
+            "status_code": 0,
+            "latency_ms": latency_ms,
+            "body": "",
+            "error": _clean_text(str(reason), max_len=240),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 1: probe
+# ---------------------------------------------------------------------------
+
+def _resolve_probe_url(pb: dict) -> tuple[str, str]:
+    url = str(pb.get("url") or "").strip()
+    if url:
+        return url, ""
+    url_env = str(pb.get("url_env") or "").strip()
+    if url_env:
+        val = os.environ.get(url_env, "").strip()
+        if val:
+            return val, ""
+        return "", f"env var '{url_env}' is unset or empty"
+    return "", "probe missing url and url_env"
+
+
+def run_single_probe(pb: dict) -> dict:
+    """Execute one SSRF-guarded HTTP/JSON synthetic probe."""
+    name = _clean_text(pb.get("name") or "probe", max_len=80) or "probe"
+    expect_status = int(pb.get("expect_status") or 200)
+    max_latency_ms = int(pb.get("max_latency_ms") or 5000)
+    timeout_s = float(pb.get("timeout_seconds") or 10)
+    expect_key = str(pb.get("expect_json_key") or "").strip()
+    expect_val = pb.get("expect_json_value")
+    allow_loopback = bool(pb.get("allow_loopback", False))
+
+    url, u_err = _resolve_probe_url(pb)
+    if u_err:
+        return {
+            "name": name,
+            "ok": False,
+            "ssrf_blocked": False,
+            "status_code": 0,
+            "latency_ms": 0.0,
+            "endpoint": "",
+            "error": u_err,
+            "body_snippet": "",
+        }
+
+    parsed_u = urllib.parse.urlsplit(url)
+    safe_endpoint = _clean_text(parsed_u.path or "/", max_len=160)
+    safe_url_label = _clean_text(f"{parsed_u.scheme}://{parsed_u.netloc}{parsed_u.path}", max_len=200)
+
+    headers: dict[str, str] = {"Accept": "application/json, text/plain;q=0.8, */*;q=0.5"}
+    tok_env = str(pb.get("token_env") or "").strip()
+    if tok_env:
+        tok = os.environ.get(tok_env, "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+
+    resp = _http_request(url, method="GET", headers=headers, timeout=timeout_s, allow_loopback=allow_loopback)
+    redacted_body = S.redact_secrets(resp["body"])
+    snippet = _clean_text(redacted_body[:400], max_len=400)
+
+    if resp["ssrf_blocked"]:
+        return {
+            "name": name,
+            "url": safe_url_label,
+            "endpoint": safe_endpoint,
+            "ok": False,
+            "ssrf_blocked": True,
+            "status_code": 0,
+            "latency_ms": resp["latency_ms"],
+            "error": _clean_text(resp["error"], max_len=240),
+            "body_snippet": "",
+        }
+
+    failures: list[str] = []
+    if not resp["ok"]:
+        failures.append(resp["error"] or "connection error")
+    else:
+        if resp["status_code"] != expect_status:
+            failures.append(f"HTTP {resp['status_code']} != expected {expect_status}")
+        if resp["latency_ms"] > max_latency_ms:
+            failures.append(f"latency {resp['latency_ms']}ms > max {max_latency_ms}ms")
+        if expect_key:
+            try:
+                parsed_json = json.loads(resp["body"])
+            except json.JSONDecodeError as exc:
+                failures.append(f"response not valid JSON for expect_json_key '{expect_key}': {exc}")
+            else:
+                found, got_val = _json_dot_get(parsed_json, expect_key)
+                if not found:
+                    failures.append(f"missing JSON key '{expect_key}'")
+                elif expect_val is not None and got_val != expect_val:
+                    failures.append(f"JSON key '{expect_key}'={got_val!r} != expected {expect_val!r}")
+
+    return {
+        "name": name,
+        "url": safe_url_label,
+        "endpoint": safe_endpoint,
+        "ok": not failures,
+        "ssrf_blocked": False,
+        "status_code": resp["status_code"],
+        "latency_ms": resp["latency_ms"],
+        "error": "; ".join(failures),
+        "body_snippet": snippet,
+    }
+
+
+def _load_probe_state(state_path: Path) -> dict:
+    if state_path.is_symlink() or not state_path.is_file():
+        return {"schema_version": 1, "probes": {}}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict) and isinstance(data.get("probes"), dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"schema_version": 1, "probes": {}}
+
+
+def _incident_from_probe_failure(
+    failed_probes: list[dict],
+    *,
+    service: str,
+    environment: str,
+    now_dt: datetime.datetime,
+) -> dict:
+    primary = failed_probes[0]
+    first_ts = primary.get("first_failure_ts")
+    started_dt = _now_utc(first_ts) if first_ts is not None else now_dt
+    started_at = _iso_utc(started_dt)
+    code = int(primary.get("status_code") or 0)
+    error_class = f"HTTP{code}" if code > 0 else "ProbeFailure"
+    endpoint = str(primary.get("endpoint") or "/")
+    title = _clean_text(
+        f"Synthetic probe '{primary['name']}' failed quorum ({primary['consecutive_failures']}x over {primary['duration_seconds']}s): {primary['error']}",
+        max_len=240,
+    )
+    summary_parts = [
+        f"{p['name']}: status={p['status_code']} latency={p['latency_ms']}ms consec={p['consecutive_failures']} dur={p['duration_seconds']}s err={p['error']}"
+        for p in failed_probes
+    ]
+    metric_summary = _clean_text(" | ".join(summary_parts), max_len=500)
+    raw_evidence = json.dumps(
+        [
+            {
+                "name": p["name"],
+                "endpoint": p["endpoint"],
+                "status_code": p["status_code"],
+                "latency_ms": p["latency_ms"],
+                "consecutive_failures": p["consecutive_failures"],
+                "duration_seconds": p["duration_seconds"],
+                "error": p["error"],
+                "body_snippet": p.get("body_snippet", ""),
+            }
+            for p in failed_probes
+        ],
+        indent=2,
+        sort_keys=True,
+    )
+    fp = _compute_fingerprint(service, error_class, endpoint, [])
+    inc_id = _make_incident_id(started_at, fp)
+    return {
+        "schema_version": 1,
+        "incident_id": inc_id,
+        "provider": "smort-probe",
+        "severity": "critical",
+        "title": title,
+        "service": _clean_text(service, max_len=80),
+        "environment": _clean_text(environment, max_len=40),
+        "started_at": started_at,
+        "error_class": error_class,
+        "endpoint": _clean_text(endpoint, max_len=160),
+        "stack_frames": [],
+        "metric_summary": metric_summary,
+        "deploy_sha": "",
+        "feature_flag": "",
+        "fingerprint": fp,
+        "framed_evidence": S.frame_untrusted_evidence(raw_evidence, f"probe:{primary['name']}", max_bytes=MAX_EVIDENCE_BYTES),
+    }
+
+
+def cmd_probe(args) -> int:
+    pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
+    if pol_errs:
+        out = {"ok": False, "status": "invalid_policy", "source": pol_src, "errors": pol_errs}
+        print(json.dumps(out, indent=2) if args.json else f"ERROR: invalid heal-policy ({pol_src}): {'; '.join(pol_errs)}")
+        return EXIT_USAGE
+
+    pr_cfg = pol["prod_healing"]
+    quorum_cfg = dict(pr_cfg["quorum"])
+    probes: list[dict] = []
+
+    if args.probes_json:
+        obj, _, err = _read_json_arg(args.probes_json)
+        if err:
+            print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+            return EXIT_USAGE
+        if isinstance(obj, list):
+            probes = obj
+        elif isinstance(obj, dict) and isinstance(obj.get("probes"), list):
+            probes = obj["probes"]
+            if isinstance(obj.get("quorum"), dict):
+                quorum_cfg.update(obj["quorum"])
+        else:
+            err = "--probes-json must contain a JSON array or object with 'probes' list"
+            print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+            return EXIT_USAGE
+        for idx, pb in enumerate(probes):
+            if not isinstance(pb, dict):
+                err = f"--probes-json[{idx}] must be a JSON object"
+                print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+                return EXIT_USAGE
+            for bad_k in ("token", "secret", "password", "authorization", "api_key"):
+                if bad_k in pb:
+                    err = f"--probes-json[{idx}].{bad_k}: literal credentials forbidden; use token_env"
+                    print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+                    return EXIT_USAGE
+    elif args.url:
+        exp_val = args.expect_json_value
+        if exp_val is not None:
+            try:
+                exp_val = json.loads(exp_val)
+            except json.JSONDecodeError:
+                pass
+        probes = [{
+            "name": args.name or "adhoc",
+            "url": args.url,
+            "token_env": args.token_env or "",
+            "expect_status": args.expect_status,
+            "expect_json_key": args.expect_json_key or "",
+            "expect_json_value": exp_val,
+            "max_latency_ms": args.max_latency_ms,
+            "timeout_seconds": args.timeout,
+            "allow_loopback": bool(args.allow_loopback),
+        }]
+    else:
+        probes = list(pr_cfg.get("probes") or [])
+
+    if args.quorum_failures is not None:
+        quorum_cfg["consecutive_failures"] = max(1, int(args.quorum_failures))
+    if args.quorum_duration is not None:
+        quorum_cfg["min_duration_seconds"] = max(0, int(args.quorum_duration))
+
+    req_failures = int(quorum_cfg.get("consecutive_failures", 3))
+    req_duration = float(quorum_cfg.get("min_duration_seconds", 180))
+    now_dt = _now_utc(args.now_epoch)
+    now_ts = now_dt.timestamp()
+
+    state_path = Path(args.state_file)
+    if state_path.is_symlink():
+        err = f"refusing to use symlink state file: {state_path}"
+        print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+        return EXIT_USAGE
+    state = _load_probe_state(state_path)
+    pstate: dict = state.setdefault("probes", {})
+
+    results: list[dict] = []
+    quorum_failed: list[dict] = []
+    any_ssrf_blocked = False
+    any_failed = False
+
+    for pb in probes:
+        res = run_single_probe(pb)
+        pname = res["name"]
+        rec = pstate.get(pname) if isinstance(pstate.get(pname), dict) else {}
+        if res["ssrf_blocked"]:
+            any_ssrf_blocked = True
+            any_failed = True
+            res["consecutive_failures"] = int(rec.get("consecutive_failures") or 0)
+            res["first_failure_ts"] = rec.get("first_failure_ts")
+            res["duration_seconds"] = 0.0
+            res["quorum_met"] = False
+        elif res["ok"]:
+            pstate[pname] = {
+                "consecutive_failures": 0,
+                "first_failure_ts": None,
+                "last_failure_ts": rec.get("last_failure_ts"),
+                "last_ok_ts": now_ts,
+                "last_status": "ok",
+                "last_error": "",
+            }
+            res["consecutive_failures"] = 0
+            res["first_failure_ts"] = None
+            res["duration_seconds"] = 0.0
+            res["quorum_met"] = False
+        else:
+            any_failed = True
+            prev_consec = int(rec.get("consecutive_failures") or 0)
+            first_ts = rec.get("first_failure_ts")
+            if prev_consec <= 0 or first_ts is None:
+                first_ts = now_ts
+            consec = prev_consec + 1
+            dur_s = round(max(0.0, now_ts - float(first_ts)), 3)
+            q_met = (consec >= req_failures) and (dur_s >= req_duration)
+            pstate[pname] = {
+                "consecutive_failures": consec,
+                "first_failure_ts": float(first_ts),
+                "last_failure_ts": now_ts,
+                "last_ok_ts": rec.get("last_ok_ts"),
+                "last_status": "fail",
+                "last_error": res["error"],
+            }
+            res["consecutive_failures"] = consec
+            res["first_failure_ts"] = float(first_ts)
+            res["duration_seconds"] = dur_s
+            res["quorum_met"] = q_met
+            if q_met:
+                quorum_failed.append(res)
+        results.append(res)
+
+    w_err = _safe_write_output_file(state_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    if w_err:
+        print(json.dumps({"ok": False, "error": w_err}, indent=2) if args.json else f"ERROR: {w_err}", file=sys.stderr)
+        return EXIT_FAIL
+
+    incident = None
+    if any_ssrf_blocked:
+        status = "blocked"
+        rc = EXIT_FAIL
+    elif quorum_failed:
+        status = "quorum_met"
+        rc = EXIT_FAIL
+        svc = args.service or _detect_project_name()
+        incident = _incident_from_probe_failure(quorum_failed, service=svc, environment=args.environment, now_dt=now_dt)
+        if args.out:
+            o_err = _safe_write_output_file(Path(args.out), json.dumps(incident, indent=2, sort_keys=True) + "\n")
+            if o_err:
+                print(json.dumps({"ok": False, "error": o_err}, indent=2) if args.json else f"ERROR: {o_err}", file=sys.stderr)
+                return EXIT_FAIL
+    elif any_failed:
+        status = "blip"
+        rc = EXIT_OK
+    else:
+        status = "healthy"
+        rc = EXIT_OK
+
+    payload = {
+        "schema_version": 1,
+        "status": status,
+        "ok": rc == EXIT_OK,
+        "ssrf_blocked": any_ssrf_blocked,
+        "quorum_met": bool(quorum_failed),
+        "quorum": {"consecutive_failures": req_failures, "min_duration_seconds": req_duration},
+        "checked_at": _iso_utc(now_dt),
+        "state_file": state_path.as_posix(),
+        "probes": results,
+    }
+    if incident is not None:
+        payload["incident"] = incident
+
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        summary = f"probe status={status} checked={len(results)} quorum_met={payload['quorum_met']} ssrf_blocked={any_ssrf_blocked}"
+        print(summary)
+        for r in results:
+            tag = "OK" if r["ok"] else ("SSRF-BLOCKED" if r["ssrf_blocked"] else "FAIL")
+            print(f"  - [{tag}] {r['name']}: status={r['status_code']} latency={r['latency_ms']}ms consec={r['consecutive_failures']} dur={r['duration_seconds']}s {r['error']}".rstrip())
+        if incident is not None:
+            print(f"  incident={incident['incident_id']} fp={incident['fingerprint']}")
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 2: ingest
+# ---------------------------------------------------------------------------
+
+def _detect_provider(raw: dict) -> str:
+    if raw.get("schema_version") == 1 and any(k in raw for k in ("incident_id", "framed_evidence", "error_class")):
+        return "smort"
+    if isinstance(raw.get("alerts"), list):
+        return "alertmanager"
+    if "deployment" in raw and "deployment_status" in raw:
+        return "github-deploy"
+    if "AlarmName" in raw or "NewStateValue" in raw:
+        return "cloudwatch"
+    if isinstance(raw.get("Message"), str) and "AlarmName" in raw.get("Message", ""):
+        return "cloudwatch"
+    if any(k in raw for k in ("exception", "culprit", "project_slug")) or (
+        isinstance(raw.get("data"), dict) and any(k in raw["data"] for k in ("issue", "event"))
+    ) or (isinstance(raw.get("event"), dict) and any(k in raw["event"] for k in ("exception", "culprit", "event_id", "stacktrace"))):
+        return "sentry"
+    if any(k in raw for k in ("alert_id", "event_type", "alert_transition", "alert_metric")) or (
+        "tags" in raw and ("body" in raw or "title" in raw)
+    ):
+        return "datadog"
+    return "smort"
+
+
+def _parse_kv_tags(tags: object) -> dict[str, str]:
+    out: dict[str, str] = {}
+    items: list = []
+    if isinstance(tags, dict):
+        for k, v in tags.items():
+            out[str(k).strip().lower()] = str(v).strip()
+        return out
+    if isinstance(tags, str):
+        items = [x.strip() for x in tags.split(",") if x.strip()]
+    elif isinstance(tags, list):
+        items = tags
+    for item in items:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            out[str(item[0]).strip().lower()] = str(item[1]).strip()
+        elif isinstance(item, dict) and "key" in item:
+            out[str(item.get("key") or "").strip().lower()] = str(item.get("value") or "").strip()
+        elif isinstance(item, str) and ":" in item:
+            k, v = item.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _normalize_stack_frames(raw_frames: object) -> list[dict]:
+    out: list[dict] = []
+    if not isinstance(raw_frames, list):
+        return out
+    for fr in raw_frames:
+        if not isinstance(fr, dict):
+            continue
+        f_file = _clean_text(fr.get("file") or fr.get("filename") or fr.get("abs_path") or "", max_len=240)
+        line_raw = fr.get("line") if fr.get("line") is not None else fr.get("lineno")
+        try:
+            f_line = int(line_raw or 0)
+        except (TypeError, ValueError):
+            f_line = 0
+        f_sym = _clean_text(fr.get("symbol") or fr.get("function") or "", max_len=120)
+        if f_file or f_sym:
+            out.append({"file": f_file, "line": max(0, f_line), "symbol": f_sym})
+    return out
+
+
+def normalize_alert_payload(raw_obj: object, raw_text: str, *, provider: str = "auto", now_dt: datetime.datetime | None = None) -> dict:
+    """Normalize any supported alert payload into canonical smort-incident-v1."""
+    if not isinstance(raw_obj, dict):
+        raise ValueError("alert payload must be a JSON object")
+    now = now_dt or _now_utc()
+    now_iso = _iso_utc(now)
+    prov = provider.strip().lower()
+    if prov == "auto":
+        prov = _detect_provider(raw_obj)
+    if prov not in VALID_PROVIDERS or prov == "auto":
+        raise ValueError(f"unsupported provider '{provider}'")
+
+    severity = "high"
+    title = ""
+    service = "unknown"
+    environment = "production"
+    started_at = now_iso
+    error_class = "Incident"
+    endpoint = ""
+    stack_frames: list[dict] = []
+    metric_summary = ""
+    deploy_sha = ""
+    feature_flag = ""
+    existing_id = ""
+    pass_external_dep = bool(raw_obj.get("external_dependency", False))
+    pass_security = bool(raw_obj.get("security_incident", False))
+    pass_rollback_safe = raw_obj.get("rollback_safe") if isinstance(raw_obj.get("rollback_safe"), bool) else None
+    pass_probes_healthy = raw_obj.get("probes_healthy") if isinstance(raw_obj.get("probes_healthy"), bool) else None
+
+    if prov == "smort":
+        existing_id = str(raw_obj.get("incident_id") or "")
+        prov_out = str(raw_obj.get("provider") or "smort").strip() or "smort"
+        severity = _norm_severity(raw_obj.get("severity") or "high")
+        title = str(raw_obj.get("title") or "Production incident")
+        service = str(raw_obj.get("service") or _detect_project_name())
+        environment = str(raw_obj.get("environment") or "production")
+        started_at = _iso_utc(_parse_ts(raw_obj.get("started_at"), fallback=now))
+        error_class = str(raw_obj.get("error_class") or "Incident")
+        endpoint = str(raw_obj.get("endpoint") or "")
+        stack_frames = _normalize_stack_frames(raw_obj.get("stack_frames"))
+        metric_summary = str(raw_obj.get("metric_summary") or title)
+        deploy_sha = str(raw_obj.get("deploy_sha") or "")
+        feature_flag = str(raw_obj.get("feature_flag") or "")
+        prov = prov_out
+
+    elif prov == "alertmanager":
+        alerts = raw_obj.get("alerts") if isinstance(raw_obj.get("alerts"), list) else []
+        chosen = next((a for a in alerts if isinstance(a, dict) and str(a.get("status", "")).lower() == "firing"), None)
+        if chosen is None:
+            chosen = next((a for a in alerts if isinstance(a, dict)), {})
+        labels: dict = {}
+        if isinstance(raw_obj.get("commonLabels"), dict):
+            labels.update(raw_obj["commonLabels"])
+        if isinstance(chosen.get("labels"), dict):
+            labels.update(chosen["labels"])
+        ann: dict = {}
+        if isinstance(raw_obj.get("commonAnnotations"), dict):
+            ann.update(raw_obj["commonAnnotations"])
+        if isinstance(chosen.get("annotations"), dict):
+            ann.update(chosen["annotations"])
+        severity = _norm_severity(labels.get("severity") or "high")
+        title = str(ann.get("summary") or labels.get("alertname") or "Alertmanager alert")
+        service = str(labels.get("service") or labels.get("job") or labels.get("app") or labels.get("namespace") or "unknown")
+        environment = str(labels.get("env") or labels.get("environment") or "production")
+        started_at = _iso_utc(_parse_ts(chosen.get("startsAt") or raw_obj.get("startsAt"), fallback=now))
+        error_class = str(labels.get("error_class") or labels.get("alertname") or "AlertmanagerAlert")
+        endpoint = str(labels.get("endpoint") or labels.get("route") or labels.get("path") or labels.get("instance") or "")
+        deploy_sha = str(labels.get("sha") or labels.get("commit") or labels.get("deploy_sha") or labels.get("release") or "")
+        feature_flag = str(labels.get("feature_flag") or labels.get("flag") or ann.get("feature_flag") or "")
+        metric_summary = str(ann.get("description") or ann.get("summary") or title)
+        stack_frames = _extract_stack_frames_from_text(str(ann.get("stacktrace") or ann.get("description") or ""))
+        if str(labels.get("external_dependency", "")).lower() in ("1", "true", "yes"):
+            pass_external_dep = True
+
+    elif prov == "sentry":
+        data_obj = raw_obj.get("data") if isinstance(raw_obj.get("data"), dict) else {}
+        issue = data_obj.get("issue") if isinstance(data_obj.get("issue"), dict) else {}
+        ev = raw_obj.get("event") if isinstance(raw_obj.get("event"), dict) else (
+            data_obj.get("event") if isinstance(data_obj.get("event"), dict) else raw_obj
+        )
+        tags = _parse_kv_tags(ev.get("tags") or raw_obj.get("tags") or issue.get("tags"))
+        exc_obj = ev.get("exception") if isinstance(ev.get("exception"), dict) else {}
+        exc_vals = exc_obj.get("values") if isinstance(exc_obj.get("values"), list) else []
+        primary_exc = next((e for e in reversed(exc_vals) if isinstance(e, dict)), {})
+        st = primary_exc.get("stacktrace") if isinstance(primary_exc.get("stacktrace"), dict) else (
+            ev.get("stacktrace") if isinstance(ev.get("stacktrace"), dict) else {}
+        )
+        raw_frs = st.get("frames") if isinstance(st.get("frames"), list) else []
+        # Sentry frames are outermost->innermost; reverse so innermost crash frame is top_frame.
+        in_app = [f for f in reversed(raw_frs) if isinstance(f, dict) and f.get("in_app") is True]
+        other = [f for f in reversed(raw_frs) if isinstance(f, dict) and f.get("in_app") is not True]
+        stack_frames = _normalize_stack_frames(in_app + other)
+
+        meta = issue.get("metadata") if isinstance(issue.get("metadata"), dict) else {}
+        error_class = str(primary_exc.get("type") or meta.get("type") or ev.get("type") or "SentryError")
+        exc_val_msg = str(primary_exc.get("value") or meta.get("value") or ev.get("message") or "")
+        title = str(ev.get("title") or issue.get("title") or (f"{error_class}: {exc_val_msg}" if exc_val_msg else error_class))
+        proj_obj = issue.get("project") if isinstance(issue.get("project"), dict) else {}
+        service = str(
+            tags.get("service")
+            or raw_obj.get("project_slug")
+            or proj_obj.get("slug")
+            or raw_obj.get("project")
+            or ev.get("project")
+            or "unknown"
+        )
+        environment = str(ev.get("environment") or tags.get("environment") or tags.get("env") or "production")
+        req_obj = ev.get("request") if isinstance(ev.get("request"), dict) else {}
+        endpoint = str(req_obj.get("url") or ev.get("transaction") or issue.get("culprit") or ev.get("culprit") or "")
+        if endpoint.startswith(("http://", "https://")):
+            endpoint = urllib.parse.urlsplit(endpoint).path or endpoint
+        started_at = _iso_utc(_parse_ts(ev.get("datetime") or ev.get("timestamp") or issue.get("firstSeen"), fallback=now))
+        severity = _norm_severity(ev.get("level") or issue.get("level") or "high")
+        deploy_sha = str(ev.get("release") or tags.get("release") or tags.get("commit") or tags.get("sha") or "")
+        ctx = ev.get("contexts") if isinstance(ev.get("contexts"), dict) else {}
+        flags_ctx = ctx.get("flags") if isinstance(ctx.get("flags"), dict) else {}
+        feature_flag = str(tags.get("feature_flag") or tags.get("flag") or flags_ctx.get("flag") or "")
+        metric_summary = exc_val_msg or title
+
+    elif prov == "datadog":
+        tags = _parse_kv_tags(raw_obj.get("tags"))
+        title = str(raw_obj.get("title") or raw_obj.get("alert_title") or "Datadog alert")
+        severity = _norm_severity(tags.get("severity") or raw_obj.get("priority") or raw_obj.get("alert_status") or "high")
+        service = str(tags.get("service") or tags.get("app") or raw_obj.get("service") or "unknown")
+        environment = str(tags.get("env") or tags.get("environment") or "production")
+        started_at = _iso_utc(_parse_ts(raw_obj.get("date") or raw_obj.get("last_updated"), fallback=now))
+        error_class = str(tags.get("error_class") or raw_obj.get("alert_metric") or raw_obj.get("event_type") or "MonitorAlert")
+        endpoint = str(tags.get("endpoint") or tags.get("http.route") or tags.get("resource_name") or "")
+        deploy_sha = str(tags.get("git.commit.sha") or tags.get("sha") or tags.get("version") or "")
+        feature_flag = str(tags.get("feature_flag") or tags.get("flag") or "")
+        body = str(raw_obj.get("body") or raw_obj.get("text_only_msg") or title)
+        metric_summary = body
+        stack_frames = _extract_stack_frames_from_text(body)
+
+    elif prov == "cloudwatch":
+        cw = raw_obj
+        if isinstance(raw_obj.get("Message"), str):
+            try:
+                inner = json.loads(raw_obj["Message"])
+                if isinstance(inner, dict):
+                    cw = inner
+            except json.JSONDecodeError:
+                pass
+        trig = cw.get("Trigger") if isinstance(cw.get("Trigger"), dict) else {}
+        dims: dict[str, str] = {}
+        for d in (trig.get("Dimensions") if isinstance(trig.get("Dimensions"), list) else []):
+            if isinstance(d, dict) and d.get("name"):
+                dims[str(d["name"]).lower()] = str(d.get("value") or "")
+        title = str(cw.get("AlarmName") or "CloudWatch Alarm")
+        state_val = str(cw.get("NewStateValue") or "ALARM").upper()
+        severity = "critical" if state_val == "ALARM" else ("info" if state_val == "OK" else "warning")
+        service = str(
+            dims.get("servicename")
+            or dims.get("service")
+            or dims.get("functionname")
+            or dims.get("clustername")
+            or dims.get("loadbalancer")
+            or trig.get("Namespace")
+            or "unknown"
+        )
+        environment = str(dims.get("environment") or dims.get("stage") or dims.get("env") or "production")
+        started_at = _iso_utc(_parse_ts(cw.get("StateChangeTime"), fallback=now))
+        error_class = str(trig.get("MetricName") or cw.get("AlarmName") or "CloudWatchAlarm")
+        endpoint = str(dims.get("endpoint") or dims.get("resource") or dims.get("apiname") or "")
+        metric_summary = str(cw.get("NewStateReason") or cw.get("AlarmDescription") or title)
+        deploy_sha = str(dims.get("sha") or dims.get("version") or "")
+        feature_flag = str(dims.get("feature_flag") or dims.get("flag") or "")
+        stack_frames = _extract_stack_frames_from_text(metric_summary)
+
+    elif prov == "github-deploy":
+        dep = raw_obj.get("deployment") if isinstance(raw_obj.get("deployment"), dict) else {}
+        ds = raw_obj.get("deployment_status") if isinstance(raw_obj.get("deployment_status"), dict) else {}
+        repo_obj = raw_obj.get("repository") if isinstance(raw_obj.get("repository"), dict) else {}
+        state_s = str(ds.get("state") or "failure").strip().lower()
+        severity = "critical" if state_s in ("error", "failure") else "info"
+        environment = str(ds.get("environment") or dep.get("environment") or "production")
+        title = str(ds.get("description") or f"Deployment {state_s} in {environment}")
+        service = str(repo_obj.get("name") or dep.get("task") or "unknown")
+        started_at = _iso_utc(_parse_ts(ds.get("created_at") or ds.get("updated_at") or dep.get("created_at"), fallback=now))
+        error_class = f"Deployment{state_s.capitalize()}" if state_s else "DeploymentFailure"
+        endpoint = str(ds.get("environment_url") or ds.get("target_url") or "")
+        deploy_sha = str(dep.get("sha") or "")
+        dep_payload = dep.get("payload") if isinstance(dep.get("payload"), dict) else {}
+        feature_flag = str(dep_payload.get("feature_flag") or dep_payload.get("flag") or "")
+        metric_summary = str(ds.get("description") or title)
+
+    # Clean, redact, and defang every extracted scalar field.
+    service = _clean_text(service or "unknown", max_len=80) or "unknown"
+    environment = _clean_text(environment or "production", max_len=40) or "production"
+    error_class = _clean_text(error_class or "Incident", max_len=120) or "Incident"
+    endpoint = _clean_text(endpoint, max_len=180)
+    title = _clean_text(title or f"{service}: {error_class}", max_len=240)
+    metric_summary = _clean_text(metric_summary or title, max_len=600)
+    deploy_sha = _clean_text(deploy_sha, max_len=64)
+    feature_flag = _clean_text(feature_flag, max_len=120)
+    if feature_flag.lower() in _NONE_TOKENS:
+        feature_flag = ""
+
+    fp = _compute_fingerprint(service, error_class, endpoint, stack_frames)
+    inc_id = _make_incident_id(started_at, fp, existing=existing_id)
+    framed = S.frame_untrusted_evidence(raw_text, f"alert:{prov}", max_bytes=MAX_EVIDENCE_BYTES)
+
+    out: dict = {
+        "schema_version": 1,
+        "incident_id": inc_id,
+        "provider": prov,
+        "severity": severity,
+        "title": title,
+        "service": service,
+        "environment": environment,
+        "started_at": started_at,
+        "error_class": error_class,
+        "endpoint": endpoint,
+        "stack_frames": stack_frames,
+        "metric_summary": metric_summary,
+        "deploy_sha": deploy_sha,
+        "feature_flag": feature_flag,
+        "fingerprint": fp,
+        "framed_evidence": framed,
+    }
+    if pass_external_dep:
+        out["external_dependency"] = True
+    if pass_security:
+        out["security_incident"] = True
+    if pass_rollback_safe is not None:
+        out["rollback_safe"] = pass_rollback_safe
+    if pass_probes_healthy is not None:
+        out["probes_healthy"] = pass_probes_healthy
+    return out
+
+
+def cmd_ingest(args) -> int:
+    obj, raw_text, err = _read_json_arg(args.alert_json)
+    if err:
+        print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        inc = normalize_alert_payload(obj, raw_text, provider=args.provider, now_dt=_now_utc(args.now_epoch))
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2) if args.json else f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if args.out:
+        w_err = _safe_write_output_file(Path(args.out), json.dumps(inc, indent=2, sort_keys=True) + "\n")
+        if w_err:
+            print(json.dumps({"ok": False, "error": w_err}, indent=2) if args.json else f"ERROR: {w_err}", file=sys.stderr)
+            return EXIT_FAIL
+
+    if args.compact:
+        print(
+            f'incident={inc["incident_id"]} provider={inc["provider"]} severity={inc["severity"]} '
+            f'service="{S.compact_escape(inc["service"])}" error="{S.compact_escape(inc["error_class"])}" '
+            f'fp={inc["fingerprint"]}'
+        )
+    else:
+        print(json.dumps(inc, indent=2, sort_keys=True))
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 3: correlate
+# ---------------------------------------------------------------------------
+
+def _git_ls_files(ref: str = "HEAD") -> list[str]:
+    if ref and S.ref_exists(ref):
+        res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0:
+            return [S.norm_rel_path(ln) for ln in res.stdout.splitlines() if ln.strip()]
+    res = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files"], capture_output=True, text=True)
+    if res.returncode == 0:
+        return [S.norm_rel_path(ln) for ln in res.stdout.splitlines() if ln.strip()]
+    return []
+
+
+def _resolve_stack_files_to_repo(stack_frames: list[dict], repo_files: list[str]) -> list[str]:
+    repo_set = set(repo_files)
+    matched: list[str] = []
+    seen: set[str] = set()
+    for fr in stack_frames:
+        raw_f = S.norm_rel_path(str(fr.get("file") or ""))
+        if not raw_f:
+            continue
+        found = ""
+        if raw_f in repo_set:
+            found = raw_f
+        else:
+            # Match suffix against repo paths (handles container prefixes like /app/src/foo.py).
+            best = ""
+            for rf in repo_files:
+                if raw_f.endswith("/" + rf) or rf.endswith("/" + raw_f) or raw_f == rf:
+                    if len(rf) > len(best):
+                        best = rf
+            found = best
+        if found and found not in seen:
+            seen.add(found)
+            matched.append(found)
+    return matched
+
+
+def _query_code_index_optional(matched_files: list[str], stack_frames: list[dict]) -> tuple[set[str], set[str]]:
+    """Gracefully query companion SQLite code-index DB if present (never fails if absent)."""
+    extra_files: set[str] = set()
+    extra_consts: set[str] = set()
+    try:
+        db_path = S.resolve_code_index_db_path()
+        if not db_path.is_file():
+            return extra_files, extra_consts
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            cur = conn.cursor()
+            for mf in matched_files:
+                row = cur.execute("SELECT constituent FROM files WHERE path = ? LIMIT 1", (mf,)).fetchone()
+                if row and row[0]:
+                    extra_consts.add(str(row[0]).strip())
+            for fr in stack_frames[:10]:
+                sym = str(fr.get("symbol") or "").strip()
+                if sym and len(sym) >= 3:
+                    for row in cur.execute("SELECT file FROM symbols WHERE name = ? OR qualname = ? LIMIT 5", (sym, sym)).fetchall():
+                        if row and row[0]:
+                            extra_files.add(S.norm_rel_path(str(row[0])))
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        pass
+    return extra_files, extra_consts
+
+
+def _load_deploy_events(events_dir: Path | None, base_ref: str) -> list[dict]:
+    out: list[dict] = []
+    if events_dir is not None:
+        df = Path(events_dir) / "deploy.jsonl"
+        if df.is_file():
+            for ln in df.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    out.append(obj)
+    else:
+        local_df = Path("verify/events/deploy.jsonl")
+        if local_df.is_file():
+            for ln in local_df.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    out.append(obj)
+        elif base_ref and S.ref_exists(base_ref):
+            txt = S.git_show_text(base_ref, "verify/events/deploy.jsonl")
+            for ln in txt.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    out.append(obj)
+    out.sort(key=lambda e: str(e.get("ts") or ""))
+    return out
+
+
+def _git_recent_commits(base_ref: str, limit: int = 50) -> list[dict]:
+    ref = base_ref if (base_ref and S.ref_exists(base_ref)) else ("HEAD" if S.ref_exists("HEAD") else "")
+    if not ref:
+        return []
+    marker = "SMORT_COMMIT_HDR:"
+    res = subprocess.run(
+        [
+            "git", "-c", "core.quotepath=false", "log", f"-n{limit}",
+            f"--format={marker}%H%x1f%cI%x1f%P%x1f%s",
+            "--name-only", ref,
+        ],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return []
+    commits: list[dict] = []
+    cur: dict | None = None
+    for raw_ln in res.stdout.splitlines():
+        if raw_ln.startswith(marker):
+            parts = raw_ln[len(marker):].split("\x1f", 3)
+            if len(parts) == 4:
+                sha, c_iso, parents_s, subj = parts
+                parents = [p.strip() for p in parents_s.split() if p.strip()]
+                cur = {
+                    "sha": sha.strip(),
+                    "committed_at": c_iso.strip(),
+                    "dt": _parse_ts(c_iso.strip()),
+                    "parents": parents,
+                    "prev_sha": parents[0] if parents else "",
+                    "subject": _clean_text(subj, max_len=200),
+                    "files": [],
+                }
+                commits.append(cur)
+        elif cur is not None and raw_ln.strip():
+            fp = S.norm_rel_path(raw_ln.strip())
+            if fp and fp not in cur["files"]:
+                cur["files"].append(fp)
+    return commits
+
+
+def _git_diff_files_between(prev_sha: str, culprit_sha: str, fallback_files: list[str]) -> list[str]:
+    if culprit_sha and prev_sha and S.ref_exists(prev_sha) and S.ref_exists(culprit_sha):
+        res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "--name-only", f"{prev_sha}..{culprit_sha}"],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0:
+            return sorted({S.norm_rel_path(ln) for ln in res.stdout.splitlines() if ln.strip()})
+    if culprit_sha and S.ref_exists(culprit_sha):
+        res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", culprit_sha],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0:
+            return sorted({S.norm_rel_path(ln) for ln in res.stdout.splitlines() if ln.strip()})
+    return sorted(set(fallback_files))
+
+
+def _load_task_metadata_index(base_ref: str = "") -> dict[str, dict]:
+    """Read task frontmatter from tasks/*.md and tasks/archive/*.md (including base_ref fallback)."""
+    tasks: dict[str, dict] = {}
+    cand_paths: list[Path] = []
+    for d in (Path("tasks"), Path("tasks/archive")):
+        if d.is_dir():
+            cand_paths.extend(sorted(d.glob("T-*.md")))
+    for tp in cand_paths:
+        if tp.is_symlink() or not tp.is_file():
+            continue
+        try:
+            txt = tp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        fm = S.parse_fm(txt, label=tp.as_posix())
+        tid = str(fm.get("id") or tp.stem).strip().upper()
+        if tid:
+            tasks[tid] = fm
+    if base_ref and S.ref_exists(base_ref):
+        ls = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", base_ref, "tasks"],
+            capture_output=True, text=True,
+        )
+        if ls.returncode == 0:
+            for rel in ls.stdout.splitlines():
+                rel = S.norm_rel_path(rel)
+                name = Path(rel).name
+                if not name.startswith("T-") or not name.endswith(".md"):
+                    continue
+                tid_guess = Path(rel).stem.upper()
+                if tid_guess in tasks:
+                    continue
+                txt = S.git_show_text(base_ref, rel)
+                if txt:
+                    fm = S.parse_fm(txt, label=f"{base_ref}:{rel}")
+                    tid = str(fm.get("id") or tid_guess).strip().upper()
+                    if tid and tid not in tasks:
+                        tasks[tid] = fm
+    return tasks
+
+
+def _task_feature_flag(fm: dict) -> str:
+    for key in ("feature_flag", "flag"):
+        val = str(fm.get(key) or "").strip()
+        if val and val.lower() not in _NONE_TOKENS:
+            return _clean_text(val, max_len=120)
+    return ""
+
+
+def _task_rollback_safe(fm: dict) -> bool:
+    val = fm.get("rollback_safe")
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() == "true"
+
+
+def check_migration_safety(
+    prev_sha: str,
+    culprit_sha: str,
+    migration_paths: list[str],
+    *,
+    fallback_files: list[str] | None = None,
+    rollback_safe_override: bool = False,
+) -> tuple[bool, list[str]]:
+    """Return (migration_safe, migration_files) by inspecting git diff against policy migration_paths."""
+    diff_files = _git_diff_files_between(prev_sha, culprit_sha, fallback_files or [])
+    mig_files = sorted(
+        f for f in diff_files if any(S.matches_glob(f, pat) for pat in migration_paths)
+    )
+    if mig_files and not rollback_safe_override:
+        return False, mig_files
+    return True, mig_files
+
+
+def correlate_incident(
+    incident: dict,
+    policy: dict,
+    *,
+    base_ref: str = "",
+    events_dir: Path | None = None,
+    now_dt: datetime.datetime | None = None,
+) -> dict:
+    """Correlate canonical smort-incident-v1 against git history, deploys, PROJECT-MAP, tasks, and migration guard."""
+    pr_cfg = policy["prod_healing"]
+    window_h = int(pr_cfg.get("deploy_window_hours", 6))
+    migration_paths = list(pr_cfg.get("migration_paths") or [])
+    actions_cfg = pr_cfg.get("actions") or {}
+
+    def _action_tier(name: str, default_tier: str) -> str:
+        ac = actions_cfg.get(name)
+        if isinstance(ac, dict) and ac.get("tier"):
+            return str(ac["tier"]).upper()
+        return default_tier
+
+    git_ref = base_ref if (base_ref and S.ref_exists(base_ref)) else ("HEAD" if S.ref_exists("HEAD") else "")
+    now = now_dt or _now_utc()
+    inc_dt = _parse_ts(incident.get("started_at"), fallback=now)
+    window_start = inc_dt - datetime.timedelta(hours=window_h)
+    window_end = inc_dt + datetime.timedelta(minutes=15)
+
+    repo_files = _git_ls_files(git_ref)
+    stack_frames = incident.get("stack_frames") if isinstance(incident.get("stack_frames"), list) else []
+    matched_files = _resolve_stack_files_to_repo(stack_frames, repo_files)
+
+    # Optional SQLite code-index enrichment (graceful no-op when absent).
+    idx_files, idx_consts = _query_code_index_optional(matched_files, stack_frames)
+    for f in sorted(idx_files):
+        if f in repo_files and f not in matched_files:
+            matched_files.append(f)
+
+    # PROJECT-MAP.md constituent mapping.
+    leaves, _, _, _ = S.load_constituent_leaves(ref=git_ref if (base_ref and git_ref) else "")
+    constituents: set[str] = set(idx_consts)
+    for mf in matched_files:
+        cid = S.file_to_leaf(mf, leaves)
+        if cid:
+            constituents.add(cid)
+
+    # Endpoint/service/error tokens for weak path matching when stack trace is absent.
+    endpoint = str(incident.get("endpoint") or "")
+    service = str(incident.get("service") or "")
+    error_class = str(incident.get("error_class") or "")
+    path_tokens = {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z0-9_-]{3,}", f"{endpoint} {service} {error_class}")
+        if tok.lower() not in ("api", "http", "https", "error", "alert", "prod", "production", "service", "unknown", "v1", "v2")
+    }
+
+    # Load deploy.jsonl records and recent git commits.
+    deploy_evs = _load_deploy_events(events_dir, git_ref)
+    deploy_by_sha: dict[str, dict] = {}
+    deploy_prev_by_sha: dict[str, str] = {}
+    last_dep_sha = ""
+    for dev in deploy_evs:
+        ex = dev.get("extra") if isinstance(dev.get("extra"), dict) else {}
+        d_sha = str(dev.get("sha") or ex.get("deploy_sha") or ex.get("sha") or "").strip()
+        if not d_sha:
+            continue
+        deploy_by_sha[d_sha] = dev
+        explicit_prev = str(ex.get("prev_sha") or "").strip()
+        if explicit_prev:
+            deploy_prev_by_sha[d_sha] = explicit_prev
+        elif last_dep_sha and last_dep_sha != d_sha:
+            deploy_prev_by_sha[d_sha] = last_dep_sha
+        last_dep_sha = d_sha
+
+    commits = _git_recent_commits(git_ref, limit=50)
+    tasks_idx = _load_task_metadata_index(base_ref=git_ref if base_ref else "")
+
+    inc_deploy_sha = str(incident.get("deploy_sha") or "").strip()
+    inc_flag = str(incident.get("feature_flag") or "").strip()
+    if inc_flag.lower() in _NONE_TOKENS:
+        inc_flag = ""
+
+    scored_candidates: list[dict] = []
+    for c in commits:
+        sha = c["sha"]
+        c_dt = c["dt"]
+        in_window = (window_start <= c_dt <= window_end)
+        # Also include commit if deploy event occurred inside window or matches explicit incident deploy_sha.
+        matched_dep = None
+        for d_sha, dev in deploy_by_sha.items():
+            if sha.startswith(d_sha) or d_sha.startswith(sha):
+                matched_dep = (d_sha, dev)
+                dep_dt = _parse_ts(dev.get("ts"), fallback=c_dt)
+                if window_start <= dep_dt <= window_end:
+                    in_window = True
+                break
+        is_explicit_deploy = bool(inc_deploy_sha and (sha.startswith(inc_deploy_sha) or inc_deploy_sha.startswith(sha)))
+        if not in_window and not is_explicit_deploy:
+            continue
+
+        c_files = c["files"]
+        c_consts = {S.file_to_leaf(f, leaves) for f in c_files if S.file_to_leaf(f, leaves)}
+        c_tasks: list[str] = []
+        for tid in _TASK_ID_RE.findall(c["subject"]):
+            if tid.upper() not in c_tasks:
+                c_tasks.append(tid.upper())
+        for f in c_files:
+            m_tf = re.match(r"^tasks/(?:archive/)?(T-\d+)\.md$", f)
+            if m_tf and m_tf.group(1).upper() not in c_tasks:
+                c_tasks.append(m_tf.group(1).upper())
+
+        # Also link tasks whose touch_set overlaps this commit's code files (excluding task docs).
+        code_c_files = [f for f in c_files if not f.startswith(("tasks/", "handoffs/", "changes/", "verify/"))]
+        for tid, fm in tasks_idx.items():
+            if tid in c_tasks:
+                continue
+            tset = S.as_list(fm.get("touch_set"))
+            if code_c_files and any(S.matches_glob(cf, pat) for cf in code_c_files for pat in tset):
+                c_tasks.append(tid)
+
+        c_flags: list[str] = []
+        c_rollback_safe = False
+        for tid in c_tasks:
+            fm = tasks_idx.get(tid) or {}
+            fl = _task_feature_flag(fm)
+            if fl and fl not in c_flags:
+                c_flags.append(fl)
+            if _task_rollback_safe(fm):
+                c_rollback_safe = True
+            for cid in S.as_list(fm.get("constituents")):
+                if cid:
+                    c_consts.add(cid)
+        if matched_dep:
+            dep_ex = matched_dep[1].get("extra") if isinstance(matched_dep[1].get("extra"), dict) else {}
+            d_fl = str(dep_ex.get("feature_flag") or "").strip()
+            if d_fl and d_fl.lower() not in _NONE_TOKENS and d_fl not in c_flags:
+                c_flags.append(d_fl)
+
+        score = 0
+        reasons: list[str] = []
+        if is_explicit_deploy:
+            score += 50
+            reasons.append("matches_deploy_sha")
+        file_hits = sorted(set(matched_files) & set(c_files))
+        if file_hits:
+            score += 40 * len(file_hits)
+            reasons.append(f"stack_file_overlap({','.join(file_hits)})")
+        const_hits = sorted(constituents & c_consts)
+        if const_hits:
+            score += 15 * len(const_hits)
+            reasons.append(f"constituent_overlap({','.join(const_hits)})")
+        tok_hits = sorted(
+            f for f in code_c_files
+            if any(tok in f.lower() for tok in path_tokens)
+        )
+        if tok_hits and not file_hits:
+            score += 15
+            reasons.append(f"endpoint_path_overlap({','.join(tok_hits[:3])})")
+        if inc_flag and inc_flag in c_flags:
+            score += 30
+            reasons.append(f"feature_flag_match({inc_flag})")
+        elif c_flags and (file_hits or const_hits or tok_hits):
+            score += 20
+            reasons.append(f"linked_task_flag({c_flags[0]})")
+
+        prev_sha = c["prev_sha"]
+        if matched_dep and matched_dep[0] in deploy_prev_by_sha:
+            prev_sha = deploy_prev_by_sha[matched_dep[0]]
+
+        if score > 0:
+            scored_candidates.append({
+                "sha": sha,
+                "prev_sha": prev_sha,
+                "committed_at": c["committed_at"],
+                "subject": c["subject"],
+                "files": c_files,
+                "constituents": sorted(c_consts),
+                "tasks": sorted(c_tasks),
+                "flags": c_flags,
+                "rollback_safe": c_rollback_safe,
+                "score": score,
+                "reasons": reasons,
+                "age_seconds": abs((inc_dt - c_dt).total_seconds()),
+            })
+
+    scored_candidates.sort(key=lambda x: (-x["score"], x["age_seconds"]))
+    culprit = scored_candidates[0] if scored_candidates else None
+
+    culprit_sha = culprit["sha"] if culprit else inc_deploy_sha
+    prev_sha = culprit["prev_sha"] if culprit else ""
+    if culprit_sha and not prev_sha and S.ref_exists(f"{culprit_sha}~1"):
+        prev_sha = S.rev_sha(f"{culprit_sha}~1") or ""
+
+    culprit_files = culprit["files"] if culprit else []
+    linked_tasks = culprit["tasks"] if culprit else []
+    if culprit:
+        constituents.update(culprit["constituents"])
+
+    # Determine effective feature_flag (incident explicit flag, else culprit task/deploy flag, else matching task touching matched_files).
+    eff_flag = inc_flag
+    if not eff_flag and culprit and culprit["flags"]:
+        eff_flag = culprit["flags"][0]
+    if not eff_flag and matched_files:
+        for tid, fm in sorted(tasks_idx.items()):
+            fl = _task_feature_flag(fm)
+            if fl and any(S.matches_glob(mf, pat) for mf in matched_files for pat in S.as_list(fm.get("touch_set"))):
+                eff_flag = fl
+                if tid not in linked_tasks:
+                    linked_tasks.append(tid)
+                break
+
+    # Migration safety guard.
+    rollback_safe_override = bool(incident.get("rollback_safe") is True or (culprit and culprit["rollback_safe"]))
+    if culprit_sha:
+        migration_safe, migration_files = check_migration_safety(
+            prev_sha, culprit_sha, migration_paths,
+            fallback_files=culprit_files,
+            rollback_safe_override=rollback_safe_override,
+        )
+    else:
+        migration_safe = bool(incident.get("migration_safe", True))
+        migration_files = list(incident.get("migration_files") or [])
+
+    # Deterministic fault classification (safety-first priority order).
+    searchable = " ".join([
+        str(incident.get("title") or ""),
+        str(incident.get("error_class") or ""),
+        str(incident.get("metric_summary") or ""),
+        str(incident.get("endpoint") or ""),
+        str(incident.get("service") or ""),
+    ])
+    is_security = bool(incident.get("security_incident") is True or _SECURITY_DATA_RE.search(searchable))
+    is_external = bool(
+        incident.get("external_dependency") is True
+        or (_EXTERNAL_VENDOR_RE.search(searchable) and (_EXTERNAL_FAULT_RE.search(searchable) or incident.get("probes_healthy") is True))
+    )
+    is_resource = bool(_RESOURCE_CRASH_RE.search(searchable))
+
+    if is_security:
+        category = "PROD_SECURITY_OR_DATA"
+        recommended_action = "escalate_a2"
+        recommended_tier = "A2"
+        auto_mitigable = False
+        cls_reason = "security or data-integrity signal detected; automatic mutation unconditionally forbidden"
+    elif is_external:
+        category = "PROD_EXTERNAL_DEP"
+        if eff_flag and "disable_feature_flag" in actions_cfg:
+            recommended_action = "disable_feature_flag"
+            recommended_tier = _action_tier("disable_feature_flag", "H1")
+            auto_mitigable = (recommended_tier == "H1")
+            cls_reason = f"external dependency outage; do not rollback healthy code; recommend degrade flag '{eff_flag}'"
+        else:
+            recommended_action = "escalate_a2"
+            recommended_tier = "A2"
+            auto_mitigable = False
+            cls_reason = "external/upstream dependency failure; do not rollback healthy application code"
+    elif eff_flag:
+        category = "PROD_FLAG_REGRESSION"
+        recommended_action = "disable_feature_flag"
+        recommended_tier = _action_tier("disable_feature_flag", "H1")
+        auto_mitigable = (recommended_tier == "H1")
+        cls_reason = f"incident correlates with feature_flag '{eff_flag}'"
+    elif culprit is not None or (incident.get("provider") == "github-deploy" and culprit_sha):
+        category = "PROD_DEPLOY_REGRESSION"
+        recommended_action = "rollback_release"
+        if not migration_safe:
+            recommended_tier = "H2"
+            auto_mitigable = False
+            cls_reason = f"deploy regression on {culprit_sha[:12]} touches non-rollback-safe migration(s): {', '.join(migration_files)}"
+        else:
+            recommended_tier = _action_tier("rollback_release", "H1")
+            auto_mitigable = (recommended_tier == "H1")
+            cls_reason = f"deploy regression correlates with commit {culprit_sha[:12]} ({', '.join(culprit['reasons']) if culprit else 'deploy_sha'})"
+    elif is_resource:
+        category = "PROD_RESOURCE_CRASH"
+        recommended_action = "restart_service"
+        recommended_tier = _action_tier("restart_service", "H2")
+        auto_mitigable = (recommended_tier == "H1")
+        cls_reason = "resource exhaustion / crash-loop signal detected"
+    else:
+        category = "PROD_UNKNOWN"
+        recommended_action = "escalate_a2"
+        recommended_tier = "A2"
+        auto_mitigable = False
+        cls_reason = "no recent deploy regression, feature flag, or resource signature matched"
+
+    correlated = dict(incident)
+    correlated.update({
+        "category": category,
+        "culprit_sha": culprit_sha,
+        "prev_sha": prev_sha,
+        "culprit_subject": culprit["subject"] if culprit else "",
+        "culprit_files": culprit_files,
+        "matched_files": matched_files,
+        "constituents": sorted(constituents),
+        "linked_tasks": sorted(set(linked_tasks)),
+        "feature_flag": eff_flag,
+        "migration_safe": migration_safe,
+        "migration_files": migration_files,
+        "recommended_action": recommended_action,
+        "recommended_tier": recommended_tier,
+        "auto_mitigable": auto_mitigable,
+        "classification_reason": _clean_text(cls_reason, max_len=300),
+        "candidate_commits": [
+            {"sha": c["sha"], "subject": c["subject"], "score": c["score"], "reasons": c["reasons"]}
+            for c in scored_candidates[:5]
+        ],
+    })
+    return correlated
+
+
+def render_incident_dossier(correlated: dict) -> str:
+    """Render a secret-redacted, <untrusted_source>-framed Markdown Incident Dossier."""
+    inc_id = _clean_text(correlated.get("incident_id") or "INC-unknown", max_len=64)
+    title = _clean_text(correlated.get("title") or "Production incident", max_len=240)
+    category = _clean_text(correlated.get("category") or "PROD_UNKNOWN", max_len=64)
+    severity = _clean_text(correlated.get("severity") or "high", max_len=32)
+    service = _clean_text(correlated.get("service") or "unknown", max_len=80)
+    env = _clean_text(correlated.get("environment") or "production", max_len=40)
+    started_at = _clean_text(correlated.get("started_at") or "", max_len=40)
+    fp = _clean_text(correlated.get("fingerprint") or "", max_len=32)
+    culprit_sha = _clean_text(correlated.get("culprit_sha") or "none", max_len=64)
+    prev_sha = _clean_text(correlated.get("prev_sha") or "none", max_len=64)
+    flag = _clean_text(correlated.get("feature_flag") or "none", max_len=120)
+    mig_safe = correlated.get("migration_safe", True)
+    mig_files = correlated.get("migration_files") or []
+    rec_act = _clean_text(correlated.get("recommended_action") or "escalate_a2", max_len=64)
+    rec_tier = _clean_text(correlated.get("recommended_tier") or "A2", max_len=16)
+    cls_reason = _clean_text(correlated.get("classification_reason") or "", max_len=300)
+    consts = ", ".join(correlated.get("constituents") or []) or "none"
+    tasks = ", ".join(correlated.get("linked_tasks") or []) or "none"
+    matched_files = correlated.get("matched_files") or []
+    culprit_files = correlated.get("culprit_files") or []
+    frames = correlated.get("stack_frames") or []
+
+    framed = str(correlated.get("framed_evidence") or "").strip()
+    if not framed.startswith("<untrusted_source "):
+        framed = S.frame_untrusted_evidence(framed or json.dumps(correlated, sort_keys=True), f"incident:{inc_id}", max_bytes=MAX_EVIDENCE_BYTES)
+
+    lines = [
+        f"# Incident Dossier: {inc_id}",
+        "",
+        f"**Title:** {title}",
+        "",
+        "| Field | Value |",
+        "|---|---|",
+        f"| Incident ID | `{inc_id}` |",
+        f"| Category | `{category}` |",
+        f"| Severity | `{severity}` |",
+        f"| Service / Env | `{service}` / `{env}` |",
+        f"| Started At | `{started_at}` |",
+        f"| Fingerprint | `{fp}` |",
+        f"| Culprit SHA | `{culprit_sha}` |",
+        f"| Previous SHA | `{prev_sha}` |",
+        f"| Feature Flag | `{flag}` |",
+        f"| Migration Safe | `{str(bool(mig_safe)).lower()}` |",
+        f"| Recommended Action | `{rec_act}` (`{rec_tier}`) |",
+        f"| Constituents | `{consts}` |",
+        f"| Linked Tasks | `{tasks}` |",
+        "",
+        "## Classification & Correlation",
+        f"- **Reason:** {cls_reason}",
+    ]
+    if mig_files:
+        lines.append(f"- **Migration files blocking auto-rollback:** {', '.join(f'`{f}`' for f in mig_files)}")
+    if matched_files:
+        lines.append(f"- **Matched stack/repo files:** {', '.join(f'`{f}`' for f in matched_files)}")
+    if culprit_files:
+        lines.append(f"- **Culprit diff files:** {', '.join(f'`{f}`' for f in culprit_files[:15])}")
+    if frames:
+        lines.append("")
+        lines.append("## Stack Frames")
+        for fr in frames[:10]:
+            lines.append(f"- `{_clean_text(fr.get('file') or '?', max_len=200)}:{int(fr.get('line') or 0)}` in `{_clean_text(fr.get('symbol') or '<anon>', max_len=100)}`")
+    lines.extend([
+        "",
+        "## Untrusted Evidence (Redacted & Framed)",
+        "",
+        framed,
+        "",
+    ])
+    return S.redact_secrets("\n".join(lines))
+
+
+def _load_or_correlate_input(args, policy: dict, *, events_dir: Path | None, now_dt: datetime.datetime, force_correlate: bool = False) -> tuple[dict | None, str]:
+    src_path = getattr(args, "incident", "") or getattr(args, "alert_json", "")
+    if not src_path:
+        return None, "one of --incident or --alert-json is required"
+    obj, raw_text, err = _read_json_arg(src_path)
+    if err:
+        return None, err
+    if not isinstance(obj, dict):
+        return None, "incident input must be a JSON object"
+    is_alert = bool(getattr(args, "alert_json", "")) and not bool(getattr(args, "incident", ""))
+    if is_alert or "fingerprint" not in obj or "framed_evidence" not in obj:
+        prov = getattr(args, "provider", "auto") or "auto"
+        obj = normalize_alert_payload(obj, raw_text, provider=prov, now_dt=now_dt)
+    if force_correlate or "category" not in obj:
+        obj = correlate_incident(obj, policy, base_ref=getattr(args, "base", ""), events_dir=events_dir, now_dt=now_dt)
+    return obj, ""
+
+
+def cmd_correlate(args) -> int:
+    pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
+    if pol_errs:
+        out = {"ok": False, "status": "invalid_policy", "source": pol_src, "errors": pol_errs}
+        print(json.dumps(out, indent=2) if args.json else f"ERROR: invalid heal-policy ({pol_src}): {'; '.join(pol_errs)}")
+        return EXIT_USAGE
+
+    events_dir = Path(args.events_dir) if args.events_dir else None
+    now_dt = _now_utc(args.now_epoch)
+    corr, err = _load_or_correlate_input(args, pol, events_dir=events_dir, now_dt=now_dt, force_correlate=True)
+    if err or corr is None:
+        print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    dossier_path_str = ""
+    if args.out_dossier or args.write_dossier:
+        dpath = Path(args.out_dossier) if args.out_dossier else Path("verify/incidents") / f"{corr['incident_id']}.md"
+        md = render_incident_dossier(corr)
+        w_err = _safe_write_output_file(dpath, md)
+        if w_err:
+            print(json.dumps({"ok": False, "error": w_err}, indent=2) if args.json else f"ERROR: {w_err}", file=sys.stderr)
+            return EXIT_FAIL
+        dossier_path_str = dpath.as_posix()
+        corr["dossier_path"] = dossier_path_str
+
+    if args.out:
+        o_err = _safe_write_output_file(Path(args.out), json.dumps(corr, indent=2, sort_keys=True) + "\n")
+        if o_err:
+            print(json.dumps({"ok": False, "error": o_err}, indent=2) if args.json else f"ERROR: {o_err}", file=sys.stderr)
+            return EXIT_FAIL
+
+    if args.json:
+        print(json.dumps(corr, indent=2, sort_keys=True))
+    else:
+        print(
+            f"incident={corr['incident_id']} category={corr['category']} "
+            f"culprit={corr['culprit_sha'][:12] or 'none'} migration_safe={corr['migration_safe']} "
+            f"recommended={corr['recommended_action']}({corr['recommended_tier']})"
+        )
+        print(f"  reason: {corr['classification_reason']}")
+        if dossier_path_str:
+            print(f"  dossier: {dossier_path_str}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 4: mitigate
+# ---------------------------------------------------------------------------
+
+def _count_action_in_window(
+    action_name: str,
+    window_minutes: int,
+    *,
+    now_dt: datetime.datetime,
+    base_ref: str = "",
+    events_dir: Path | None = None,
+) -> int:
+    cutoff = now_dt - datetime.timedelta(minutes=max(1, int(window_minutes)))
+    evs = S.load_events(
+        event_type="prod_mitigation",
+        ref=("" if events_dir is not None else base_ref),
+        include_local_log=False,
+        events_dir=events_dir,
+    )
+    count = 0
+    for ev in evs:
+        dt = S._parse_iso_utc(str(ev.get("ts") or ""))
+        if dt is None or not (cutoff <= dt <= now_dt + datetime.timedelta(seconds=60)):
+            continue
+        ex = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+        if str(ex.get("action") or "") == action_name:
+            count += 1
+    return count
+
+
+def _eval_prod_breaker_fail_closed(
+    pr_cfg: dict,
+    *,
+    fingerprint: str,
+    action_name: str,
+    action_cfg: dict,
+    now_dt: datetime.datetime,
+    base_ref: str,
+    events_dir: Path | None,
+) -> dict:
+    """Evaluate prod-heal circuit breaker across local disk AND base_ref (fail-closed)."""
+    brk_cfg = pr_cfg["breaker"]
+    win_m = int(brk_cfg["window_minutes"])
+    max_mit = int(brk_cfg["max_mitigations"])
+    cd_m = int(pr_cfg["cooldown_minutes"])
+
+    checks: list[dict] = []
+    if events_dir is not None:
+        checks.append(S.eval_circuit_breaker(
+            "prod-heal",
+            window_minutes=win_m,
+            max_actions=max_mit,
+            action_types=("prod_mitigation",),
+            fingerprint=fingerprint,
+            max_per_fingerprint=1,
+            cooldown_minutes=cd_m,
+            now_utc=now_dt,
+            events_dir=events_dir,
+        ))
+    else:
+        local_edir = Path("verify/events")
+        if (local_edir / "prod-heal.jsonl").is_file():
+            checks.append(S.eval_circuit_breaker(
+                "prod-heal",
+                window_minutes=win_m,
+                max_actions=max_mit,
+                action_types=("prod_mitigation",),
+                fingerprint=fingerprint,
+                max_per_fingerprint=1,
+                cooldown_minutes=cd_m,
+                now_utc=now_dt,
+                events_dir=local_edir,
+            ))
+        if base_ref and S.ref_exists(base_ref):
+            checks.append(S.eval_circuit_breaker(
+                "prod-heal",
+                window_minutes=win_m,
+                max_actions=max_mit,
+                action_types=("prod_mitigation",),
+                fingerprint=fingerprint,
+                max_per_fingerprint=1,
+                cooldown_minutes=cd_m,
+                now_utc=now_dt,
+                ref=base_ref,
+            ))
+        if not checks:
+            checks.append(S.eval_circuit_breaker(
+                "prod-heal",
+                window_minutes=win_m,
+                max_actions=max_mit,
+                action_types=("prod_mitigation",),
+                fingerprint=fingerprint,
+                max_per_fingerprint=1,
+                cooldown_minutes=cd_m,
+                now_utc=now_dt,
+                events_dir=local_edir,
+            ))
+
+    # Merge fail-closed: blocked if ANY source blocks.
+    merged = dict(checks[0])
+    for c in checks[1:]:
+        if not c["allowed"]:
+            merged["allowed"] = False
+        merged["breaker_open"] = merged["breaker_open"] or c["breaker_open"]
+        merged["window_count"] = max(merged["window_count"], c["window_count"])
+        merged["fingerprint_count"] = max(merged["fingerprint_count"], c["fingerprint_count"])
+        merged["fingerprint_exhausted"] = merged["fingerprint_exhausted"] or c["fingerprint_exhausted"]
+        merged["cooldown_active"] = merged["cooldown_active"] or c["cooldown_active"]
+        merged["cooldown_remaining_s"] = max(merged["cooldown_remaining_s"], c["cooldown_remaining_s"])
+        for br in c["blocked_reasons"]:
+            if br not in merged["blocked_reasons"]:
+                merged["blocked_reasons"].append(br)
+
+    # Also enforce optional per-action max_per_window.
+    act_cap = action_cfg.get("max_per_window")
+    if isinstance(act_cap, int) and act_cap > 0:
+        eff_dir = events_dir if events_dir is not None else (Path("verify/events") if Path("verify/events").is_dir() else None)
+        act_cnt = _count_action_in_window(action_name, win_m, now_dt=now_dt, base_ref=base_ref, events_dir=eff_dir)
+        if act_cnt >= act_cap:
+            merged["allowed"] = False
+            merged["breaker_open"] = True
+            merged["blocked_reasons"].append(f"action_window_cap ({action_name}: {act_cnt}/{act_cap} in {win_m}m)")
+    return merged
+
+
+def _build_safe_argv(action_cfg: dict, subs: dict[str, str]) -> tuple[list[str], str]:
+    raw_argv = action_cfg.get("argv")
+    if not isinstance(raw_argv, list) or not raw_argv:
+        return [], "argv adapter missing argv list"
+    bin_name = Path(str(raw_argv[0]).strip()).name.lower()
+    if bin_name in S._DISALLOWED_ARGV_BINS:
+        return [], f"shell interpreter '{bin_name}' forbidden"
+
+    allowed_keys = {"culprit_sha", "prev_sha", "feature_flag", "incident_id"}
+    out: list[str] = []
+    for raw_tok in raw_argv:
+        tok = str(raw_tok)
+        if S._SHELL_META_RE.search(tok):
+            return [], f"shell metacharacters forbidden in argv token"
+        def _rep(m: re.Match) -> str:
+            k = m.group(1)
+            if k not in allowed_keys:
+                raise ValueError(f"unsupported argv placeholder '{{{k}}}'")
+            val = str(subs.get(k) or "").strip()
+            if not val:
+                raise ValueError(f"missing value for required placeholder '{{{k}}}'")
+            if val.startswith("-") or not _SAFE_ARG_TOKEN_RE.fullmatch(val):
+                raise ValueError(f"unsafe placeholder value for '{{{k}}}'")
+            return val
+        try:
+            rendered = _PLACEHOLDER_RE.sub(_rep, tok)
+        except ValueError as exc:
+            return [], str(exc)
+        if "\x00" in rendered or S._SHELL_META_RE.search(rendered):
+            return [], "unsafe characters in rendered argv"
+        out.append(rendered)
+    return out, ""
+
+
+def _execute_mitigation_adapter(action_name: str, action_cfg: dict, correlated: dict) -> dict:
+    adapter = str(action_cfg.get("adapter") or "webhook").lower()
+    timeout_s = float(action_cfg.get("timeout_seconds") or 30)
+    subs = {
+        "culprit_sha": str(correlated.get("culprit_sha") or ""),
+        "prev_sha": str(correlated.get("prev_sha") or ""),
+        "feature_flag": str(correlated.get("feature_flag") or ""),
+        "incident_id": str(correlated.get("incident_id") or ""),
+    }
+
+    if adapter == "webhook":
+        url_env = str(action_cfg.get("url_env") or "").strip()
+        url = os.environ.get(url_env, "").strip() if url_env else ""
+        if not url:
+            url = str(action_cfg.get("url") or "").strip()
+        if not url:
+            return {"ok": False, "adapter": "webhook", "error": f"webhook URL unavailable (env '{url_env or 'unset'}' empty)"}
+        allow_loopback = bool(action_cfg.get("allow_loopback", False))
+        payload = {
+            "incident_id": subs["incident_id"],
+            "action": action_name,
+            "culprit_sha": subs["culprit_sha"],
+            "prev_sha": subs["prev_sha"],
+            "feature_flag": subs["feature_flag"],
+            "fingerprint": str(correlated.get("fingerprint") or ""),
+            "dry_run": False,
+        }
+        headers = {"Content-Type": "application/json"}
+        tok_env = str(action_cfg.get("token_env") or "").strip()
+        if tok_env:
+            tok = os.environ.get(tok_env, "").strip()
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+        body_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        resp = _http_request(url, method="POST", headers=headers, body_bytes=body_bytes, timeout=timeout_s, allow_loopback=allow_loopback)
+        ok_http = bool(resp["ok"] and not resp["ssrf_blocked"] and 200 <= int(resp["status_code"]) < 300)
+        return {
+            "ok": ok_http,
+            "adapter": "webhook",
+            "ssrf_blocked": bool(resp["ssrf_blocked"]),
+            "status_code": resp["status_code"],
+            "latency_ms": resp["latency_ms"],
+            "response_snippet": _clean_text(resp["body"][:300], max_len=300),
+            "error": "" if ok_http else (resp["error"] or f"webhook returned HTTP {resp['status_code']}"),
+        }
+
+    if adapter == "argv":
+        argv, a_err = _build_safe_argv(action_cfg, subs)
+        if a_err:
+            return {"ok": False, "adapter": "argv", "error": a_err}
+        scrubbed_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        for ev_k in action_cfg.get("env_vars") or []:
+            if ev_k in os.environ:
+                scrubbed_env[ev_k] = os.environ[ev_k]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                argv,
+                shell=False,
+                env=scrubbed_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            return {
+                "ok": proc.returncode == 0,
+                "adapter": "argv",
+                "rc": proc.returncode,
+                "latency_ms": latency_ms,
+                "stdout": _clean_text(proc.stdout[:400], max_len=400),
+                "stderr": _clean_text(proc.stderr[:400], max_len=400),
+                "error": "" if proc.returncode == 0 else f"argv exited {proc.returncode}",
+            }
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {"ok": False, "adapter": "argv", "error": _clean_text(str(exc), max_len=240)}
+
+    return {"ok": False, "adapter": adapter, "error": f"unsupported adapter '{adapter}'"}
+
+
+def _emit_mitigate_output(payload: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    if payload.get("escalation"):
+        print(payload["escalation"])
+    elif payload.get("owner_confirm_prompt"):
+        print(payload["owner_confirm_prompt"])
+    else:
+        print(
+            f"mitigate status={payload.get('status')} action={payload.get('action') or 'none'} "
+            f"executed={payload.get('executed')} post_verified={payload.get('post_verified')} "
+            f"reason={payload.get('reason') or 'ok'}"
+        )
+
+
+def cmd_mitigate(args) -> int:
+    pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
+    if pol_errs:
+        out = {"ok": False, "status": "invalid_policy", "source": pol_src, "errors": pol_errs}
+        print(json.dumps(out, indent=2) if args.json else f"ERROR: invalid heal-policy ({pol_src}): {'; '.join(pol_errs)}")
+        return EXIT_USAGE
+
+    pr_cfg = pol["prod_healing"]
+    mode = str(pr_cfg["mode"])
+    probes = list(pr_cfg.get("probes") or [])
+    execute = bool(args.execute)
+    events_dir = Path(args.events_dir) if args.events_dir else None
+    now_dt = _now_utc(args.now_epoch)
+
+    if execute and args.skip_post_verify and probes:
+        err = "--skip-post-verify is forbidden under --execute when prod_healing.probes are configured"
+        print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    corr, err = _load_or_correlate_input(args, pol, events_dir=events_dir, now_dt=now_dt, force_correlate=False)
+    if err or corr is None:
+        print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    inc_id = str(corr.get("incident_id") or "INC-unknown")
+    category = str(corr.get("category") or "PROD_UNKNOWN")
+    fp = str(corr.get("fingerprint") or "")
+    culprit_sha = str(corr.get("culprit_sha") or "")
+    prev_sha = str(corr.get("prev_sha") or "")
+    feature_flag = str(corr.get("feature_flag") or "")
+    project = _detect_project_name()
+    since_hhmm = _parse_ts(corr.get("started_at"), fallback=now_dt).strftime("%H:%M UTC")
+    service = str(corr.get("service") or project)
+    title = str(corr.get("title") or category)
+
+    action_name = (args.action or str(corr.get("recommended_action") or "")).strip()
+
+    # Gate 3 (unconditional): Security / data incidents NEVER auto-mutate.
+    if category == "PROD_SECURITY_OR_DATA":
+        esc = S.format_a2_escalation(
+            project,
+            f"{inc_id} security/data incident on {service}",
+            title,
+            "halted automatic mitigation (PROD_SECURITY_OR_DATA forbidden from auto-mutation)",
+            "immediate owner security/data incident response",
+            since_hhmm=since_hhmm,
+        )
+        if execute:
+            S.append_event(
+                "prod_escalation",
+                sha=culprit_sha,
+                ok=False,
+                rc=EXIT_ESCALATE,
+                reason="security_or_data_incident",
+                extra={"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
+                events_dir=events_dir,
+                shard="prod-heal",
+            )
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "security_or_data_incident",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_ESCALATE
+
+    # Never rollback healthy code on an external dependency failure.
+    if category == "PROD_EXTERNAL_DEP" and action_name == "rollback_release":
+        esc = S.format_a2_escalation(
+            project,
+            f"{inc_id} external dependency failure on {service}",
+            title,
+            "blocked code rollback because root cause is PROD_EXTERNAL_DEP",
+            "enable graceful degrade flag or coordinate with upstream vendor",
+            since_hhmm=since_hhmm,
+        )
+        if execute:
+            S.append_event(
+                "prod_escalation",
+                sha=culprit_sha,
+                ok=False,
+                rc=EXIT_ESCALATE,
+                reason="external_dep_no_rollback",
+                extra={"incident_id": inc_id, "category": category, "fingerprint": fp},
+                events_dir=events_dir,
+                shard="prod-heal",
+            )
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "external_dep_no_rollback",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_ESCALATE
+
+    # If no reversible action is recommended (escalate_a2 / none), emit A2 escalation.
+    if not action_name or action_name in ("escalate_a2", "escalate", "none"):
+        esc = S.format_a2_escalation(
+            project,
+            f"{inc_id} ({category}) on {service}",
+            title,
+            "correlated incident; no allowlisted reversible mitigation applies",
+            "owner triage and manual remediation decision",
+            since_hhmm=since_hhmm,
+        )
+        if execute:
+            S.append_event(
+                "prod_escalation",
+                sha=culprit_sha,
+                ok=False,
+                rc=EXIT_ESCALATE,
+                reason="no_reversible_action",
+                extra={"incident_id": inc_id, "category": category, "fingerprint": fp, "blocked_sha": culprit_sha},
+                events_dir=events_dir,
+                shard="prod-heal",
+            )
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "no_reversible_action",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name or "escalate_a2",
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_ESCALATE
+
+    # Gate 4: Strict allowlist check in policy["prod_healing"]["actions"].
+    actions_cfg = pr_cfg.get("actions") or {}
+    if action_name not in actions_cfg:
+        out = {
+            "ok": False,
+            "status": "rejected",
+            "reason": "action_not_allowlisted",
+            "mode": mode,
+            "incident_id": inc_id,
+            "action": action_name,
+            "allowlisted_actions": sorted(actions_cfg.keys()),
+            "executed": False,
+            "post_verified": False,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_USAGE
+
+    action_cfg = actions_cfg[action_name]
+    action_tier = str(action_cfg.get("tier") or "H2").upper()
+
+    # Gate 5: Migration safety guard (checked before H2/mode so unsafe rollbacks always escalate with exit 4).
+    migration_safe = corr.get("migration_safe")
+    migration_files = list(corr.get("migration_files") or [])
+    if action_cfg.get("require_migration_safe"):
+        if migration_safe is None and culprit_sha:
+            migration_safe, migration_files = check_migration_safety(
+                prev_sha, culprit_sha, list(pr_cfg.get("migration_paths") or []),
+                fallback_files=list(corr.get("culprit_files") or []),
+                rollback_safe_override=bool(corr.get("rollback_safe") is True),
+            )
+        if migration_safe is False:
+            esc = S.format_a2_escalation(
+                project,
+                f"{inc_id} migration-unsafe rollback blocked on {service}",
+                f"{title} (touches {', '.join(migration_files) or 'migration_paths'})",
+                f"refused automatic {action_name} for {culprit_sha[:12] or 'culprit'} because migration_safe=false",
+                "approve manual forward-fix or verified reversible DB rollback",
+                since_hhmm=since_hhmm,
+            )
+            if execute:
+                S.append_event(
+                    "prod_escalation",
+                    sha=culprit_sha,
+                    ok=False,
+                    rc=EXIT_ESCALATE,
+                    reason="migration_unsafe_rollback_blocked",
+                    extra={
+                        "incident_id": inc_id,
+                        "action": action_name,
+                        "fingerprint": fp,
+                        "blocked_sha": culprit_sha,
+                        "migration_files": migration_files,
+                    },
+                    events_dir=events_dir,
+                    shard="prod-heal",
+                )
+            out = {
+                "ok": False,
+                "status": "escalated",
+                "reason": "migration_unsafe_rollback_blocked",
+                "mode": mode,
+                "incident_id": inc_id,
+                "category": category,
+                "action": action_name,
+                "tier": action_tier,
+                "migration_safe": False,
+                "migration_files": migration_files,
+                "executed": False,
+                "post_verified": False,
+                "escalation": esc,
+            }
+            _emit_mitigate_output(out, args.json)
+            return EXIT_ESCALATE
+
+    # Gate 2: Check prod_healing.mode & action tier.
+    if mode == "observe":
+        out = {
+            "ok": not execute,
+            "status": "blocked" if execute else "observe_only",
+            "reason": "mode_observe",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_BLOCKED if execute else EXIT_OK
+
+    if mode == "owner-confirm":
+        prompt_line = _clean_text(
+            f"[OWNER-CONFIRM] {project}: approve '{action_name}' ({action_tier}) for {inc_id} "
+            f"(service={service}, culprit={culprit_sha[:12] or 'none'}, flag={feature_flag or 'none'})?",
+            max_len=300,
+        )
+        out = {
+            "ok": False,
+            "status": "needs_owner_confirm",
+            "reason": "mode_owner_confirm",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+            "owner_confirm_prompt": prompt_line,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_BLOCKED
+
+    # mode == "mitigate-reversible"
+    if action_tier == "H0":
+        out = {
+            "ok": True,
+            "status": "observe_only",
+            "reason": "observe_only",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_OK
+
+    if action_tier != "H1":
+        prompt_line = _clean_text(
+            f"[OWNER-CONFIRM] {project}: {action_name} is tier {action_tier} (not auto-mitigable H1) for {inc_id} "
+            f"(service={service}, culprit={culprit_sha[:12] or 'none'}). Approve execution?",
+            max_len=300,
+        )
+        out = {
+            "ok": False,
+            "status": "needs_owner_confirm",
+            "reason": "needs_owner_confirm",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "executed": False,
+            "post_verified": False,
+            "owner_confirm_prompt": prompt_line,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_BLOCKED
+
+    # Gate 6: Sliding-window circuit breaker, per-fingerprint cap (1), cooldown, and per-action window cap.
+    cb = _eval_prod_breaker_fail_closed(
+        pr_cfg,
+        fingerprint=fp,
+        action_name=action_name,
+        action_cfg=action_cfg,
+        now_dt=now_dt,
+        base_ref=args.base,
+        events_dir=events_dir,
+    )
+    if not cb["allowed"]:
+        reasons_s = "; ".join(cb["blocked_reasons"])
+        esc = S.format_a2_escalation(
+            project,
+            f"{inc_id} mitigation blocked by circuit breaker/cooldown on {service}",
+            f"{title} ({reasons_s})",
+            f"halted {action_name} without mutating production",
+            "owner review of repeated incidents before further mitigations",
+            since_hhmm=since_hhmm,
+        )
+        if execute:
+            S.append_event(
+                "prod_escalation",
+                sha=culprit_sha,
+                ok=False,
+                rc=EXIT_BLOCKED,
+                reason=reasons_s,
+                extra={"incident_id": inc_id, "action": action_name, "fingerprint": fp, "blocked_sha": culprit_sha},
+                events_dir=events_dir,
+                shard="prod-heal",
+            )
+        out = {
+            "ok": False,
+            "status": "breaker_blocked",
+            "reason": reasons_s,
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "breaker": cb,
+            "executed": False,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_BLOCKED
+
+    # Dry-run exit (zero side effects).
+    if not execute:
+        out = {
+            "ok": True,
+            "status": "dry_run",
+            "reason": "would_execute",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "adapter": action_cfg.get("adapter"),
+            "culprit_sha": culprit_sha,
+            "prev_sha": prev_sha,
+            "feature_flag": feature_flag,
+            "fingerprint": fp,
+            "breaker": cb,
+            "executed": False,
+            "would_execute": True,
+            "post_verified": False,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_OK
+
+    # Gate 7: Execute allowlisted H1 adapter.
+    adapter_res = _execute_mitigation_adapter(action_name, action_cfg, corr)
+    if not adapter_res.get("ok"):
+        fail_reason = _clean_text(adapter_res.get("error") or "adapter execution failed", max_len=240)
+        esc = S.format_a2_escalation(
+            project,
+            f"{inc_id} mitigation adapter '{action_name}' failed on {service}",
+            f"{title} ({fail_reason})",
+            f"attempted {action_name} once; halted without retry",
+            "owner manual mitigation and adapter diagnosis",
+            since_hhmm=since_hhmm,
+        )
+        S.append_event(
+            "prod_mitigation",
+            sha=culprit_sha,
+            ok=False,
+            rc=EXIT_ESCALATE,
+            reason=fail_reason,
+            extra={
+                "incident_id": inc_id,
+                "action": action_name,
+                "fingerprint": fp,
+                "blocked_sha": culprit_sha,
+                "prev_sha": prev_sha,
+                "feature_flag": feature_flag,
+                "post_verified": False,
+            },
+            events_dir=events_dir,
+            shard="prod-heal",
+        )
+        S.append_event(
+            "prod_escalation",
+            sha=culprit_sha,
+            ok=False,
+            rc=EXIT_ESCALATE,
+            reason=f"adapter_failed: {fail_reason}",
+            extra={"incident_id": inc_id, "action": action_name, "fingerprint": fp, "blocked_sha": culprit_sha},
+            events_dir=events_dir,
+            shard="prod-heal",
+        )
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "adapter_failed",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "adapter_result": adapter_res,
+            "executed": True,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_ESCALATE
+
+    # Post-mitigation SLO verification.
+    post_probe_results: list[dict] = []
+    post_verified = False
+    post_failed = False
+
+    if probes and not args.skip_post_verify:
+        wait_s = int(pr_cfg.get("post_verify_seconds", 120))
+        if args.post_verify_seconds is not None:
+            wait_s = max(0, int(args.post_verify_seconds))
+        if wait_s > 0:
+            time.sleep(wait_s)
+        for pb in probes:
+            pr = run_single_probe(pb)
+            post_probe_results.append(pr)
+        if all(r["ok"] and not r["ssrf_blocked"] for r in post_probe_results):
+            post_verified = True
+        else:
+            post_failed = True
+
+    if post_failed:
+        failed_summary = "; ".join(
+            f"{r['name']}: {r['error']}" for r in post_probe_results if not r["ok"]
+        )
+        esc = S.format_a2_escalation(
+            project,
+            f"{inc_id} post-mitigation SLO verification failed on {service}",
+            f"{title} (probes still failing: {failed_summary})",
+            f"executed {action_name} once; post-verify failed; stopped without chaining further guesses",
+            "immediate owner intervention and incident command",
+            since_hhmm=since_hhmm,
+        )
+        S.append_event(
+            "prod_mitigation",
+            sha=culprit_sha,
+            ok=False,
+            rc=EXIT_ESCALATE,
+            reason="post_verify_failed",
+            extra={
+                "incident_id": inc_id,
+                "action": action_name,
+                "fingerprint": fp,
+                "blocked_sha": culprit_sha,
+                "prev_sha": prev_sha,
+                "feature_flag": feature_flag,
+                "post_verified": False,
+            },
+            events_dir=events_dir,
+            shard="prod-heal",
+        )
+        S.append_event(
+            "prod_escalation",
+            sha=culprit_sha,
+            ok=False,
+            rc=EXIT_ESCALATE,
+            reason=f"post_verify_failed: {failed_summary}",
+            extra={"incident_id": inc_id, "action": action_name, "fingerprint": fp, "blocked_sha": culprit_sha},
+            events_dir=events_dir,
+            shard="prod-heal",
+        )
+        out = {
+            "ok": False,
+            "status": "escalated",
+            "reason": "post_verify_failed",
+            "mode": mode,
+            "incident_id": inc_id,
+            "category": category,
+            "action": action_name,
+            "tier": action_tier,
+            "adapter_result": adapter_res,
+            "post_verify_probes": post_probe_results,
+            "executed": True,
+            "post_verified": False,
+            "escalation": esc,
+        }
+        _emit_mitigate_output(out, args.json)
+        return EXIT_ESCALATE
+
+    # Mitigation succeeded (and post-verified if probes configured).
+    ev = S.append_event(
+        "prod_mitigation",
+        sha=culprit_sha,
+        ok=True,
+        rc=EXIT_OK,
+        reason=f"mitigated via {action_name}",
+        extra={
+            "incident_id": inc_id,
+            "action": action_name,
+            "fingerprint": fp,
+            "blocked_sha": culprit_sha,
+            "prev_sha": prev_sha,
+            "feature_flag": feature_flag,
+            "post_verified": post_verified,
+        },
+        events_dir=events_dir,
+        shard="prod-heal",
+    )
+    out = {
+        "ok": True,
+        "status": "mitigated",
+        "reason": f"mitigated via {action_name}",
+        "mode": mode,
+        "incident_id": inc_id,
+        "category": category,
+        "action": action_name,
+        "tier": action_tier,
+        "culprit_sha": culprit_sha,
+        "blocked_sha": culprit_sha,
+        "prev_sha": prev_sha,
+        "feature_flag": feature_flag,
+        "fingerprint": fp,
+        "adapter_result": adapter_res,
+        "post_verify_probes": post_probe_results,
+        "executed": True,
+        "post_verified": post_verified,
+        "event_id": (ev or {}).get("id", ""),
+    }
+    _emit_mitigate_output(out, args.json)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 5: close-loop
+# ---------------------------------------------------------------------------
+
+def _append_jsonl_locked(target: Path, record: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line_bytes = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        view = memoryview(line_bytes)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write appending jsonl")
+            written += n
+        os.fsync(fd)
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def cmd_close_loop(args) -> int:
+    pol, pol_errs, pol_src = _load_policy_checked(base_ref=args.base)
+    if pol_errs:
+        out = {"ok": False, "status": "invalid_policy", "source": pol_src, "errors": pol_errs}
+        print(json.dumps(out, indent=2) if args.json else f"ERROR: invalid heal-policy ({pol_src}): {'; '.join(pol_errs)}")
+        return EXIT_USAGE
+
+    events_dir = Path(args.events_dir) if args.events_dir else None
+    now_dt = _now_utc(args.now_epoch)
+    corr, err = _load_or_correlate_input(args, pol, events_dir=events_dir, now_dt=now_dt, force_correlate=False)
+    if err or corr is None:
+        print(json.dumps({"ok": False, "error": err}, indent=2) if args.json else f"ERROR: {err}", file=sys.stderr)
+        return EXIT_USAGE
+
+    raw_id = str(corr.get("incident_id") or "")
+    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_id).strip(".-")
+    if not safe_id:
+        safe_id = _make_incident_id(str(corr.get("started_at") or ""), str(corr.get("fingerprint") or "00000000"))
+    if not safe_id.startswith("INC-"):
+        safe_id = f"INC-{safe_id}"
+
+    dossier_dir = Path(args.dossier_dir)
+    dossier_path = dossier_dir / f"{safe_id}.md"
+    lessons_dir = Path(args.lessons_dir)
+    lesson_path = lessons_dir / "prod-heal.jsonl"
+    write_lesson = not bool(args.no_lesson)
+    execute = bool(args.execute)
+
+    if not execute:
+        out = {
+            "ok": True,
+            "status": "dry_run",
+            "executed": False,
+            "incident_id": safe_id,
+            "dossier_path": dossier_path.as_posix(),
+            "events_dir": (events_dir or Path("verify/events")).as_posix(),
+            "lesson_path": lesson_path.as_posix() if write_lesson else "",
+            "blocked_sha": str(corr.get("culprit_sha") or ""),
+        }
+        print(json.dumps(out, indent=2, sort_keys=True) if args.json else f"close-loop dry-run: would write {dossier_path} + prod_incident_opened event")
+        return EXIT_OK
+
+    # 1. Write redacted, framed Incident Dossier.
+    dossier_md = render_incident_dossier(corr)
+    w_err = _safe_write_output_file(dossier_path, dossier_md)
+    if w_err:
+        print(json.dumps({"ok": False, "error": w_err}, indent=2) if args.json else f"ERROR: {w_err}", file=sys.stderr)
+        return EXIT_FAIL
+
+    # 2. Append prod_incident_opened event with blocked_sha (triggers smort-triage Trigger #7 P0 synthesis).
+    culprit_sha = str(corr.get("culprit_sha") or "")
+    prev_sha = str(corr.get("prev_sha") or "")
+    fp = str(corr.get("fingerprint") or "")
+    category = str(corr.get("category") or "PROD_UNKNOWN")
+    severity = str(corr.get("severity") or "critical")
+    service = str(corr.get("service") or "unknown")
+    title = _clean_text(corr.get("title") or safe_id, max_len=240)
+    ev = S.append_event(
+        "prod_incident_opened",
+        sha=culprit_sha,
+        ok=False,
+        rc=EXIT_FAIL,
+        reason=title,
+        ref=dossier_path.as_posix(),
+        extra={
+            "incident_id": safe_id,
+            "category": category,
+            "severity": severity,
+            "service": service,
+            "endpoint": str(corr.get("endpoint") or ""),
+            "error_class": str(corr.get("error_class") or ""),
+            "fingerprint": fp,
+            "blocked_sha": culprit_sha,
+            "prev_sha": prev_sha,
+            "feature_flag": str(corr.get("feature_flag") or ""),
+            "constituents": list(corr.get("constituents") or []),
+            "matched_files": list(corr.get("matched_files") or []),
+            "culprit_files": list(corr.get("culprit_files") or []),
+            "migration_safe": bool(corr.get("migration_safe", True)),
+            "migration_files": list(corr.get("migration_files") or []),
+            "recommended_action": str(corr.get("recommended_action") or ""),
+            "dossier": dossier_path.as_posix(),
+        },
+        events_dir=events_dir,
+        shard="prod-heal",
+    )
+
+    # 3. Append lessons-reflect-compatible dead_end trap entry to verify/lessons/prod-heal.jsonl.
+    lesson_rec = None
+    if write_lesson:
+        if lesson_path.is_symlink():
+            err_l = f"refusing to write symlink lesson file: {lesson_path}"
+            print(json.dumps({"ok": False, "error": err_l}, indent=2) if args.json else f"ERROR: {err_l}", file=sys.stderr)
+            return EXIT_FAIL
+        now_iso = _iso_utc(now_dt)
+        topic = _clean_text(f"prod-incident/{service}/{category.lower()}", max_len=100)
+        note = _clean_text(f"{safe_id} ({category}): {title} [fp={fp}]", max_len=260)
+        correction = _clean_text(
+            f"Fix root cause for {safe_id} (culprit={culprit_sha[:12] or 'unknown'}, action={corr.get('recommended_action') or 'manual'}) and add regression test before re-deploy.",
+            max_len=260,
+        )
+        file_fps: dict[str, str] = {}
+        cwd_root = Path.cwd().resolve()
+        for rel in list(corr.get("matched_files") or []) + list(corr.get("culprit_files") or []):
+            safe_p = S.safe_repo_path(rel, root=cwd_root)
+            if safe_p is not None and safe_p.is_file():
+                r_key = safe_p.relative_to(cwd_root).as_posix()
+                if r_key not in file_fps:
+                    file_fps[r_key] = hashlib.sha256(safe_p.read_bytes()).hexdigest()
+        lesson_rec = {
+            "id": hashlib.sha256(f"{topic}\0dead_end\0{note}".encode("utf-8")).hexdigest()[:16],
+            "ts": now_iso,
+            "created_at": now_iso,
+            "valid_from": now_iso,
+            "valid_until": "",
+            "human": False,
+            "topic": topic,
+            "outcome": "dead_end",
+            "note": note,
+            "correction": correction,
+            "task": "",
+            "agent": "smort-prod-heal",
+            "code_fingerprint": file_fps,
+        }
+        try:
+            _append_jsonl_locked(lesson_path, lesson_rec)
+        except OSError as exc:
+            err_l = f"failed to append lesson {lesson_path}: {exc}"
+            print(json.dumps({"ok": False, "error": err_l}, indent=2) if args.json else f"ERROR: {err_l}", file=sys.stderr)
+            return EXIT_FAIL
+
+    out = {
+        "ok": True,
+        "status": "closed_loop",
+        "executed": True,
+        "incident_id": safe_id,
+        "dossier_path": dossier_path.as_posix(),
+        "event_id": (ev or {}).get("id", ""),
+        "blocked_sha": culprit_sha,
+        "lesson_path": lesson_path.as_posix() if lesson_rec else "",
+        "lesson_id": lesson_rec["id"] if lesson_rec else "",
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"close-loop ok: dossier={dossier_path} event={out['event_id']} lesson={out['lesson_id'] or 'skipped'}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 6: status
+# ---------------------------------------------------------------------------
+
+def cmd_status(args) -> int:
+    events_dir = Path(args.events_dir) if args.events_dir else None
+    summary = S.summarize_heal_state(base_ref=args.base, events_dir=events_dir, since_days=args.since_days)
+    pol, pol_errs, _ = _load_policy_checked(base_ref=args.base)
+    pr_cfg = pol["prod_healing"]
+    opened_evs = S.load_events(
+        event_type="prod_incident_opened",
+        since_days=args.since_days,
+        ref=("" if events_dir is not None else args.base),
+        include_local_log=False,
+        events_dir=events_dir,
+    )
+    out = {
+        "schema_version": 1,
+        "ok": not pol_errs,
+        "policy_source": summary["policy_source"],
+        "policy_errors": summary["policy_errors"],
+        "prod_mode": summary["prod_mode"],
+        "prod_mitigations": summary["prod_mitigations"],
+        "prod_escalations": summary["prod_escalations"],
+        "prod_incidents_opened": len(opened_evs),
+        "prod_breaker_open": summary["prod_breaker_open"],
+        "prod_cooldown_active": summary["prod_cooldown_active"],
+        "breaker_config": pr_cfg["breaker"],
+        "cooldown_minutes": pr_cfg["cooldown_minutes"],
+        "configured_probes": len(pr_cfg.get("probes") or []),
+        "configured_actions": sorted((pr_cfg.get("actions") or {}).keys()),
+        "blocked_shas": summary["blocked_shas"],
+        "incidents": summary["incidents"],
+    }
+
+    rc = EXIT_USAGE if pol_errs else EXIT_OK
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    elif args.compact:
+        print(
+            f"prod_mode={out['prod_mode']} mitigations={out['prod_mitigations']} escalations={out['prod_escalations']} "
+            f"breaker_open={out['prod_breaker_open']} cooldown={out['prod_cooldown_active']} "
+            f"blocked_shas={len(out['blocked_shas'])} incidents={len(out['incidents'])}"
+        )
+    else:
+        print(f"Prod Self-Healing Status (policy={out['policy_source']})")
+        if pol_errs:
+            print(f"  policy_errors: {'; '.join(pol_errs)}")
+        print(f"  mode:          {out['prod_mode']}")
+        print(f"  mitigations:   {out['prod_mitigations']} (breaker_open={out['prod_breaker_open']}, cooldown_active={out['prod_cooldown_active']})")
+        print(f"  escalations:   {out['prod_escalations']}")
+        print(f"  opened:        {out['prod_incidents_opened']}")
+        print(f"  probes/actions:{out['configured_probes']} probes, {len(out['configured_actions'])} actions ({', '.join(out['configured_actions']) or 'none'})")
+        print(f"  blocked_shas:  {', '.join(out['blocked_shas']) or 'none'}")
+        print(f"  dossiers:      {', '.join(out['incidents']) or 'none'}")
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="smort-prod-heal",
+        description="Zero-dependency, zero-trust Self-Healing Production engine for smort.",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # 1. probe
+    p_pr = sub.add_parser("probe", help="Run SSRF-guarded HTTP/JSON synthetic probes with quorum tracking")
+    p_pr.add_argument("--base", default="", help="Authoritative git ref for verify/heal-policy.json")
+    p_pr.add_argument("--url", default="", help="Single ad-hoc probe URL")
+    p_pr.add_argument("--name", default="adhoc", help="Probe name when using --url")
+    p_pr.add_argument("--token-env", default="", help="Env var name holding optional Bearer token")
+    p_pr.add_argument("--expect-status", type=int, default=200, help="Expected HTTP status code for --url")
+    p_pr.add_argument("--expect-json-key", default="", help="Optional JSON dot-key assertion for --url")
+    p_pr.add_argument("--expect-json-value", default=None, help="Optional expected JSON value for --expect-json-key")
+    p_pr.add_argument("--max-latency-ms", type=int, default=5000, help="Max allowed latency in ms for --url")
+    p_pr.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds for --url")
+    p_pr.add_argument("--allow-loopback", action="store_true", help="Allow loopback target (127.0.0.1/::1) for --url; IMDS remains blocked")
+    p_pr.add_argument("--probes-json", default="", help="Path (or '-') to JSON probe config list/object")
+    p_pr.add_argument("--state-file", default="verify/logs/prod-probe-state.json", help="Persistent probe quorum state file")
+    p_pr.add_argument("--quorum-failures", type=int, default=None, help="Override quorum consecutive_failures")
+    p_pr.add_argument("--quorum-duration", type=int, default=None, help="Override quorum min_duration_seconds")
+    p_pr.add_argument("--now-epoch", type=float, default=None, help="Deterministic UTC epoch seconds for testing")
+    p_pr.add_argument("--service", default="", help="Service name for synthesized incident")
+    p_pr.add_argument("--environment", default="production", help="Environment name for synthesized incident")
+    p_pr.add_argument("--out", default="", help="Write normalized smort-incident-v1 JSON here when quorum met")
+    p_pr.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # 2. ingest
+    p_in = sub.add_parser("ingest", help="Normalize alert JSON into canonical smort-incident-v1")
+    p_in.add_argument("--alert-json", required=True, help="Path to alert JSON file, or '-' for stdin")
+    p_in.add_argument("--provider", default="auto", choices=VALID_PROVIDERS, help="Alert provider format (default: auto)")
+    p_in.add_argument("--out", default="", help="Optional output file path for smort-incident-v1 JSON")
+    p_in.add_argument("--now-epoch", type=float, default=None, help="Deterministic UTC epoch seconds")
+    p_in.add_argument("--json", action="store_true", help="Output JSON (default)")
+    p_in.add_argument("--compact", action="store_true", help="Output single-line summary")
+
+    # 3. correlate
+    p_co = sub.add_parser("correlate", help="Correlate incident against deploys/commits, constituents, flags & migration guard")
+    p_co.add_argument("--incident", default="", help="Path (or '-') to smort-incident-v1 JSON")
+    p_co.add_argument("--alert-json", default="", help="Path (or '-') to raw alert JSON (normalized automatically)")
+    p_co.add_argument("--provider", default="auto", choices=VALID_PROVIDERS, help="Provider when using --alert-json")
+    p_co.add_argument("--base", default="", help="Git ref for commit history & heal-policy (default: HEAD / local)")
+    p_co.add_argument("--events-dir", default="", help="Optional events directory (default: verify/events)")
+    p_co.add_argument("--out", default="", help="Write correlated incident JSON to path")
+    p_co.add_argument("--out-dossier", default="", help="Write redacted Markdown Incident Dossier to path")
+    p_co.add_argument("--write-dossier", action="store_true", help="Write dossier to verify/incidents/<INC-id>.md")
+    p_co.add_argument("--now-epoch", type=float, default=None, help="Deterministic UTC epoch seconds")
+    p_co.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # 4. mitigate
+    p_mi = sub.add_parser("mitigate", help="Fail-closed production mitigation executor with post-verify SLO check")
+    p_mi.add_argument("--incident", default="", help="Path (or '-') to correlated smort-incident-v1 JSON")
+    p_mi.add_argument("--alert-json", default="", help="Path (or '-') to raw alert JSON (auto-ingested & correlated)")
+    p_mi.add_argument("--provider", default="auto", choices=VALID_PROVIDERS, help="Provider when using --alert-json")
+    p_mi.add_argument("--action", default="", help="Optional explicit action override (must be in policy allowlist)")
+    p_mi.add_argument("--base", default="", help="Authoritative git ref for verify/heal-policy.json")
+    p_mi.add_argument("--events-dir", default="", help="Optional events directory (default: verify/events)")
+    mode_grp = p_mi.add_mutually_exclusive_group()
+    mode_grp.add_argument("--dry-run", action="store_true", help="Evaluate gates without executing (default)")
+    mode_grp.add_argument("--execute", action="store_true", help="Execute allowlisted H1 mitigation and post-verify")
+    p_mi.add_argument("--skip-post-verify", action="store_true", help="Skip post-verify (allowed only in dry-run or when probes empty)")
+    p_mi.add_argument("--post-verify-seconds", type=int, default=None, help="Override post-verify wait seconds")
+    p_mi.add_argument("--now-epoch", type=float, default=None, help="Deterministic UTC epoch seconds")
+    p_mi.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # 5. close-loop
+    p_cl = sub.add_parser("close-loop", help="Write redacted Incident Dossier, prod_incident_opened event & lesson trap")
+    p_cl.add_argument("--incident", default="", help="Path (or '-') to correlated incident JSON")
+    p_cl.add_argument("--alert-json", default="", help="Path (or '-') to raw alert JSON")
+    p_cl.add_argument("--provider", default="auto", choices=VALID_PROVIDERS, help="Provider when using --alert-json")
+    p_cl.add_argument("--base", default="", help="Optional git ref for policy/correlation")
+    p_cl.add_argument("--dossier-dir", default="verify/incidents", help="Directory for INC-*.md dossiers")
+    p_cl.add_argument("--events-dir", default="", help="Optional events directory (default: verify/events)")
+    p_cl.add_argument("--lessons-dir", default="verify/lessons", help="Directory for lessons-reflect shards")
+    p_cl.add_argument("--no-lesson", action="store_true", help="Skip writing trap entry to verify/lessons/prod-heal.jsonl")
+    cl_grp = p_cl.add_mutually_exclusive_group()
+    cl_grp.add_argument("--dry-run", action="store_true", help="Preview outputs without writing (default)")
+    cl_grp.add_argument("--execute", action="store_true", help="Write dossier, event, and lesson trap")
+    p_cl.add_argument("--now-epoch", type=float, default=None, help="Deterministic UTC epoch seconds")
+    p_cl.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # 6. status
+    p_st = sub.add_parser("status", help="Summarize prod healing mode, mitigations, breakers, blocked SHAs & dossiers")
+    p_st.add_argument("--base", default="", help="Optional git ref for heal-policy/events")
+    p_st.add_argument("--events-dir", default="", help="Optional events directory")
+    p_st.add_argument("--since-days", type=float, default=7.0, help="Lookback window in days (default: 7)")
+    p_st.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_st.add_argument("--compact", action="store_true", help="Single-line compact summary")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    dispatch = {
+        "probe": cmd_probe,
+        "ingest": cmd_ingest,
+        "correlate": cmd_correlate,
+        "mitigate": cmd_mitigate,
+        "close-loop": cmd_close_loop,
+        "status": cmd_status,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

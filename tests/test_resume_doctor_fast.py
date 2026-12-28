@@ -150,8 +150,8 @@ def test_static_invariants() -> None:
                 assert top in allowed, f"Disallowed from-import {node.module!r} in {path.name}"
 
     doc_txt = DOCTOR_SRC.read_text(encoding="utf-8")
-    assert "29 shipped scripts/lib" in doc_txt, "smort-doctor docstring missing updated '29 shipped scripts/lib'"
-    assert "24 shipped scripts" not in doc_txt, "Stale '24 shipped scripts' still in smort-doctor docstring"
+    assert "31 shipped scripts/lib" in doc_txt, "smort-doctor docstring missing updated '31 shipped scripts/lib'"
+    assert "29 shipped scripts/lib" not in doc_txt, "Stale '29 shipped scripts/lib' still in smort-doctor docstring"
     print("PASS: static invariants (AST stdlib-only, dont_write_bytecode, lstrip/tilde guards, doctor docstring)")
 
 
