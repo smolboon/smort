@@ -1575,32 +1575,11 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
 # ---------------------------------------------------------------------------
 # Wave 2 Core: Multi-Axis Hubs, Tarjan Articulation/Bridges, Surprises, Path, Explain
 # ---------------------------------------------------------------------------
-def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
-    """Multi-axis structural analysis: fan-in hubs, fan-out orchestrators, O(V+E) Tarjan articulation points
-    & bridges, surprising cross-community/layer edges, and orphan files."""
-    code_nodes = {
-        r["id"]: {"path": r["path"], "community": r["community_id"], "meta": json.loads(r["meta_json"] or "{}")}
-        for r in conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code'").fetchall()
-    }
-    in_deg: dict[str, set[str]] = defaultdict(set)
-    out_deg: dict[str, set[str]] = defaultdict(set)
-    undir: dict[str, set[str]] = defaultdict(set)
-    directed_edges: list[tuple[str, str, str, str]] = []
-
-    for e in conn.execute("SELECT src, dst, rel, confidence FROM edges WHERE rel = 'imports'").fetchall():
-        u, v = e["src"], e["dst"]
-        if u in code_nodes and v in code_nodes and u != v:
-            in_deg[v].add(u)
-            out_deg[u].add(v)
-            undir[u].add(v)
-            undir[v].add(u)
-            directed_edges.append((u, v, e["rel"], e["confidence"]))
-
-    fan_in = sorted(((code_nodes[u]["path"], len(s)) for u, s in in_deg.items()), key=lambda x: (-x[1], x[0]))
-    fan_out = sorted(((code_nodes[u]["path"], len(s)) for u, s in out_deg.items()), key=lambda x: (-x[1], x[0]))
-    orphans = sorted(code_nodes[u]["path"] for u in code_nodes if not in_deg.get(u) and not out_deg.get(u))
-
-    # Iterative O(V+E) Tarjan articulation points & bridges
+def _tarjan_articulation_and_bridges(
+    code_node_paths: dict[str, str],
+    undir: dict[str, set[str]],
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """Iterative O(V+E) Tarjan articulation points (node IDs) & bridge edges (sorted path pairs)."""
     disc: dict[str, int] = {}
     low: dict[str, int] = {}
     parent: dict[str, str | None] = {}
@@ -1608,7 +1587,7 @@ def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
     bridges: list[tuple[str, str]] = []
     timer = 0
 
-    for root_u in sorted(code_nodes):
+    for root_u in sorted(code_node_paths):
         if root_u in disc:
             continue
         disc[root_u] = low[root_u] = timer
@@ -1640,10 +1619,41 @@ def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
                     if p_u != root_u and low[u] >= disc[p_u]:
                         art_pts.add(p_u)
                     if low[u] > disc[p_u]:
-                        a, b = sorted((code_nodes[p_u]["path"], code_nodes[u]["path"]))
+                        a, b = sorted((code_node_paths[p_u], code_node_paths[u]))
                         bridges.append((a, b))
         if root_children > 1:
             art_pts.add(root_u)
+    return art_pts, bridges
+
+
+def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
+    """Multi-axis structural analysis: fan-in hubs, fan-out orchestrators, O(V+E) Tarjan articulation points
+    & bridges, surprising cross-community/layer edges, and orphan files."""
+    code_nodes = {
+        r["id"]: {"path": r["path"], "community": r["community_id"], "meta": json.loads(r["meta_json"] or "{}")}
+        for r in conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code'").fetchall()
+    }
+    in_deg: dict[str, set[str]] = defaultdict(set)
+    out_deg: dict[str, set[str]] = defaultdict(set)
+    undir: dict[str, set[str]] = defaultdict(set)
+    directed_edges: list[tuple[str, str, str, str]] = []
+
+    for e in conn.execute("SELECT src, dst, rel, confidence FROM edges WHERE rel = 'imports'").fetchall():
+        u, v = e["src"], e["dst"]
+        if u in code_nodes and v in code_nodes and u != v:
+            in_deg[v].add(u)
+            out_deg[u].add(v)
+            undir[u].add(v)
+            undir[v].add(u)
+            directed_edges.append((u, v, e["rel"], e["confidence"]))
+
+    fan_in = sorted(((code_nodes[u]["path"], len(s)) for u, s in in_deg.items()), key=lambda x: (-x[1], x[0]))
+    fan_out = sorted(((code_nodes[u]["path"], len(s)) for u, s in out_deg.items()), key=lambda x: (-x[1], x[0]))
+    orphans = sorted(code_nodes[u]["path"] for u in code_nodes if not in_deg.get(u) and not out_deg.get(u))
+
+    # Iterative O(V+E) Tarjan articulation points & bridges
+    code_node_paths = {nid: info["path"] for nid, info in code_nodes.items()}
+    art_pts, bridges = _tarjan_articulation_and_bridges(code_node_paths, undir)
 
     # Surprising edges: cross-community or cross-constituent with low Jaccard neighborhood overlap
     surprises: list[dict] = []
@@ -2243,6 +2253,407 @@ def explain_target(
         "downstream": downstream[:25],
         **ctx,
         "incidents": incidents_out,
+    }
+
+
+_CLOSED_FINDING_STATUSES = frozenset({"closed", "resolved", "fixed", "done", "wontfix", "dismissed"})
+_HIGH_FINDING_SEV_RE = re.compile(r"\b(?:P0|P1|SEV0|SEV1)\b", re.I)
+_P0_INCIDENT_SEVERITIES = frozenset({"p0", "sev0", "critical"})
+_HIGH_FINDING_SEVERITIES = frozenset({"P0", "P1", "SEV0", "SEV1", "CRITICAL"})
+
+
+def _load_a1_sensitive_tokens(root_dir: Path, base_ref: str = "") -> list[str]:
+    """Load A1 sensitive path tokens for root_dir (strictly additive over base_ref/defaults + env)."""
+    try:
+        root_res = root_dir.resolve()
+        cwd_res = Path.cwd().resolve()
+    except OSError:
+        root_res, cwd_res = root_dir, Path.cwd()
+    if root_res == cwd_res:
+        return S.load_a1_sensitive_paths(base_ref=base_ref)
+
+    parse_fn = getattr(S, "_parse_a1_sens_from_text", None)
+    base_vals: list[str] = []
+    if base_ref and parse_fn is not None:
+        for fn in ("AGENTS.md", "PROGRAM.md"):
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(root_res), "show", f"{base_ref}:{fn}"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if res.returncode == 0 and res.stdout:
+                    base_vals.extend(parse_fn(res.stdout))
+            except (OSError, subprocess.SubprocessError):
+                continue
+    local_vals: list[str] = []
+    if parse_fn is not None:
+        for fn in ("AGENTS.md", "PROGRAM.md"):
+            doc = root_res / fn
+            if doc.is_file() and not doc.is_symlink():
+                with contextlib.suppress(OSError):
+                    local_vals.extend(parse_fn(doc.read_text(encoding="utf-8", errors="replace")))
+    if base_ref:
+        vals = list(base_vals) if base_vals else list(S.A1_SENSITIVE_DEFAULT)
+        vals.extend(local_vals)
+    else:
+        vals = list(local_vals) if local_vals else list(S.A1_SENSITIVE_DEFAULT)
+    env_val = os.environ.get("A1_SENSITIVE_PATHS", "")
+    if env_val and "{{" not in env_val:
+        vals.extend(x.strip() for x in env_val.split(",") if x.strip() and x.strip().lower() != "none")
+    return sorted(set(vals))
+
+
+def _is_sensitive_or_immutable_path(path: str, a1_tokens: list[str], *, base_ref: str = "") -> bool:
+    if hasattr(S, "is_a1_sensitive_path"):
+        try:
+            if S.is_a1_sensitive_path(path, base_ref=base_ref):
+                return True
+        except TypeError:
+            if S.is_a1_sensitive_path(path):
+                return True
+    if hasattr(S, "is_immutable_path"):
+        try:
+            if S.is_immutable_path(path, base_ref=base_ref):
+                return True
+        except TypeError:
+            if S.is_immutable_path(path):
+                return True
+    if S.hits_sensitive_path(path, a1_tokens):
+        return True
+    return bool(S.is_policy_or_immutable(path, base_ref=base_ref))
+
+
+def compute_diff_impact(
+    conn: sqlite3.Connection | None,
+    changed_files: list[str],
+    *,
+    root_dir: Path | None = None,
+    base_ref: str = "",
+) -> dict:
+    """Compute transitive 2-hop blast radius, covering tests, cross-artifact context,
+    Tarjan articulation hits, A1/immutable path hits, open incidents, and deterministic risk level.
+    Batches all SQLite IN(...) queries at <= 400 keys to avoid SQLITE_MAX_VARIABLE_NUMBER limits."""
+    base_root = Path(root_dir) if root_dir is not None else Path.cwd()
+    norm_changed = sorted({
+        p
+        for p in (S.norm_rel_path(str(f or "")) for f in (changed_files or []))
+        if p and p != "."
+    })
+    changed_set = set(norm_changed)
+
+    a1_tokens = _load_a1_sensitive_tokens(base_root, base_ref=base_ref)
+    sensitive_hits = sorted(
+        fp for fp in norm_changed if _is_sensitive_or_immutable_path(fp, a1_tokens, base_ref=base_ref)
+    )
+
+    direct_set: set[str] = set()
+    transitive_set: set[str] = set()
+    covering_tests_set: set[str] = set()
+    constituents_set: set[str] = set()
+    adrs_map: dict[str, dict[str, str]] = {}
+    tasks_map: dict[str, dict[str, str]] = {}
+    findings_map: dict[str, dict[str, str]] = {}
+    lessons_map: dict[str, dict[str, str]] = {}
+    high_finding_ids: set[str] = set()
+    articulation_hits: list[str] = []
+
+    if conn is not None and norm_changed:
+        prev_rf = conn.row_factory
+        conn.row_factory = None
+        try:
+            # 1. Single batched incoming-edge pass for 1-hop direct importers + direct covering tests
+            changed_keys = [f"file:{p}" for p in norm_changed]
+            for i in range(0, len(changed_keys), 400):
+                batch = changed_keys[i : i + 400]
+                ph = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT e.src, e.rel, ns.node_type "
+                    f"FROM edges e LEFT JOIN nodes ns ON ns.id = e.src "
+                    f"WHERE e.dst IN ({ph}) AND e.rel IN ('imports', 'calls', 'tests')",
+                    batch,
+                ).fetchall()
+                for src, rel, s_type in rows:
+                    if not src or not src.startswith("file:"):
+                        continue
+                    sfp = src.removeprefix("file:")
+                    if rel == "tests" or s_type == "test" or S.is_test_path(sfp):
+                        covering_tests_set.add(sfp)
+                    elif sfp not in changed_set:
+                        direct_set.add(sfp)
+
+            # 2. Batched 2-hop incoming edges for transitive importers + tests covering direct importers
+            if direct_set:
+                direct_keys = [f"file:{p}" for p in sorted(direct_set)]
+                for i in range(0, len(direct_keys), 400):
+                    batch = direct_keys[i : i + 400]
+                    ph = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT e.src, e.rel, ns.node_type "
+                        f"FROM edges e LEFT JOIN nodes ns ON ns.id = e.src "
+                        f"WHERE e.dst IN ({ph}) AND e.rel IN ('imports', 'calls', 'tests')",
+                        batch,
+                    ).fetchall()
+                    for src, rel, s_type in rows:
+                        if not src or not src.startswith("file:"):
+                            continue
+                        sfp = src.removeprefix("file:")
+                        if rel == "tests" or s_type == "test" or S.is_test_path(sfp):
+                            covering_tests_set.add(sfp)
+                        elif sfp not in changed_set and sfp not in direct_set:
+                            transitive_set.add(sfp)
+
+            # 3. Constituents owning changed or directly impacted files (batched <= 400)
+            core_files = sorted(changed_set | direct_set)
+            for i in range(0, len(core_files), 400):
+                batch_f = core_files[i : i + 400]
+                batch_k = [f"file:{p}" for p in batch_f]
+                ph = ",".join("?" for _ in batch_k)
+                for (dst_c,) in conn.execute(
+                    f"SELECT dst FROM edges WHERE rel = 'owned_by' AND src IN ({ph})",
+                    batch_k,
+                ).fetchall():
+                    if dst_c and dst_c.startswith("const:"):
+                        cid_v = dst_c.removeprefix("const:").strip()
+                        if cid_v:
+                            constituents_set.add(cid_v)
+                for (raw_meta,) in conn.execute(
+                    f"SELECT meta_json FROM nodes WHERE id IN ({ph})",
+                    batch_k,
+                ).fetchall():
+                    if not raw_meta:
+                        continue
+                    try:
+                        meta_d = json.loads(raw_meta)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(meta_d, dict):
+                        cid_v = str(meta_d.get("constituent") or "").strip()
+                        if cid_v:
+                            constituents_set.add(cid_v)
+                with contextlib.suppress(sqlite3.OperationalError):
+                    for (cid_v,) in conn.execute(
+                        f"SELECT constituent FROM files WHERE constituent != '' AND path IN ({ph})",
+                        batch_f,
+                    ).fetchall():
+                        cs = str(cid_v or "").strip()
+                        if cs:
+                            constituents_set.add(cs)
+
+            # 4. Single batched cross-artifact query (ADRs, tasks, open findings, lessons, constituent tests)
+            impacted_files = sorted(changed_set | direct_set | transitive_set)
+            sorted_consts = sorted(constituents_set)
+            ctx_keys = list(dict.fromkeys([f"file:{p}" for p in impacted_files] + [f"const:{c}" for c in sorted_consts]))
+            ctx_key_set = set(ctx_keys)
+            core_ctx_keys = {f"file:{p}" for p in core_files} | {f"const:{c}" for c in sorted_consts}
+
+            for i in range(0, len(ctx_keys), 400):
+                batch = ctx_keys[i : i + 400]
+                ph = ",".join("?" for _ in batch)
+                q = (
+                    "SELECT e.src, e.dst, e.rel, "
+                    "ns.node_type, ns.label, ns.status, ns.path, ns.meta_json, "
+                    "nd.node_type, nd.label, nd.status, nd.path, nd.meta_json "
+                    "FROM edges e "
+                    "LEFT JOIN nodes ns ON ns.id = e.src "
+                    "LEFT JOIN nodes nd ON nd.id = e.dst "
+                    f"WHERE (e.src IN ({ph}) OR e.dst IN ({ph})) "
+                    "AND e.rel NOT IN ('imports', 'calls', 'type_only', 'owned_by', 'cites')"
+                )
+                for row in conn.execute(q, batch + batch).fetchall():
+                    src, dst, rel = row[0], row[1], row[2]
+                    st, sl, ss, sp, sm = row[3], row[4], row[5], row[6], row[7]
+                    dt, dl, ds, dp, dm = row[8], row[9], row[10], row[11], row[12]
+                    if rel == "tests":
+                        if dst in core_ctx_keys and src:
+                            tp = sp or (src.removeprefix("file:") if src.startswith("file:") else src)
+                            if tp:
+                                covering_tests_set.add(tp)
+                        continue
+                    if dst in ctx_key_set:
+                        other_id, o_type, o_label, o_status, o_path, o_meta = src, st, sl, ss, sp, sm
+                    else:
+                        other_id, o_type, o_label, o_status, o_path, o_meta = dst, dt, dl, ds, dp, dm
+                    if not other_id or other_id in ctx_key_set:
+                        continue
+                    if not o_type:
+                        if other_id.startswith("adr:"):
+                            o_type = "adr"
+                        elif other_id.startswith("task:"):
+                            o_type = "task"
+                        elif other_id.startswith("finding:"):
+                            o_type = "finding"
+                        elif other_id.startswith("lesson:"):
+                            o_type = "lesson"
+                    oid = S.redact_secrets(other_id.split(":", 1)[-1])
+                    olabel = S.redact_secrets(str(o_label or other_id))
+                    if o_type == "adr":
+                        adrs_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "task":
+                        tasks_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "finding":
+                        if str(o_status or "").strip().lower() in _CLOSED_FINDING_STATUSES:
+                            continue
+                        f_sev = ""
+                        if o_meta:
+                            try:
+                                fm_d = json.loads(o_meta)
+                                if isinstance(fm_d, dict):
+                                    f_sev = str(fm_d.get("severity") or "").strip().upper()
+                            except (ValueError, TypeError):
+                                f_sev = ""
+                        if f_sev in _HIGH_FINDING_SEVERITIES or _HIGH_FINDING_SEV_RE.search(olabel):
+                            high_finding_ids.add(oid)
+                        findings_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "lesson":
+                        lessons_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "test" and (dst in core_ctx_keys or src in core_ctx_keys):
+                        tp = o_path or other_id.removeprefix("file:")
+                        if tp:
+                            covering_tests_set.add(tp)
+
+            # 5. Graph code/test nodes for test_* naming match + Tarjan articulation analysis
+            target_stems: set[str] = set()
+            for fp in core_files:
+                if S.is_test_path(fp):
+                    if fp in changed_set:
+                        covering_tests_set.add(fp)
+                    continue
+                stem = Path(fp).stem.lower()
+                if len(stem) >= 2 and stem not in ("__init__", "index", "mod"):
+                    target_stems.add(stem)
+                    stripped = stem.lstrip("_")
+                    if len(stripped) >= 2:
+                        target_stems.add(stripped)
+
+            code_node_paths: dict[str, str] = {}
+            test_node_paths: list[str] = []
+            for nid_r, ntype_r, path_r in conn.execute(
+                "SELECT id, node_type, path FROM nodes WHERE node_type IN ('code', 'test')"
+            ).fetchall():
+                if not path_r:
+                    continue
+                if ntype_r == "code":
+                    code_node_paths[nid_r] = path_r
+                    if S.is_test_path(path_r):
+                        test_node_paths.append(path_r)
+                else:
+                    test_node_paths.append(path_r)
+
+            if target_stems and test_node_paths:
+                exact_stems: set[str] = set()
+                prefix_stems: list[str] = []
+                for s in target_stems:
+                    exact_stems.update((f"test_{s}", f"{s}_test", f"{s}.test", f"{s}.spec", f"test-{s}", f"{s}-test"))
+                    if len(s) >= 3:
+                        prefix_stems.append(s)
+                for tp in test_node_paths:
+                    tp_stem = Path(tp).stem.lower()
+                    if tp_stem in exact_stems:
+                        covering_tests_set.add(tp)
+                        continue
+                    for s in prefix_stems:
+                        if (
+                            tp_stem.startswith(f"test_{s}_")
+                            or tp_stem.startswith(f"{s}_test_")
+                            or tp_stem.endswith(f"_{s}_test")
+                        ):
+                            covering_tests_set.add(tp)
+                            break
+
+            if code_node_paths and any(f"file:{p}" in code_node_paths for p in changed_set):
+                undir: dict[str, set[str]] = defaultdict(set)
+                for u, v in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
+                    if u in code_node_paths and v in code_node_paths and u != v:
+                        undir[u].add(v)
+                        undir[v].add(u)
+                art_pts, _ = _tarjan_articulation_and_bridges(code_node_paths, undir)
+                articulation_hits = sorted(code_node_paths[u] for u in art_pts if code_node_paths[u] in changed_set)
+        finally:
+            conn.row_factory = prev_rf
+
+    direct_importers = sorted(direct_set)
+    transitive_importers = sorted(transitive_set)
+    covering_tests = sorted(covering_tests_set)
+    constituents = sorted(constituents_set)
+    adrs_out = sorted(adrs_map.values(), key=lambda x: (x["id"], x["label"]))
+    tasks_out = sorted(tasks_map.values(), key=lambda x: (x["id"], x["label"]))
+    findings_out = sorted(findings_map.values(), key=lambda x: (x["id"], x["label"]))
+    lessons_out = sorted(lessons_map.values(), key=lambda x: (x["id"], x["label"]))
+
+    # 6. Open INC-* dossier correlation (works even when conn is None!)
+    raw_incidents = find_matching_incidents(
+        base_root,
+        files=sorted(changed_set | direct_set),
+        constituents=constituents,
+        tasks=[t["id"] for t in tasks_out],
+        limit=20,
+    ) if (norm_changed or constituents or tasks_out) else []
+    incidents_out = [
+        {
+            "id": S.redact_secrets(str(inc.get("id") or "")),
+            "severity": S.redact_secrets(str(inc.get("severity") or "unknown")),
+            "summary": S.redact_secrets(str(inc.get("summary") or "")),
+        }
+        for inc in raw_incidents
+    ]
+
+    # 7. Deterministic risk classification & redacted risk reasons
+    p0_incidents = [i for i in incidents_out if i["severity"].strip().lower() in _P0_INCIDENT_SEVERITIES]
+    non_p0_incidents = [i for i in incidents_out if i["severity"].strip().lower() not in _P0_INCIDENT_SEVERITIES]
+    high_findings = [f for f in findings_out if f["id"] in high_finding_ids]
+    blast_total = len(direct_importers) + len(transitive_importers)
+
+    risk_reasons: list[str] = []
+    if sensitive_hits:
+        sample = ", ".join(sensitive_hits[:5])
+        more = f" (+{len(sensitive_hits) - 5} more)" if len(sensitive_hits) > 5 else ""
+        risk_reasons.append(f"A1-sensitive or immutable path(s): {sample}{more}")
+    if p0_incidents:
+        risk_reasons.append(f"open P0 incident(s): {', '.join(i['id'] for i in p0_incidents[:5])}")
+    if articulation_hits:
+        sample = ", ".join(articulation_hits[:5])
+        more = f" (+{len(articulation_hits) - 5} more)" if len(articulation_hits) > 5 else ""
+        risk_reasons.append(f"Tarjan articulation bridge(s): {sample}{more}")
+    if blast_total >= 10:
+        risk_reasons.append(
+            f"wide transitive blast radius ({len(direct_importers)} direct + {len(transitive_importers)} transitive = {blast_total})"
+        )
+    if non_p0_incidents:
+        risk_reasons.append(f"open incident(s): {', '.join(i['id'] for i in non_p0_incidents[:5])}")
+    if high_findings:
+        risk_reasons.append(f"open P0/P1 finding(s): {', '.join(f['id'] for f in high_findings[:5])}")
+    if len(direct_importers) >= 3:
+        risk_reasons.append(f"{len(direct_importers)} direct downstream importer(s)")
+    if len(constituents) >= 2:
+        risk_reasons.append(f"cross-constituent change ({', '.join(constituents[:5])})")
+    if len(adrs_out) >= 1:
+        risk_reasons.append(f"governed by ADR(s): {', '.join(a['id'] for a in adrs_out[:5])}")
+    risk_reasons = [S.redact_secrets(r) for r in risk_reasons]
+
+    if sensitive_hits or p0_incidents:
+        risk_level = "A1-SENSITIVE"
+    elif articulation_hits or blast_total >= 10 or incidents_out or high_findings:
+        risk_level = "HIGH"
+    elif len(direct_importers) >= 3 or len(constituents) >= 2 or len(adrs_out) >= 1:
+        risk_level = "MEDIUM"
+    else:
+        risk_level = "LOW"
+
+    return {
+        "changed_files": norm_changed,
+        "risk_level": risk_level,
+        "risk_reasons": risk_reasons,
+        "constituents": constituents,
+        "direct_importers": direct_importers,
+        "transitive_importers": transitive_importers,
+        "covering_tests": covering_tests,
+        "adrs": adrs_out,
+        "tasks": tasks_out,
+        "findings": findings_out,
+        "lessons": lessons_out,
+        "incidents": incidents_out,
+        "articulation_hits": articulation_hits,
+        "sensitive_hits": sensitive_hits,
     }
 
 # ---------------------------------------------------------------------------

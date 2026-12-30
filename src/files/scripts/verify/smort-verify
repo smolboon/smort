@@ -9,7 +9,7 @@ plus atomic task metadata + ## Verifier report without mutating the verifier's a
 under multi-worktree fleets.
 Exit codes: 0 verified (or dry-run ok), 1 self-verify/tamper/gate/git failure, 2 usage/unverifiable gate, 4 task/branch not found."""
 from __future__ import annotations
-import argparse, datetime, errno, json, math, os, re, shutil, signal, stat, subprocess, sys, tempfile
+import argparse, base64, contextlib, datetime, errno, json, math, os, re, shutil, signal, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -21,6 +21,11 @@ VERIFIER_GIT_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=ss
 _METRICS_SCALAR_KEYS = ("test_count", "coverage_pct", "mutation_pct")
 _METRICS_DICT_KEYS = ("debt", "perf")
 _ADR_ID_RE = re.compile(r"\bD-\d{3,}\b", re.I)
+_VERIFIER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@/+:-]{0,127}$")
+_OPENSSH_PUBKEY_TYPE_RE = re.compile(
+    r"^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+|sk-(?:ssh-ed25519|ecdsa-sha2-[a-z0-9-]+)@openssh\.com)$"
+)
+_TASK_TARGET_RE = re.compile(r"^T-0*[1-9]\d*$", re.I)
 SENSITIVE_ENV_EXACT = {
     "SMORT_SIGN_KEY", "SMORT_VERIFIER_INTEGRATION_OK", "SMORT_ALLOW_MAIN_PUSH", "SMORT_LANE",
     "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
@@ -304,9 +309,605 @@ def worktree_path_for_branch(branch_ref: str) -> str:
             return cur_wt
     return ""
 
+def _repo_root_and_git_common() -> tuple[Path, Path | None]:
+    top_res = subprocess.run(["git", *VERIFIER_GIT_SAFE, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    repo_root = Path(top_res.stdout.strip()).resolve() if top_res.returncode == 0 and top_res.stdout.strip() else Path.cwd().resolve()
+    gc_res = subprocess.run(["git", *VERIFIER_GIT_SAFE, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    git_common: Path | None = None
+    if gc_res.returncode == 0 and gc_res.stdout.strip():
+        raw_gc = Path(gc_res.stdout.strip())
+        git_common = (raw_gc if raw_gc.is_absolute() else (Path.cwd() / raw_gc)).resolve()
+    return repo_root, git_common
+
+
+def _validate_verifier_id(verifier: str) -> tuple[bool, str]:
+    """Strictly validate verifier principal ID (no wildcards, whitespace, control chars, quotes, or commas)."""
+    if not verifier:
+        return False, "--verifier <id> is required"
+    if any(ch in verifier for ch in ("*", "?", ",", '"', "'", "`", "#", "\\", ";")):
+        return False, f"invalid --verifier '{verifier}' (wildcards, commas, quotes, comments, and metacharacters are forbidden)"
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in verifier):
+        return False, "invalid --verifier (whitespace and control characters are forbidden)"
+    if not _VERIFIER_ID_RE.fullmatch(verifier):
+        return False, f"invalid --verifier '{verifier}' (must match [A-Za-z0-9][A-Za-z0-9._@/+:-]{{0,127}})"
+    return True, verifier
+
+
+def _resolve_safe_signers_path(raw: str, repo_root: Path) -> tuple[Path | None, str]:
+    """Validate --signers-file via S.safe_repo_path(..., allow_secret=False) plus strict symlink/type rejection."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "signers path must be a non-empty repo-relative path"
+    p = Path(s)
+    if p.is_absolute():
+        return None, "absolute paths are forbidden for --signers-file"
+    base = repo_root.resolve()
+    cur = base
+    for seg in p.parts:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(base):
+                return None, "signers path escapes repository root"
+            continue
+        cur = cur / seg
+        if cur.is_symlink():
+            return None, f"symlink rejected: {seg}"
+    try:
+        resolved = S.safe_repo_path(s, root=base, allow_secret=False)
+    except (OSError, RuntimeError) as exc:
+        return None, f"path resolution failed ({exc})"
+    if resolved is None or resolved == base:
+        return None, "signers path escapes repository root, targets .git/, or matches a secret path"
+    try:
+        rel_parts = resolved.relative_to(base).parts
+    except ValueError:
+        return None, "signers path escapes repository root"
+    walk = base
+    for seg in rel_parts[:-1]:
+        walk = walk / seg
+        if walk.is_symlink():
+            return None, f"symlinked parent rejected: {seg}"
+        if walk.exists() and not walk.is_dir():
+            return None, f"non-directory parent: {seg}"
+    if resolved.is_symlink():
+        return None, "symlink target rejected"
+    if resolved.exists():
+        try:
+            st = os.lstat(resolved)
+        except OSError as exc:
+            return None, f"cannot stat target ({exc})"
+        if stat.S_ISLNK(st.st_mode):
+            return None, "symlink target rejected"
+        if stat.S_ISDIR(st.st_mode):
+            return None, "target must not be a directory"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "target must be a regular file"
+    return resolved, ""
+
+
+def _parse_openssh_pubkey(pub_path: Path) -> tuple[str, str, str]:
+    """Read and strictly validate an OpenSSH public key (.pub) file; never accepts private keys."""
+    if pub_path.is_symlink():
+        return "", "", f"--pubkey must not be a symlink: {pub_path}"
+    if not pub_path.exists():
+        return "", "", f"--pubkey file not found: {pub_path}"
+    try:
+        st = os.lstat(pub_path)
+    except OSError as exc:
+        return "", "", f"unable to stat --pubkey '{pub_path}': {exc}"
+    if not stat.S_ISREG(st.st_mode):
+        return "", "", f"--pubkey must be a regular file: {pub_path}"
+    if st.st_size > 65536:
+        return "", "", f"--pubkey exceeds 64 KiB limit: {pub_path}"
+    try:
+        raw_text = pub_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return "", "", f"unable to read --pubkey '{pub_path}': {exc}"
+    upper = raw_text.upper()
+    if "PRIVATE KEY" in upper or "-----BEGIN " in upper:
+        return "", "", f"refusing private key/PEM file for --pubkey: {pub_path} (pass the .pub public key file only)"
+    key_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if len(key_lines) != 1:
+        return "", "", f"--pubkey must contain exactly 1 OpenSSH public key line (found {len(key_lines)})"
+    parts = key_lines[0].split()
+    if len(parts) < 2:
+        return "", "", "--pubkey line must have at least '<key-type> <base64-key>'"
+    key_type, key_b64 = parts[0], parts[1]
+    if not _OPENSSH_PUBKEY_TYPE_RE.fullmatch(key_type):
+        return "", "", f"unsupported OpenSSH public key type '{key_type}' (allowed: ssh-ed25519, ecdsa-sha2-*, ssh-rsa, sk-*)"
+    try:
+        blob = base64.b64decode(key_b64.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        return "", "", "--pubkey contains invalid base64 key data"
+    kt_bytes = key_type.encode("ascii")
+    if len(blob) < 4 + len(kt_bytes) + 16:
+        return "", "", "--pubkey key blob is too short to be a valid OpenSSH public key"
+    wire_len = int.from_bytes(blob[:4], "big")
+    if wire_len != len(kt_bytes) or blob[4 : 4 + wire_len] != kt_bytes:
+        return "", "", f"--pubkey wire-format key type does not match '{key_type}'"
+    return key_type, key_b64, ""
+
+
+def _validate_external_keygen_path(raw: str, repo_root: Path, git_common: Path | None) -> tuple[Path | None, str]:
+    """Ensure --generate-key target (and its .pub sibling) resolves strictly OUTSIDE the Git repo & git common dir."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "--generate-key path must be non-empty"
+    expanded = Path(os.path.expanduser(s))
+    anchored = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    pub_anchored = Path(str(anchored) + ".pub")
+    base = repo_root.resolve()
+    forbidden_roots = [base]
+    if git_common is not None:
+        forbidden_roots.append(git_common.resolve())
+    for cand in (anchored, pub_anchored):
+        if cand.is_symlink():
+            return None, f"--generate-key target must not be a symlink: {cand}"
+        if cand.exists():
+            return None, f"--generate-key target already exists (refusing to overwrite): {cand}"
+        lex = Path(os.path.abspath(str(cand)))
+        try:
+            res = cand.resolve()
+        except (OSError, RuntimeError) as exc:
+            return None, f"--generate-key path invalid ({exc})"
+        for froot in forbidden_roots:
+            if lex == froot or lex.is_relative_to(froot) or res == froot or res.is_relative_to(froot):
+                return None, f"--generate-key path '{raw}' must be OUTSIDE the repository root (refusing to write private key inside Git repo)"
+    return anchored.resolve(), ""
+
+
+def _upsert_allowed_signers(existing_text: str, verifier: str, key_type: str, key_b64: str) -> tuple[str, str, str]:
+    """Safely add/update verifier's canonical entry without clobbering other verifiers or leaving duplicates."""
+    entry = f'{verifier} namespaces="smort-verify" {key_type} {key_b64}'
+    if not existing_text:
+        header = "# smort-verify OpenSSH allowed_signers (explicit verifier IDs only; wildcards forbidden)\n"
+        return header + entry + "\n", entry, "added"
+    raw_lines = existing_text.splitlines()
+    out_lines: list[str] = []
+    matched_count = 0
+    exact_match = False
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(ln)
+            continue
+        principal = stripped.split()[0]
+        if principal == verifier:
+            matched_count += 1
+            if matched_count == 1:
+                if stripped == entry:
+                    exact_match = True
+                out_lines.append(entry)
+            # Drop any duplicate lines for the same verifier principal
+            continue
+        out_lines.append(ln)
+    if matched_count == 0:
+        out_lines.append(entry)
+        action = "added"
+    elif matched_count == 1 and exact_match:
+        action = "unchanged"
+    else:
+        action = "updated"
+    return "\n".join(out_lines) + "\n", entry, action
+
+
+def _handle_init_signers(args: argparse.Namespace) -> int:
+    if (args.task or "").strip():
+        print("ERROR: --init-signers does not take a positional task argument", file=sys.stderr)
+        return 2
+    ok_v, ver_or_err = _validate_verifier_id((args.verifier or "").strip())
+    if not ok_v:
+        print(f"ERROR: {ver_or_err}", file=sys.stderr)
+        return 2
+    verifier = ver_or_err
+
+    pub_arg = (args.pubkey or "").strip()
+    gen_arg = (args.generate_key or "").strip()
+    if bool(pub_arg) == bool(gen_arg):
+        print("ERROR: --init-signers requires exactly one of --pubkey <path.pub> or --generate-key <external-path>", file=sys.stderr)
+        return 2
+
+    repo_root, git_common = _repo_root_and_git_common()
+    signers_path, sig_err = _resolve_safe_signers_path(args.signers_file, repo_root)
+    if sig_err or signers_path is None:
+        print(f"ERROR: invalid --signers-file '{args.signers_file}': {sig_err}", file=sys.stderr)
+        return 2
+    signers_rel = signers_path.relative_to(repo_root).as_posix()
+
+    do_exec = bool(args.execute) and not bool(args.dry_run)
+    existing_text = signers_path.read_text(encoding="utf-8", errors="replace") if signers_path.is_file() else ""
+    key_generated = False
+    priv_key_out: str | None = None
+    key_type = ""
+    key_b64 = ""
+
+    if pub_arg:
+        pub_p = Path(os.path.expanduser(pub_arg))
+        key_type, key_b64, pub_err = _parse_openssh_pubkey(pub_p)
+        if pub_err:
+            print(f"ERROR: {pub_err}", file=sys.stderr)
+            return 2
+        new_content, entry, action = _upsert_allowed_signers(existing_text, verifier, key_type, key_b64)
+        written = False
+        if do_exec:
+            S.atomic_write_text(signers_path, new_content)
+            written = True
+    else:
+        gen_path, gen_err = _validate_external_keygen_path(gen_arg, repo_root, git_common)
+        if gen_err or gen_path is None:
+            print(f"ERROR: {gen_err}", file=sys.stderr)
+            return 2
+        priv_key_out = str(gen_path)
+        if do_exec:
+            if not shutil.which("ssh-keygen"):
+                print("ERROR: ssh-keygen not found in PATH (install OpenSSH to generate signing keys)", file=sys.stderr)
+                return 2
+            gen_path.parent.mkdir(parents=True, exist_ok=True)
+            kg = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"smort-verify:{verifier}", "-f", str(gen_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            if kg.returncode != 0:
+                print(f"ERROR: ssh-keygen failed: {kg.stderr.strip() or kg.stdout.strip()}", file=sys.stderr)
+                return 1
+            with contextlib.suppress(OSError):
+                os.chmod(gen_path, 0o600)
+            key_generated = True
+            pub_gen = Path(str(gen_path) + ".pub")
+            key_type, key_b64, pub_err = _parse_openssh_pubkey(pub_gen)
+            if pub_err:
+                print(f"ERROR: generated public key failed validation: {pub_err}", file=sys.stderr)
+                return 1
+            new_content, entry, action = _upsert_allowed_signers(existing_text, verifier, key_type, key_b64)
+            S.atomic_write_text(signers_path, new_content)
+            written = True
+        else:
+            key_type = "ssh-ed25519"
+            entry = f'{verifier} namespaces="smort-verify" ssh-ed25519 <generated-on-execute>'
+            action = "updated" if any(
+                ln.strip() and not ln.strip().startswith("#") and ln.strip().split()[0] == verifier
+                for ln in existing_text.splitlines()
+            ) else "added"
+            written = False
+
+    payload = {
+        "ok": True,
+        "mode": "execute" if do_exec else "dry-run",
+        "action": action,
+        "verifier": verifier,
+        "signers_file": signers_rel,
+        "entry": entry,
+        "key_type": key_type,
+        "key_generated": key_generated,
+        "private_key_path": priv_key_out,
+        "written": written,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    elif args.compact:
+        print(
+            f"@ok mode={payload['mode']} action={action} verifier={verifier} "
+            f"signers={signers_rel} key_type={key_type} generated={int(key_generated)} written={int(written)}"
+        )
+    else:
+        if do_exec:
+            print(f"OK: {action} OpenSSH verifier '{verifier}' in {signers_rel}.")
+            print(f"  Entry: {entry}")
+            if key_generated and priv_key_out:
+                print(f"  Generated keypair (outside repo): {priv_key_out} (+ .pub)")
+                print(f"  Next: export SMORT_SIGN_KEY='{priv_key_out}' and commit {signers_rel} on integration lane.")
+            else:
+                print(f"  Next: commit {signers_rel} on integration lane and pass --sign-key <private-key> (or SMORT_SIGN_KEY).")
+        else:
+            print(f"DRY-RUN smort-verify --init-signers: would {action} verifier '{verifier}' in {signers_rel}.")
+            print(f"  Planned entry: {entry}")
+            if priv_key_out:
+                print(f"  Planned keygen (outside repo): ssh-keygen -t ed25519 -N \"\" -C \"smort-verify:{verifier}\" -f \"{priv_key_out}\"")
+            print("  Re-run with --execute to write atomically.")
+    return 0
+
+
+def _handle_inspect_note(args: argparse.Namespace) -> int:
+    target = (args.inspect_note or "").strip()
+    if not target:
+        print("ERROR: --inspect-note requires a target (<T-nnn|sha|HEAD>)", file=sys.stderr)
+        return 2
+    if (args.task or "").strip():
+        print("ERROR: --inspect-note does not take an additional positional task argument", file=sys.stderr)
+        return 2
+
+    explicit_base = (args.base or "").strip()
+    if explicit_base and not S.ref_exists(explicit_base):
+        print(f"ERROR: invalid --base ref '{explicit_base}'", file=sys.stderr)
+        return 2
+
+    repo_root, _ = _repo_root_and_git_common()
+    target_task_id = ""
+    resolved_ref = ""
+    commit_sha = ""
+    if _TASK_TARGET_RE.fullmatch(target):
+        target_task_id = target.upper()
+        resolved_ref = S.resolve_source_ref(target_task_id, (args.branch or "").strip())
+        if resolved_ref:
+            commit_sha = S.rev_sha(resolved_ref)
+    if not commit_sha:
+        rp = subprocess.run(
+            ["git", *VERIFIER_GIT_SAFE, "rev-parse", "--verify", f"{target}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        if rp.returncode == 0 and rp.stdout.strip():
+            commit_sha = rp.stdout.strip()
+            resolved_ref = target
+
+    def _emit_audit(payload: dict, rc: int) -> int:
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        elif args.compact:
+            tag = "@ok" if payload["valid"] else ("@not_found" if not payload["note_present"] else "@invalid")
+            ac = payload["ac_summary"]
+            print(
+                f"{tag} sha={payload['commit_sha'][:12] or 'none'} note={int(payload['note_present'])} "
+                f"schema={payload['schema_version'] if payload['schema_version'] is not None else 'none'} "
+                f"verifier={S.compact_escape(payload['verifier'] or 'none')} tier={payload['policy_tier'] or 'none'} "
+                f"sig={payload['signature_status']} ac={ac['passed']}/{ac['total']} "
+                f"open_findings={len(payload['open_findings'])} valid={int(payload['valid'])}"
+            )
+        else:
+            if not payload["note_present"]:
+                print(f"NOT FOUND: {payload['errors'][0] if payload['errors'] else 'no attestation note found'}")
+            else:
+                verdict_lbl = "VALID" if payload["valid"] else "INVALID"
+                ac = payload["ac_summary"]
+                rg = payload["red_green"]
+                rg_lbl = "verified-cmd" if rg.get("verified_cmd") else ("allow-no-red" if rg.get("allow_no_red") else "none")
+                print(f"ATTESTATION {verdict_lbl}: {payload['commit_sha'][:12]} (target={target}, task={payload['task'] or 'unknown'})")
+                print(f"  schema_version:     {payload['schema_version']}")
+                print(f"  verifier:           {payload['verifier'] or '<missing>'} (mode={payload['mode'] or 'unknown'}, status={payload['status'] or 'unknown'})")
+                print(f"  policy_tier:        {payload['policy_tier'] or 'unknown'}")
+                print(f"  verified_code_hash: {payload['verified_code_hash'] or '<missing>'} (match={payload['code_hash_match']})")
+                print(f"  signature_status:   {payload['signature_status']}")
+                print(f"  ac_summary:         {ac['passed']}/{ac['total']} passed ({ac['failed']} failed)")
+                print(f"  red_green:          {rg_lbl}")
+                print(f"  open_findings:      {len(payload['open_findings'])}")
+                for err in payload["errors"]:
+                    print(f"  error:              {err}")
+        return rc
+
+    if not commit_sha:
+        return _emit_audit(
+            {
+                "target": target,
+                "resolved_ref": resolved_ref,
+                "commit_sha": "",
+                "note_present": False,
+                "schema_version": None,
+                "task": target_task_id,
+                "status": "",
+                "approval": "",
+                "mode": "",
+                "verified_at": "",
+                "verified_code_hash": "",
+                "live_code_hash": "",
+                "code_hash_match": False,
+                "verifier": "",
+                "policy_tier": "",
+                "signature_status": "not_configured",
+                "ac_summary": {"total": 0, "passed": 0, "failed": 0, "items": []},
+                "red_green": {},
+                "open_findings": [],
+                "valid": False,
+                "errors": [S.redact_secrets(f"target '{target}' not found")],
+            },
+            4,
+        )
+
+    live_hash = S.compute_code_tree_hash(commit_sha)
+    nr = subprocess.run(
+        ["git", *VERIFIER_GIT_SAFE, "notes", f"--ref={S.ATTEST_NOTES_REF}", "show", commit_sha],
+        capture_output=True,
+        text=True,
+    )
+    if nr.returncode != 0:
+        return _emit_audit(
+            {
+                "target": target,
+                "resolved_ref": resolved_ref,
+                "commit_sha": commit_sha,
+                "note_present": False,
+                "schema_version": None,
+                "task": target_task_id,
+                "status": "",
+                "approval": "",
+                "mode": "",
+                "verified_at": "",
+                "verified_code_hash": "",
+                "live_code_hash": live_hash,
+                "code_hash_match": False,
+                "verifier": "",
+                "policy_tier": "",
+                "signature_status": "not_configured",
+                "ac_summary": {"total": 0, "passed": 0, "failed": 0, "items": []},
+                "red_green": {},
+                "open_findings": [],
+                "valid": False,
+                "errors": [f"no attestation note found on {S.ATTEST_NOTES_REF} for {commit_sha[:12]}"],
+            },
+            4,
+        )
+
+    try:
+        note = json.loads(nr.stdout)
+    except json.JSONDecodeError as exc:
+        note = None
+        parse_err = f"malformed JSON in {S.ATTEST_NOTES_REF} note: {exc}"
+    else:
+        parse_err = ""
+        if not isinstance(note, dict):
+            note = None
+            parse_err = f"malformed {S.ATTEST_NOTES_REF} note: expected JSON object"
+
+    if note is None:
+        return _emit_audit(
+            {
+                "target": target,
+                "resolved_ref": resolved_ref,
+                "commit_sha": commit_sha,
+                "note_present": True,
+                "schema_version": None,
+                "task": target_task_id,
+                "status": "",
+                "approval": "",
+                "mode": "",
+                "verified_at": "",
+                "verified_code_hash": "",
+                "live_code_hash": live_hash,
+                "code_hash_match": False,
+                "verifier": "",
+                "policy_tier": "",
+                "signature_status": "invalid",
+                "ac_summary": {"total": 0, "passed": 0, "failed": 0, "items": []},
+                "red_green": {},
+                "open_findings": [],
+                "valid": False,
+                "errors": [S.redact_secrets(parse_err)],
+            },
+            1,
+        )
+
+    base_ref = explicit_base
+    if not base_ref:
+        with contextlib.suppress(ValueError):
+            base_ref = S.resolve_base_ref("", allow_head_fallback=True)
+    main_ref = S.resolve_main_ref()
+
+    # Collect active verify/allowed_signers blobs (authoritative base/main refs first; read-only HEAD/worktree fallback if neither exists)
+    signers_blobs: list[tuple[str, str]] = []
+    seen_blobs: set[str] = set()
+    for lbl, sref in (("base", base_ref), ("main", main_ref)):
+        if sref and S.ref_exists(sref):
+            txt = S.git_show_text(sref, "verify/allowed_signers")
+            if S.has_active_allowed_signers(txt) and txt not in seen_blobs:
+                seen_blobs.add(txt)
+                signers_blobs.append((f"{lbl}={sref}", txt))
+    if not signers_blobs:
+        head_txt = S.git_show_text("HEAD", "verify/allowed_signers") if S.ref_exists("HEAD") else ""
+        if S.has_active_allowed_signers(head_txt):
+            signers_blobs.append(("HEAD", head_txt))
+        else:
+            local_sp = repo_root / "verify/allowed_signers"
+            if local_sp.is_file() and not local_sp.is_symlink():
+                local_txt = local_sp.read_text(encoding="utf-8", errors="replace")
+                if S.has_active_allowed_signers(local_txt):
+                    signers_blobs.append(("working-tree", local_txt))
+
+    errors: list[str] = []
+    sig_str = str(note.get("sig") or "")
+    verifier = str(note.get("verifier") or "").strip()
+    note_task = str(note.get("task") or "").strip()
+    note_hash = str(note.get("verified_code_hash") or "").strip()
+    policy_tier = str(note.get("policy_tier") or "").strip()
+
+    sig_errors: list[str] = []
+    if signers_blobs:
+        if not sig_str:
+            signature_status = "unsigned"
+            sig_errors.append("missing OpenSSH signature (verify/allowed_signers is active)")
+        else:
+            payload_bytes = S.canonical_attest_payload(note)
+            all_sig_ok = True
+            for src_lbl, stxt in signers_blobs:
+                ok_sig, sig_err = S.verify_attest_signature(payload_bytes, sig_str, verifier, stxt)
+                if not ok_sig:
+                    all_sig_ok = False
+                    sig_errors.append(f"ATTESTATION SIGNATURE INVALID ({src_lbl}): {sig_err}")
+            signature_status = "verified" if all_sig_ok else "invalid"
+    else:
+        signature_status = "not_configured" if sig_str else "unsigned"
+
+    errors.extend(sig_errors)
+
+    task_id_check = target_task_id or note_task
+    claimant = ""
+    if task_id_check:
+        claim_parts: list[str] = []
+        for cref in (base_ref, commit_sha):
+            if cref and S.ref_exists(cref):
+                _, c_fm, _ = S.read_task_on_ref(cref, task_id_check)
+                if c_fm and c_fm.get("claim"):
+                    for part in str(c_fm.get("claim")).split(","):
+                        cp = part.strip()
+                        if cp and cp.lower() != "none" and cp not in claim_parts:
+                            claim_parts.append(cp)
+        claimant = ", ".join(claim_parts)
+
+    if not task_id_check:
+        errors.append("ATTESTATION INVALID: missing task ID in attestation note")
+    else:
+        ok_att, err_att, _ = S.verify_attestation(
+            commit_sha,
+            task_id_check,
+            base_ref=base_ref if (base_ref and S.ref_exists(base_ref)) else "",
+            claimant=claimant,
+            require_note=True,
+            main_ref=main_ref if (main_ref and S.ref_exists(main_ref)) else "",
+            enforce_policy=False,
+        )
+        if not ok_att and err_att:
+            # Avoid duplicating signature errors already recorded above
+            if not (err_att.startswith("ATTESTATION SIGNATURE INVALID") and sig_errors):
+                errors.append(err_att)
+
+    if policy_tier.upper() == "T3" and signature_status != "verified":
+        t3_msg = "ATTESTATION T3 SIGNATURE REQUIRED: hardened (T3) requires a verified OpenSSH signature"
+        if not any("SIGNATURE" in e.upper() for e in errors):
+            errors.append(t3_msg)
+
+    ac_raw = note.get("ac_results") if isinstance(note.get("ac_results"), list) else []
+    ac_items = [S._redact_obj(x) for x in ac_raw if isinstance(x, dict)]
+    ac_passed = sum(1 for x in ac_items if x.get("passed") is True)
+    ac_failed = sum(1 for x in ac_items if x.get("passed") is not True)
+    ac_summary = {"total": len(ac_items), "passed": ac_passed, "failed": ac_failed, "items": ac_items}
+
+    red_green = S._redact_obj(note.get("red_green")) if isinstance(note.get("red_green"), dict) else {}
+    all_findings = [S._redact_obj(f) for f in note.get("findings", []) if isinstance(f, dict)] if isinstance(note.get("findings"), list) else []
+    open_findings = [f for f in all_findings if str(f.get("status") or "open").strip().lower() == "open"]
+
+    clean_errors = [S.redact_secrets(e) for e in errors]
+    valid = len(clean_errors) == 0
+    audit_payload = {
+        "target": target,
+        "resolved_ref": resolved_ref,
+        "commit_sha": commit_sha,
+        "note_present": True,
+        "schema_version": note.get("schema"),
+        "task": note_task,
+        "status": str(note.get("status") or ""),
+        "approval": str(note.get("approval") or ""),
+        "mode": str(note.get("mode") or ""),
+        "verified_at": str(note.get("verified_at") or ""),
+        "verified_code_hash": note_hash,
+        "live_code_hash": live_hash,
+        "code_hash_match": bool(note_hash and note_hash == live_hash),
+        "verifier": verifier,
+        "policy_tier": policy_tier,
+        "signature_status": signature_status,
+        "ac_summary": ac_summary,
+        "red_green": red_green,
+        "open_findings": open_findings,
+        "valid": valid,
+        "errors": clean_errors,
+    }
+    return _emit_audit(audit_payload, 0 if valid else 1)
+
+
 def main():
     ap = argparse.ArgumentParser(description="1-command cryptographically-attested clean-checkout verifier")
-    ap.add_argument("task", help="Task ID to verify (e.g. T-001)")
+    ap.add_argument("task", nargs="?", default="", help="Task ID to verify (e.g. T-001; omitted for --init-signers / --inspect-note)")
     ap.add_argument("--verifier", default=os.environ.get("SMORT_VERIFIER", ""), help="Verifier agent full ID (required; cannot match task claimant unless --mode fresh-session-same-model)")
     ap.add_argument("--mode", choices=("different-model", "fresh-session-same-model"), default="different-model", help="Verifier independence mode (default: different-model)")
     ap.add_argument("--lane", choices=("builder", "integration"), default="builder", help="Lane for pre-worktree immutable check (default: builder)")
@@ -315,6 +916,11 @@ def main():
     ap.add_argument("--red-sha", default="", help="Optional Red commit SHA forwarded to gate --red-sha")
     ap.add_argument("--verify-red-cmd", default="", help="Optional Red test command forwarded to gate --verify-red-cmd")
     ap.add_argument("--sign-key", default=os.environ.get("SMORT_SIGN_KEY", ""), help="Optional OpenSSH private key path for zero-dep signed Git Notes attestation")
+    ap.add_argument("--init-signers", action="store_true", help="Initialize or update an OpenSSH verifier entry in verify/allowed_signers (dry-run unless --execute)")
+    ap.add_argument("--pubkey", default="", help="Existing OpenSSH public key (.pub) path for --init-signers (private keys rejected)")
+    ap.add_argument("--generate-key", default="", help="Output path OUTSIDE repo root to generate a fresh ed25519 keypair under --init-signers --execute")
+    ap.add_argument("--signers-file", default="verify/allowed_signers", help="Repo-relative allowed_signers path for --init-signers (default: verify/allowed_signers)")
+    ap.add_argument("--inspect-note", default="", metavar="TARGET", help="Read-only audit of refs/notes/smort-verify attestation on <T-nnn|sha|HEAD>")
     ap.add_argument("--notes-only", action="store_true", help="Write ONLY out-of-band Git Note (refs/notes/smort-verify) without committing to branch")
     ap.add_argument("--offline", action="store_true", help="Skip git fetch origin before verifying")
     ap.add_argument("--full", action="store_true", help="Run gate --full instead of gate --fast")
@@ -333,7 +939,18 @@ def main():
     ap.add_argument("--json", action="store_true", help="Emit structured verification report as JSON")
     args = ap.parse_args()
 
-    tid = args.task.strip()
+    if args.init_signers and args.inspect_note:
+        print("ERROR: --init-signers and --inspect-note are mutually exclusive", file=sys.stderr)
+        sys.exit(2)
+    if args.init_signers:
+        sys.exit(_handle_init_signers(args))
+    if args.inspect_note:
+        sys.exit(_handle_inspect_note(args))
+
+    tid = (args.task or "").strip()
+    if not tid:
+        print("ERROR: task ID is required (e.g. T-001; or use --init-signers / --inspect-note)", file=sys.stderr)
+        sys.exit(2)
     verifier = args.verifier.strip()
     if not verifier and not args.init_review_manifest:
         print("ERROR: --verifier <agent-id> (or SMORT_VERIFIER env) is required", file=sys.stderr)

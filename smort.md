@@ -701,33 +701,33 @@ One serialized agent owns hot files: schema/routing roots, regenerated lockfiles
 
 | Script / Config | Purpose |
 |---|---|
-| `scripts/verify/smort` | Thin umbrella CLI (`smort resume\|search\|def\|callers\|affected\|explain\|path\|hubs\|map\|appendix\|dashboard\|bench\|accel\|corpus\|ci-heal\|prod-heal\|verify\|gate\|claim\|doctor`) + strictly read-only pure-stdlib stdio JSON-RPC MCP server (`smort mcp`, ≤8 tools, `<5 KB` schema, redacted) |
+| `scripts/verify/smort` | Thin umbrella CLI (`smort status\|impact\|resume\|search\|def\|callers\|affected\|explain\|path\|hubs\|map\|appendix\|dashboard\|bench\|accel\|corpus\|ci-heal\|prod-heal\|verify\|gate\|claim\|doctor`): `status` renders a 1-screen fleet, staged `M0`, `awaiting-slot`, Living Appendix & Self-Healing snapshot + next-command recommendation; `impact` computes transitive Git-diff blast radius (covering tests, ADRs/tasks/findings/incidents, Tarjan bridges & `A1_SENSITIVE_PATHS` risk level); plus strictly read-only pure-stdlib stdio JSON-RPC MCP server (`smort mcp`, ≤8 tools, `<5 KB` schema, redacted) |
 | `scripts/verify/_smort_lib.py` | Shared core: `resolve_gate_policy()`, fail-closed `decision_status()`, base `AC-*` runner, 17+-manifest `detect_new_runtime_deps()`, schema-v2 `verify_attestation()`, `check_contract_invalidation()`, `check_flaky_quarantine()`, `compute_dynamic_progress()`, `detect_spdx_license()`, batched `compute_constituent_freshness()` + `build_codebase_appendix()`, `summarize_usage_7d()`, streaming history secret scanner, symlink/gitlink & immutability guards |
 | `scripts/verify/_smort_graph.py` | Zero-dep SQLite WAL + FTS5 store (`verify/logs/code-index*.db`), unified cross-artifact knowledge graph (Code ↔ Tests ↔ Constituents ↔ Tasks ↔ ADRs ↔ Findings ↔ Lessons), deterministic pure-Python Louvain clustering, Tarjan articulation/bridges, hub-penalized `path`, `explain`, LEANE formatter + `bytes/4` locator budget, on-disk literal floor, incremental SQLite `corpus` |
-| `scripts/verify/_smort_viz.py` | Zero-CDN CSP-hardened offline HTML5 Canvas 2D explorer (truth-badge coloring, click-to-inspect drawer), 5-tab `smort dashboard` cockpit (Living Appendix, interactive pan/zoom Architecture Graph, Task Board, Findings & Lessons, Self-Healing CI & Prod), Mermaid `flowchart TD` generator, and topological "Start Here" onboarding reading order |
+| `scripts/verify/_smort_viz.py` | Zero-CDN CSP-hardened offline HTML5 Canvas 2D explorer (truth-badge coloring, click-to-inspect drawer), 5-tab `smort dashboard` cockpit with Dark/Light theme toggle + directional upstream/downstream blast-radius graph highlighting (Living Appendix, interactive pan/zoom Architecture Graph, Task Board, Findings & Lessons, Self-Healing CI & Prod), Mermaid `flowchart TD` generator, and topological "Start Here" onboarding reading order |
 | `scripts/verify/smort-resume` | 1-call role startup + `@continue` continuation packet (`--lane`, `--agent`, `--topic`, `--offline`, `--compact`, `--json`) with `@health`, `@progress`, `@appendix` codebase truth, `@dnt`, usage alerts, `<untrusted_source>` PR framing & `not_shown` |
 | `scripts/verify/smort-claim` | Atomic Git CAS claimer (`--resume [--rebase]`, `--park-stale --execute --push` → `refs/smort/parked/` + reset `ready`, constituent & `D-nnn` dep checks, `--claim-check`, rollback & retry) |
-| `scripts/verify/smort-verify` | Isolated standalone-clone verifier: `--init-review-manifest`, `review_rules_checked`, `--red-sha` + `--verify-red-cmd`, `--negative-control`, `--allow-no-red [--allow-no-red-reason]`, `--record-blocked`, authoritative base `AC-*`, safe out-of-worktree `$SMORT_METRICS_OUT`, schema-v2 `refs/notes/smort-verify` (+ `--sign-key`) |
+| `scripts/verify/smort-verify` | Isolated standalone-clone verifier: `--init-review-manifest`, `review_rules_checked`, `--init-signers` (1-command OpenSSH `verify/allowed_signers` setup), `--inspect-note` (cryptographic attestation inspection), `--red-sha` + `--verify-red-cmd`, `--negative-control`, `--allow-no-red [--allow-no-red-reason]`, `--record-blocked`, authoritative base `AC-*`, safe out-of-worktree `$SMORT_METRICS_OUT`, schema-v2 `refs/notes/smort-verify` (+ `--sign-key`) |
 | `scripts/verify/smort-handoff` | Crash-safe redacted shard writer (`--agent`, `--auto` `## Checkpoint`) and 3-section rollup (`--rollup`, `--prune-hours`, 7d gate health; no byte/line ceiling) |
 | `scripts/verify/smort-integrate` | Serialized `A0` promoter: schema-v2 policy attestation validation, cross-task `base_sha` contract invalidation, `D-nnn` & symlink/history-secret checks, atomic rollback, `verify/events/<tid>.jsonl` & `TASKS.md` sync |
 | `scripts/verify/smort-upgrade` | Path-safe SHA-256 upgrader (`--repair`, `--force`, `--bump-version`, `--cleanup-new`): updates scripts, auto-upgrades unmodified templates, refreshes `TASKS.md` + active `.githooks`, seeds `verify/events/.gitkeep` + `.gitattributes` |
-| `scripts/verify/smort-doctor` | Health diagnostic (`--strict`, `--sync-audit` populating `AUDIT.md §1`, `--compact`, `--json`): checks 31 scripts/lib, placeholders, T3 signers/gitleaks, `verify/events/` + `.gitattributes`, parked refs, drafts, `claims.json`, `review-rules.json`, `flaky.json`, `heal-policy.json` & circuit breakers, `TASKS.md §9`, template parity, `search_backend` (SQLite FTS5), `code-index` v5 & `codebase_freshness` |
+| `scripts/verify/smort-doctor` | Health diagnostic (`--strict`, `--sync-audit` populating `AUDIT.md §1`, `--fix-safe` dry-run default safe local hygiene repair, `--compact`, `--json`): checks 31 scripts/lib, placeholders, T3 signers/gitleaks, `verify/events/` + `.gitattributes`, parked refs, drafts, `claims.json`, `review-rules.json`, `flaky.json`, `heal-policy.json` & circuit breakers, `TASKS.md §9`, template parity, `search_backend` (SQLite FTS5), `code-index` v5 & `codebase_freshness` |
 | `scripts/verify/smort-triage` | Automated `TASKS.md §8` engine (`scan --execute [--audit-json]` + `promote [--dry-run \| --execute]`): 7 triggers (`AUDIT.md §2/§3`, findings, regressions, stale flags, CVE advisories, CI healing events, prod incidents), `source_fingerprint` dedup, 3-Outcome Triage & atomic `T-nnn` numbering |
 | `scripts/verify/smort-ci-heal` & `verify/heal-policy.json` | Self-Fixing CI engine (`ingest [--dir]`, `classify`, `plan`, `execute`, `revert`, `init-workflow`, `status`): `<untrusted_source>` log/JUnit/GitHub `workflow_run` JSON sanitization, deterministic 5-class failure taxonomy, bounded reruns, repair packets, anti-oscillation `smort/dev` auto-revert, hardened workflow scaffolding, and sliding-window circuit breakers |
 | `scripts/verify/smort-prod-heal` | Self-Healing Production engine (`probe`, `ingest`, `correlate`, `mitigate`, `close-loop`, `drill`, `init-workflow`, `status`): SSRF-hardened quorum probes, Alertmanager/Sentry/Datadog/CloudWatch normalizers, Git+`code-index` culprit correlation, migration-safety guard, allowlisted `H0`/`H1`/`H2` adapters, offline GameDay readiness `drill`, hardened workflow scaffolding, post-verify & `P0` close-loop |
-| `scripts/verify/gate` | Tier-driven parallel gate (`--fast`/`--full`, `--lane`, `--allow-dirty`, `--red-sha`/`--verify-red-cmd`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file` + `baseline.json`, `flaky.json` quarantine, `--emit-pow`, `--emit-pr`, `--record-event`) |
+| `scripts/verify/gate` | Tier-driven parallel gate (`--fast`/`--full`, `--lane`, `--allow-dirty`, `--red-sha`/`--verify-red-cmd`, base `AC-*`, `$SMORT_METRICS_OUT` → `ratchet-check --metrics-file` + `baseline.json`, `flaky.json` quarantine, `--sarif <path>` redacted SARIF 2.1.0 export, `--emit-pow`, `--emit-pr`, `--record-event`) |
 | `scripts/verify/touch-set-check` | Checks committed diff + symlinks/gitlinks against authoritative `base` `touch_set`, blocks builder edits to base `AC-*`/`depends_on`/`contract_only`, enforces dep-scoped `D-nnn` on `A0` new deps, branch-only `A1`, append-only `verify/events/<tid>.jsonl`, additive `DO_NOT_TOUCH` & `A1_SENSITIVE_PATHS` |
-| `scripts/verify/fake-work-scan` | Hunk-counted `--staged`/branch/history scanner: proof anti-cheat (multiline aware), accepted-ADR `D-nnn` waiver check, `is_policy_or_immutable()` (+ Day-1 `project-checks.sh` bootstrap), secret/deleted-test guards & `--redact` |
+| `scripts/verify/fake-work-scan` | Hunk-counted `--staged`/branch/history scanner: proof anti-cheat (multiline aware), accepted-ADR `D-nnn` waiver check, `is_policy_or_immutable()` (+ Day-1 `project-checks.sh` bootstrap), secret/deleted-test guards, `--sarif <path>` redacted SARIF 2.1.0 export & `--redact` |
 | `scripts/verify/ratchet-check` | Monotonic floors, `--metrics-file <path>`, tightening `max_debt` (`--tighten`), fail-closed base-ADR `--allow-lower --decision D-nnn`, `--verify-config`, `verify/baseline.json` perf budgets, hot-set size reporting (no `.md` ceiling) |
 | `scripts/verify/tasks-index` | Shrink-guarded 13-col dynamic §9 (`Blockers` col + Mermaid DAG), `--update-live`, `D-nnn` + constituent dep checks, `--live` overlay, `--claim-check`, §5 `--next` ranking |
 | `scripts/verify/project-map` | Validates Features/leaves/confidence rubric/cycles/layers, regenerates TOC/Build Order, serves `--impact`, `--section` (`§N.M`), `--progress [--offline]`, `--appendix [--html --write <path>]` (New-Hire Living Truth Appendix + Mermaid/Canvas), `--bootstrap` (Day-0 Path B draft), and atomic `--sync-status [--check \| --dry-run]` |
-| `scripts/verify/code-index` | Schema-v5 SQLite WAL+FTS5 polyglot/monorepo code graph + unified cross-artifact autoindex (`search --format leane [--backend xerj]`, `def`, `callers [lexical-only]`, cross-artifact `affected`, Louvain/Tarjan `hubs`, `path`, `explain`, Day-0 `map --html`, incremental `corpus index\|refresh\|list\|search\|remove` w/ SPDX License Wall, `bypass`, `verify-docs`) |
+| `scripts/verify/code-index` | Schema-v5 SQLite WAL+FTS5 polyglot/monorepo code graph + unified cross-artifact autoindex (`build --accel auto\|ftlc` wiring `smort-accel batch-strip`, `search --format leane [--backend xerj]`, `def`, `callers [lexical-only]`, cross-artifact `affected`, Louvain/Tarjan `hubs`, `path`, `explain`, Day-0 `map --html`, incremental `corpus index\|refresh\|list\|search\|remove` w/ SPDX License Wall, `bypass`, `verify-docs`) |
 | `scripts/verify/claim-check` & `verify/claims.json` | CommonMark fence- & backtick-aware doc-claim truth gate (`--self-test`) |
 | `scripts/verify/ci-guard` | Zero-dep `.github/workflows/*.{yml,yaml}` job-level `timeout-minutes` & `--diff-base` anti-weakening validator (`--self-test`) |
 | `scripts/verify/conflict-matrix` | Parallel `git merge-tree` textual conflicts + Constituent/Edge/Hub semantic risk matrix (`--no-write`, `--json`, `--compact`, filters merged/archived branches) |
 | `scripts/verify/gate-brief` | Secret-redacted 1-screen slot brief (`M0` blocker check + `A1` PRs, Risk-Sliced Maps, schema-v2 Git Notes + `head_sha` JSON manifest, `draft_inbox`, 7d ROI & usage) |
 | `scripts/verify/slot-apply` | Deterministic batch-reply executor: schema-v2 policy attestation, `head_sha` pin, cross-task `base_sha` contract invalidation, `M0`/`A1` security checks, `--bookkeeping-pr` for protected `main`, sequential `- Status: accepted` `D-nnn` ADRs |
-| `scripts/verify/install-hooks` | Repo-root `.githooks` installer (`--check` SHA-256 + protected-branch guard, `--refresh-index` non-blocking `post-commit`/`post-checkout` refresh, `--agents` thin orientation/MCP snippet, `--uninstall`) |
+| `scripts/verify/install-hooks` | Repo-root `.githooks` installer (`--check` SHA-256 + protected-branch guard, `--refresh-index` non-blocking `post-commit`/`post-checkout` refresh, `--agents --target all\|claude\|cursor\|gemini\|codex\|vscode --write-mcp <path>` multi-harness rules/MCP config merger, `--uninstall`) |
 | `scripts/verify/lessons-reflect` | Bi-temporal work memory: atomic sharded `log` (`--human` → `human.jsonl`), `ref-day`-deterministic `build`/`--check` (`.lessons_overlay.json` parity), `--if-stale`, `--as-of`, opt-in `--max-bytes` |
 
 **Tier 2 — Project & ecosystem hooks (`scripts/verify/project-checks.sh` + `scripts/smoke.sh`):**
@@ -1240,7 +1240,7 @@ Owner: {{OWNER}}. Owner hard rules (AGENTS.md §1.0) override everything here.
 Unpinned dependencies (`^`, `~`, `latest`, floating git refs); heavy runtimes where a lighter option fits; hand-written duplicates of generated types; extra databases/frameworks outside the preset. Forbidden without an owner ADR (`D-nnn`): any dependency with a disallowed or unknown license (`PROJECT-MAP.md §2.2`).
 
 ## 2. Working method
-2.1 Start with `scripts/verify/smort resume --lane <lane> [--agent <slug>] --compact` (or `smort.md §1`, incl. `@appendix` codebase truth). Follow `@continue` + `scripts/verify/smort-claim --resume [--rebase]` if resuming an active claim; otherwise claim via `smort-claim` (`TASKS.md §5`) and orient via `smort appendix --compact`, `smort dashboard --out verify/logs/dashboard.html` (5-tab offline cockpit: Living Appendix, interactive pan/zoom Architecture Graph, Task Board, Findings & Lessons, Self-Healing CI & Prod), `smort search "<q>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort path <A> <B>`, `smort affected --compact`, and `project-map --section` (or read-only `smort mcp`) before broad grepping. Checkpoint before stopping with `scripts/verify/smort-handoff --agent <slug> --auto`.
+2.1 Start with `scripts/verify/smort resume --lane <lane> [--agent <slug>] --compact` (or `smort.md §1`, incl. `@appendix` codebase truth) and `scripts/verify/smort status` (1-screen fleet, staged `M0`, `awaiting-slot`, Living Appendix & Self-Healing snapshot + next-command recommendation). Follow `@continue` + `scripts/verify/smort-claim --resume [--rebase]` if resuming an active claim; otherwise claim via `smort-claim` (`TASKS.md §5`) and orient via `smort impact` (transitive Git-diff blast radius: covering tests, ADRs/tasks/findings/incidents, Tarjan bridges & `A1_SENSITIVE_PATHS` risk level), `smort appendix --compact`, `smort dashboard --out verify/logs/dashboard.html` (5-tab offline cockpit with Dark/Light theme toggle + directional upstream/downstream blast-radius graph highlighting: Living Appendix, Architecture Graph, Task Board, Findings & Lessons, Self-Healing CI & Prod), `smort search "<q>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort path <A> <B>`, `smort affected --compact`, and `project-map --section` (or read-only `smort mcp`, wired across harnesses via `scripts/verify/install-hooks --agents --target all|claude|cursor|gemini|codex|vscode --write-mcp <path>`) before broad grepping. Run `scripts/verify/smort-doctor --fix-safe` (dry-run default) for safe local hygiene repairs, and checkpoint before stopping with `scripts/verify/smort-handoff --agent <slug> --auto`.
 2.2 Commit failing checks first at the lowest layer owning the behavior (`§3.1`).
 2.3 Small conventional commits (`feat(scope):`, `fix(scope):`, `test(T-nnn):`, `docs:`, `chore:`).
 2.4 Reconcile in `T-45→T-15` using the **fast gate**; never push after `T-15` freeze.
@@ -1301,7 +1301,7 @@ Generate automatically via `scripts/verify/gate --fast --task T-nnn --red-sha <s
   1. **Initialize review manifest:** `scripts/verify/smort-verify T-nnn --verifier <full-id> --init-review-manifest verify/logs/review-T-nnn.json` (fails immediately if immutable control-plane files were touched). Inspect the diff (`--no-textconv --no-ext-diff --no-color`), then record `lines_read` for every reviewable file and `review_rules_checked` for every matched `verify/review-rules.json` rule.
   2. **Execute trusted gate & attest:** `scripts/verify/smort-verify T-nnn --verifier <full-id> --review-manifest verify/logs/review-T-nnn.json --red-sha <sha> --verify-red-cmd "<cmd>" [--negative-control "<proof>"] [--allow-no-red --allow-no-red-reason "<why>"] [--findings <jsonl>] [--record-blocked] [--sign-key <path>] [--notes-only] --execute --push`.
   - At `T2+`, code changes require BOTH `--red-sha` + `--verify-red-cmd` (or `--allow-no-red --allow-no-red-reason "<why>"`; at `T3` `hardened`, `--allow-no-red` is rejected unless an accepted `D-nnn` is cited) AND `review_rules_checked` acknowledging all matched `verify/review-rules.json` rules.
-  - `smort-verify` inspects the PR from an **isolated standalone clone** at PR head against current upstream base (`base...HEAD`, hooks disabled), pre-blocks control-plane/symlink tampering, executes authoritative `base` `Type: auto` `AC-*` checks once while passing `--skip-ac` to its trusted env-scrubbed `gate --fast --fail-fast`, collects strict numeric `$SMORT_METRICS_OUT` outside the clone (symlink-rejected & redacted), and writes a **schema-v2 Git Note** on `refs/notes/smort-verify` pinning `source_sha`, `verified_code_hash`, `base_sha`, `policy_tier`, `ac_results`, `red_green`, `metrics`, `review_rules_checked`, `negative_control`, `coverage_rate`, and evaluated `findings` (validated fail-closed by `smort-integrate` and `slot-apply`; running `gate --fast` manually does **not** create an attestation). When `verify/allowed_signers` exists on `base`/`main` (or at `T3` `hardened`), `--sign-key` / `SMORT_SIGN_KEY` is mandatory. Open `P0`/`P1` findings fail exit `1` (pass `--record-blocked` to record `status: blocked` and exit `1`).
+  - `smort-verify` inspects the PR from an **isolated standalone clone** at PR head against current upstream base (`base...HEAD`, hooks disabled), pre-blocks control-plane/symlink tampering, executes authoritative `base` `Type: auto` `AC-*` checks once while passing `--skip-ac` to its trusted env-scrubbed `gate --fast --fail-fast`, collects strict numeric `$SMORT_METRICS_OUT` outside the clone (symlink-rejected & redacted), and writes a **schema-v2 Git Note** on `refs/notes/smort-verify` pinning `source_sha`, `verified_code_hash`, `base_sha`, `policy_tier`, `ac_results`, `red_green`, `metrics`, `review_rules_checked`, `negative_control`, `coverage_rate`, and evaluated `findings` (validated fail-closed by `smort-integrate` and `slot-apply`; running `gate --fast` manually does **not** create an attestation). When `verify/allowed_signers` exists on `base`/`main` (or at `T3` `hardened`), `--sign-key` / `SMORT_SIGN_KEY` is mandatory; bootstrap signers in 1 command via `smort-verify --init-signers` and inspect cryptographic attestations via `smort-verify --inspect-note <ref>`. Open `P0`/`P1` findings fail exit `1` (pass `--record-blocked` to record `status: blocked` and exit `1`).
 - **Manual review checklist alongside `smort-verify`:** verify acceptance checks, negative-control/mutation proof, diff-vs-claim, approval class accuracy (`A0` vs `A1`), Hub Bypass Check (when touching security/auth/validation paths), **horizontal cross-cutting seams** (shared caches/state, auth/capability boundaries, cross-package contracts, dev↔deploy recovery parity, absence of speculative bloat), and touched domain criteria.
 - **Files in scope:** `smort-verify --review-manifest <json>` takes one entry per changed file outside `tasks/`, `handoffs/`, `changes/`, and `verify/events/*.jsonl` (`path`, `status` [`reviewed` or `skipped`], `reason`, `lines_read`, `total`) plus top-level `review_rules_checked` (or manifest object `{"files": [...], "review_rules_checked": [...]}`). `smort-verify` cross-checks `lines_read`/`total` against tree-measured blob line counts, rejects `status: skipped` on non-excluded reviewable code files, lists files in scope, and states `coverage_rate` (`reviewed / reviewable`). A missing file, incomplete read, 0% coverage, or unacknowledged matched rule is `unverifiable (partial review)`, never `verified`. Chunk a file longer than 2,000 lines so a silent truncation cannot stand in for a full review.
 - **Findings:** `smort-verify --findings <jsonl>` appends a `## Findings` block (and persists evaluated findings in `refs/notes/smort-verify` for `--notes-only`). Each line has `path`, `existing_code`, `severity` (`P0`–`P3`), `domain` (1–8), `evidence`, and `status` (`open`, `fixed`, or `dismissed`). `existing_code` must appear verbatim in that file's review diff; if it does not, the finding is `unanchored` and stays on the report. A dismissal stands only on ground A (the quoted code is absent from the diff) or ground B (a cited `file:line` exists, and the evidence quotes that line, which is not the quoted code). Protected categories (memory safety, concurrency, security, auth, injection, data-loss, crypto, privilege, declaration consistency, behaviour/compatibility change, unused parameters) close only by a fix or an accepted owner ADR waiver (`D-nnn` with `- Status: accepted` on `base:docs/decisions/`). Open `P0`/`P1` findings block `smort-integrate` and `slot-apply`.
@@ -1362,13 +1362,13 @@ Applicable items follow `{{PROFILE}}` and `{{MATURITY_TARGET}}` (`T1`=`mvp`, `T2
 ### 4.4 Performance
 - **T1:** No obvious O(n²)/blocking regressions; critical metrics measured on `release` (never `quick`) with `"Measured on:"` + paired correctness sanity floor.
 - **T2+:** `verify/budgets.json` & `AGENTS.md §2.2` budgets hold (`.md` sizes reported without byte ceiling); ≤ `{{5%}}` regression vs. baseline; `web` Lighthouse perf ≥ `{{90}}`, a11y ≥ `{{95}}`, LCP ≤ 2.5 s, INP ≤ 200 ms, CLS ≤ 0.1.
-- **Native accelerator & A/B benchmarking (opt-in):** Run `scripts/verify/smort bench --iterations 3` for latency baselines and `scripts/verify/smort accel status|build|bench` to inspect, compile, and A/B-benchmark the optional C23/FTLC native accelerator (`literal-search` in `code-index` & `entropy-scan` in `fake-work-scan`, with transparent pure-Python fallback).
+- **Native accelerator & A/B benchmarking (opt-in):** Run `scripts/verify/smort bench --iterations 3` for latency baselines and `scripts/verify/smort accel status|build|bench` to inspect, compile, and A/B-benchmark the optional C23/FTLC native accelerator (`smort-accel batch-strip` wired into `code-index build --accel auto|ftlc`, `literal-search` in `code-index`, and `entropy-scan` in `fake-work-scan`, with transparent pure-Python fallback).
 - **7-Question Benchmark Sanity Check (before claiming any perf win):** *(1) Why not 2× faster? (2) Was the baseline fairly configured/warmed? (3) Did it violate memory/safety/accuracy limits? (4) Did all error paths stay clean? (5) Does alternating A/B ≥ 5× reproduce? (6) Does it matter end-to-end? (7) Did the measured work actually execute (not dead-code eliminated or cache-only)?*
 
 ### 4.5 Security
 | Item | Threshold | Min Tier | Check |
 |---|---|---|---|
-| Secrets & `.env` | 0 findings; persisted briefs/lessons/handoffs redacted | T1 | `fake-work-scan` (`--staged` + gate) + `gitleaks detect` |
+| Secrets & `.env` | 0 findings; persisted briefs/lessons/handoffs redacted; optional zero-dep SARIF 2.1.0 export (`--sarif <path>`, redacted) | T1 | `fake-work-scan` (`--staged` + `--sarif` + `gate --sarif`) + `gitleaks detect` |
 | Authz, anti-enum & origin | Protected endpoints tested allow **and** deny; authz-before-existence (no enumeration oracle); credential-origin separation; webhook signatures verified first | T1 | Integration tests + verifier |
 | Hub Bypass & spawn audit | 0 non-test files bypassing central auth/validation/policy hubs; async/thread spawns propagate authz context | T2 | `scripts/verify/code-index bypass` + verifier |
 | Advisories & licenses | 0 high/critical CVEs; all licenses allowed (Reference-Coding License Wall obeyed); zero runtime import cycles or undeclared map edges | T2 | `npm/cargo/pip audit` + `project-map` + `code-index` |
@@ -1486,8 +1486,8 @@ Every enabled availability slot has the same lead-in: **T-45→T-15 reconciliati
 
 ### 2.1 Bounded nightly audit pass (stage-driven, ≤ `{{AUDIT_MAX_MIN}}` min)
 Runs on `main` (or `smort/dev` when staged) across 2–3 rotating domains (oldest first) + every domain touched today (all 8 on Sunday):
-1. **Measure (`scripts/verify/gate --full --lane integration`):** Deep checks for `{{MATURITY_TARGET}}` (mandatory external secret scanner `gitleaks`, E2E, `verify/budgets.json`, CVEs, licenses, `claim-check`, `ci-guard`, `code-index hubs --cycles --check-map`, `code-index verify-docs`, `code-index bypass` on security hubs; plus 5× flake, mutation, fuzzing, leak soak at `hardened`).
-2. **Reflect & Grade:** Run `scripts/verify/lessons-reflect build` (zero-LLM bi-temporal synthesis of `verify/LESSONS.md`, retiring SHA256-stale notes; no default byte ceiling) and `scripts/verify/smort-doctor --sync-audit` (auto-populates `AUDIT.md §1` Feature Completion, Verification Confidence, and Autonomy Health from `_smort_lib`, `refs/notes/smort-verify`, and `verify/events/`); recompute deterministic `T0–T3` tier + `k/n` checklist pass ratios (`AUDIT.md §4`) and Review Rigor 4 tables.
+1. **Measure (`scripts/verify/gate --full --lane integration [--sarif verify/logs/gate.sarif]`):** Deep checks for `{{MATURITY_TARGET}}` (mandatory external secret scanner `gitleaks`, E2E, `verify/budgets.json`, CVEs, licenses, `claim-check`, `ci-guard`, `code-index hubs --cycles --check-map`, `code-index verify-docs`, `code-index bypass` on security hubs; optional zero-dep secret-redacted SARIF 2.1.0 security/gate export via `gate --sarif <path>` or `fake-work-scan --sarif <path>`; plus 5× flake, mutation, fuzzing, leak soak at `hardened`).
+2. **Reflect & Grade:** Run `scripts/verify/lessons-reflect build` (zero-LLM bi-temporal synthesis of `verify/LESSONS.md`, retiring SHA256-stale notes; no default byte ceiling), `scripts/verify/smort-doctor --sync-audit` (auto-populates `AUDIT.md §1` Feature Completion, Verification Confidence, and Autonomy Health from `_smort_lib`, `refs/notes/smort-verify`, and `verify/events/`; use `smort-doctor --fix-safe` [dry-run default, `--execute` to apply] for safe local hygiene repairs), and `scripts/verify/smort status` (1-screen fleet, staged `M0`, `awaiting-slot`, Living Appendix & Self-Healing snapshot + next-command recommendation); recompute deterministic `T0–T3` tier + `k/n` checklist pass ratios (`AUDIT.md §4`) and Review Rigor 4 tables.
 3. **Verify:** Verifier confirms evidence, read coverage, and grades from clean logs.
 4. **Update `smort/ops-audit` PR (integration lane):** Update `AUDIT.md`, append `AUDIT-LOG.md`, update `ARCHITECTURE-TDD.md §14`, commit refreshed `verify/LESSONS.md`, archive merged tasks into `tasks/archive/`, run `scripts/verify/project-map --sync-status` & `scripts/verify/tasks-index --update-live`, synthesize evidenced drafts via `scripts/verify/smort-triage scan --execute [--audit-json <file>] && scripts/verify/smort-triage promote --dry-run` (or `--execute` to number, `TASKS.md §8`), and roll up root `HANDOFF.md` via `scripts/verify/smort-handoff --rollup --prune-hours 24` (no byte or line ceiling).
 
@@ -1500,14 +1500,14 @@ Runs on `main` (or `smort/dev` when staged) across 2–3 rotating domains (oldes
 ## 4. Merge windows, continuous `A0` promotion, rollback, and hotfixes
 
 ### 4.1 Predictive conflict analysis (textual + semantic)
-At claim time: `scripts/verify/tasks-index --live --claim-check T-nnn`. Whenever ≥ 2 feature PRs are open and before every slot: `scripts/verify/conflict-matrix` runs parallel disjoint-filtered `git merge-tree --write-tree` (textual merge conflicts) **and** constituent / dependency-edge / code-hub overlap analysis (semantic conflicts across different files in the same architectural cluster), writing `verify/conflicts/`.
+At claim time: `scripts/verify/tasks-index --live --claim-check T-nnn`. Before PR review or slot reconciliation, run `scripts/verify/smort impact` to inspect transitive Git-diff blast radius (covering tests, ADRs/tasks/findings/incidents, Tarjan bridges & `A1_SENSITIVE_PATHS` risk level). Whenever ≥ 2 feature PRs are open and before every slot: `scripts/verify/conflict-matrix` runs parallel disjoint-filtered `git merge-tree --write-tree` (textual merge conflicts) **and** constituent / dependency-edge / code-hub overlap analysis (semantic conflicts across different files in the same architectural cluster), writing `verify/conflicts/`.
 
 ### 4.2 Reconciliation window (`T-45` to `T-15`)
 First park stale claims cleanly via `scripts/verify/smort-claim --park-stale --execute --push` (saves WIP to `refs/smort/parked/<tid>/<sha>`, resets to `status: ready`, refreshes `TASKS.md`). Then for each candidate PR in merge order (§4.3):
 1. Rebase onto target base (`origin/smort/dev` or `origin/main`).
 2. Resolve textual conflicts without dropping behavior in a dedicated `merge: reconcile T-aaa with T-bbb` commit; ambiguous behavior stops and creates a `D#` decision item.
 3. Regenerate generated files (lockfiles, bindings, `TASKS.md §9`, `PROJECT-MAP.md` TOC/order, `verify/LESSONS.md`)—never hand-merge.
-4. Re-attest via 2-step `smort-verify` (`--init-review-manifest` → fill `lines_read` + `review_rules_checked` → `scripts/verify/smort-verify T-nnn --verifier <id> --review-manifest <json> --red-sha <sha> --verify-red-cmd "<cmd>" [--negative-control "<proof>"] [--allow-no-red --allow-no-red-reason "<why>"] --execute --push`) whenever the rebased head moved OR **cross-task `base_sha` contract invalidation** triggers (if a `contract_only` task or imported provider file changed in `note.base_sha..target_sha`, `smort-integrate` and `slot-apply` reject the stale attestation until re-verified).
+4. Re-attest via 2-step `smort-verify` (`--init-review-manifest` → fill `lines_read` + `review_rules_checked` → `scripts/verify/smort-verify T-nnn --verifier <id> --review-manifest <json> --red-sha <sha> --verify-red-cmd "<cmd>" [--negative-control "<proof>"] [--allow-no-red --allow-no-red-reason "<why>"] --execute --push`) whenever the rebased head moved OR **cross-task `base_sha` contract invalidation** triggers (if a `contract_only` task or imported provider file changed in `note.base_sha..target_sha`, `smort-integrate` and `slot-apply` reject the stale attestation until re-verified). Use `smort-verify --init-signers` for 1-command OpenSSH `verify/allowed_signers` setup and `smort-verify --inspect-note <ref>` to inspect cryptographic attestations.
 5. Run `scripts/verify/conflict-matrix` + combined-branch semantic check (§4.4) + `scripts/verify/project-map --sync-status`. Freeze at `T-15`.
 
 ### 4.3 Continuous `A0` promotion & slot merge order
@@ -1540,7 +1540,7 @@ Governed by immutable `verify/heal-policy.json` (`ci_healing.mode`: `observe` Da
    - `CI_CODE_REGRESSION` on PR branches: emits bounded `handoffs/ci-heal-<slug>.md` Repair Packet (optional `--runner-cmd`); any fix commit must still pass `gate --fast`, `ci-guard --diff-base`, and independent `smort-verify`.
    - `CI_CODE_REGRESSION` on protected `smort/dev` (`full` mode): `smort ci-heal revert --sha <culprit> --execute` opens `smort/revert-<sha7>` with anti-oscillation protection (never re-reverts or touches `main` unless explicitly listed in `allow_auto_revert_branches`) and triggers a `P0` follow-up task via `smort-triage`.
    - `CI_WORKFLOW_OR_POLICY`: never auto-merged (`A1` into `awaiting-slot`); `ci-guard --diff-base <ref>` blocks CI-weakening edits (`continue-on-error: true`, `|| true`, dropped jobs/workflows) unless backed by an accepted ADR.
-3. **Opt-in workflow trigger & cockpit:** Scaffold a hardened GitHub Actions `workflow_run: [completed]` workflow (with `timeout-minutes <= 20` and minimal scopes, passing `ci-guard`) via `scripts/verify/smort ci-heal init-workflow [--dry-run | --execute]`, or drive via cron / host automation calling `scripts/verify/smort ci-heal execute --gh-run "$RUN_ID" --execute`. Inspect live CI-healing state, breakers, and repair packets in the 5-tab offline `scripts/verify/smort dashboard --out verify/logs/dashboard.html` (**Self-Healing CI & Prod** cockpit).
+3. **Opt-in workflow trigger & cockpit:** Scaffold a hardened GitHub Actions `workflow_run: [completed]` workflow (with `timeout-minutes <= 20` and minimal scopes, passing `ci-guard`) via `scripts/verify/smort ci-heal init-workflow [--dry-run | --execute]`, or drive via cron / host automation calling `scripts/verify/smort ci-heal execute --gh-run "$RUN_ID" --execute`. Inspect live CI-healing state, breakers, and repair packets via `scripts/verify/smort status` or the 5-tab offline `scripts/verify/smort dashboard --out verify/logs/dashboard.html` (with Dark/Light theme toggle, directional upstream/downstream blast-radius graph highlighting, and the **Self-Healing CI & Prod** cockpit).
 
 ### 4.9 Self-Healing Production (`scripts/verify/smort-prod-heal`)
 Governed by immutable `verify/heal-policy.json` (`prod_healing.mode`: `observe` Day-0 default → `owner-confirm` → `mitigate-reversible`, owner ADR required to change):
@@ -6310,6 +6310,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -6323,9 +6324,38 @@ import _smort_lib as S
 USAGE_TEXT = (
     "Usage: scripts/verify/gate [--fast|--full] [--task T-nnn|--no-task] [--base REF] [--lane builder|integration]\n"
     "                           [--red-sha SHA [--verify-red-cmd CMD]] [--max-lines N] [--allow-large] [--allow-dirty]\n"
-    "                           [--skip-ac] [--record-event] [--emit-pow] [--emit-pr] [--dry-run] [--sequential]\n"
-    "                           [--fail-fast] [--require-gitleaks] [--subprocess-checks] [-h|--help]"
+    "                           [--skip-ac] [--record-event] [--emit-pow] [--emit-pr] [--sarif PATH] [--dry-run]\n"
+    "                           [--sequential] [--fail-fast] [--require-gitleaks] [--subprocess-checks] [-h|--help]"
 )
+
+_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+_SARIF_TOOL_NAME = "smort-gate"
+_SARIF_TOOL_VERSION = "13"
+_GATE_SARIF_CORE_RULES: tuple[tuple[str, str, str], ...] = (
+    ("smort-gate/immutable-tamper", "error", "Immutable control-plane file modified outside integration lane"),
+    ("smort-gate/dirty-tree", "error", "Dirty working tree detected without --allow-dirty"),
+    ("smort-gate/symlink-escape", "error", "Symlink escape on verification directory"),
+    ("smort-gate/ident-guard", "error", "Author or committer identity not allowed by SMORT_ALLOWED_IDENT"),
+    ("smort-gate/code-size", "error", "Changed code lines exceed configured --max-lines cap"),
+    ("smort-gate/red-green", "error", "Red-SHA ancestry or detached red->green verification failed"),
+    ("smort-gate/fake-work-scan", "error", "Fake-work scan failed or could not be verified"),
+    ("smort-gate/touch-set-check", "error", "Task touch_set, policy, dependency, or boundary violation"),
+    ("smort-gate/ci-guard", "error", "CI workflow hardening or anti-weakening violation"),
+    ("smort-gate/claim-check", "error", "Documentation or architecture claim verification error"),
+    ("smort-gate/ratchet-check", "error", "Metric ratchet, budget, or hot-set regression"),
+    ("smort-gate/tasks-index", "error", "Task metadata or TASKS.md index validation failure"),
+    ("smort-gate/project-map", "error", "PROJECT-MAP.md structure or boundary validation failure"),
+    ("smort-gate/code-index", "error", "Code-index map, cycle, or doc verification failure"),
+    ("smort-gate/lessons-reflect", "error", "Lessons ledger validation failure"),
+    ("smort-gate/acceptance-check", "error", "Executable acceptance check (AC-*) failed"),
+    ("smort-gate/secret-scan", "error", "External secret scanner failure or configuration violation"),
+    ("smort-gate/flaky-quarantine", "error", "Flaky test quarantine ledger invalid or expired"),
+    ("smort-gate/project-checks", "error", "Project build/lint/test checks failed or unwired"),
+    ("smort-gate/gate-policy", "error", "Gate policy resolution failed"),
+    ("smort-gate/missing-tool", "error", "Required verifier script missing or non-executable"),
+)
+_SARIF_FILE_LINE_RE = re.compile(r"^([A-Za-z0-9_./@+-][^\s:]*):(\d+):\s*(.+)$")
+_SARIF_FILE_ONLY_RE = re.compile(r"^([A-Za-z0-9_./@+-][^\s:]*\.[A-Za-z0-9_-]+):\s*(.+)$")
 
 INTEGRATION_BRANCHES = frozenset({"main", "master", "smort/dev", "smort/install", "smort/ops-audit"})
 INTEGRATION_REFS = INTEGRATION_BRANCHES | {f"origin/{b}" for b in INTEGRATION_BRANCHES}
@@ -6369,6 +6399,7 @@ def _parse_args(argv: list[str]) -> dict:
         "allow_dirty": False,
         "emit_pow": False,
         "emit_pr": False,
+        "sarif": "",
         "dry_run": False,
         "sequential": False,
         "fail_fast": False,
@@ -6419,6 +6450,8 @@ def _parse_args(argv: list[str]) -> dict:
             cfg["emit_pow"] = True
         elif a == "--emit-pr":
             cfg["emit_pr"] = True
+        elif a == "--sarif":
+            cfg["sarif"] = need_val(a)
         elif a == "--dry-run":
             cfg["dry_run"] = True
         elif a == "--sequential":
@@ -7148,9 +7181,293 @@ def _is_tool_ready(tool_path: Path) -> bool:
     return os.access(tool_path, os.X_OK)
 
 
+def _resolve_safe_sarif_path(raw: str, repo_root: Path) -> tuple[Path | None, str]:
+    """Validate --sarif output path via S.safe_repo_path(..., allow_secret=False) plus strict symlink/type checks."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "path must be a non-empty repo-relative path"
+    p = Path(s)
+    if p.is_absolute():
+        return None, "absolute paths are forbidden"
+    base = repo_root.resolve()
+    cur = base
+    for seg in p.parts:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(base):
+                return None, "path escapes repository root"
+            continue
+        cur = cur / seg
+        if cur.is_symlink():
+            return None, f"symlink rejected: {seg}"
+    try:
+        resolved = S.safe_repo_path(s, root=base, allow_secret=False)
+    except (OSError, RuntimeError) as exc:
+        return None, f"path resolution failed ({exc})"
+    if resolved is None or resolved == base:
+        return None, "path escapes repository root, targets .git/, or matches a secret path"
+    try:
+        rel_parts = resolved.relative_to(base).parts
+    except ValueError:
+        return None, "path escapes repository root"
+    walk = base
+    for seg in rel_parts[:-1]:
+        walk = walk / seg
+        if walk.is_symlink():
+            return None, f"symlinked parent rejected: {seg}"
+        if walk.exists() and not walk.is_dir():
+            return None, f"non-directory parent: {seg}"
+    if resolved.is_symlink():
+        return None, "symlink target rejected"
+    if resolved.exists():
+        try:
+            st = os.lstat(resolved)
+        except OSError as exc:
+            return None, f"cannot stat target ({exc})"
+        if stat.S_ISLNK(st.st_mode):
+            return None, "symlink target rejected"
+        if stat.S_ISDIR(st.st_mode):
+            return None, "target must not be a directory"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "target must be a regular file"
+    return resolved, ""
+
+
+def _sarif_uri(path: str) -> str:
+    norm = S.norm_rel_path(path)
+    return urllib.parse.quote(norm, safe="/-_.~") if norm else ""
+
+
+def _redact_sarif_tree(obj):
+    if isinstance(obj, str):
+        return S.redact_secrets(obj)
+    if isinstance(obj, list):
+        return [_redact_sarif_tree(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: (v if k == "$schema" else _redact_sarif_tree(v)) for k, v in obj.items()}
+    return obj
+
+
+class _GateSarifCollector:
+    """Zero-dependency SARIF 2.1.0 aggregator across all gate checks with mandatory secret redaction."""
+
+    def __init__(self) -> None:
+        self.rules: dict[str, dict] = {}
+        self.results: list[dict] = []
+        for rid, lvl, desc in _GATE_SARIF_CORE_RULES:
+            self.add_rule(rid, desc, lvl)
+
+    def add_rule(self, rule_id: str, short_desc: str, default_level: str = "error") -> None:
+        if rule_id not in self.rules:
+            self.rules[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": S.redact_secrets(short_desc or rule_id)},
+                "defaultConfiguration": {"level": default_level if default_level in ("error", "warning", "note") else "error"},
+            }
+
+    def add_result(
+        self,
+        rule_id: str,
+        level: str,
+        message: str,
+        *,
+        uri: str = "",
+        start_line: int | None = None,
+    ) -> None:
+        lvl = level if level in ("error", "warning", "note") else "error"
+        self.add_rule(rule_id, rule_id, lvl)
+        res: dict = {
+            "ruleId": rule_id,
+            "level": lvl,
+            "message": {"text": S.redact_secrets((message or rule_id).strip() or rule_id)},
+        }
+        norm_uri = _sarif_uri(uri) if uri else ""
+        if norm_uri:
+            phys: dict = {"artifactLocation": {"uri": norm_uri}}
+            if isinstance(start_line, int) and start_line >= 1:
+                phys["region"] = {"startLine": start_line}
+            res["locations"] = [{"physicalLocation": phys}]
+        self.results.append(res)
+
+    def merge_sarif_file(self, path: Path) -> bool:
+        if not path.is_file() or path.is_symlink():
+            return False
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(doc, dict) or not isinstance(doc.get("runs"), list) or not doc["runs"]:
+            return False
+        run0 = doc["runs"][0]
+        if not isinstance(run0, dict):
+            return False
+        driver = (run0.get("tool") or {}).get("driver") if isinstance(run0.get("tool"), dict) else None
+        if isinstance(driver, dict) and isinstance(driver.get("rules"), list):
+            for rule in driver["rules"]:
+                if isinstance(rule, dict) and isinstance(rule.get("id"), str) and rule["id"]:
+                    rid = rule["id"]
+                    if rid not in self.rules:
+                        self.rules[rid] = _redact_sarif_tree(rule)
+        if isinstance(run0.get("results"), list):
+            for item in run0["results"]:
+                if not isinstance(item, dict):
+                    continue
+                rid = str(item.get("ruleId") or "smort-gate/fake-work-scan")
+                lvl = str(item.get("level") or "error")
+                self.add_rule(rid, rid, lvl)
+                self.results.append(_redact_sarif_tree(item))
+        return True
+
+    def add_step_failure(
+        self,
+        name: str,
+        rc: int,
+        output: str,
+        *,
+        ac_results_data: dict | None = None,
+        task_rel: str = "",
+    ) -> None:
+        clean_out = S.redact_secrets(output or "")
+        lines = [ln.rstrip() for ln in clean_out.splitlines() if ln.strip()]
+        if name.startswith("acceptance-checks ("):
+            if isinstance(ac_results_data, dict) and isinstance(ac_results_data.get("results"), list):
+                emitted = 0
+                for row in ac_results_data["results"]:
+                    if not isinstance(row, dict) or row.get("passed") is True or row.get("skipped") is True:
+                        continue
+                    aid = str(row.get("id") or "AC")
+                    chk = str(row.get("check") or "").strip()
+                    arc = row.get("rc")
+                    snip = str(row.get("output") or row.get("error") or "").strip()[:240]
+                    msg = f"{aid} failed (rc={arc}): {chk}" + (f" — {snip}" if snip else "")
+                    self.add_result("smort-gate/acceptance-check", "error", msg, uri=task_rel)
+                    emitted += 1
+                if emitted:
+                    return
+            tail = " | ".join(lines[-5:]) if lines else f"{name} exited {rc}"
+            self.add_result("smort-gate/acceptance-check", "error", tail, uri=task_rel)
+            return
+
+        if name.startswith("project-checks"):
+            is_boot = rc == 2 and S.PROJECT_CHECKS_BOOTSTRAP_MARKER in clean_out
+            lvl = "warning" if is_boot else "error"
+            tail = " | ".join(lines[-8:]) if lines else f"{name} exited {rc}"
+            self.add_result("smort-gate/project-checks", lvl, f"{name} (rc={rc}): {tail}", uri="scripts/verify/project-checks.sh")
+            return
+
+        if name.startswith("secret-scan"):
+            tail = " | ".join(lines[-8:]) if lines else f"{name} exited {rc}"
+            self.add_result("smort-gate/secret-scan", "error", f"{name} (rc={rc}): {tail}")
+            return
+
+        rule_map = {
+            "fake-work-scan": "smort-gate/fake-work-scan",
+            "touch-set-check": "smort-gate/touch-set-check",
+            "ci-guard": "smort-gate/ci-guard",
+            "claim-check": "smort-gate/claim-check",
+            "ratchet-and-budgets": "smort-gate/ratchet-check",
+            "ratchet-metrics": "smort-gate/ratchet-check",
+            "tasks-index": "smort-gate/tasks-index",
+            "project-map": "smort-gate/project-map",
+            "code-index": "smort-gate/code-index",
+            "code-index-docs": "smort-gate/code-index",
+            "lessons-reflect": "smort-gate/lessons-reflect",
+        }
+        rule_id = rule_map.get(name, f"smort-gate/{_safe_token(name, 'check')}")
+        default_uri_map = {
+            "tasks-index": "TASKS.md",
+            "project-map": "PROJECT-MAP.md",
+            "ratchet-and-budgets": "verify/ratchet.json",
+            "ratchet-metrics": "verify/ratchet.json",
+            "claim-check": "verify/claims.json",
+        }
+        default_uri = default_uri_map.get(name, "")
+        lvl = "error" if (rc != 2 or name in ("fake-work-scan", "touch-set-check")) else "warning"
+
+        # Parse structured indented / path:line / path: findings from tool output
+        emitted = 0
+        cur_header = ""
+        for raw_ln in clean_out.splitlines():
+            if not raw_ln.strip():
+                continue
+            if raw_ln.startswith(("  ", "\t")) or _SARIF_FILE_LINE_RE.match(raw_ln.strip()):
+                item = raw_ln.strip()
+                if item.lower().startswith(("fix:", "hint:", "see ")):
+                    continue
+                m_fl = _SARIF_FILE_LINE_RE.match(item)
+                if m_fl:
+                    fp, ln_s, msg = m_fl.groups()
+                    ln_n = int(ln_s)
+                    full_msg = f"{cur_header}: {msg}" if cur_header and cur_header not in msg else msg
+                    self.add_result(rule_id, lvl, full_msg, uri=fp, start_line=ln_n if ln_n >= 1 else None)
+                    emitted += 1
+                    continue
+                m_fo = _SARIF_FILE_ONLY_RE.match(item)
+                if m_fo:
+                    fp, msg = m_fo.groups()
+                    full_msg = f"{cur_header}: {msg}" if cur_header and cur_header not in msg else msg
+                    self.add_result(rule_id, lvl, full_msg, uri=fp)
+                    emitted += 1
+                    continue
+                # Indented bullet under a violation header (e.g. touch-set-check path or ratchet error)
+                if raw_ln.startswith(("  ", "\t")):
+                    tok0 = item.split(" ", 1)[0].rstrip(":")
+                    cand_uri = tok0 if ("/" in tok0 or "." in tok0) and not tok0.startswith(("-", "http")) else default_uri
+                    full_msg = f"{cur_header}: {item}" if cur_header else item
+                    self.add_result(rule_id, lvl, full_msg, uri=cand_uri)
+                    emitted += 1
+            elif raw_ln.strip().endswith(":"):
+                cur_header = raw_ln.strip().rstrip(":")
+
+        if emitted == 0:
+            tail = " | ".join(lines[-8:]) if lines else f"{name} exited {rc}"
+            self.add_result(rule_id, lvl, f"{name} (rc={rc}): {tail}", uri=default_uri)
+
+    def build_document(self, rc_exit: int) -> dict:
+        doc = {
+            "$schema": _SARIF_SCHEMA,
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": _SARIF_TOOL_NAME,
+                            "version": _SARIF_TOOL_VERSION,
+                            "rules": list(self.rules.values()),
+                        }
+                    },
+                    "invocations": [
+                        {
+                            "executionSuccessful": rc_exit == 0,
+                            "exitCode": int(rc_exit),
+                        }
+                    ],
+                    "results": self.results,
+                }
+            ],
+        }
+        return _redact_sarif_tree(doc)
+
+
 def main() -> int:
     cfg = _parse_args(sys.argv[1:])
     _chdir_repo_root()
+
+    sarif_path: Path | None = None
+    sarif_col: _GateSarifCollector | None = None
+    if cfg["sarif"]:
+        sarif_path, sarif_err = _resolve_safe_sarif_path(cfg["sarif"], Path.cwd().resolve())
+        if sarif_err or sarif_path is None:
+            print(f"ERROR: invalid --sarif path '{cfg['sarif']}': {sarif_err}", file=sys.stderr)
+            return 2
+        sarif_col = _GateSarifCollector()
+
+    def write_sarif_if_enabled(rc_exit: int) -> None:
+        if sarif_path is not None and sarif_col is not None:
+            doc = sarif_col.build_document(rc_exit)
+            S.atomic_write_text(sarif_path, json.dumps(doc, indent=2) + "\n")
 
     mode: str = cfg["mode"]
     task: str = cfg["task"]
@@ -7248,6 +7565,9 @@ def main() -> int:
 
     if Path("verify").is_symlink() or Path("verify/logs").is_symlink():
         print("[FAIL] symlink-escape: verify or verify/logs must not be a symlink", file=sys.stderr)
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/symlink-escape", "error", "verify or verify/logs must not be a symlink", uri="verify/logs")
+            write_sarif_if_enabled(1)
         emit_done(1, "symlink-escape", 1, 0)
         return 1
     try:
@@ -7277,6 +7597,16 @@ def main() -> int:
     log_path.write_text(hdr_line + "\n", encoding="utf-8")
     print(hdr_line)
 
+    fws_sarif_rel = ""
+    if sarif_path is not None:
+        cand_fws = f"verify/logs/.fws-sarif-{ts}-{sha}-{os.getpid()}.json"
+        if (Path.cwd() / cand_fws).resolve() != sarif_path:
+            fws_sarif_rel = cand_fws
+        else:
+            fws_sarif_rel = f"verify/logs/.fws-sarif-{ts}-{sha}-{os.getpid()}-sub.json"
+    ac_results_data: dict | None = None
+    task_rel_sarif = ""
+
     def record_step_result(name: str, cmd_str: str, rc: int, output: str) -> None:
         nonlocal fails, unverifiable, security_guard_failed
         log_append(f"\n=== [{name}] {cmd_str} ===\n")
@@ -7284,6 +7614,14 @@ def main() -> int:
             log_append(output if output.endswith("\n") else output + "\n")
         log_append(f"EXIT_CODE={rc}\n")
         steps_summary.append(f"`{cmd_str}` → {rc}")
+        fws_merged = False
+        if sarif_col is not None and name == "fake-work-scan" and fws_sarif_rel:
+            fws_p = Path(fws_sarif_rel)
+            try:
+                fws_merged = sarif_col.merge_sarif_file(fws_p)
+            finally:
+                with contextlib.suppress(OSError):
+                    fws_p.unlink(missing_ok=True)
         if rc == 0:
             print(f"[PASS] {name}")
         elif rc == 2:
@@ -7294,6 +7632,8 @@ def main() -> int:
             unverifiable += 1
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
+            if sarif_col is not None and not fws_merged:
+                sarif_col.add_step_failure(name, rc, output, ac_results_data=ac_results_data, task_rel=task_rel_sarif)
         else:
             print(f"[FAIL rc={rc}] {name}")
             if output.strip():
@@ -7302,6 +7642,8 @@ def main() -> int:
             fails += 1
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
+            if sarif_col is not None and not fws_merged:
+                sarif_col.add_step_failure(name, rc, output, ac_results_data=ac_results_data, task_rel=task_rel_sarif)
 
     def _invoke_static_or_subproc(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
         if not subprocess_checks and _can_run_inproc(tool_path):
@@ -7320,6 +7662,13 @@ def main() -> int:
             tee_print("[FAIL] dirty working tree (commit or .gitignore files before running gate, or pass --allow-dirty for WIP)")
             log_append(dirty_pre + "\n")
             fails += 1
+            if sarif_col is not None:
+                dirty_items = [ln[3:].strip() for ln in dirty_pre.splitlines() if len(ln) > 3 and ln[3:].strip()]
+                if dirty_items:
+                    for df in dirty_items:
+                        sarif_col.add_result("smort-gate/dirty-tree", "error", f"dirty working tree file: {df}", uri=df)
+                else:
+                    sarif_col.add_result("smort-gate/dirty-tree", "error", "dirty working tree (commit or .gitignore files, or pass --allow-dirty)")
         else:
             print("[PASS] clean-tree")
 
@@ -7328,7 +7677,15 @@ def main() -> int:
         tee_print("[FAIL] immutable-verify: control-plane files modified outside integration lane:")
         for ih in immut_hits:
             tee_print(ih)
+            if sarif_col is not None:
+                sarif_col.add_result(
+                    "smort-gate/immutable-tamper",
+                    "error",
+                    f"immutable control-plane file modified outside integration lane: {ih}",
+                    uri=ih,
+                )
         fails += 1
+        write_sarif_if_enabled(1)
         print(f"Log saved: {log_path.as_posix()} (fails={fails} unverifiable={unverifiable})")
         emit_done(1, "immutable-tamper", fails, unverifiable, log_path)
         return 1
@@ -7363,11 +7720,16 @@ def main() -> int:
             print(f"[PASS] ident-guard ({author_id})")
         else:
             tee_print(f"[FAIL] ident-guard: identity '{bad_ident}' not in SMORT_ALLOWED_IDENT")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/ident-guard", "error", f"identity '{bad_ident}' not in SMORT_ALLOWED_IDENT")
             fails += 1
 
     # 2. Code diff size telemetry
     if max_lines > 0 and not allow_large and code_lines > max_lines:
-        tee_print(f"[FAIL] code-size: {code_lines} changed code lines > opt-in cap {max_lines} (split PR or pass --allow-large)")
+        msg_cs = f"code-size: {code_lines} changed code lines > opt-in cap {max_lines} (split PR or pass --allow-large)"
+        tee_print(f"[FAIL] {msg_cs}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/code-size", "error", msg_cs)
         fails += 1
     elif max_lines > 0:
         print(f"[PASS] code-size ({code_lines}/{max_lines} lines)")
@@ -7379,26 +7741,29 @@ def main() -> int:
     red_full = ""
     if verify_red_cmd and not red_sha:
         tee_print("[FAIL] verify-red-cmd requires --red-sha <sha>")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/red-green", "error", "verify-red-cmd requires --red-sha <sha>")
         fails += 1
     elif red_sha:
         r_rf = subprocess.run(["git", "rev-parse", "--verify", f"{red_sha}^{{commit}}"], capture_output=True, text=True)
         red_full = r_rf.stdout.strip() if r_rf.returncode == 0 else ""
         r_mb = subprocess.run(["git", "merge-base", base, "HEAD"], capture_output=True, text=True)
         merge_base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+        red_err_msg = ""
         if not red_full:
-            tee_print(f"[FAIL] red-sha: '{red_sha}' is not a valid commit")
-            fails += 1
+            red_err_msg = f"red-sha: '{red_sha}' is not a valid commit"
         elif not merge_base:
-            tee_print(f"[FAIL] red-sha: unable to compute merge-base({base}, HEAD)")
-            fails += 1
+            red_err_msg = f"red-sha: unable to compute merge-base({base}, HEAD)"
         elif red_full == full_sha:
-            tee_print(f"[FAIL] red-sha: {red_sha} equals HEAD ({sha}); red failing-test commit must strictly precede green fix")
-            fails += 1
+            red_err_msg = f"red-sha: {red_sha} equals HEAD ({sha}); red failing-test commit must strictly precede green fix"
         elif subprocess.run(["git", "merge-base", "--is-ancestor", red_full, "HEAD"], capture_output=True).returncode != 0:
-            tee_print(f"[FAIL] red-sha: {red_sha} is not an ancestor of HEAD ({sha})")
-            fails += 1
+            red_err_msg = f"red-sha: {red_sha} is not an ancestor of HEAD ({sha})"
         elif red_full == merge_base or subprocess.run(["git", "merge-base", "--is-ancestor", red_full, base], capture_output=True).returncode == 0:
-            tee_print(f"[FAIL] red-sha: {red_sha} is not strictly after {base} (merge-base {merge_base[:7]}); commit failing check on task branch")
+            red_err_msg = f"red-sha: {red_sha} is not strictly after {base} (merge-base {merge_base[:7]}); commit failing check on task branch"
+        if red_err_msg:
+            tee_print(f"[FAIL] {red_err_msg}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/red-green", "error", red_err_msg)
             fails += 1
         else:
             print(f"[PASS] red-sha ({red_full[:7]} in {base}..HEAD)")
@@ -7416,6 +7781,8 @@ def main() -> int:
         tp = SCRIPT_DIR / tool_name
         if not _is_tool_ready(tp):
             tee_print(f"[FAIL] missing or non-executable verifier script: {tp}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/missing-tool", "error", f"missing or non-executable verifier script: {tool_name}", uri=f"scripts/verify/{tool_name}")
             fails += 1
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
@@ -7428,6 +7795,8 @@ def main() -> int:
     if task:
         queue_static("touch-set-check", "touch-set-check", [task, "--base", base])
     fws_args = ["--base", base, "--lane", lane] + (["--task", task] if task else [])
+    if fws_sarif_rel:
+        fws_args += ["--sarif", fws_sarif_rel]
     queue_static("fake-work-scan", "fake-work-scan", fws_args)
     if Path("tasks").is_dir():
         queue_static("tasks-index", "tasks-index", ["--check"] if lane == "integration" else ["--validate"])
@@ -7443,21 +7812,26 @@ def main() -> int:
         queue_static("lessons-reflect", "lessons-reflect", ["--check"])
 
     if not subprocess_checks:
-        _prewarm_gate_git_blobs(base, task)
+        task_rel_sarif = _prewarm_gate_git_blobs(base, task) or task_rel_sarif
 
-    if static_jobs:
-        if subprocess_checks:
-            with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
-                futs = [
-                    (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
-                    for name, tp, t_args in static_jobs
-                ]
-                for name, cmd_str, fut in futs:
-                    rc_j, out_j = fut.result()
+    try:
+        if static_jobs:
+            if subprocess_checks:
+                with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
+                    futs = [
+                        (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
+                        for name, tp, t_args in static_jobs
+                    ]
+                    for name, cmd_str, fut in futs:
+                        rc_j, out_j = fut.result()
+                        record_step_result(name, cmd_str, rc_j, out_j)
+            else:
+                for name, cmd_str, rc_j, out_j in _run_static_jobs_inproc(static_jobs):
                     record_step_result(name, cmd_str, rc_j, out_j)
-        else:
-            for name, cmd_str, rc_j, out_j in _run_static_jobs_inproc(static_jobs):
-                record_step_result(name, cmd_str, rc_j, out_j)
+    finally:
+        if fws_sarif_rel:
+            with contextlib.suppress(OSError):
+                Path(fws_sarif_rel).unlink(missing_ok=True)
 
     # 4a. Detached-worktree red->green mechanical proof
     try:
@@ -7482,11 +7856,16 @@ def main() -> int:
                 if h_err:
                     tee_print("[FAIL] verify-red-cmd: immutable check failed for HEAD; refusing to execute red command")
                     log_append(h_err + "\n")
+                    if sarif_col is not None:
+                        sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable check failed for HEAD: {h_err}")
                     fails += 1
                     red_imm_ok = False
                 elif h_imm:
                     tee_print("[FAIL] verify-red-cmd: immutable files touched at HEAD; refusing to execute red command")
                     log_append("\n".join(h_imm) + "\n")
+                    if sarif_col is not None:
+                        for ih in h_imm:
+                            sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable file touched at HEAD: {ih}", uri=ih)
                     fails += 1
                     red_imm_ok = False
                 if red_imm_ok:
@@ -7494,6 +7873,8 @@ def main() -> int:
                     if r_err:
                         tee_print(f"[FAIL] verify-red-cmd: immutable/symlink check failed at red commit {red_full[:7]}; refusing to execute red command")
                         log_append(r_err + "\n")
+                        if sarif_col is not None:
+                            sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable check failed at {red_full[:7]}: {r_err}")
                         fails += 1
                         red_imm_ok = False
                     else:
@@ -7508,6 +7889,8 @@ def main() -> int:
                             tee_print(f"[FAIL] verify-red-cmd: immutable/policy/symlink files touched at red commit {red_full[:7]}; refusing to execute red command")
                             for rh in r_hits:
                                 tee_print(rh)
+                                if sarif_col is not None:
+                                    sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable/symlink touched at {red_full[:7]}: {rh}", uri=rh.split(" -> ", 1)[0].split(" (", 1)[0])
                             fails += 1
                             red_imm_ok = False
             if red_imm_ok:
@@ -7521,6 +7904,8 @@ def main() -> int:
                     if wt_add.returncode != 0:
                         wt_registered = True  # prune in case partial admin entry was created
                         tee_print(f"[FAIL] verify-red-cmd: unable to create detached git worktree at {red_full[:7]}")
+                        if sarif_col is not None:
+                            sarif_col.add_result("smort-gate/red-green", "error", f"verify-red-cmd: unable to create detached git worktree at {red_full[:7]}")
                         fails += 1
                     else:
                         wt_registered = True
@@ -7530,15 +7915,24 @@ def main() -> int:
                         _cleanup_red_worktree(wt_dir, wt_base, wt_registered)
                         wt_cleaned = True
                         if red_rc == 0:
-                            tee_print(f"[FAIL] verify-red-cmd: command exited 0 at {red_full[:7]} (check did NOT fail before fix!)")
+                            msg_rc = f"verify-red-cmd: command exited 0 at {red_full[:7]} (check did NOT fail before fix!)"
+                            tee_print(f"[FAIL] {msg_rc}")
+                            if sarif_col is not None:
+                                sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                             fails += 1
                             steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → 0 (FAIL: must fail red)")
                         elif red_rc == 124:
-                            tee_print(f"[FAIL] verify-red-cmd: command timed out ({red_timeout}s) at {red_full[:7]}")
+                            msg_rc = f"verify-red-cmd: command timed out ({red_timeout}s) at {red_full[:7]}"
+                            tee_print(f"[FAIL] {msg_rc}")
+                            if sarif_col is not None:
+                                sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                             fails += 1
                             steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → 124 (FAIL: timeout)")
                         elif red_rc in (125, 126, 127):
-                            tee_print(f"[FAIL] verify-red-cmd: command not executable/found or workdir failed (rc={red_rc}) at {red_full[:7]}")
+                            msg_rc = f"verify-red-cmd: command not executable/found or workdir failed (rc={red_rc}) at {red_full[:7]}"
+                            tee_print(f"[FAIL] {msg_rc}")
+                            if sarif_col is not None:
+                                sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                             fails += 1
                             steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → {red_rc} (FAIL: missing/non-exec/workdir)")
                         else:
@@ -7550,7 +7944,10 @@ def main() -> int:
                                 red_verified_note = f"mechanically-proved-failing (red rc={red_rc} @ {red_full[:7]} -> green rc=0 @ {sha})"
                                 steps_summary.append(f"`verify-red-cmd` → red:{red_rc} green:0")
                             else:
-                                tee_print(f"[FAIL] verify-red-cmd: failed at HEAD ({sha}) with rc={head_rc} (must pass green after fix!)")
+                                msg_rc = f"verify-red-cmd: failed at HEAD ({sha}) with rc={head_rc} (must pass green after fix!)"
+                                tee_print(f"[FAIL] {msg_rc}")
+                                if sarif_col is not None:
+                                    sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                                 fails += 1
                                 steps_summary.append(f"`verify-red-cmd @ HEAD` → {head_rc} (FAIL: must pass green)")
                 finally:
@@ -7567,11 +7964,15 @@ def main() -> int:
     try:
         fm_p, txt_p = {}, ""
         if task:
-            _, fm_p, base_task_txt = S.read_task_on_ref(base, task) if base else ("", {}, "")
+            t_rel_base, fm_p, base_task_txt = S.read_task_on_ref(base, task) if base else ("", {}, "")
+            if t_rel_base and not task_rel_sarif:
+                task_rel_sarif = t_rel_base
             txt_p = base_task_txt
             if not txt_p:
                 tf = S.find_task_file(task)
                 if tf and tf.is_file():
+                    if not task_rel_sarif:
+                        task_rel_sarif = S.norm_rel_path(tf.as_posix())
                     txt_p = tf.read_text(encoding="utf-8", errors="replace")
                     if not fm_p:
                         fm_p = S.parse_fm(txt_p)
@@ -7587,6 +7988,8 @@ def main() -> int:
         policy_auto_ac = int(pol.get("auto_ac_count", 0))
     except Exception as exc:
         tee_print(f"[FAIL] gate-policy: policy resolution failed (refusing silent T1 downgrade): {exc}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/gate-policy", "error", f"gate-policy resolution failed: {exc}")
         fails += 1
 
     if policy_ext_secret:
@@ -7601,10 +8004,11 @@ def main() -> int:
                 run_step("code-index-docs", ci_tool, ["verify-docs"])
         else:
             tee_print(f"[FAIL] missing or non-executable verifier script: {ci_tool}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/missing-tool", "error", "missing or non-executable verifier script: code-index", uri="scripts/verify/code-index")
             fails += 1
 
     # 4c. Executable Acceptance Checks (authoritative base Type=auto AC-* rows)
-    ac_results_data: dict | None = None
     if not security_guard_failed and not skip_ac and task and policy_auto_ac > 0 and (not fail_fast or (fails == 0 and unverifiable == 0)):
         cmd_str = f"{SCRIPT_DIR / '_smort_lib.py'} --run-ac {task} --base {base}"
         if not S.ref_exists(base):
@@ -7635,14 +8039,23 @@ def main() -> int:
         secret_allowed = secret_base in ALLOWED_SCANNERS
         allowlist_bad = secret_allowed and not _validate_secret_scanner_args(secret_base, secret_arr[1:])
         if secret_base in ("true", ":", "echo") or allowlist_bad:
-            tee_print(f"[FAIL] secret-scan: no-op SECRET_SCANNER_CMD '{secret_cmd_raw}' is forbidden (violates per-scanner allowlist)")
+            msg_sc = f"secret-scan: no-op SECRET_SCANNER_CMD '{secret_cmd_raw}' is forbidden (violates per-scanner allowlist)"
+            tee_print(f"[FAIL] {msg_sc}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/secret-scan", "error", msg_sc)
             fails += 1
         elif "/" in secret_bin or "\\" in secret_bin:
-            tee_print(f"[FAIL] secret-scan: explicit path SECRET_SCANNER_CMD '{secret_bin}' is forbidden (use allowlisted binary name on PATH)")
+            msg_sc = f"secret-scan: explicit path SECRET_SCANNER_CMD '{secret_bin}' is forbidden (use allowlisted binary name on PATH)"
+            tee_print(f"[FAIL] {msg_sc}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/secret-scan", "error", msg_sc)
             fails += 1
         elif shutil.which(secret_bin):
             if not secret_allowed:
-                tee_print(f"[FAIL] secret-scan: untrusted/no-op SECRET_SCANNER_CMD '{secret_bin}' (allowed: gitleaks, trufflehog, detect-secrets, ggshield, semgrep, trivy)")
+                msg_sc = f"secret-scan: untrusted/no-op SECRET_SCANNER_CMD '{secret_bin}' (allowed: gitleaks, trufflehog, detect-secrets, ggshield, semgrep, trivy)"
+                tee_print(f"[FAIL] {msg_sc}")
+                if sarif_col is not None:
+                    sarif_col.add_result("smort-gate/secret-scan", "error", msg_sc)
                 fails += 1
             elif secret_base == "detect-secrets":
                 rc_ds, out_ds = _run_detect_secrets_checked(secret_arr)
@@ -7651,7 +8064,10 @@ def main() -> int:
                 p_sc = subprocess.run(secret_arr, stdin=subprocess.DEVNULL, capture_output=True, text=True)
                 record_step_result(f"secret-scan ({secret_base})", " ".join(secret_arr), p_sc.returncode, (p_sc.stdout or "") + (p_sc.stderr or ""))
         elif mode == "full" or require_gitleaks:
-            tee_print(f"[UNVERIFIABLE] {secret_bin} missing — install gitleaks or set SECRET_SCANNER_CMD (required in --full / --require-gitleaks)")
+            msg_sc = f"{secret_bin} missing — install gitleaks or set SECRET_SCANNER_CMD (required in --full / --require-gitleaks)"
+            tee_print(f"[UNVERIFIABLE] {msg_sc}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/secret-scan", "warning", msg_sc)
             unverifiable += 1
         else:
             tee_print(f"[INFO] {secret_bin} not installed — covered by built-in fake-work-scan BASE..HEAD history+entropy scan (--full or --require-gitleaks enforces external scanner)")
@@ -7662,6 +8078,8 @@ def main() -> int:
     if flaky_p.exists() or flaky_p.is_symlink():
         if flaky_p.is_symlink():
             tee_print("[FAIL] flaky-quarantine: verify/flaky.json must not be a symlink")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/flaky-quarantine", "error", "verify/flaky.json must not be a symlink", uri="verify/flaky.json")
             fails += 1
             steps_summary.append("`flaky-quarantine` → 1 (symlink)")
         else:
@@ -7673,6 +8091,9 @@ def main() -> int:
                 tee_print("[FAIL] flaky-quarantine: expired or invalid entries in verify/flaky.json")
                 for ln in flaky_out.splitlines()[-15:]:
                     print(f"  | {ln}")
+                if sarif_col is not None:
+                    for qe in q_errs:
+                        sarif_col.add_result("smort-gate/flaky-quarantine", "error", str(qe), uri="verify/flaky.json")
                 fails += 1
                 steps_summary.append(f"`flaky-quarantine` → {flaky_rc}")
             else:
@@ -7689,6 +8110,8 @@ def main() -> int:
     mf_err = _check_metrics_path_safety(metrics_file, repo_root_res)
     if mf_err:
         tee_print(f"[FAIL] ratchet-metrics: {mf_err}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {mf_err}")
         fails += 1
         metrics_path_err = True
     dm_err = _check_metrics_path_safety(default_metrics, repo_root_res)
@@ -7700,6 +8123,8 @@ def main() -> int:
             same_metrics_target = False
     if dm_err and not (mf_err and os.path.abspath(str(metrics_file)) == os.path.abspath(str(default_metrics))):
         tee_print(f"[FAIL] ratchet-metrics: {dm_err}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {dm_err}")
         fails += 1
         metrics_path_err = True
 
@@ -7736,6 +8161,8 @@ def main() -> int:
             record_step_result(f"project-checks ({mode})", f"{pc_tool} --{mode}", pc_rc, pc_out)
         else:
             tee_print(f"[UNVERIFIABLE] {pc_tool} missing (wire repo build/lint/test)")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/project-checks", "warning", "scripts/verify/project-checks.sh missing (wire repo build/lint/test)", uri="scripts/verify/project-checks.sh")
             unverifiable += 1
 
     # 7. Metric-fed ratchet & perf-budget enforcement
@@ -7744,6 +8171,8 @@ def main() -> int:
         post_mf_err = _check_metrics_path_safety(metrics_file, repo_root_res)
         if post_mf_err:
             tee_print(f"[FAIL] ratchet-metrics: {post_mf_err} (forbidden)")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {post_mf_err} (forbidden)")
             fails += 1
         elif metrics_file.exists():
             active_metrics = metrics_file
@@ -7751,6 +8180,8 @@ def main() -> int:
             post_dm_err = _check_metrics_path_safety(default_metrics, repo_root_res)
             if post_dm_err:
                 tee_print(f"[FAIL] ratchet-metrics: {post_dm_err} (forbidden)")
+                if sarif_col is not None:
+                    sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {post_dm_err} (forbidden)")
                 fails += 1
             elif default_metrics.exists():
                 active_metrics = default_metrics
@@ -7891,6 +8322,7 @@ def main() -> int:
         print("\n## Needs the owner (for next availability slot)")
         print(owner_choice)
 
+    write_sarif_if_enabled(rc_final)
     emit_done(rc_final, reason, fails, unverifiable, log_path)
     return rc_final
 
@@ -8248,12 +8680,235 @@ if __name__ == "__main__":
 #!/usr/bin/env python3
 """Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof & C23/Blood anti-cheat (Dafny/Lean/Coq/Verus/Kani/C23/Blood), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits (including Blood/Zig/FTLC/vcpkg), and deleted tests. Also supports --redact."""
 from __future__ import annotations
-import argparse, contextlib, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, contextlib, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.parse
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
+
+SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+SARIF_TOOL_NAME = "smort-fake-work-scan"
+SARIF_TOOL_VERSION = "13"
+SARIF_RULES: tuple[tuple[str, str, str], ...] = (
+    ("smort/secret-literal", "error", "Hardcoded secret literal detected in diff"),
+    ("smort/secret-high-entropy", "error", "High-entropy secret assignment detected in diff"),
+    ("smort/secret-env-file", "error", "Committed .env file forbidden"),
+    ("smort/history-secret", "error", "Secret literal, high-entropy value, or .env file detected in branch commit history"),
+    ("smort/immutable-tamper", "error", "Immutable verification script, hook, or policy file modified outside integration lane"),
+    ("smort/protected-config", "error", "Protected CI, linter, or manifest config modified without integration lane or A1 touch_set"),
+    ("smort/tree-mode-violation", "error", "Forbidden symlink escape or gitlink/submodule mode in git tree"),
+    ("smort/binary-code-diff", "error", "Binary diff on code file (possible .gitattributes -diff evasion)"),
+    ("smort/tautological-assert", "error", "Tautological assertion (e.g. assert True / expect(true))"),
+    ("smort/skipped-test", "error", "Skipped, focused, or ignored test detected"),
+    ("smort/empty-catch", "error", "Empty catch block swallows errors"),
+    ("smort/silent-except-pass", "error", "Silent Python except/pass block without error handling or tracking ID"),
+    ("smort/leftover-debug", "warning", "Leftover debug call in production code"),
+    ("smort/ai-slop", "warning", "Generic AI-slop placeholder copy detected"),
+    ("smort/ts-untyped-any", "warning", "Untyped TypeScript 'any' without tracking ID"),
+    ("smort/blanket-suppression", "error", "Blanket linter or compiler disable requires owner ADR D-nnn"),
+    ("smort/protected-suppression", "error", "Protected security/safety rule suppression requires owner ADR D-nnn"),
+    ("smort/untracked-suppression", "warning", "Untracked lint suppression or TODO/FIXME without T-nnn or D-nnn"),
+    ("smort/formal-proof-cheat", "error", "Formal proof verification cheat forbidden"),
+    ("smort/unapproved-proof-axiom", "error", "Formal proof axiom or trusted external assumption requires owner ADR D-nnn"),
+    ("smort/c23-vacuous-assume", "error", "C23/C++23 vacuous assumption cheat requires owner ADR D-nnn"),
+    ("smort/c-ndebug-cheat", "error", "C/C++ #define NDEBUG assertion disable requires owner ADR D-nnn"),
+    ("smort/deleted-tests", "error", "Net test count decreased without justification"),
+    ("smort/fake-work", "error", "Fake-work scan policy violation"),
+)
+_SARIF_RULE_LEVELS = {rid: lvl for rid, lvl, _ in SARIF_RULES}
+_HISTORY_HIT_RE = re.compile(r"^history:([^:]+):(.+?):(\d+):\s*(.+)$")
+_FILE_LINE_HIT_RE = re.compile(r"^(.+):(\d+):\s*(.+)$")
+_DELETED_TESTS_HIT_RE = re.compile(r"^(.+):\s*(net test count decreased by .+)$")
+
+
+def _redact_snip(text: str, limit: int = 100) -> str:
+    """Redact secret shapes BEFORE slicing so truncated secret prefixes can never leak."""
+    return S.redact_secrets(text or "").strip()[:limit]
+
+
+def _resolve_safe_sarif_path(raw: str, root: Path | None = None) -> tuple[Path | None, str]:
+    """Validate --sarif output path via S.safe_repo_path(..., allow_secret=False) plus strict symlink/type checks."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "path must be a non-empty repo-relative path"
+    p = Path(s)
+    if p.is_absolute():
+        return None, "absolute paths are forbidden"
+    base = (root or Path.cwd()).resolve()
+    # Walk lexical path before resolve() to reject symlinks (including loops & repo-internal symlinks)
+    cur = base
+    for seg in p.parts:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(base):
+                return None, "path escapes repository root"
+            continue
+        cur = cur / seg
+        if cur.is_symlink():
+            return None, f"symlink rejected: {seg}"
+    try:
+        resolved = S.safe_repo_path(s, root=base, allow_secret=False)
+    except (OSError, RuntimeError) as exc:
+        return None, f"path resolution failed ({exc})"
+    if resolved is None or resolved == base:
+        return None, "path escapes repository root, targets .git/, or matches a secret path"
+    try:
+        rel_parts = resolved.relative_to(base).parts
+    except ValueError:
+        return None, "path escapes repository root"
+    walk = base
+    for seg in rel_parts[:-1]:
+        walk = walk / seg
+        if walk.is_symlink():
+            return None, f"symlinked parent rejected: {seg}"
+        if walk.exists() and not walk.is_dir():
+            return None, f"non-directory parent: {seg}"
+    if resolved.is_symlink():
+        return None, "symlink target rejected"
+    if resolved.exists():
+        try:
+            st = os.lstat(resolved)
+        except OSError as exc:
+            return None, f"cannot stat target ({exc})"
+        if stat.S_ISLNK(st.st_mode):
+            return None, "symlink target rejected"
+        if stat.S_ISDIR(st.st_mode):
+            return None, "target must not be a directory"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "target must be a regular file"
+    return resolved, ""
+
+
+def _sarif_uri(path: str) -> str:
+    norm = S.norm_rel_path(path)
+    return urllib.parse.quote(norm, safe="/-_.~") if norm else ""
+
+
+def _classify_sarif_rule(msg: str) -> tuple[str, str]:
+    low = (msg or "").lower()
+    if "secret literal detected" in low:
+        rid = "smort/secret-literal"
+    elif "high-entropy secret assignment detected" in low:
+        rid = "smort/secret-high-entropy"
+    elif "committed .env file" in low:
+        rid = "smort/secret-env-file"
+    elif "immutable verification script/hook/config" in low:
+        rid = "smort/immutable-tamper"
+    elif "protected ci/linter/manifest/policy config" in low:
+        rid = "smort/protected-config"
+    elif "binary diff on code file" in low:
+        rid = "smort/binary-code-diff"
+    elif "tautological assert" in low:
+        rid = "smort/tautological-assert"
+    elif "skipped/focused test" in low:
+        rid = "smort/skipped-test"
+    elif "empty catch block" in low:
+        rid = "smort/empty-catch"
+    elif "silent python except/pass" in low:
+        rid = "smort/silent-except-pass"
+    elif "leftover debug call" in low:
+        rid = "smort/leftover-debug"
+    elif "ai-slop copy" in low:
+        rid = "smort/ai-slop"
+    elif "untyped 'any'" in low:
+        rid = "smort/ts-untyped-any"
+    elif "blanket lint/compiler disable" in low:
+        rid = "smort/blanket-suppression"
+    elif "protected security/safety rule suppression" in low:
+        rid = "smort/protected-suppression"
+    elif "untracked suppression/todo" in low:
+        rid = "smort/untracked-suppression"
+    elif "c23/c++23 vacuous assumption cheat" in low:
+        rid = "smort/c23-vacuous-assume"
+    elif "disabled assertions cheat" in low:
+        rid = "smort/c-ndebug-cheat"
+    elif "formal proof cheat" in low or "dafny diagnostic spoofing" in low:
+        rid = "smort/formal-proof-cheat"
+    elif "requires owner adr d-nnn" in low:
+        rid = "smort/unapproved-proof-axiom"
+    elif "net test count decreased" in low:
+        rid = "smort/deleted-tests"
+    else:
+        rid = "smort/fake-work"
+    return rid, _SARIF_RULE_LEVELS.get(rid, "error")
+
+
+def _make_sarif_result(rule_id: str, level: str, message: str, *, uri: str = "", start_line: int | None = None) -> dict:
+    res: dict = {
+        "ruleId": rule_id,
+        "level": level,
+        "message": {"text": S.redact_secrets(message or rule_id)},
+    }
+    if uri:
+        phys: dict = {"artifactLocation": {"uri": uri}}
+        if isinstance(start_line, int) and start_line >= 1:
+            phys["region"] = {"startLine": start_line}
+        res["locations"] = [{"physicalLocation": phys}]
+    return res
+
+
+def hit_to_sarif_result(hit: str) -> dict:
+    """Convert a fake-work-scan finding line into a redacted SARIF 2.1.0 result object."""
+    raw = str(hit or "").strip()
+    m_hist = _HISTORY_HIT_RE.match(raw)
+    if m_hist:
+        sha, fpath, ln_s, msg = m_hist.groups()
+        ln = int(ln_s)
+        uri = _sarif_uri(f"git-history/{sha}/commit-message") if fpath == "<commit-msg>" else _sarif_uri(fpath)
+        return _make_sarif_result(
+            "smort/history-secret",
+            "error",
+            f"[commit {sha}] {msg}",
+            uri=uri,
+            start_line=ln if (fpath != "<commit-msg>" and ln >= 1) else None,
+        )
+    if raw.startswith("tree-mode:"):
+        detail = raw[len("tree-mode:"):].strip()
+        fpath = detail.split(" -> ", 1)[0].split(" (", 1)[0].strip()
+        uri = _sarif_uri(fpath) if fpath and not fpath.startswith("unable to inspect") else ""
+        return _make_sarif_result("smort/tree-mode-violation", "error", f"tree-mode: {detail}", uri=uri)
+    m_fl = _FILE_LINE_HIT_RE.match(raw)
+    if m_fl:
+        fpath, ln_s, msg = m_fl.groups()
+        ln = int(ln_s)
+        rid, lvl = _classify_sarif_rule(msg)
+        return _make_sarif_result(rid, lvl, msg, uri=_sarif_uri(fpath), start_line=ln if ln >= 1 else None)
+    m_del = _DELETED_TESTS_HIT_RE.match(raw)
+    if m_del:
+        fpath, msg = m_del.groups()
+        return _make_sarif_result("smort/deleted-tests", "error", msg, uri=_sarif_uri(fpath))
+    rid, lvl = _classify_sarif_rule(raw)
+    return _make_sarif_result(rid, lvl, raw)
+
+
+def build_sarif_report(hits: list[str]) -> dict:
+    """Build a standards-compliant, secret-redacted SARIF 2.1.0 report document."""
+    return {
+        "$schema": SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": SARIF_TOOL_NAME,
+                        "version": SARIF_TOOL_VERSION,
+                        "rules": [
+                            {
+                                "id": rid,
+                                "shortDescription": {"text": desc},
+                                "defaultConfiguration": {"level": lvl},
+                            }
+                            for rid, lvl, desc in SARIF_RULES
+                        ],
+                    }
+                },
+                "results": [hit_to_sarif_result(h) for h in hits],
+            }
+        ],
+    }
 
 SKIP_CODE_SCAN = set(S.SKIP_SECRET_SCAN_FILES)
 SKIP_EXTS = (".md", ".txt")
@@ -8637,12 +9292,12 @@ def _check_suppression_text(path: str, line_no: int, text: str, auth_ref: str, *
     chk = (text.rstrip() + " */") if (unclosed_blk and "*/" not in text) else text
     if BLANKET_DISABLE_RE.search(chk):
         if not has_accepted_adr(text, auth_ref):
-            out.append(f"{path}:{line_no}: blanket lint/compiler disable requires owner ADR D-nnn: {text.strip()[:100]}")
+            out.append(f"{path}:{line_no}: blanket lint/compiler disable requires owner ADR D-nnn: {_redact_snip(text)}")
     elif (pm := PROTECTED_SUPPRESS_RE.search(chk)) and PROTECTED_RULE_TOKEN_RE.search(pm.group(0)):
         if not has_accepted_adr(text, auth_ref):
-            out.append(f"{path}:{line_no}: protected security/safety rule suppression requires owner ADR D-nnn: {text.strip()[:100]}")
+            out.append(f"{path}:{line_no}: protected security/safety rule suppression requires owner ADR D-nnn: {_redact_snip(text)}")
     elif SUPPRESS_RE.search(text) and not has_valid_tracking(text, auth_ref):
-        out.append(f"{path}:{line_no}: untracked suppression/TODO (cite T-nnn or D-nnn): {text.strip()[:100]}")
+        out.append(f"{path}:{line_no}: untracked suppression/TODO (cite T-nnn or D-nnn): {_redact_snip(text)}")
     return out
 
 def is_sensitive_config(path: str) -> bool:
@@ -8664,42 +9319,42 @@ def scan_formal_proof_line(path: str, line_no: int, code: str, auth_ref: str = "
     out: list[str] = []
     if low.endswith(".dfy"):
         if DAFNY_SPOOF_RE.search(code):
-            out.append(f"{path}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Dafny diagnostic spoofing in comment: {_redact_snip(code)}")
         stripped = _strip_single_pass(DAFNY_STRIP_RE, code) if _stripped is None else _stripped
         if _DFY_ASSUME_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'assume' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'assume' forbidden): {_redact_snip(code)}")
         if _DFY_VERIFY_FALSE_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {_redact_snip(code)}")
         if _DFY_DECREASES_STAR_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {_redact_snip(code)}")
         if low.endswith(".proof.dfy") and _DFY_EXPECT_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'expect' forbidden in .proof.dfy): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'expect' forbidden in .proof.dfy): {_redact_snip(code)}")
         if _DFY_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(".lean"):
         stripped = _strip_single_pass(LEAN_STRIP_RE, code) if _stripped is None else _stripped
         if _LEAN_SORRY_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Lean 'sorry'/'admit' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Lean 'sorry'/'admit' forbidden): {_redact_snip(code)}")
         if _LEAN_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(".v"):
         stripped = _strip_single_pass(COQ_STRIP_RE, code) if _stripped is None else _stripped
         if _COQ_ADMIT_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {_redact_snip(code)}")
         if _COQ_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Coq Axiom/Parameter/Conjecture requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Coq Axiom/Parameter/Conjecture requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(".rs"):
         stripped = _strip_single_pass(RUST_STRIP_RE, code) if _stripped is None else _stripped
         if _RS_ADMIT_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {_redact_snip(code)}")
         if _RS_TRUSTED_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(C_CPP_EXTS):
         stripped = _strip_single_pass(C_STRIP_RE, code) if _stripped is None else _stripped
         if "assume" in stripped and C_ASSUME_CHEAT_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(code)}")
         if "NDEBUG" in stripped and C_NDEBUG_RE.match(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: C/C++ disabled assertions cheat ('#define NDEBUG' requires owner ADR D-nnn): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: C/C++ disabled assertions cheat ('#define NDEBUG' requires owner ADR D-nnn): {_redact_snip(code)}")
     return out
 
 def load_task_auth(task_ref: str, base: str = "") -> tuple[str, list[str]]:
@@ -8786,6 +9441,7 @@ def main():
     ap.add_argument("--task", default="", help="Optional task ID/path (permits A1 builder edits to sensitive configs declared in base touch_set)")
     ap.add_argument("--redact", action="store_true", help="Redact secret shapes from stdin (or --file) and print to stdout")
     ap.add_argument("--file", default="", help="Optional input file for --redact")
+    ap.add_argument("--sarif", default="", help="Optional repo-relative path to write SARIF 2.1.0 JSON report (emits valid report even on 0 findings)")
     env_accel = os.environ.get("SMORT_ACCEL", "auto").strip().lower()
     default_accel = env_accel if env_accel in _ACCEL_CHOICES else "auto"
     ap.add_argument(
@@ -8795,6 +9451,13 @@ def main():
         help="Optional native accelerator hook for bulk high-entropy scanning (auto|off|ftlc; env SMORT_ACCEL; fails safe to stdlib)",
     )
     args = ap.parse_args()
+
+    sarif_path: Path | None = None
+    if args.sarif:
+        sarif_path, sarif_err = _resolve_safe_sarif_path(args.sarif)
+        if sarif_err or sarif_path is None:
+            print(f"ERROR: invalid --sarif path '{args.sarif}': {sarif_err}", file=sys.stderr)
+            sys.exit(2)
 
     if args.redact:
         if args.file:
@@ -8908,44 +9571,44 @@ def main():
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
             j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
             if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(j_raw)}")
             if RUST_SKIP_RE.search(j_str):
-                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
             hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
         rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
         if dfy_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
             if _DFY_VERIFY_FALSE_RE.search(j_str):
-                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
+                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {_redact_snip(j_raw)}")
             if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {_redact_snip(j_raw)}")
         dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
         if lean_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
             if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {_redact_snip(j_raw)}")
         lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
         if c_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
             j_chk = (j_str + ("]" * c_attr_depth)) if c_attr_depth > 0 else j_str
             if "assume" in j_chk and C_ASSUME_CHEAT_RE.search(j_chk) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
         c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
         if c_call_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_call_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_call_buf))
             j_chk = (j_str + (")" * c_call_depth)) if c_call_depth > 0 else j_str
             if "assume" in j_chk and C_ASSUME_CHEAT_RE.search(j_chk) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
         c_call_depth, c_call_file, c_call_ln, c_call_buf = 0, "", 0, []
         if blood_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
             if BLOOD_SKIP_RE.search(j_str):
-                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
             hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
         blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
 
@@ -9017,7 +9680,7 @@ def main():
                     elif S.high_entropy_secret_hit(code):
                         hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
                 if low_hit and not f_is_playbook and SLOP_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
+                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {_redact_snip(code)}")
             if f_skip_code:
                 continue
 
@@ -9076,17 +9739,17 @@ def main():
                     rs_lstr = rs_str.lstrip()
                     if prev_rs_tok:
                         if prev_rs_tok == "admit_open" and rs_lstr.startswith(")"):
-                            hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+                            hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {_redact_snip(code)}")
                             prev_rs_tok, prev_rs_raw = "", ""
                         elif prev_rs_tok == "admit" and rs_lstr.startswith("("):
                             if ")" in rs_lstr:
-                                hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+                                hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {_redact_snip(code)}")
                                 prev_rs_tok, prev_rs_raw = "", ""
                             else:
                                 prev_rs_tok, prev_rs_raw = "admit_open", prev_rs_raw + " " + code
                         elif prev_rs_tok in ("assume", "assert_unchecked") and rs_lstr.startswith("("):
                             if not has_accepted_adr(prev_rs_raw + " " + code, auth_ref):
-                                hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+                                hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(code)}")
                             prev_rs_tok, prev_rs_raw = "", ""
                         elif rs_str.strip():
                             prev_rs_tok, prev_rs_raw = "", ""
@@ -9107,9 +9770,9 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
                             j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
                             if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(j_raw)}")
                             if RUST_SKIP_RE.search(j_str):
-                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
                             hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
                             rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
@@ -9127,23 +9790,23 @@ def main():
                             pref_rs = rs_str[:open_pos]
                             if pref_rs.strip():
                                 if not f_is_test and RUST_SKIP_RE.search(pref_rs):
-                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                                 hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=pref_rs))
                             rs_attr_depth, rs_attr_file, rs_attr_ln = bal, cur_file, line_no
                             rs_attr_buf = [(code, rs_str[open_pos:])]
                             defer_proof_attr = True
                             defer_suppression = True
                     if not defer_proof_attr and not f_is_test and RUST_SKIP_RE.search(rs_str):
-                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                     if not defer_proof_attr:
                         hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=rs_str))
             elif f_is_dfy:
                 if DAFNY_SPOOF_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
+                    hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {_redact_snip(code)}")
                 if active_code and (dfy_attr_depth > 0 or prev_dfy_decreases or "{:" in active_code or "assume" in active_code or "decreases" in active_code or "expect" in active_code):
                     dfy_str = _strip_single_pass(DAFNY_STRIP_RE, active_code)
                     if prev_dfy_decreases and dfy_str.lstrip().startswith("*"):
-                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {_redact_snip(code)}")
                         prev_dfy_decreases = False
                     if _DFY_DECREASES_END_RE.search(dfy_str):
                         prev_dfy_decreases = True
@@ -9157,9 +9820,9 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
                             if _DFY_VERIFY_FALSE_RE.search(j_str):
-                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {_redact_snip(j_raw)}")
                             if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {_redact_snip(j_raw)}")
                             dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_dfy = dfy_str[close_pos + 1 :]
@@ -9201,7 +9864,7 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
                             if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {_redact_snip(j_raw)}")
                             lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_lean = lean_str[close_pos + 1 :]
@@ -9227,7 +9890,7 @@ def main():
                 if active_code and (prev_coq_admit or "Admitted" in active_code or "admit" in active_code or "give_up" in active_code or "Axiom" in active_code or "Parameter" in active_code or "Conjecture" in active_code):
                     coq_str = _strip_single_pass(COQ_STRIP_RE, active_code)
                     if prev_coq_admit and coq_str.lstrip().startswith((".", ";")):
-                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {_redact_snip(code)}")
                         prev_coq_admit = False
                     if _COQ_ADMIT_END_RE.search(coq_str):
                         prev_coq_admit = True
@@ -9257,7 +9920,7 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_call_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_call_buf))
                             if "assume" in j_str and C_ASSUME_CHEAT_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
                             c_call_depth, c_call_file, c_call_ln, c_call_buf = 0, "", 0, []
                     elif "assume" in c_str:
                         for m_cb in _C_BUILTIN_ASSUME_OPEN_RE.finditer(c_str):
@@ -9274,7 +9937,7 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
                             if "assume" in j_str and C_ASSUME_CHEAT_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
                             c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_c = c_str[close_pos + 1 :]
@@ -9297,7 +9960,7 @@ def main():
                     if not defer_proof_attr and c_str.strip():
                         hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=c_str))
                     if f_is_test and "assert" in c_str and C_TAUT_ASSERT_RE.search(c_str):
-                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {_redact_snip(code)}")
                         taut_hit = True
                 rules_code = c_str
             elif f_is_blood:
@@ -9324,14 +9987,14 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
                             if BLOOD_SKIP_RE.search(j_str):
-                                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
                                 blood_skip_hit = True
                             hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
                             blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_bl = blood_str[close_pos + 1 :]
                                 if rem_bl.strip() and BLOOD_SKIP_RE.search(rem_bl):
-                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                                     blood_skip_hit = True
                     elif "#" in blood_str and "[" in blood_str:
                         bal, open_pos = 0, -1
@@ -9343,17 +10006,17 @@ def main():
                         if bal > 0:
                             pref_bl = blood_str[:open_pos]
                             if pref_bl.strip() and BLOOD_SKIP_RE.search(pref_bl):
-                                hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                                 blood_skip_hit = True
                             blood_attr_depth, blood_attr_file, blood_attr_ln = bal, cur_file, line_no
                             blood_attr_buf = [(code, blood_str[open_pos:])]
                             defer_proof_attr = True
                             defer_suppression = True
                     if not defer_proof_attr and BLOOD_SKIP_RE.search(blood_str):
-                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                         blood_skip_hit = True
                     if f_is_test and "assert" in blood_str and BLOOD_TAUT_ASSERT_RE.search(blood_str):
-                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {_redact_snip(code)}")
                         taut_hit = True
                 rules_code = blood_str
 
@@ -9366,11 +10029,11 @@ def main():
                     if label == "tautological assert" and taut_hit:
                         continue
                     if rx.search(rules_code):
-                        hits.append(f"{cur_file}:{line_no}: {label}: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: {label}: {_redact_snip(code)}")
             if f_is_py:
                 if prev_py_except or "except" in code:
                     if PY_EXCEPT_INLINE_RE.match(code) and not has_valid_tracking(code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {_redact_snip(code)}")
                         prev_py_except = False
                     elif prev_py_except and PY_PASS_ONLY_RE.match(code):
                         if not prev_py_except_tracked and not has_valid_tracking(code, auth_ref):
@@ -9395,7 +10058,7 @@ def main():
                         prev_catch_open = False
             if f_is_ts and active_code and "any" in active_code and not has_valid_tracking(code, auth_ref):
                 if TS_ANY_RE.search(_strip_single_pass(TS_STRIP_RE, active_code)):
-                    hits.append(f"{cur_file}:{line_no}: untyped 'any' (fix type or cite T-nnn/D-nnn): {code.strip()[:100]}")
+                    hits.append(f"{cur_file}:{line_no}: untyped 'any' (fix type or cite T-nnn/D-nnn): {_redact_snip(code)}")
             if not defer_suppression and low_hit:
                 hits.extend(_check_suppression_text(cur_file, line_no, code_for_single_sup, auth_ref))
             if lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
@@ -9432,6 +10095,10 @@ def main():
             print(f"ERROR: history secret scan failed: {h_err}", file=sys.stderr)
             sys.exit(2)
         hits.extend(h_hits)
+
+    if sarif_path is not None:
+        sarif_doc = build_sarif_report(hits)
+        S.atomic_write_text(sarif_path, json.dumps(sarif_doc, indent=2) + "\n")
 
     if hits:
         print("Fake-work scan findings:\n  " + "\n  ".join(hits))
@@ -12765,10 +13432,10 @@ _TS_ARROW_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_]\w*)\s*(
 _TS_EXPORT_VAR_RE = re.compile(r"^\s*export\s+(?:const|let)\s+([A-Za-z_]\w*)")
 _TS_INLINE_TYPE_RE = re.compile(r"^type\s+")
 
-def extract_ts_js(path: str, text: str) -> dict:
+def extract_ts_js(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
     ext = Path(path).suffix.lower()
-    clean_lines, blank_lines = strip_comments_both(text, ext)
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ext)
     clean_text = "\n".join(clean_lines)
     blank_text = "\n".join(blank_lines)
     for m in TS_FROM_IMPORT_RE.finditer(clean_text):
@@ -12893,9 +13560,9 @@ _RS_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;"
 _RS_SYM_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern(?:\s+\"[^\"]*\")?\s+)?(fn|struct|enum|trait|type)\s+([A-Za-z_]\w*)")
 _RS_IMPL_RE = re.compile(r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([A-Za-z_]\w*)\s+for\s+([A-Za-z_]\w*)")
 
-def extract_rust(path: str, text: str) -> dict:
+def extract_rust(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines = strip_comments_preserve_lines(text, ".rs", blank_strings=True)
+    clean_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, ".rs", blank_strings=True)
     clean_text = "\n".join(clean_lines)
     for m in RUST_USE_STMT_RE.finditer(clean_text):
         ln = clean_text.count("\n", 0, m.start(1)) + 1
@@ -12927,9 +13594,9 @@ _GO_IMP_SINGLE_RE = re.compile(r'^import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"')
 _GO_FUNC_RE = re.compile(r"^func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)(?:\[[^\]]+\])?\s*\(")
 _GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_]\w*)(?:\[[^\]]+\])?\s+(struct|interface)\b")
 
-def extract_go(path: str, text: str) -> dict:
+def extract_go(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls, in_imp = [], [], [], False
-    clean_lines, blank_lines = strip_comments_both(text, ".go")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".go")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
         if not s:
@@ -12973,9 +13640,9 @@ _CPP_FN_ALLMAN_RE = re.compile(r"^[A-Za-z_][\w:<>]{0,80}[*&]*\s+[*&]*(?:[A-Za-z_
 _CS_MOD_RE = re.compile(r"^(?:(?:public|private|protected|internal|static|async|virtual|override|abstract|sealed|extern|unsafe|partial)\s+)+")
 _CS_FN_RE = re.compile(r"^[A-Za-z_][\w.]*(?:<[^<>]{0,80}>)?(?:\[\])?\??\s+([A-Za-z_]\w*)\s*(?:<[^<>]{0,80}>)?\s*\(")
 
-def extract_java_kotlin(path: str, text: str) -> dict:
+def extract_java_kotlin(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    blank_lines = strip_comments_preserve_lines(text, Path(path).suffix.lower(), blank_strings=True)
+    blank_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, Path(path).suffix.lower(), blank_strings=True)
     for ln, line in enumerate(blank_lines, 1):
         s = line.strip()
         if not s:
@@ -13005,10 +13672,10 @@ def extract_java_kotlin(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_c_cpp(path: str, text: str) -> dict:
+def extract_c_cpp(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
     ext = Path(path).suffix.lower()
-    clean_lines, blank_lines = strip_comments_both(text, ext)
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ext)
     n_bl = len(blank_lines)
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
@@ -13040,9 +13707,9 @@ def extract_c_cpp(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_csharp(path: str, text: str) -> dict:
+def extract_csharp(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls, namespaces = [], [], [], []
-    blank_lines = strip_comments_preserve_lines(text, ".cs", blank_strings=True)
+    blank_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, ".cs", blank_strings=True)
     for ln, line in enumerate(blank_lines, 1):
         s = line.strip()
         if not s:
@@ -13072,9 +13739,10 @@ def extract_csharp(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "namespaces": sorted(set(namespaces)), "_blank_lines": blank_lines}
 
-def extract_hcl(path: str, text: str) -> dict:
+def extract_hcl(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    for ln, line in enumerate(strip_comments_preserve_lines(text, Path(path).suffix.lower()), 1):
+    hcl_lines = pre_stripped[0] if pre_stripped is not None else strip_comments_preserve_lines(text, Path(path).suffix.lower())
+    for ln, line in enumerate(hcl_lines, 1):
         s = line.strip()
         if not s:
             continue
@@ -13089,9 +13757,10 @@ def extract_hcl(path: str, text: str) -> dict:
             imports.append({"spec": sm.group(1), "line": ln, "kind": "import"})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
-def extract_sql(path: str, text: str) -> dict:
+def extract_sql(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    for ln, line in enumerate(strip_comments_preserve_lines(text, ".sql"), 1):
+    sql_lines = pre_stripped[0] if pre_stripped is not None else strip_comments_preserve_lines(text, ".sql")
+    for ln, line in enumerate(sql_lines, 1):
         s = line.strip()
         if not s:
             continue
@@ -13106,9 +13775,9 @@ def extract_sql(path: str, text: str) -> dict:
             calls.append({"name": fm.group(1), "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
-def extract_shell(path: str, text: str) -> dict:
+def extract_shell(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".sh")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".sh")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
         bs = bline.strip()
@@ -13153,9 +13822,9 @@ _PHP_KW = frozenset({
 })
 _BLOOD_USE_RE = re.compile(r"(?<!r#)\b(?:pub(?:\([^)]*\))?\s+)?(use)\s+([^;]+);", re.S)
 
-def extract_blood(path: str, text: str) -> dict:
+def extract_blood(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".blood")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".blood")
     blank_text = "\n".join(blank_lines)
     for m in _BLOOD_USE_RE.finditer(blank_text):
         ln = blank_text.count("\n", 0, m.start(1)) + 1
@@ -13211,9 +13880,9 @@ def extract_blood(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_zig(path: str, text: str) -> dict:
+def extract_zig(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".zig")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".zig")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         bs = bline.strip()
         if not bs:
@@ -13244,9 +13913,9 @@ def extract_zig(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_swift(path: str, text: str) -> dict:
+def extract_swift(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    blank_lines = strip_comments_preserve_lines(text, ".swift", blank_strings=True)
+    blank_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, ".swift", blank_strings=True)
     cur_type, type_depth, type_opened = "", 0, False
     for ln, bline in enumerate(blank_lines, 1):
         bs = bline.strip()
@@ -13307,9 +13976,9 @@ def extract_swift(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_ruby(path: str, text: str) -> dict:
+def extract_ruby(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".rb")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".rb")
     scope_stack: list[tuple[int, str]] = []
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
@@ -13356,9 +14025,9 @@ def extract_ruby(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
-def extract_php(path: str, text: str) -> dict:
+def extract_php(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls, namespaces = [], [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".php")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".php")
     cur_class, class_depth, class_opened = "", 0, False
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         bs = bline.strip()
@@ -13556,38 +14225,38 @@ def _augment_symbols_with_treesitter(ext: str, text: str, parsed: dict) -> dict:
         return parsed
     return parsed
 
-def extract_file(path: str, text: str) -> dict:
+def extract_file(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     ext = Path(path).suffix.lower()
     if ext == ".py":
         res = extract_python(path, text)
     elif ext in JS_EXTS:
-        res = extract_ts_js(path, text)
+        res = extract_ts_js(path, text, pre_stripped=pre_stripped)
     elif ext == ".rs":
-        res = extract_rust(path, text)
+        res = extract_rust(path, text, pre_stripped=pre_stripped)
     elif ext == ".go":
-        res = extract_go(path, text)
+        res = extract_go(path, text, pre_stripped=pre_stripped)
     elif ext in (".java", ".kt"):
-        res = extract_java_kotlin(path, text)
+        res = extract_java_kotlin(path, text, pre_stripped=pre_stripped)
     elif ext in (".c", ".h", ".cc", ".cpp", ".hpp"):
-        res = extract_c_cpp(path, text)
+        res = extract_c_cpp(path, text, pre_stripped=pre_stripped)
     elif ext == ".cs":
-        res = extract_csharp(path, text)
+        res = extract_csharp(path, text, pre_stripped=pre_stripped)
     elif ext in (".tf", ".hcl"):
-        res = extract_hcl(path, text)
+        res = extract_hcl(path, text, pre_stripped=pre_stripped)
     elif ext == ".sql":
-        res = extract_sql(path, text)
+        res = extract_sql(path, text, pre_stripped=pre_stripped)
     elif ext == ".sh":
-        res = extract_shell(path, text)
+        res = extract_shell(path, text, pre_stripped=pre_stripped)
     elif ext == ".blood":
-        res = extract_blood(path, text)
+        res = extract_blood(path, text, pre_stripped=pre_stripped)
     elif ext == ".zig":
-        res = extract_zig(path, text)
+        res = extract_zig(path, text, pre_stripped=pre_stripped)
     elif ext == ".swift":
-        res = extract_swift(path, text)
+        res = extract_swift(path, text, pre_stripped=pre_stripped)
     elif ext == ".rb":
-        res = extract_ruby(path, text)
+        res = extract_ruby(path, text, pre_stripped=pre_stripped)
     elif ext == ".php":
-        res = extract_php(path, text)
+        res = extract_php(path, text, pre_stripped=pre_stripped)
     else:
         res = {"imports": [], "symbols": [], "calls": []}
     if _TS_STATE.get("enabled") and ext != ".py":
@@ -14464,9 +15133,64 @@ def _try_sqlite_fast_path(db_path: Path, roots: list[str], *, no_rebuild: bool, 
     finally:
         conn.close()
 
-def _extract_dirty_item(task: tuple[str, int, int, str, bool]) -> tuple[str, dict | None, str | None, int, int]:
+_ACCEL_BATCH_STRIP_EXTS = frozenset({
+    ".rs", ".blood", ".swift", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp",
+    ".go", ".java", ".kt", ".cs", ".zig",
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+    ".rb", ".php", ".sh", ".sql",
+})
+_ACCEL_BATCH_STRIP_MIN_FILES = 8
+_ACCEL_BATCH_STRIP_CHUNK = 200
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_EXOTIC_LINEBREAK_RE = re.compile(r"\r(?!\n)|[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+def _validated_accel_pre_stripped(
+    raw: bytes,
+    h: str,
+    txt: str,
+    accel_pre: tuple[int, int, str, str, str] | None,
+) -> tuple[list[str], list[str]] | None:
+    """Verify exact byte-length, SHA-256, newline count, and 1:1 clean/blank parity
+    before accepting C23 batch-strip output; return None to fall back to Python."""
+    if accel_pre is None:
+        return None
+    acc_bytes, acc_lines, acc_sha, acc_code, acc_blank = accel_pre
+    if acc_bytes != len(raw) or acc_sha != h:
+        return None
+    if len(acc_code) != len(acc_blank):
+        return None
+    if _EXOTIC_LINEBREAK_RE.search(txt):
+        return None
+    raw_nl = txt.count("\n")
+    if acc_code.count("\n") != raw_nl or acc_blank.count("\n") != raw_nl:
+        return None
+    exp_lines = raw_nl + (1 if txt and not txt.endswith("\n") else 0)
+    if acc_lines != exp_lines:
+        return None
+    clean_lines = acc_code.splitlines()
+    blank_lines = acc_blank.splitlines()
+    if len(clean_lines) != len(blank_lines):
+        return None
+    if txt and txt.endswith("\n") and len(clean_lines) != raw_nl:
+        return None
+    if list(map(len, clean_lines)) != list(map(len, blank_lines)):
+        return None
+    return clean_lines, blank_lines
+
+def _extract_dirty_item(task: tuple) -> tuple[str, dict | None, str | None, int, int]:
     """Top-level picklable worker for ThreadPoolExecutor / ProcessPoolExecutor file extraction."""
-    f, mtime_ns, size, old_sha, force = task
+    if len(task) == 6:
+        f, mtime_ns, size, old_sha, force, accel_pre = task
+    else:
+        f, mtime_ns, size, old_sha, force = task
+        accel_pre = None
+    if not force and old_sha and accel_pre is not None and accel_pre[2] == old_sha and accel_pre[0] == size:
+        try:
+            st = os.lstat(f)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_mtime_ns == mtime_ns and st.st_size == size:
+                return f, None, None, mtime_ns, size
+        except OSError:
+            return f, None, None, -1, -1
     try:
         raw = Path(f).read_bytes()
     except OSError:
@@ -14475,10 +15199,11 @@ def _extract_dirty_item(task: tuple[str, int, int, str, bool]) -> tuple[str, dic
     if not force and old_sha and old_sha == h:
         return f, None, None, mtime_ns, size
     txt = raw.decode("utf-8", errors="replace")
-    parsed = extract_file(f, txt)
+    pre_stripped = _validated_accel_pre_stripped(raw, h, txt, accel_pre)
+    parsed = extract_file(f, txt, pre_stripped=pre_stripped)
     return f, {"sha256": h, "mtime_ns": mtime_ns, "size": size, "loc": len(txt.splitlines()), **parsed}, txt, mtime_ns, size
 
-def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool = False, no_rebuild: bool = False) -> dict:
+def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool = False, no_rebuild: bool = False, accel: str = "auto") -> dict:
     prev = {}
     if cache_path.is_file():
         try:
@@ -14515,7 +15240,7 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
         return prev
 
     new_files = {}
-    dirty_tasks: list[tuple[str, int, int, str, bool]] = []
+    dirty_tasks: list[tuple] = []
     for f in files:
         mtime_ns, size = file_stats[f]
         old_entry = old_files.get(f)
@@ -14524,6 +15249,31 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
             continue
         old_sha = "" if (force or not old_entry) else str(old_entry.get("sha256") or "")
         dirty_tasks.append((f, mtime_ns, size, old_sha, force))
+
+    accel_map: dict[str, tuple[int, int, str, str, str]] = {}
+    if accel in ("auto", "ftlc"):
+        eligible_dirty = [
+            t[0] for t in dirty_tasks
+            if Path(t[0]).suffix.lower() in _ACCEL_BATCH_STRIP_EXTS
+        ]
+        for cf, (_mns, _sz, ck, tracked) in sorted(corpus_cands.items()):
+            if ck == "code" and tracked == 0 and cf not in new_files and Path(cf).suffix.lower() in _ACCEL_BATCH_STRIP_EXTS:
+                eligible_dirty.append(cf)
+        if len(eligible_dirty) >= _ACCEL_BATCH_STRIP_MIN_FILES:
+            accels = detect_native_accelerators(Path.cwd())
+            if accels.get("smort_accel"):
+                accel_map = _run_smort_accel_batch_strip(
+                    accels["smort_accel"],
+                    Path.cwd(),
+                    eligible_dirty,
+                    max_bytes=MAX_INDEX_FILE_BYTES,
+                    timeout=10.0,
+                )
+    if accel_map:
+        dirty_tasks = [
+            (*t, accel_map[t[0]]) if t[0] in accel_map else t
+            for t in dirty_tasks
+        ]
 
     decoded_cache: dict[str, str] = {}
     def _record_result(res_tuple: tuple[str, dict | None, str | None, int, int]) -> None:
@@ -14569,12 +15319,14 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
         if ck == "code" and tracked == 0 and cf not in db_code_files:
             try:
                 raw_u = Path(cf).read_bytes()
+                h_u = sha256_bytes(raw_u)
                 txt_u = raw_u.decode("utf-8", errors="replace")
                 decoded_cache[cf] = txt_u
-                parsed_u = extract_file(cf, txt_u)
-                db_code_files[cf] = {"sha256": sha256_bytes(raw_u), "mtime_ns": mns, "size": sz, "loc": len(txt_u.splitlines()), **parsed_u}
+                pre_u = _validated_accel_pre_stripped(raw_u, h_u, txt_u, accel_map.get(cf))
+                parsed_u = extract_file(cf, txt_u, pre_stripped=pre_u)
+                db_code_files[cf] = {"sha256": h_u, "mtime_ns": mns, "size": sz, "loc": len(txt_u.splitlines()), **parsed_u}
             except OSError:
-                pass
+                continue
 
     ts_aliases = load_ts_aliases(Path.cwd(), tsconfig_paths)
     resolver = build_resolver(files, manifest_paths, file_infos=new_files)
@@ -15325,6 +16077,110 @@ def _probe_smort_accel(accel_bin: str | None, op: str, payload: dict, *, timeout
         return parsed
     except Exception:
         return None
+
+def _run_smort_accel_batch_strip(
+    accel_bin: str | None,
+    root_dir: Path,
+    rel_paths: list[str],
+    *,
+    max_bytes: int = MAX_INDEX_FILE_BYTES,
+    timeout: float = 10.0,
+) -> dict[str, tuple[int, int, str, str, str]]:
+    """Optional C23 `smort-accel batch-strip --both` accelerator for code-index build.
+    Strictly repo-confined, non-symlink, non-secret, bounded chunks (<=200 files/call),
+    deadline-enforced, and 100% fail-safe (returns {} or partial verified map on any error)."""
+    if not accel_bin or not rel_paths:
+        return {}
+    root_res = root_dir.resolve()
+    safe_files: list[str] = []
+    seen: set[str] = set()
+    for raw_rel in rel_paths:
+        rel = S.norm_rel_path(raw_rel)
+        if not rel or rel == "." or rel in seen:
+            continue
+        if Path(rel).suffix.lower() not in _ACCEL_BATCH_STRIP_EXTS:
+            continue
+        if S.is_secret_review_path(rel) or S.is_env_file(rel):
+            continue
+        safe_p = S.safe_repo_path(rel, root_res, allow_secret=False)
+        if safe_p is None or safe_p != (root_res / rel):
+            continue
+        try:
+            st = os.lstat(safe_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                continue
+        except OSError:
+            continue
+        seen.add(rel)
+        safe_files.append(rel)
+
+    if len(safe_files) < _ACCEL_BATCH_STRIP_MIN_FILES:
+        return {}
+
+    out: dict[str, tuple[int, int, str, str, str]] = {}
+    deadline = time.monotonic() + timeout
+    for i in range(0, len(safe_files), _ACCEL_BATCH_STRIP_CHUNK):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            break
+        chunk = safe_files[i : i + _ACCEL_BATCH_STRIP_CHUNK]
+        chunk_set = set(chunk)
+        cmd = [
+            accel_bin,
+            "batch-strip",
+            "--both",
+            "--max-bytes", str(max_bytes),
+            "--",
+            *chunk,
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(root_res),
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+            )
+        except (subprocess.SubprocessError, OSError):
+            break
+        if res.returncode != 0:
+            break
+        bad_chunk = False
+        chunk_out: dict[str, tuple[int, int, str, str, str]] = {}
+        for raw_ln in (res.stdout or "").splitlines():
+            if not raw_ln.strip():
+                continue
+            try:
+                rec = json.loads(raw_ln)
+            except ValueError:
+                bad_chunk = True
+                break
+            if not isinstance(rec, dict):
+                bad_chunk = True
+                break
+            if rec.get("ok") is not True or rec.get("skipped") is not False:
+                continue
+            fp_rel = S.norm_rel_path(str(rec.get("file") or ""))
+            if not fp_rel or fp_rel not in chunk_set:
+                continue
+            n_bytes = rec.get("bytes")
+            n_lines = rec.get("lines")
+            sha = rec.get("sha256")
+            code_s = rec.get("code")
+            blank_s = rec.get("blank")
+            if (
+                isinstance(n_bytes, bool) or not isinstance(n_bytes, int) or n_bytes < 0 or n_bytes > max_bytes
+                or isinstance(n_lines, bool) or not isinstance(n_lines, int) or n_lines < 0
+                or not isinstance(sha, str) or not _HEX64_RE.match(sha)
+                or not isinstance(code_s, str)
+                or not isinstance(blank_s, str)
+            ):
+                continue
+            chunk_out[fp_rel] = (n_bytes, n_lines, sha, code_s, blank_s)
+        if bad_chunk:
+            break
+        out.update(chunk_out)
+    return out
 
 def _run_smort_accel_literal_floor(
     accel_bin: str | None,
@@ -16456,7 +17312,7 @@ def main():
                 cmd_explain(db_path, target, args.json, args.compact)
             return
 
-    data = load_or_build(cache_path, db_path, roots, force=args.force, no_rebuild=args.no_rebuild)
+    data = load_or_build(cache_path, db_path, roots, force=args.force, no_rebuild=args.no_rebuild, accel=args.accel)
     stale_warn = cache_staleness_warning(data, args.max_age_days)
 
     if args.cmd == "affected":
@@ -22068,11 +22924,168 @@ exit 0
 """
 
 AGENT_RULES_SNIPPET = """## smort orientation (auto-generated by scripts/verify/install-hooks --agents)
-- Start every session / post-compaction resume with 1 call: `scripts/verify/smort resume --lane solo --compact`.
-- Orient before raw grepping: `scripts/verify/smort search "<query>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort path <A> <B>`, `smort affected <target>`, `smort appendix --compact`.
+- Start every session / post-compaction resume with 1 call: `scripts/verify/smort resume --lane solo --compact` (or `scripts/verify/smort status --offline` for a 1-screen fleet cockpit).
+- Orient before raw grepping: `scripts/verify/smort search "<query>" --format leane`, `smort def <sym>`, `smort explain <target>`, `smort impact --compact`, `smort path <A> <B>`, `smort affected <target>`, `smort appendix --compact`.
 - Optional zero-dep read-only MCP server: command `scripts/verify/smort`, args `["mcp"]` (8 read-only tools, <5 KB schema).
 - Anti-circularity: indexes accelerate orientation only — never cite them as verification proof; run `scripts/verify/gate` / `smort-verify` on live code.
 """
+
+SMORT_MCP_SERVER_ENTRY = {"command": "scripts/verify/smort", "args": ["mcp"]}
+
+AGENT_TARGET_SPECS: dict[str, dict[str, str]] = {
+    "claude": {
+        "label": "Claude Code",
+        "rules_path": "CLAUDE.md",
+        "mcp_path": ".mcp.json",
+        "mcp_root_key": "mcpServers",
+    },
+    "cursor": {
+        "label": "Cursor",
+        "rules_path": ".cursor/rules/smort.mdc",
+        "mcp_path": ".cursor/mcp.json",
+        "mcp_root_key": "mcpServers",
+    },
+    "gemini": {
+        "label": "Gemini CLI / Antigravity",
+        "rules_path": "GEMINI.md",
+        "mcp_path": ".gemini/settings.json",
+        "mcp_root_key": "mcpServers",
+    },
+    "codex": {
+        "label": "OpenAI Codex CLI",
+        "rules_path": "AGENTS.md",
+        "mcp_path": ".mcp.json",
+        "mcp_root_key": "mcpServers",
+    },
+    "vscode": {
+        "label": "VS Code / GitHub Copilot",
+        "rules_path": ".github/copilot-instructions.md",
+        "mcp_path": ".vscode/mcp.json",
+        "mcp_root_key": "servers",
+    },
+}
+
+def _has_symlink_component(root: Path, rel_str: str) -> bool:
+    """Return True if rel_str is absolute, escapes via '..', or traverses/targets any symlink under root."""
+    raw = str(rel_str or "").strip()
+    if not raw:
+        return True
+    p = Path(raw)
+    if p.is_absolute():
+        return True
+    cur = root
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+def _mcp_root_key_for_path(rel_posix: str, target: str) -> str:
+    norm = rel_posix.strip().lower()
+    if norm == ".vscode/mcp.json" or norm.endswith("/.vscode/mcp.json"):
+        return "servers"
+    if target == "vscode" and norm != ".mcp.json" and not norm.endswith("/.mcp.json") and not norm.endswith(".cursor/mcp.json"):
+        return "servers"
+    return "mcpServers"
+
+def _render_agent_bundle(target: str) -> tuple[str, str]:
+    """Return (markdown_bundle_for_write_agents, stdout_text_for_cli) for the requested harness target."""
+    std_mcp = json.dumps({"mcpServers": {"smort": SMORT_MCP_SERVER_ENTRY}}, indent=2)
+    vs_mcp = json.dumps({"servers": {"smort": SMORT_MCP_SERVER_ENTRY}}, indent=2)
+    codex_toml = '[mcp_servers.smort]\ncommand = "scripts/verify/smort"\nargs = ["mcp"]'
+
+    if target == "all":
+        matrix_lines = [
+            "### Supported agent harnesses (use `--target <name>` and `--write-mcp <path>`)",
+            "- **Claude Code:** rules `CLAUDE.md`, MCP `.mcp.json` (`mcpServers`)",
+            "- **Cursor:** rules `.cursor/rules/smort.mdc`, MCP `.cursor/mcp.json` (`mcpServers`)",
+            "- **Gemini CLI / Antigravity:** rules `GEMINI.md`, MCP `.gemini/settings.json` (`mcpServers`)",
+            "- **OpenAI Codex CLI:** rules `AGENTS.md`, MCP `.codex/config.toml` (`[mcp_servers.smort]`) or `.mcp.json`",
+            "- **VS Code / Copilot:** rules `.github/copilot-instructions.md`, MCP `.vscode/mcp.json` (`servers`)",
+        ]
+        md_doc = (
+            AGENT_RULES_SNIPPET
+            + "\n"
+            + "\n".join(matrix_lines)
+            + "\n\n```json\n"
+            + std_mcp
+            + "\n```\n\n```json\n"
+            + vs_mcp
+            + "\n```\n"
+        )
+        stdout_doc = (
+            AGENT_RULES_SNIPPET
+            + "\n"
+            + "\n".join(matrix_lines)
+            + "\n\n# Read-only MCP server config (.mcp.json / .cursor/mcp.json / .gemini/settings.json):\n"
+            + std_mcp
+            + "\n\n# VS Code MCP server config (.vscode/mcp.json):\n"
+            + vs_mcp
+        )
+        return md_doc, stdout_doc
+
+    spec = AGENT_TARGET_SPECS[target]
+    root_key = spec["mcp_root_key"]
+    mcp_json = vs_mcp if root_key == "servers" else std_mcp
+    header = f"<!-- smort target={target} ({spec['label']}); rules={spec['rules_path']}; mcp={spec['mcp_path']} -->\n"
+    extra_md = f"\n```toml\n{codex_toml}\n```\n" if target == "codex" else ""
+    extra_out = f"\n# Codex TOML config (.codex/config.toml):\n{codex_toml}" if target == "codex" else ""
+    md_doc = header + AGENT_RULES_SNIPPET + "\n```json\n" + mcp_json + "\n```\n" + extra_md
+    stdout_doc = (
+        header
+        + AGENT_RULES_SNIPPET
+        + f"\n# Read-only MCP server config for {spec['label']} ({spec['mcp_path']}, key='{root_key}'):\n"
+        + mcp_json
+        + extra_out
+    )
+    return md_doc, stdout_doc
+
+def _write_or_merge_mcp_config(root_resolved: Path, raw_path: str, target: str) -> tuple[bool, str]:
+    """Safely write or merge the read-only smort MCP server entry into a repo-relative JSON file."""
+    safe_mcp = S.safe_repo_path(raw_path, root_resolved, allow_secret=False)
+    if (
+        safe_mcp is None
+        or _has_symlink_component(root_resolved, raw_path)
+        or safe_mcp == root_resolved
+        or safe_mcp.is_dir()
+    ):
+        return False, f"ERROR: refusing to write --write-mcp '{raw_path}' (outside repo root, symlink, directory, or secret path)."
+    rel_posix = safe_mcp.relative_to(root_resolved).as_posix()
+    root_key = _mcp_root_key_for_path(rel_posix, target)
+
+    data: dict
+    existed = safe_mcp.exists()
+    if existed:
+        if safe_mcp.is_symlink() or not safe_mcp.is_file():
+            return False, f"ERROR: refusing to overwrite non-regular or symlink file '{rel_posix}'."
+        try:
+            raw_txt = safe_mcp.read_text(encoding="utf-8")
+            parsed = json.loads(raw_txt)
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, f"ERROR: refusing to overwrite corrupt JSON in '{rel_posix}' ({exc})."
+        if not isinstance(parsed, dict):
+            return False, f"ERROR: refusing to overwrite non-object JSON in '{rel_posix}'."
+        existing_section = parsed.get(root_key)
+        if existing_section is not None and not isinstance(existing_section, dict):
+            return False, f"ERROR: refusing to overwrite corrupt '{root_key}' section (expected JSON object) in '{rel_posix}'."
+        data = dict(parsed)
+        servers = dict(existing_section) if isinstance(existing_section, dict) else {}
+    else:
+        data = {}
+        servers = {}
+
+    servers["smort"] = dict(SMORT_MCP_SERVER_ENTRY)
+    data[root_key] = servers
+
+    if _has_symlink_component(root_resolved, rel_posix):
+        return False, f"ERROR: refusing to write through symlink path '{rel_posix}'."
+    S.atomic_write_text(safe_mcp, json.dumps(data, indent=2) + "\n")
+    verb = "merged" if existed else "wrote"
+    return True, f"OK: {verb} read-only smort MCP server ('{root_key}.smort') in {rel_posix}."
 
 def repo_root() -> Path:
     res = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
@@ -22088,26 +23101,46 @@ def main():
     ap.add_argument("--protected", default="main,master", help="Comma-separated protected branches (default: main,master)")
     ap.add_argument("--refresh-index", action="store_true", help="Also install non-blocking post-commit & post-checkout local code-index refresh hooks")
     ap.add_argument("--agents", action="store_true", help="Emit/write thin agent pointer rules & read-only smort mcp config snippet (no Read/Grep blocking)")
+    ap.add_argument(
+        "--target",
+        choices=("all", "claude", "cursor", "gemini", "codex", "vscode"),
+        default="all",
+        help="With --agents, target harness: all|claude|cursor|gemini|codex|vscode (default: all)",
+    )
     ap.add_argument("--write-agents", default="", help="With --agents, write agent pointer snippet atomically to a repo-relative file (e.g. CLAUDE.md)")
+    ap.add_argument("--write-mcp", default="", help="Safely write or merge the read-only smort MCP server entry into a repo-relative JSON file (e.g. .mcp.json, .cursor/mcp.json, .vscode/mcp.json)")
     ap.add_argument("--check", action="store_true", help="Verify smort hooks are installed, executable, and intact")
     ap.add_argument("--uninstall", action="store_true", help="Unset local git core.hooksPath if set to .githooks")
     ap.add_argument("--remove-files", action="store_true", help="With --uninstall, also remove installed .githooks scripts")
     args = ap.parse_args()
 
     root = repo_root()
-    if args.agents:
-        mcp_snippet = json.dumps({"mcpServers": {"smort": {"command": "scripts/verify/smort", "args": ["mcp"]}}}, indent=2)
+    root_resolved = root.resolve()
+    if args.agents or args.write_mcp or args.write_agents:
+        did_write = False
+        md_doc, stdout_doc = _render_agent_bundle(args.target)
         if args.write_agents:
-            safe_out = S.safe_repo_path(args.write_agents, root.resolve(), allow_secret=False)
-            if safe_out is None:
-                print(f"ERROR: refusing to write --write-agents '{args.write_agents}' (outside repo root or secret path).", file=sys.stderr)
+            safe_out = S.safe_repo_path(args.write_agents, root_resolved, allow_secret=False)
+            if (
+                safe_out is None
+                or _has_symlink_component(root_resolved, args.write_agents)
+                or safe_out == root_resolved
+                or safe_out.is_dir()
+            ):
+                print(f"ERROR: refusing to write --write-agents '{args.write_agents}' (outside repo root, symlink, directory, or secret path).", file=sys.stderr)
                 sys.exit(2)
-            S.atomic_write_text(safe_out, AGENT_RULES_SNIPPET + "\n```json\n" + mcp_snippet + "\n```\n")
-            print(f"OK: wrote agent orientation snippet + read-only smort mcp config to {args.write_agents}.")
-        else:
-            print(AGENT_RULES_SNIPPET)
-            print("# Read-only MCP server config (stdio, zero external deps):")
-            print(mcp_snippet)
+            S.atomic_write_text(safe_out, md_doc)
+            print(f"OK: wrote agent orientation snippet + read-only smort mcp config (target={args.target}) to {args.write_agents}.")
+            did_write = True
+        if args.write_mcp:
+            ok_mcp, msg_mcp = _write_or_merge_mcp_config(root_resolved, args.write_mcp, args.target)
+            if not ok_mcp:
+                print(msg_mcp, file=sys.stderr)
+                sys.exit(2)
+            print(msg_mcp)
+            did_write = True
+        if not did_write:
+            print(stdout_doc)
         return
 
     hooks_dir = root / ".githooks"
@@ -23277,13 +24310,210 @@ def sync_audit_metrics() -> dict:
         "reverts_7d": reverts,
     }
 
+def _has_symlink_component(root: Path, rel_str: str) -> bool:
+    """Return True if rel_str is absolute, escapes via '..', or traverses/targets any symlink under root."""
+    raw = str(rel_str or "").strip()
+    if not raw:
+        return True
+    p = Path(raw)
+    if p.is_absolute():
+        return True
+    cur = root
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+def run_fix_safe(execute: bool) -> dict:
+    """Safe, zero-risk local hygiene auto-repair (dry-run by default; requires execute=True to mutate).
+    NEVER touches main, git history, immutable verify/*.json, AGENTS.md, PROGRAM.md, or source code."""
+    import sqlite3
+    root = Path.cwd().resolve()
+    planned: list[dict] = []
+    applied: list[dict] = []
+    skipped: list[dict] = []
+
+    # 1. Missing gitignored cache dir verify/logs/ (symlink-safe)
+    v_dir = root / "verify"
+    v_logs = v_dir / "logs"
+    if v_dir.is_symlink() or v_logs.is_symlink():
+        skipped.append({"action": "mkdir_verify_logs", "path": "verify/logs", "reason": "refused: symlink component detected"})
+    elif not v_logs.exists():
+        if v_dir.exists() and not v_dir.is_dir():
+            skipped.append({"action": "mkdir_verify_logs", "path": "verify/logs", "reason": "refused: verify is not a directory"})
+        else:
+            item = {"action": "mkdir_verify_logs", "path": "verify/logs", "detail": "create missing gitignored cache directory verify/logs/"}
+            planned.append(item)
+            if execute:
+                if v_dir.is_symlink() or v_logs.is_symlink():
+                    skipped.append({"action": "mkdir_verify_logs", "path": "verify/logs", "reason": "refused: symlink detected before mkdir"})
+                else:
+                    v_logs.mkdir(parents=True, exist_ok=True)
+                    applied.append(item)
+
+    # 2. Missing smort cache entries in .gitignore (refuse symlink .gitignore!)
+    gi = root / ".gitignore"
+    if gi.is_symlink():
+        skipped.append({"action": "update_gitignore", "path": ".gitignore", "reason": "refused: .gitignore is a symlink"})
+    elif gi.exists() and not gi.is_file():
+        skipped.append({"action": "update_gitignore", "path": ".gitignore", "reason": "refused: .gitignore is not a regular file"})
+    else:
+        gi_miss = S.gitignore_missing_entries(gi)
+        if gi_miss:
+            item = {
+                "action": "update_gitignore",
+                "path": ".gitignore",
+                "entries": list(gi_miss),
+                "detail": f"append {', '.join(gi_miss)} to .gitignore",
+            }
+            planned.append(item)
+            if execute:
+                if gi.is_symlink():
+                    skipped.append({"action": "update_gitignore", "path": ".gitignore", "reason": "refused: .gitignore became a symlink"})
+                else:
+                    existing = gi.read_text(encoding="utf-8", errors="replace") if gi.is_file() else ""
+                    if existing and not existing.endswith("\n"):
+                        existing += "\n"
+                    new_body = existing + "\n".join(gi_miss) + "\n"
+                    S.atomic_write_text(gi, new_body)
+                    applied.append(item)
+
+    # 3. Stray __pycache__ directories under scripts/verify/ (symlink-safe)
+    scripts_dir = root / "scripts"
+    sv_dir = scripts_dir / "verify"
+    if scripts_dir.is_symlink() or sv_dir.is_symlink():
+        skipped.append({"action": "remove_pycache", "path": "scripts/verify", "reason": "refused: scripts/verify traverses a symlink"})
+    elif sv_dir.is_dir():
+        pyc_targets: list[tuple[str, Path]] = []
+        for cur_root, dirnames, _ in os.walk(sv_dir, followlinks=False):
+            cur_p = Path(cur_root)
+            keep_dirs: list[str] = []
+            for d in sorted(dirnames):
+                cand = cur_p / d
+                rel = cand.relative_to(root).as_posix()
+                if d == "__pycache__":
+                    if cand.is_symlink() or _has_symlink_component(root, rel):
+                        skipped.append({"action": "remove_pycache", "path": rel, "reason": "refused: symlink __pycache__"})
+                    else:
+                        pyc_targets.append((rel, cand))
+                elif not cand.is_symlink():
+                    keep_dirs.append(d)
+            dirnames[:] = keep_dirs
+        for rel, cand in pyc_targets:
+            item = {"action": "remove_pycache", "path": rel, "detail": f"remove stray bytecode directory {rel}"}
+            planned.append(item)
+            if execute:
+                if cand.is_symlink() or _has_symlink_component(root, rel):
+                    skipped.append({"action": "remove_pycache", "path": rel, "reason": "refused: symlink detected before remove"})
+                else:
+                    shutil.rmtree(cand)
+                    applied.append(item)
+
+    # 4. Missing verify/events/.gitkeep (if verify/events exists and non-symlink)
+    ev_dir = v_dir / "events"
+    ev_gk = ev_dir / ".gitkeep"
+    if v_dir.is_symlink() or ev_dir.is_symlink() or ev_gk.is_symlink():
+        if ev_dir.exists() or ev_dir.is_symlink() or ev_gk.is_symlink():
+            skipped.append({"action": "create_events_gitkeep", "path": "verify/events/.gitkeep", "reason": "refused: symlink component detected"})
+    elif ev_dir.is_dir() and not ev_gk.exists():
+        item = {"action": "create_events_gitkeep", "path": "verify/events/.gitkeep", "detail": "create missing verify/events/.gitkeep"}
+        planned.append(item)
+        if execute:
+            if v_dir.is_symlink() or ev_dir.is_symlink() or ev_gk.is_symlink():
+                skipped.append({"action": "create_events_gitkeep", "path": "verify/events/.gitkeep", "reason": "refused: symlink detected before write"})
+            else:
+                S.atomic_write_text(ev_gk, "")
+                applied.append(item)
+
+    # 5. Refresh local code-index SQLite DB if missing or stale (only when scripts/verify/code-index is present and non-symlink)
+    ci_script = sv_dir / "code-index"
+    if not _has_symlink_component(root, "scripts/verify/code-index") and ci_script.is_file():
+        db_path = S.resolve_code_index_db_path()
+        db_rel_check = ""
+        with contextlib.suppress(ValueError):
+            db_rel_check = db_path.resolve().relative_to(root).as_posix() if not db_path.is_symlink() else db_path.as_posix()
+        db_is_unsafe_sym = db_path.is_symlink() or (bool(db_rel_check) and _has_symlink_component(root, db_rel_check))
+        if db_is_unsafe_sym:
+            skipped.append({"action": "refresh_code_index", "path": db_path.as_posix(), "reason": "refused: code-index DB path traverses a symlink"})
+        else:
+            ci_reason = ""
+            if not db_path.is_file():
+                ci_reason = "missing"
+            else:
+                ci_json = _find_code_index_fast()
+                if ci_json is not None:
+                    age_d = S.code_index_age_days(ci_json)
+                    if age_d is None:
+                        ci_reason = "corrupt"
+                    elif age_d > 7.0:
+                        ci_reason = f"stale ({age_d:.1f}d)"
+                if not ci_reason:
+                    probe_c = None
+                    try:
+                        probe_c = G.open_db(db_path, create=False, read_only=True)
+                        stale_files = G.check_fast_staleness(probe_c, root)
+                        if stale_files:
+                            ci_reason = f"stale ({len(stale_files)} modified file(s))"
+                    except (sqlite3.Error, OSError):
+                        ci_reason = "corrupt"
+                    finally:
+                        if probe_c is not None:
+                            with contextlib.suppress(Exception):
+                                probe_c.close()
+            if ci_reason:
+                item = {
+                    "action": "refresh_code_index",
+                    "path": db_path.as_posix(),
+                    "detail": f"rebuild {ci_reason} local code-index SQLite DB via scripts/verify/code-index build --quiet",
+                }
+                planned.append(item)
+                if execute:
+                    rc_ci, out_ci, err_ci = _run_inproc_script(ci_script, ["build", "--quiet"])
+                    if rc_ci == 0:
+                        applied.append(item)
+                    else:
+                        msg_ci = S.redact_secrets(((err_ci or out_ci).strip() or f"exit={rc_ci}")[:200])
+                        skipped.append({"action": "refresh_code_index", "path": db_path.as_posix(), "reason": f"code-index build failed: {msg_ci}"})
+
+    return {
+        "dry_run": not execute,
+        "executed": execute,
+        "planned_fixes": planned,
+        "applied_fixes": applied,
+        "skipped_fixes": skipped,
+    }
+
 def main():
     ap = argparse.ArgumentParser(description="1-command smort environment & repo health diagnostic")
     ap.add_argument("--strict", action="store_true", help="Exit 2 if any warnings exist (in addition to exit 1 on errors)")
     ap.add_argument("--sync-audit", action="store_true", help="Auto-populate AUDIT.md §1 metrics from _smort_lib, refs/notes/smort-verify, and verify/events/")
+    ap.add_argument("--fix-safe", action="store_true", help="Run safe zero-risk local hygiene auto-repair (dry-run by default; pass --execute to apply)")
+    ap.add_argument("--dry-run", action="store_true", help="With --fix-safe, preview safe hygiene repairs without modifying disk (default)")
+    ap.add_argument("--execute", action="store_true", help="With --fix-safe, apply safe local hygiene repairs")
     ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
     ap.add_argument("--json", action="store_true", help="Emit diagnostic report as JSON")
     args = ap.parse_args()
+
+    if args.dry_run and args.execute:
+        print("USAGE: cannot pass both --dry-run and --execute", file=sys.stderr)
+        sys.exit(2)
+    if (args.dry_run or args.execute) and not args.fix_safe:
+        print("USAGE: --dry-run and --execute require --fix-safe", file=sys.stderr)
+        sys.exit(2)
+    if args.sync_audit and args.fix_safe:
+        print("USAGE: cannot combine --sync-audit with --fix-safe", file=sys.stderr)
+        sys.exit(2)
+
+    fix_report: dict | None = None
+    if args.fix_safe:
+        fix_report = run_fix_safe(execute=bool(args.execute and not args.dry_run))
+        if fix_report["executed"] and fix_report["applied_fixes"]:
+            getattr(S, "invalidate_git_cache", lambda: None)()
 
     if args.sync_audit:
         try:
@@ -23762,13 +24992,39 @@ def main():
     rc = 1 if n_err else (2 if (args.strict and n_warn) else 0)
 
     if args.json:
-        print(json.dumps({"ok": rc == 0, "errors": n_err, "warnings": n_warn, "info": n_info, "checks": checks}, indent=2))
+        out_obj = {"ok": rc == 0, "errors": n_err, "warnings": n_warn, "info": n_info, "checks": checks}
+        if fix_report is not None:
+            out_obj["fix_safe"] = fix_report
+            out_obj["planned_fixes"] = fix_report["planned_fixes"]
+            out_obj["applied_fixes"] = fix_report["applied_fixes"]
+        print(S.redact_secrets(json.dumps(out_obj, indent=2)))
     elif args.compact:
+        if fix_report is not None:
+            mode_s = "execute" if fix_report["executed"] else "dry_run"
+            pf, af, sf = fix_report["planned_fixes"], fix_report["applied_fixes"], fix_report["skipped_fixes"]
+            print(f"@fix_safe mode={mode_s} planned={len(pf)} applied={len(af)} skipped={len(sf)}")
+            for it in pf:
+                print(f'@planned_fix action={it["action"]} path="{S.compact_escape(it["path"])}" detail="{S.compact_escape(it["detail"])}"')
+            for it in af:
+                print(f'@applied_fix action={it["action"]} path="{S.compact_escape(it["path"])}" detail="{S.compact_escape(it["detail"])}"')
+            for it in sf:
+                print(f'@skipped_fix action={it["action"]} path="{S.compact_escape(it["path"])}" reason="{S.compact_escape(it["reason"])}"')
         print(f"@ok healthy={int(rc == 0)} errors={n_err} warnings={n_warn} info={n_info}")
         for c in checks:
             if c["status"] != "ok":
                 print(f'@{c["status"]} check={c["check"]} detail="{S.compact_escape(c["detail"])}"')
     else:
+        if fix_report is not None:
+            mode_lbl = "executed" if fix_report["executed"] else "dry-run"
+            pf, af, sf = fix_report["planned_fixes"], fix_report["applied_fixes"], fix_report["skipped_fixes"]
+            print(f"smort-doctor --fix-safe ({mode_lbl}): planned_fixes={len(pf)}, applied_fixes={len(af)}, skipped={len(sf)}")
+            for it in pf:
+                tag = "APPLIED" if fix_report["executed"] and it in af else "PLAN   "
+                print(f"  [{tag}] {it['action']:22s} {it['path']} — {it['detail']}")
+            for it in sf:
+                print(f"  [SKIPPED] {it['action']:22s} {it['path']} — {it['reason']}")
+            if not fix_report["executed"] and pf:
+                print("  (dry-run only: pass --fix-safe --execute to apply safe hygiene fixes)")
         print(f"smort-doctor: {'HEALTHY' if rc == 0 else 'ISSUES FOUND'} (errors={n_err}, warnings={n_warn}, info={n_info})")
         for c in checks:
             print(f"  [{c['status'].upper():5s}] {c['check']:18s} {c['detail']}")
@@ -24827,7 +26083,7 @@ plus atomic task metadata + ## Verifier report without mutating the verifier's a
 under multi-worktree fleets.
 Exit codes: 0 verified (or dry-run ok), 1 self-verify/tamper/gate/git failure, 2 usage/unverifiable gate, 4 task/branch not found."""
 from __future__ import annotations
-import argparse, datetime, errno, json, math, os, re, shutil, signal, stat, subprocess, sys, tempfile
+import argparse, base64, contextlib, datetime, errno, json, math, os, re, shutil, signal, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -24839,6 +26095,11 @@ VERIFIER_GIT_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.sshCommand=ss
 _METRICS_SCALAR_KEYS = ("test_count", "coverage_pct", "mutation_pct")
 _METRICS_DICT_KEYS = ("debt", "perf")
 _ADR_ID_RE = re.compile(r"\bD-\d{3,}\b", re.I)
+_VERIFIER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@/+:-]{0,127}$")
+_OPENSSH_PUBKEY_TYPE_RE = re.compile(
+    r"^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+|sk-(?:ssh-ed25519|ecdsa-sha2-[a-z0-9-]+)@openssh\.com)$"
+)
+_TASK_TARGET_RE = re.compile(r"^T-0*[1-9]\d*$", re.I)
 SENSITIVE_ENV_EXACT = {
     "SMORT_SIGN_KEY", "SMORT_VERIFIER_INTEGRATION_OK", "SMORT_ALLOW_MAIN_PUSH", "SMORT_LANE",
     "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
@@ -25122,9 +26383,605 @@ def worktree_path_for_branch(branch_ref: str) -> str:
             return cur_wt
     return ""
 
+def _repo_root_and_git_common() -> tuple[Path, Path | None]:
+    top_res = subprocess.run(["git", *VERIFIER_GIT_SAFE, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    repo_root = Path(top_res.stdout.strip()).resolve() if top_res.returncode == 0 and top_res.stdout.strip() else Path.cwd().resolve()
+    gc_res = subprocess.run(["git", *VERIFIER_GIT_SAFE, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    git_common: Path | None = None
+    if gc_res.returncode == 0 and gc_res.stdout.strip():
+        raw_gc = Path(gc_res.stdout.strip())
+        git_common = (raw_gc if raw_gc.is_absolute() else (Path.cwd() / raw_gc)).resolve()
+    return repo_root, git_common
+
+
+def _validate_verifier_id(verifier: str) -> tuple[bool, str]:
+    """Strictly validate verifier principal ID (no wildcards, whitespace, control chars, quotes, or commas)."""
+    if not verifier:
+        return False, "--verifier <id> is required"
+    if any(ch in verifier for ch in ("*", "?", ",", '"', "'", "`", "#", "\\", ";")):
+        return False, f"invalid --verifier '{verifier}' (wildcards, commas, quotes, comments, and metacharacters are forbidden)"
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in verifier):
+        return False, "invalid --verifier (whitespace and control characters are forbidden)"
+    if not _VERIFIER_ID_RE.fullmatch(verifier):
+        return False, f"invalid --verifier '{verifier}' (must match [A-Za-z0-9][A-Za-z0-9._@/+:-]{{0,127}})"
+    return True, verifier
+
+
+def _resolve_safe_signers_path(raw: str, repo_root: Path) -> tuple[Path | None, str]:
+    """Validate --signers-file via S.safe_repo_path(..., allow_secret=False) plus strict symlink/type rejection."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "signers path must be a non-empty repo-relative path"
+    p = Path(s)
+    if p.is_absolute():
+        return None, "absolute paths are forbidden for --signers-file"
+    base = repo_root.resolve()
+    cur = base
+    for seg in p.parts:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(base):
+                return None, "signers path escapes repository root"
+            continue
+        cur = cur / seg
+        if cur.is_symlink():
+            return None, f"symlink rejected: {seg}"
+    try:
+        resolved = S.safe_repo_path(s, root=base, allow_secret=False)
+    except (OSError, RuntimeError) as exc:
+        return None, f"path resolution failed ({exc})"
+    if resolved is None or resolved == base:
+        return None, "signers path escapes repository root, targets .git/, or matches a secret path"
+    try:
+        rel_parts = resolved.relative_to(base).parts
+    except ValueError:
+        return None, "signers path escapes repository root"
+    walk = base
+    for seg in rel_parts[:-1]:
+        walk = walk / seg
+        if walk.is_symlink():
+            return None, f"symlinked parent rejected: {seg}"
+        if walk.exists() and not walk.is_dir():
+            return None, f"non-directory parent: {seg}"
+    if resolved.is_symlink():
+        return None, "symlink target rejected"
+    if resolved.exists():
+        try:
+            st = os.lstat(resolved)
+        except OSError as exc:
+            return None, f"cannot stat target ({exc})"
+        if stat.S_ISLNK(st.st_mode):
+            return None, "symlink target rejected"
+        if stat.S_ISDIR(st.st_mode):
+            return None, "target must not be a directory"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "target must be a regular file"
+    return resolved, ""
+
+
+def _parse_openssh_pubkey(pub_path: Path) -> tuple[str, str, str]:
+    """Read and strictly validate an OpenSSH public key (.pub) file; never accepts private keys."""
+    if pub_path.is_symlink():
+        return "", "", f"--pubkey must not be a symlink: {pub_path}"
+    if not pub_path.exists():
+        return "", "", f"--pubkey file not found: {pub_path}"
+    try:
+        st = os.lstat(pub_path)
+    except OSError as exc:
+        return "", "", f"unable to stat --pubkey '{pub_path}': {exc}"
+    if not stat.S_ISREG(st.st_mode):
+        return "", "", f"--pubkey must be a regular file: {pub_path}"
+    if st.st_size > 65536:
+        return "", "", f"--pubkey exceeds 64 KiB limit: {pub_path}"
+    try:
+        raw_text = pub_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return "", "", f"unable to read --pubkey '{pub_path}': {exc}"
+    upper = raw_text.upper()
+    if "PRIVATE KEY" in upper or "-----BEGIN " in upper:
+        return "", "", f"refusing private key/PEM file for --pubkey: {pub_path} (pass the .pub public key file only)"
+    key_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if len(key_lines) != 1:
+        return "", "", f"--pubkey must contain exactly 1 OpenSSH public key line (found {len(key_lines)})"
+    parts = key_lines[0].split()
+    if len(parts) < 2:
+        return "", "", "--pubkey line must have at least '<key-type> <base64-key>'"
+    key_type, key_b64 = parts[0], parts[1]
+    if not _OPENSSH_PUBKEY_TYPE_RE.fullmatch(key_type):
+        return "", "", f"unsupported OpenSSH public key type '{key_type}' (allowed: ssh-ed25519, ecdsa-sha2-*, ssh-rsa, sk-*)"
+    try:
+        blob = base64.b64decode(key_b64.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        return "", "", "--pubkey contains invalid base64 key data"
+    kt_bytes = key_type.encode("ascii")
+    if len(blob) < 4 + len(kt_bytes) + 16:
+        return "", "", "--pubkey key blob is too short to be a valid OpenSSH public key"
+    wire_len = int.from_bytes(blob[:4], "big")
+    if wire_len != len(kt_bytes) or blob[4 : 4 + wire_len] != kt_bytes:
+        return "", "", f"--pubkey wire-format key type does not match '{key_type}'"
+    return key_type, key_b64, ""
+
+
+def _validate_external_keygen_path(raw: str, repo_root: Path, git_common: Path | None) -> tuple[Path | None, str]:
+    """Ensure --generate-key target (and its .pub sibling) resolves strictly OUTSIDE the Git repo & git common dir."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "--generate-key path must be non-empty"
+    expanded = Path(os.path.expanduser(s))
+    anchored = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    pub_anchored = Path(str(anchored) + ".pub")
+    base = repo_root.resolve()
+    forbidden_roots = [base]
+    if git_common is not None:
+        forbidden_roots.append(git_common.resolve())
+    for cand in (anchored, pub_anchored):
+        if cand.is_symlink():
+            return None, f"--generate-key target must not be a symlink: {cand}"
+        if cand.exists():
+            return None, f"--generate-key target already exists (refusing to overwrite): {cand}"
+        lex = Path(os.path.abspath(str(cand)))
+        try:
+            res = cand.resolve()
+        except (OSError, RuntimeError) as exc:
+            return None, f"--generate-key path invalid ({exc})"
+        for froot in forbidden_roots:
+            if lex == froot or lex.is_relative_to(froot) or res == froot or res.is_relative_to(froot):
+                return None, f"--generate-key path '{raw}' must be OUTSIDE the repository root (refusing to write private key inside Git repo)"
+    return anchored.resolve(), ""
+
+
+def _upsert_allowed_signers(existing_text: str, verifier: str, key_type: str, key_b64: str) -> tuple[str, str, str]:
+    """Safely add/update verifier's canonical entry without clobbering other verifiers or leaving duplicates."""
+    entry = f'{verifier} namespaces="smort-verify" {key_type} {key_b64}'
+    if not existing_text:
+        header = "# smort-verify OpenSSH allowed_signers (explicit verifier IDs only; wildcards forbidden)\n"
+        return header + entry + "\n", entry, "added"
+    raw_lines = existing_text.splitlines()
+    out_lines: list[str] = []
+    matched_count = 0
+    exact_match = False
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(ln)
+            continue
+        principal = stripped.split()[0]
+        if principal == verifier:
+            matched_count += 1
+            if matched_count == 1:
+                if stripped == entry:
+                    exact_match = True
+                out_lines.append(entry)
+            # Drop any duplicate lines for the same verifier principal
+            continue
+        out_lines.append(ln)
+    if matched_count == 0:
+        out_lines.append(entry)
+        action = "added"
+    elif matched_count == 1 and exact_match:
+        action = "unchanged"
+    else:
+        action = "updated"
+    return "\n".join(out_lines) + "\n", entry, action
+
+
+def _handle_init_signers(args: argparse.Namespace) -> int:
+    if (args.task or "").strip():
+        print("ERROR: --init-signers does not take a positional task argument", file=sys.stderr)
+        return 2
+    ok_v, ver_or_err = _validate_verifier_id((args.verifier or "").strip())
+    if not ok_v:
+        print(f"ERROR: {ver_or_err}", file=sys.stderr)
+        return 2
+    verifier = ver_or_err
+
+    pub_arg = (args.pubkey or "").strip()
+    gen_arg = (args.generate_key or "").strip()
+    if bool(pub_arg) == bool(gen_arg):
+        print("ERROR: --init-signers requires exactly one of --pubkey <path.pub> or --generate-key <external-path>", file=sys.stderr)
+        return 2
+
+    repo_root, git_common = _repo_root_and_git_common()
+    signers_path, sig_err = _resolve_safe_signers_path(args.signers_file, repo_root)
+    if sig_err or signers_path is None:
+        print(f"ERROR: invalid --signers-file '{args.signers_file}': {sig_err}", file=sys.stderr)
+        return 2
+    signers_rel = signers_path.relative_to(repo_root).as_posix()
+
+    do_exec = bool(args.execute) and not bool(args.dry_run)
+    existing_text = signers_path.read_text(encoding="utf-8", errors="replace") if signers_path.is_file() else ""
+    key_generated = False
+    priv_key_out: str | None = None
+    key_type = ""
+    key_b64 = ""
+
+    if pub_arg:
+        pub_p = Path(os.path.expanduser(pub_arg))
+        key_type, key_b64, pub_err = _parse_openssh_pubkey(pub_p)
+        if pub_err:
+            print(f"ERROR: {pub_err}", file=sys.stderr)
+            return 2
+        new_content, entry, action = _upsert_allowed_signers(existing_text, verifier, key_type, key_b64)
+        written = False
+        if do_exec:
+            S.atomic_write_text(signers_path, new_content)
+            written = True
+    else:
+        gen_path, gen_err = _validate_external_keygen_path(gen_arg, repo_root, git_common)
+        if gen_err or gen_path is None:
+            print(f"ERROR: {gen_err}", file=sys.stderr)
+            return 2
+        priv_key_out = str(gen_path)
+        if do_exec:
+            if not shutil.which("ssh-keygen"):
+                print("ERROR: ssh-keygen not found in PATH (install OpenSSH to generate signing keys)", file=sys.stderr)
+                return 2
+            gen_path.parent.mkdir(parents=True, exist_ok=True)
+            kg = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"smort-verify:{verifier}", "-f", str(gen_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            if kg.returncode != 0:
+                print(f"ERROR: ssh-keygen failed: {kg.stderr.strip() or kg.stdout.strip()}", file=sys.stderr)
+                return 1
+            with contextlib.suppress(OSError):
+                os.chmod(gen_path, 0o600)
+            key_generated = True
+            pub_gen = Path(str(gen_path) + ".pub")
+            key_type, key_b64, pub_err = _parse_openssh_pubkey(pub_gen)
+            if pub_err:
+                print(f"ERROR: generated public key failed validation: {pub_err}", file=sys.stderr)
+                return 1
+            new_content, entry, action = _upsert_allowed_signers(existing_text, verifier, key_type, key_b64)
+            S.atomic_write_text(signers_path, new_content)
+            written = True
+        else:
+            key_type = "ssh-ed25519"
+            entry = f'{verifier} namespaces="smort-verify" ssh-ed25519 <generated-on-execute>'
+            action = "updated" if any(
+                ln.strip() and not ln.strip().startswith("#") and ln.strip().split()[0] == verifier
+                for ln in existing_text.splitlines()
+            ) else "added"
+            written = False
+
+    payload = {
+        "ok": True,
+        "mode": "execute" if do_exec else "dry-run",
+        "action": action,
+        "verifier": verifier,
+        "signers_file": signers_rel,
+        "entry": entry,
+        "key_type": key_type,
+        "key_generated": key_generated,
+        "private_key_path": priv_key_out,
+        "written": written,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    elif args.compact:
+        print(
+            f"@ok mode={payload['mode']} action={action} verifier={verifier} "
+            f"signers={signers_rel} key_type={key_type} generated={int(key_generated)} written={int(written)}"
+        )
+    else:
+        if do_exec:
+            print(f"OK: {action} OpenSSH verifier '{verifier}' in {signers_rel}.")
+            print(f"  Entry: {entry}")
+            if key_generated and priv_key_out:
+                print(f"  Generated keypair (outside repo): {priv_key_out} (+ .pub)")
+                print(f"  Next: export SMORT_SIGN_KEY='{priv_key_out}' and commit {signers_rel} on integration lane.")
+            else:
+                print(f"  Next: commit {signers_rel} on integration lane and pass --sign-key <private-key> (or SMORT_SIGN_KEY).")
+        else:
+            print(f"DRY-RUN smort-verify --init-signers: would {action} verifier '{verifier}' in {signers_rel}.")
+            print(f"  Planned entry: {entry}")
+            if priv_key_out:
+                print(f"  Planned keygen (outside repo): ssh-keygen -t ed25519 -N \"\" -C \"smort-verify:{verifier}\" -f \"{priv_key_out}\"")
+            print("  Re-run with --execute to write atomically.")
+    return 0
+
+
+def _handle_inspect_note(args: argparse.Namespace) -> int:
+    target = (args.inspect_note or "").strip()
+    if not target:
+        print("ERROR: --inspect-note requires a target (<T-nnn|sha|HEAD>)", file=sys.stderr)
+        return 2
+    if (args.task or "").strip():
+        print("ERROR: --inspect-note does not take an additional positional task argument", file=sys.stderr)
+        return 2
+
+    explicit_base = (args.base or "").strip()
+    if explicit_base and not S.ref_exists(explicit_base):
+        print(f"ERROR: invalid --base ref '{explicit_base}'", file=sys.stderr)
+        return 2
+
+    repo_root, _ = _repo_root_and_git_common()
+    target_task_id = ""
+    resolved_ref = ""
+    commit_sha = ""
+    if _TASK_TARGET_RE.fullmatch(target):
+        target_task_id = target.upper()
+        resolved_ref = S.resolve_source_ref(target_task_id, (args.branch or "").strip())
+        if resolved_ref:
+            commit_sha = S.rev_sha(resolved_ref)
+    if not commit_sha:
+        rp = subprocess.run(
+            ["git", *VERIFIER_GIT_SAFE, "rev-parse", "--verify", f"{target}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        if rp.returncode == 0 and rp.stdout.strip():
+            commit_sha = rp.stdout.strip()
+            resolved_ref = target
+
+    def _emit_audit(payload: dict, rc: int) -> int:
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        elif args.compact:
+            tag = "@ok" if payload["valid"] else ("@not_found" if not payload["note_present"] else "@invalid")
+            ac = payload["ac_summary"]
+            print(
+                f"{tag} sha={payload['commit_sha'][:12] or 'none'} note={int(payload['note_present'])} "
+                f"schema={payload['schema_version'] if payload['schema_version'] is not None else 'none'} "
+                f"verifier={S.compact_escape(payload['verifier'] or 'none')} tier={payload['policy_tier'] or 'none'} "
+                f"sig={payload['signature_status']} ac={ac['passed']}/{ac['total']} "
+                f"open_findings={len(payload['open_findings'])} valid={int(payload['valid'])}"
+            )
+        else:
+            if not payload["note_present"]:
+                print(f"NOT FOUND: {payload['errors'][0] if payload['errors'] else 'no attestation note found'}")
+            else:
+                verdict_lbl = "VALID" if payload["valid"] else "INVALID"
+                ac = payload["ac_summary"]
+                rg = payload["red_green"]
+                rg_lbl = "verified-cmd" if rg.get("verified_cmd") else ("allow-no-red" if rg.get("allow_no_red") else "none")
+                print(f"ATTESTATION {verdict_lbl}: {payload['commit_sha'][:12]} (target={target}, task={payload['task'] or 'unknown'})")
+                print(f"  schema_version:     {payload['schema_version']}")
+                print(f"  verifier:           {payload['verifier'] or '<missing>'} (mode={payload['mode'] or 'unknown'}, status={payload['status'] or 'unknown'})")
+                print(f"  policy_tier:        {payload['policy_tier'] or 'unknown'}")
+                print(f"  verified_code_hash: {payload['verified_code_hash'] or '<missing>'} (match={payload['code_hash_match']})")
+                print(f"  signature_status:   {payload['signature_status']}")
+                print(f"  ac_summary:         {ac['passed']}/{ac['total']} passed ({ac['failed']} failed)")
+                print(f"  red_green:          {rg_lbl}")
+                print(f"  open_findings:      {len(payload['open_findings'])}")
+                for err in payload["errors"]:
+                    print(f"  error:              {err}")
+        return rc
+
+    if not commit_sha:
+        return _emit_audit(
+            {
+                "target": target,
+                "resolved_ref": resolved_ref,
+                "commit_sha": "",
+                "note_present": False,
+                "schema_version": None,
+                "task": target_task_id,
+                "status": "",
+                "approval": "",
+                "mode": "",
+                "verified_at": "",
+                "verified_code_hash": "",
+                "live_code_hash": "",
+                "code_hash_match": False,
+                "verifier": "",
+                "policy_tier": "",
+                "signature_status": "not_configured",
+                "ac_summary": {"total": 0, "passed": 0, "failed": 0, "items": []},
+                "red_green": {},
+                "open_findings": [],
+                "valid": False,
+                "errors": [S.redact_secrets(f"target '{target}' not found")],
+            },
+            4,
+        )
+
+    live_hash = S.compute_code_tree_hash(commit_sha)
+    nr = subprocess.run(
+        ["git", *VERIFIER_GIT_SAFE, "notes", f"--ref={S.ATTEST_NOTES_REF}", "show", commit_sha],
+        capture_output=True,
+        text=True,
+    )
+    if nr.returncode != 0:
+        return _emit_audit(
+            {
+                "target": target,
+                "resolved_ref": resolved_ref,
+                "commit_sha": commit_sha,
+                "note_present": False,
+                "schema_version": None,
+                "task": target_task_id,
+                "status": "",
+                "approval": "",
+                "mode": "",
+                "verified_at": "",
+                "verified_code_hash": "",
+                "live_code_hash": live_hash,
+                "code_hash_match": False,
+                "verifier": "",
+                "policy_tier": "",
+                "signature_status": "not_configured",
+                "ac_summary": {"total": 0, "passed": 0, "failed": 0, "items": []},
+                "red_green": {},
+                "open_findings": [],
+                "valid": False,
+                "errors": [f"no attestation note found on {S.ATTEST_NOTES_REF} for {commit_sha[:12]}"],
+            },
+            4,
+        )
+
+    try:
+        note = json.loads(nr.stdout)
+    except json.JSONDecodeError as exc:
+        note = None
+        parse_err = f"malformed JSON in {S.ATTEST_NOTES_REF} note: {exc}"
+    else:
+        parse_err = ""
+        if not isinstance(note, dict):
+            note = None
+            parse_err = f"malformed {S.ATTEST_NOTES_REF} note: expected JSON object"
+
+    if note is None:
+        return _emit_audit(
+            {
+                "target": target,
+                "resolved_ref": resolved_ref,
+                "commit_sha": commit_sha,
+                "note_present": True,
+                "schema_version": None,
+                "task": target_task_id,
+                "status": "",
+                "approval": "",
+                "mode": "",
+                "verified_at": "",
+                "verified_code_hash": "",
+                "live_code_hash": live_hash,
+                "code_hash_match": False,
+                "verifier": "",
+                "policy_tier": "",
+                "signature_status": "invalid",
+                "ac_summary": {"total": 0, "passed": 0, "failed": 0, "items": []},
+                "red_green": {},
+                "open_findings": [],
+                "valid": False,
+                "errors": [S.redact_secrets(parse_err)],
+            },
+            1,
+        )
+
+    base_ref = explicit_base
+    if not base_ref:
+        with contextlib.suppress(ValueError):
+            base_ref = S.resolve_base_ref("", allow_head_fallback=True)
+    main_ref = S.resolve_main_ref()
+
+    # Collect active verify/allowed_signers blobs (authoritative base/main refs first; read-only HEAD/worktree fallback if neither exists)
+    signers_blobs: list[tuple[str, str]] = []
+    seen_blobs: set[str] = set()
+    for lbl, sref in (("base", base_ref), ("main", main_ref)):
+        if sref and S.ref_exists(sref):
+            txt = S.git_show_text(sref, "verify/allowed_signers")
+            if S.has_active_allowed_signers(txt) and txt not in seen_blobs:
+                seen_blobs.add(txt)
+                signers_blobs.append((f"{lbl}={sref}", txt))
+    if not signers_blobs:
+        head_txt = S.git_show_text("HEAD", "verify/allowed_signers") if S.ref_exists("HEAD") else ""
+        if S.has_active_allowed_signers(head_txt):
+            signers_blobs.append(("HEAD", head_txt))
+        else:
+            local_sp = repo_root / "verify/allowed_signers"
+            if local_sp.is_file() and not local_sp.is_symlink():
+                local_txt = local_sp.read_text(encoding="utf-8", errors="replace")
+                if S.has_active_allowed_signers(local_txt):
+                    signers_blobs.append(("working-tree", local_txt))
+
+    errors: list[str] = []
+    sig_str = str(note.get("sig") or "")
+    verifier = str(note.get("verifier") or "").strip()
+    note_task = str(note.get("task") or "").strip()
+    note_hash = str(note.get("verified_code_hash") or "").strip()
+    policy_tier = str(note.get("policy_tier") or "").strip()
+
+    sig_errors: list[str] = []
+    if signers_blobs:
+        if not sig_str:
+            signature_status = "unsigned"
+            sig_errors.append("missing OpenSSH signature (verify/allowed_signers is active)")
+        else:
+            payload_bytes = S.canonical_attest_payload(note)
+            all_sig_ok = True
+            for src_lbl, stxt in signers_blobs:
+                ok_sig, sig_err = S.verify_attest_signature(payload_bytes, sig_str, verifier, stxt)
+                if not ok_sig:
+                    all_sig_ok = False
+                    sig_errors.append(f"ATTESTATION SIGNATURE INVALID ({src_lbl}): {sig_err}")
+            signature_status = "verified" if all_sig_ok else "invalid"
+    else:
+        signature_status = "not_configured" if sig_str else "unsigned"
+
+    errors.extend(sig_errors)
+
+    task_id_check = target_task_id or note_task
+    claimant = ""
+    if task_id_check:
+        claim_parts: list[str] = []
+        for cref in (base_ref, commit_sha):
+            if cref and S.ref_exists(cref):
+                _, c_fm, _ = S.read_task_on_ref(cref, task_id_check)
+                if c_fm and c_fm.get("claim"):
+                    for part in str(c_fm.get("claim")).split(","):
+                        cp = part.strip()
+                        if cp and cp.lower() != "none" and cp not in claim_parts:
+                            claim_parts.append(cp)
+        claimant = ", ".join(claim_parts)
+
+    if not task_id_check:
+        errors.append("ATTESTATION INVALID: missing task ID in attestation note")
+    else:
+        ok_att, err_att, _ = S.verify_attestation(
+            commit_sha,
+            task_id_check,
+            base_ref=base_ref if (base_ref and S.ref_exists(base_ref)) else "",
+            claimant=claimant,
+            require_note=True,
+            main_ref=main_ref if (main_ref and S.ref_exists(main_ref)) else "",
+            enforce_policy=False,
+        )
+        if not ok_att and err_att:
+            # Avoid duplicating signature errors already recorded above
+            if not (err_att.startswith("ATTESTATION SIGNATURE INVALID") and sig_errors):
+                errors.append(err_att)
+
+    if policy_tier.upper() == "T3" and signature_status != "verified":
+        t3_msg = "ATTESTATION T3 SIGNATURE REQUIRED: hardened (T3) requires a verified OpenSSH signature"
+        if not any("SIGNATURE" in e.upper() for e in errors):
+            errors.append(t3_msg)
+
+    ac_raw = note.get("ac_results") if isinstance(note.get("ac_results"), list) else []
+    ac_items = [S._redact_obj(x) for x in ac_raw if isinstance(x, dict)]
+    ac_passed = sum(1 for x in ac_items if x.get("passed") is True)
+    ac_failed = sum(1 for x in ac_items if x.get("passed") is not True)
+    ac_summary = {"total": len(ac_items), "passed": ac_passed, "failed": ac_failed, "items": ac_items}
+
+    red_green = S._redact_obj(note.get("red_green")) if isinstance(note.get("red_green"), dict) else {}
+    all_findings = [S._redact_obj(f) for f in note.get("findings", []) if isinstance(f, dict)] if isinstance(note.get("findings"), list) else []
+    open_findings = [f for f in all_findings if str(f.get("status") or "open").strip().lower() == "open"]
+
+    clean_errors = [S.redact_secrets(e) for e in errors]
+    valid = len(clean_errors) == 0
+    audit_payload = {
+        "target": target,
+        "resolved_ref": resolved_ref,
+        "commit_sha": commit_sha,
+        "note_present": True,
+        "schema_version": note.get("schema"),
+        "task": note_task,
+        "status": str(note.get("status") or ""),
+        "approval": str(note.get("approval") or ""),
+        "mode": str(note.get("mode") or ""),
+        "verified_at": str(note.get("verified_at") or ""),
+        "verified_code_hash": note_hash,
+        "live_code_hash": live_hash,
+        "code_hash_match": bool(note_hash and note_hash == live_hash),
+        "verifier": verifier,
+        "policy_tier": policy_tier,
+        "signature_status": signature_status,
+        "ac_summary": ac_summary,
+        "red_green": red_green,
+        "open_findings": open_findings,
+        "valid": valid,
+        "errors": clean_errors,
+    }
+    return _emit_audit(audit_payload, 0 if valid else 1)
+
+
 def main():
     ap = argparse.ArgumentParser(description="1-command cryptographically-attested clean-checkout verifier")
-    ap.add_argument("task", help="Task ID to verify (e.g. T-001)")
+    ap.add_argument("task", nargs="?", default="", help="Task ID to verify (e.g. T-001; omitted for --init-signers / --inspect-note)")
     ap.add_argument("--verifier", default=os.environ.get("SMORT_VERIFIER", ""), help="Verifier agent full ID (required; cannot match task claimant unless --mode fresh-session-same-model)")
     ap.add_argument("--mode", choices=("different-model", "fresh-session-same-model"), default="different-model", help="Verifier independence mode (default: different-model)")
     ap.add_argument("--lane", choices=("builder", "integration"), default="builder", help="Lane for pre-worktree immutable check (default: builder)")
@@ -25133,6 +26990,11 @@ def main():
     ap.add_argument("--red-sha", default="", help="Optional Red commit SHA forwarded to gate --red-sha")
     ap.add_argument("--verify-red-cmd", default="", help="Optional Red test command forwarded to gate --verify-red-cmd")
     ap.add_argument("--sign-key", default=os.environ.get("SMORT_SIGN_KEY", ""), help="Optional OpenSSH private key path for zero-dep signed Git Notes attestation")
+    ap.add_argument("--init-signers", action="store_true", help="Initialize or update an OpenSSH verifier entry in verify/allowed_signers (dry-run unless --execute)")
+    ap.add_argument("--pubkey", default="", help="Existing OpenSSH public key (.pub) path for --init-signers (private keys rejected)")
+    ap.add_argument("--generate-key", default="", help="Output path OUTSIDE repo root to generate a fresh ed25519 keypair under --init-signers --execute")
+    ap.add_argument("--signers-file", default="verify/allowed_signers", help="Repo-relative allowed_signers path for --init-signers (default: verify/allowed_signers)")
+    ap.add_argument("--inspect-note", default="", metavar="TARGET", help="Read-only audit of refs/notes/smort-verify attestation on <T-nnn|sha|HEAD>")
     ap.add_argument("--notes-only", action="store_true", help="Write ONLY out-of-band Git Note (refs/notes/smort-verify) without committing to branch")
     ap.add_argument("--offline", action="store_true", help="Skip git fetch origin before verifying")
     ap.add_argument("--full", action="store_true", help="Run gate --full instead of gate --fast")
@@ -25151,7 +27013,18 @@ def main():
     ap.add_argument("--json", action="store_true", help="Emit structured verification report as JSON")
     args = ap.parse_args()
 
-    tid = args.task.strip()
+    if args.init_signers and args.inspect_note:
+        print("ERROR: --init-signers and --inspect-note are mutually exclusive", file=sys.stderr)
+        sys.exit(2)
+    if args.init_signers:
+        sys.exit(_handle_init_signers(args))
+    if args.inspect_note:
+        sys.exit(_handle_inspect_note(args))
+
+    tid = (args.task or "").strip()
+    if not tid:
+        print("ERROR: task ID is required (e.g. T-001; or use --init-signers / --inspect-note)", file=sys.stderr)
+        sys.exit(2)
     verifier = args.verifier.strip()
     if not verifier and not args.init_review_manifest:
         print("ERROR: --verifier <agent-id> (or SMORT_VERIFIER env) is required", file=sys.stderr)
@@ -29614,32 +31487,11 @@ def compute_louvain_communities(conn: sqlite3.Connection, topology_hash: str) ->
 # ---------------------------------------------------------------------------
 # Wave 2 Core: Multi-Axis Hubs, Tarjan Articulation/Bridges, Surprises, Path, Explain
 # ---------------------------------------------------------------------------
-def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
-    """Multi-axis structural analysis: fan-in hubs, fan-out orchestrators, O(V+E) Tarjan articulation points
-    & bridges, surprising cross-community/layer edges, and orphan files."""
-    code_nodes = {
-        r["id"]: {"path": r["path"], "community": r["community_id"], "meta": json.loads(r["meta_json"] or "{}")}
-        for r in conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code'").fetchall()
-    }
-    in_deg: dict[str, set[str]] = defaultdict(set)
-    out_deg: dict[str, set[str]] = defaultdict(set)
-    undir: dict[str, set[str]] = defaultdict(set)
-    directed_edges: list[tuple[str, str, str, str]] = []
-
-    for e in conn.execute("SELECT src, dst, rel, confidence FROM edges WHERE rel = 'imports'").fetchall():
-        u, v = e["src"], e["dst"]
-        if u in code_nodes and v in code_nodes and u != v:
-            in_deg[v].add(u)
-            out_deg[u].add(v)
-            undir[u].add(v)
-            undir[v].add(u)
-            directed_edges.append((u, v, e["rel"], e["confidence"]))
-
-    fan_in = sorted(((code_nodes[u]["path"], len(s)) for u, s in in_deg.items()), key=lambda x: (-x[1], x[0]))
-    fan_out = sorted(((code_nodes[u]["path"], len(s)) for u, s in out_deg.items()), key=lambda x: (-x[1], x[0]))
-    orphans = sorted(code_nodes[u]["path"] for u in code_nodes if not in_deg.get(u) and not out_deg.get(u))
-
-    # Iterative O(V+E) Tarjan articulation points & bridges
+def _tarjan_articulation_and_bridges(
+    code_node_paths: dict[str, str],
+    undir: dict[str, set[str]],
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """Iterative O(V+E) Tarjan articulation points (node IDs) & bridge edges (sorted path pairs)."""
     disc: dict[str, int] = {}
     low: dict[str, int] = {}
     parent: dict[str, str | None] = {}
@@ -29647,7 +31499,7 @@ def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
     bridges: list[tuple[str, str]] = []
     timer = 0
 
-    for root_u in sorted(code_nodes):
+    for root_u in sorted(code_node_paths):
         if root_u in disc:
             continue
         disc[root_u] = low[root_u] = timer
@@ -29679,10 +31531,41 @@ def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
                     if p_u != root_u and low[u] >= disc[p_u]:
                         art_pts.add(p_u)
                     if low[u] > disc[p_u]:
-                        a, b = sorted((code_nodes[p_u]["path"], code_nodes[u]["path"]))
+                        a, b = sorted((code_node_paths[p_u], code_node_paths[u]))
                         bridges.append((a, b))
         if root_children > 1:
             art_pts.add(root_u)
+    return art_pts, bridges
+
+
+def analyze_graph_structure(conn: sqlite3.Connection) -> dict:
+    """Multi-axis structural analysis: fan-in hubs, fan-out orchestrators, O(V+E) Tarjan articulation points
+    & bridges, surprising cross-community/layer edges, and orphan files."""
+    code_nodes = {
+        r["id"]: {"path": r["path"], "community": r["community_id"], "meta": json.loads(r["meta_json"] or "{}")}
+        for r in conn.execute("SELECT id, path, community_id, meta_json FROM nodes WHERE node_type = 'code'").fetchall()
+    }
+    in_deg: dict[str, set[str]] = defaultdict(set)
+    out_deg: dict[str, set[str]] = defaultdict(set)
+    undir: dict[str, set[str]] = defaultdict(set)
+    directed_edges: list[tuple[str, str, str, str]] = []
+
+    for e in conn.execute("SELECT src, dst, rel, confidence FROM edges WHERE rel = 'imports'").fetchall():
+        u, v = e["src"], e["dst"]
+        if u in code_nodes and v in code_nodes and u != v:
+            in_deg[v].add(u)
+            out_deg[u].add(v)
+            undir[u].add(v)
+            undir[v].add(u)
+            directed_edges.append((u, v, e["rel"], e["confidence"]))
+
+    fan_in = sorted(((code_nodes[u]["path"], len(s)) for u, s in in_deg.items()), key=lambda x: (-x[1], x[0]))
+    fan_out = sorted(((code_nodes[u]["path"], len(s)) for u, s in out_deg.items()), key=lambda x: (-x[1], x[0]))
+    orphans = sorted(code_nodes[u]["path"] for u in code_nodes if not in_deg.get(u) and not out_deg.get(u))
+
+    # Iterative O(V+E) Tarjan articulation points & bridges
+    code_node_paths = {nid: info["path"] for nid, info in code_nodes.items()}
+    art_pts, bridges = _tarjan_articulation_and_bridges(code_node_paths, undir)
 
     # Surprising edges: cross-community or cross-constituent with low Jaccard neighborhood overlap
     surprises: list[dict] = []
@@ -30282,6 +32165,407 @@ def explain_target(
         "downstream": downstream[:25],
         **ctx,
         "incidents": incidents_out,
+    }
+
+
+_CLOSED_FINDING_STATUSES = frozenset({"closed", "resolved", "fixed", "done", "wontfix", "dismissed"})
+_HIGH_FINDING_SEV_RE = re.compile(r"\b(?:P0|P1|SEV0|SEV1)\b", re.I)
+_P0_INCIDENT_SEVERITIES = frozenset({"p0", "sev0", "critical"})
+_HIGH_FINDING_SEVERITIES = frozenset({"P0", "P1", "SEV0", "SEV1", "CRITICAL"})
+
+
+def _load_a1_sensitive_tokens(root_dir: Path, base_ref: str = "") -> list[str]:
+    """Load A1 sensitive path tokens for root_dir (strictly additive over base_ref/defaults + env)."""
+    try:
+        root_res = root_dir.resolve()
+        cwd_res = Path.cwd().resolve()
+    except OSError:
+        root_res, cwd_res = root_dir, Path.cwd()
+    if root_res == cwd_res:
+        return S.load_a1_sensitive_paths(base_ref=base_ref)
+
+    parse_fn = getattr(S, "_parse_a1_sens_from_text", None)
+    base_vals: list[str] = []
+    if base_ref and parse_fn is not None:
+        for fn in ("AGENTS.md", "PROGRAM.md"):
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(root_res), "show", f"{base_ref}:{fn}"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if res.returncode == 0 and res.stdout:
+                    base_vals.extend(parse_fn(res.stdout))
+            except (OSError, subprocess.SubprocessError):
+                continue
+    local_vals: list[str] = []
+    if parse_fn is not None:
+        for fn in ("AGENTS.md", "PROGRAM.md"):
+            doc = root_res / fn
+            if doc.is_file() and not doc.is_symlink():
+                with contextlib.suppress(OSError):
+                    local_vals.extend(parse_fn(doc.read_text(encoding="utf-8", errors="replace")))
+    if base_ref:
+        vals = list(base_vals) if base_vals else list(S.A1_SENSITIVE_DEFAULT)
+        vals.extend(local_vals)
+    else:
+        vals = list(local_vals) if local_vals else list(S.A1_SENSITIVE_DEFAULT)
+    env_val = os.environ.get("A1_SENSITIVE_PATHS", "")
+    if env_val and "{{" not in env_val:
+        vals.extend(x.strip() for x in env_val.split(",") if x.strip() and x.strip().lower() != "none")
+    return sorted(set(vals))
+
+
+def _is_sensitive_or_immutable_path(path: str, a1_tokens: list[str], *, base_ref: str = "") -> bool:
+    if hasattr(S, "is_a1_sensitive_path"):
+        try:
+            if S.is_a1_sensitive_path(path, base_ref=base_ref):
+                return True
+        except TypeError:
+            if S.is_a1_sensitive_path(path):
+                return True
+    if hasattr(S, "is_immutable_path"):
+        try:
+            if S.is_immutable_path(path, base_ref=base_ref):
+                return True
+        except TypeError:
+            if S.is_immutable_path(path):
+                return True
+    if S.hits_sensitive_path(path, a1_tokens):
+        return True
+    return bool(S.is_policy_or_immutable(path, base_ref=base_ref))
+
+
+def compute_diff_impact(
+    conn: sqlite3.Connection | None,
+    changed_files: list[str],
+    *,
+    root_dir: Path | None = None,
+    base_ref: str = "",
+) -> dict:
+    """Compute transitive 2-hop blast radius, covering tests, cross-artifact context,
+    Tarjan articulation hits, A1/immutable path hits, open incidents, and deterministic risk level.
+    Batches all SQLite IN(...) queries at <= 400 keys to avoid SQLITE_MAX_VARIABLE_NUMBER limits."""
+    base_root = Path(root_dir) if root_dir is not None else Path.cwd()
+    norm_changed = sorted({
+        p
+        for p in (S.norm_rel_path(str(f or "")) for f in (changed_files or []))
+        if p and p != "."
+    })
+    changed_set = set(norm_changed)
+
+    a1_tokens = _load_a1_sensitive_tokens(base_root, base_ref=base_ref)
+    sensitive_hits = sorted(
+        fp for fp in norm_changed if _is_sensitive_or_immutable_path(fp, a1_tokens, base_ref=base_ref)
+    )
+
+    direct_set: set[str] = set()
+    transitive_set: set[str] = set()
+    covering_tests_set: set[str] = set()
+    constituents_set: set[str] = set()
+    adrs_map: dict[str, dict[str, str]] = {}
+    tasks_map: dict[str, dict[str, str]] = {}
+    findings_map: dict[str, dict[str, str]] = {}
+    lessons_map: dict[str, dict[str, str]] = {}
+    high_finding_ids: set[str] = set()
+    articulation_hits: list[str] = []
+
+    if conn is not None and norm_changed:
+        prev_rf = conn.row_factory
+        conn.row_factory = None
+        try:
+            # 1. Single batched incoming-edge pass for 1-hop direct importers + direct covering tests
+            changed_keys = [f"file:{p}" for p in norm_changed]
+            for i in range(0, len(changed_keys), 400):
+                batch = changed_keys[i : i + 400]
+                ph = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT e.src, e.rel, ns.node_type "
+                    f"FROM edges e LEFT JOIN nodes ns ON ns.id = e.src "
+                    f"WHERE e.dst IN ({ph}) AND e.rel IN ('imports', 'calls', 'tests')",
+                    batch,
+                ).fetchall()
+                for src, rel, s_type in rows:
+                    if not src or not src.startswith("file:"):
+                        continue
+                    sfp = src.removeprefix("file:")
+                    if rel == "tests" or s_type == "test" or S.is_test_path(sfp):
+                        covering_tests_set.add(sfp)
+                    elif sfp not in changed_set:
+                        direct_set.add(sfp)
+
+            # 2. Batched 2-hop incoming edges for transitive importers + tests covering direct importers
+            if direct_set:
+                direct_keys = [f"file:{p}" for p in sorted(direct_set)]
+                for i in range(0, len(direct_keys), 400):
+                    batch = direct_keys[i : i + 400]
+                    ph = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT e.src, e.rel, ns.node_type "
+                        f"FROM edges e LEFT JOIN nodes ns ON ns.id = e.src "
+                        f"WHERE e.dst IN ({ph}) AND e.rel IN ('imports', 'calls', 'tests')",
+                        batch,
+                    ).fetchall()
+                    for src, rel, s_type in rows:
+                        if not src or not src.startswith("file:"):
+                            continue
+                        sfp = src.removeprefix("file:")
+                        if rel == "tests" or s_type == "test" or S.is_test_path(sfp):
+                            covering_tests_set.add(sfp)
+                        elif sfp not in changed_set and sfp not in direct_set:
+                            transitive_set.add(sfp)
+
+            # 3. Constituents owning changed or directly impacted files (batched <= 400)
+            core_files = sorted(changed_set | direct_set)
+            for i in range(0, len(core_files), 400):
+                batch_f = core_files[i : i + 400]
+                batch_k = [f"file:{p}" for p in batch_f]
+                ph = ",".join("?" for _ in batch_k)
+                for (dst_c,) in conn.execute(
+                    f"SELECT dst FROM edges WHERE rel = 'owned_by' AND src IN ({ph})",
+                    batch_k,
+                ).fetchall():
+                    if dst_c and dst_c.startswith("const:"):
+                        cid_v = dst_c.removeprefix("const:").strip()
+                        if cid_v:
+                            constituents_set.add(cid_v)
+                for (raw_meta,) in conn.execute(
+                    f"SELECT meta_json FROM nodes WHERE id IN ({ph})",
+                    batch_k,
+                ).fetchall():
+                    if not raw_meta:
+                        continue
+                    try:
+                        meta_d = json.loads(raw_meta)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(meta_d, dict):
+                        cid_v = str(meta_d.get("constituent") or "").strip()
+                        if cid_v:
+                            constituents_set.add(cid_v)
+                with contextlib.suppress(sqlite3.OperationalError):
+                    for (cid_v,) in conn.execute(
+                        f"SELECT constituent FROM files WHERE constituent != '' AND path IN ({ph})",
+                        batch_f,
+                    ).fetchall():
+                        cs = str(cid_v or "").strip()
+                        if cs:
+                            constituents_set.add(cs)
+
+            # 4. Single batched cross-artifact query (ADRs, tasks, open findings, lessons, constituent tests)
+            impacted_files = sorted(changed_set | direct_set | transitive_set)
+            sorted_consts = sorted(constituents_set)
+            ctx_keys = list(dict.fromkeys([f"file:{p}" for p in impacted_files] + [f"const:{c}" for c in sorted_consts]))
+            ctx_key_set = set(ctx_keys)
+            core_ctx_keys = {f"file:{p}" for p in core_files} | {f"const:{c}" for c in sorted_consts}
+
+            for i in range(0, len(ctx_keys), 400):
+                batch = ctx_keys[i : i + 400]
+                ph = ",".join("?" for _ in batch)
+                q = (
+                    "SELECT e.src, e.dst, e.rel, "
+                    "ns.node_type, ns.label, ns.status, ns.path, ns.meta_json, "
+                    "nd.node_type, nd.label, nd.status, nd.path, nd.meta_json "
+                    "FROM edges e "
+                    "LEFT JOIN nodes ns ON ns.id = e.src "
+                    "LEFT JOIN nodes nd ON nd.id = e.dst "
+                    f"WHERE (e.src IN ({ph}) OR e.dst IN ({ph})) "
+                    "AND e.rel NOT IN ('imports', 'calls', 'type_only', 'owned_by', 'cites')"
+                )
+                for row in conn.execute(q, batch + batch).fetchall():
+                    src, dst, rel = row[0], row[1], row[2]
+                    st, sl, ss, sp, sm = row[3], row[4], row[5], row[6], row[7]
+                    dt, dl, ds, dp, dm = row[8], row[9], row[10], row[11], row[12]
+                    if rel == "tests":
+                        if dst in core_ctx_keys and src:
+                            tp = sp or (src.removeprefix("file:") if src.startswith("file:") else src)
+                            if tp:
+                                covering_tests_set.add(tp)
+                        continue
+                    if dst in ctx_key_set:
+                        other_id, o_type, o_label, o_status, o_path, o_meta = src, st, sl, ss, sp, sm
+                    else:
+                        other_id, o_type, o_label, o_status, o_path, o_meta = dst, dt, dl, ds, dp, dm
+                    if not other_id or other_id in ctx_key_set:
+                        continue
+                    if not o_type:
+                        if other_id.startswith("adr:"):
+                            o_type = "adr"
+                        elif other_id.startswith("task:"):
+                            o_type = "task"
+                        elif other_id.startswith("finding:"):
+                            o_type = "finding"
+                        elif other_id.startswith("lesson:"):
+                            o_type = "lesson"
+                    oid = S.redact_secrets(other_id.split(":", 1)[-1])
+                    olabel = S.redact_secrets(str(o_label or other_id))
+                    if o_type == "adr":
+                        adrs_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "task":
+                        tasks_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "finding":
+                        if str(o_status or "").strip().lower() in _CLOSED_FINDING_STATUSES:
+                            continue
+                        f_sev = ""
+                        if o_meta:
+                            try:
+                                fm_d = json.loads(o_meta)
+                                if isinstance(fm_d, dict):
+                                    f_sev = str(fm_d.get("severity") or "").strip().upper()
+                            except (ValueError, TypeError):
+                                f_sev = ""
+                        if f_sev in _HIGH_FINDING_SEVERITIES or _HIGH_FINDING_SEV_RE.search(olabel):
+                            high_finding_ids.add(oid)
+                        findings_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "lesson":
+                        lessons_map[oid] = {"id": oid, "label": olabel}
+                    elif o_type == "test" and (dst in core_ctx_keys or src in core_ctx_keys):
+                        tp = o_path or other_id.removeprefix("file:")
+                        if tp:
+                            covering_tests_set.add(tp)
+
+            # 5. Graph code/test nodes for test_* naming match + Tarjan articulation analysis
+            target_stems: set[str] = set()
+            for fp in core_files:
+                if S.is_test_path(fp):
+                    if fp in changed_set:
+                        covering_tests_set.add(fp)
+                    continue
+                stem = Path(fp).stem.lower()
+                if len(stem) >= 2 and stem not in ("__init__", "index", "mod"):
+                    target_stems.add(stem)
+                    stripped = stem.lstrip("_")
+                    if len(stripped) >= 2:
+                        target_stems.add(stripped)
+
+            code_node_paths: dict[str, str] = {}
+            test_node_paths: list[str] = []
+            for nid_r, ntype_r, path_r in conn.execute(
+                "SELECT id, node_type, path FROM nodes WHERE node_type IN ('code', 'test')"
+            ).fetchall():
+                if not path_r:
+                    continue
+                if ntype_r == "code":
+                    code_node_paths[nid_r] = path_r
+                    if S.is_test_path(path_r):
+                        test_node_paths.append(path_r)
+                else:
+                    test_node_paths.append(path_r)
+
+            if target_stems and test_node_paths:
+                exact_stems: set[str] = set()
+                prefix_stems: list[str] = []
+                for s in target_stems:
+                    exact_stems.update((f"test_{s}", f"{s}_test", f"{s}.test", f"{s}.spec", f"test-{s}", f"{s}-test"))
+                    if len(s) >= 3:
+                        prefix_stems.append(s)
+                for tp in test_node_paths:
+                    tp_stem = Path(tp).stem.lower()
+                    if tp_stem in exact_stems:
+                        covering_tests_set.add(tp)
+                        continue
+                    for s in prefix_stems:
+                        if (
+                            tp_stem.startswith(f"test_{s}_")
+                            or tp_stem.startswith(f"{s}_test_")
+                            or tp_stem.endswith(f"_{s}_test")
+                        ):
+                            covering_tests_set.add(tp)
+                            break
+
+            if code_node_paths and any(f"file:{p}" in code_node_paths for p in changed_set):
+                undir: dict[str, set[str]] = defaultdict(set)
+                for u, v in conn.execute("SELECT src, dst FROM edges WHERE rel = 'imports'").fetchall():
+                    if u in code_node_paths and v in code_node_paths and u != v:
+                        undir[u].add(v)
+                        undir[v].add(u)
+                art_pts, _ = _tarjan_articulation_and_bridges(code_node_paths, undir)
+                articulation_hits = sorted(code_node_paths[u] for u in art_pts if code_node_paths[u] in changed_set)
+        finally:
+            conn.row_factory = prev_rf
+
+    direct_importers = sorted(direct_set)
+    transitive_importers = sorted(transitive_set)
+    covering_tests = sorted(covering_tests_set)
+    constituents = sorted(constituents_set)
+    adrs_out = sorted(adrs_map.values(), key=lambda x: (x["id"], x["label"]))
+    tasks_out = sorted(tasks_map.values(), key=lambda x: (x["id"], x["label"]))
+    findings_out = sorted(findings_map.values(), key=lambda x: (x["id"], x["label"]))
+    lessons_out = sorted(lessons_map.values(), key=lambda x: (x["id"], x["label"]))
+
+    # 6. Open INC-* dossier correlation (works even when conn is None!)
+    raw_incidents = find_matching_incidents(
+        base_root,
+        files=sorted(changed_set | direct_set),
+        constituents=constituents,
+        tasks=[t["id"] for t in tasks_out],
+        limit=20,
+    ) if (norm_changed or constituents or tasks_out) else []
+    incidents_out = [
+        {
+            "id": S.redact_secrets(str(inc.get("id") or "")),
+            "severity": S.redact_secrets(str(inc.get("severity") or "unknown")),
+            "summary": S.redact_secrets(str(inc.get("summary") or "")),
+        }
+        for inc in raw_incidents
+    ]
+
+    # 7. Deterministic risk classification & redacted risk reasons
+    p0_incidents = [i for i in incidents_out if i["severity"].strip().lower() in _P0_INCIDENT_SEVERITIES]
+    non_p0_incidents = [i for i in incidents_out if i["severity"].strip().lower() not in _P0_INCIDENT_SEVERITIES]
+    high_findings = [f for f in findings_out if f["id"] in high_finding_ids]
+    blast_total = len(direct_importers) + len(transitive_importers)
+
+    risk_reasons: list[str] = []
+    if sensitive_hits:
+        sample = ", ".join(sensitive_hits[:5])
+        more = f" (+{len(sensitive_hits) - 5} more)" if len(sensitive_hits) > 5 else ""
+        risk_reasons.append(f"A1-sensitive or immutable path(s): {sample}{more}")
+    if p0_incidents:
+        risk_reasons.append(f"open P0 incident(s): {', '.join(i['id'] for i in p0_incidents[:5])}")
+    if articulation_hits:
+        sample = ", ".join(articulation_hits[:5])
+        more = f" (+{len(articulation_hits) - 5} more)" if len(articulation_hits) > 5 else ""
+        risk_reasons.append(f"Tarjan articulation bridge(s): {sample}{more}")
+    if blast_total >= 10:
+        risk_reasons.append(
+            f"wide transitive blast radius ({len(direct_importers)} direct + {len(transitive_importers)} transitive = {blast_total})"
+        )
+    if non_p0_incidents:
+        risk_reasons.append(f"open incident(s): {', '.join(i['id'] for i in non_p0_incidents[:5])}")
+    if high_findings:
+        risk_reasons.append(f"open P0/P1 finding(s): {', '.join(f['id'] for f in high_findings[:5])}")
+    if len(direct_importers) >= 3:
+        risk_reasons.append(f"{len(direct_importers)} direct downstream importer(s)")
+    if len(constituents) >= 2:
+        risk_reasons.append(f"cross-constituent change ({', '.join(constituents[:5])})")
+    if len(adrs_out) >= 1:
+        risk_reasons.append(f"governed by ADR(s): {', '.join(a['id'] for a in adrs_out[:5])}")
+    risk_reasons = [S.redact_secrets(r) for r in risk_reasons]
+
+    if sensitive_hits or p0_incidents:
+        risk_level = "A1-SENSITIVE"
+    elif articulation_hits or blast_total >= 10 or incidents_out or high_findings:
+        risk_level = "HIGH"
+    elif len(direct_importers) >= 3 or len(constituents) >= 2 or len(adrs_out) >= 1:
+        risk_level = "MEDIUM"
+    else:
+        risk_level = "LOW"
+
+    return {
+        "changed_files": norm_changed,
+        "risk_level": risk_level,
+        "risk_reasons": risk_reasons,
+        "constituents": constituents,
+        "direct_importers": direct_importers,
+        "transitive_importers": transitive_importers,
+        "covering_tests": covering_tests,
+        "adrs": adrs_out,
+        "tasks": tasks_out,
+        "findings": findings_out,
+        "lessons": lessons_out,
+        "incidents": incidents_out,
+        "articulation_hits": articulation_hits,
+        "sensitive_hits": sensitive_hits,
     }
 
 # ---------------------------------------------------------------------------
@@ -31359,26 +33643,33 @@ def render_offline_html_explorer(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
 <title>{safe_title}</title>
 <style>
-:root{{--bg:#0f172a;--panel:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;}}
+:root{{--bg:#0f172a;--panel:#1e293b;--surface:#0b1220;--border:#334155;--text:#e2e8f0;--heading:#cbd5e1;--muted:#94a3b8;--accent:#38bdf8;--pill-active-bg:#0c4a6e;--pill-active-fg:#e0f2fe;--code-bg:#0f172a;--link:#38bdf8;--up:#f59e0b;--down:#38bdf8;}}
+[data-theme="light"]{{--bg:#f8fafc;--panel:#ffffff;--surface:#f1f5f9;--border:#cbd5e1;--text:#0f172a;--heading:#1e293b;--muted:#475569;--accent:#0284c7;--pill-active-bg:#e0f2fe;--pill-active-fg:#0369a1;--code-bg:#e2e8f0;--link:#0369a1;--up:#d97706;--down:#0284c7;}}
 *{{box-sizing:border-box;}}
 body{{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;height:100vh;overflow:hidden;}}
 header{{padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;}}
 header h1{{margin:0;font-size:15px;font-weight:600;}}
 .pills{{display:flex;gap:6px;flex-wrap:wrap;font-size:12px;}}
-.pill{{padding:3px 8px;border-radius:999px;background:#0f172a;border:1px solid var(--border);cursor:pointer;color:var(--text);}}
-.pill.active{{border-color:#38bdf8;background:#0c4a6e;}}
-.controls{{display:flex;gap:8px;align-items:center;}}
-input[type=search]{{background:#0f172a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;width:220px;}}
+.pill{{padding:3px 8px;border-radius:999px;background:var(--surface);border:1px solid var(--border);cursor:pointer;color:var(--text);}}
+.pill.active{{border-color:var(--accent);background:var(--pill-active-bg);color:var(--pill-active-fg);}}
+.controls{{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}}
+input[type=search]{{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;width:220px;}}
 main{{flex:1;display:flex;min-height:0;}}
-#stage{{flex:1;position:relative;overflow:hidden;}}
-canvas{{width:100%;height:100%;display:block;cursor:grab;}}
+#stage{{flex:1;position:relative;overflow:hidden;background:var(--surface);}}
+canvas{{width:100%;height:100%;display:block;cursor:grab;background:var(--surface);}}
 canvas:active{{cursor:grabbing;}}
 aside{{width:360px;background:var(--panel);border-left:1px solid var(--border);padding:14px;overflow-y:auto;font-size:12px;line-height:1.5;}}
-h2{{font-size:13px;margin:12px 0 6px;color:#cbd5e1;border-bottom:1px solid var(--border);padding-bottom:3px;}}
-code{{background:#0f172a;padding:1px 4px;border-radius:4px;font-size:11px;}}
+h2{{font-size:13px;margin:12px 0 6px;color:var(--heading);border-bottom:1px solid var(--border);padding-bottom:3px;}}
+code{{background:var(--code-bg);padding:1px 4px;border-radius:4px;font-size:11px;color:var(--text);}}
 .badge{{display:inline-block;padding:1px 6px;border-radius:4px;font-weight:600;font-size:11px;color:#0f172a;}}
 ul{{margin:4px 0;padding-left:16px;}}
 .muted{{color:var(--muted);}}
+.dot{{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;}}
+.navlist{{list-style:none;padding-left:0;margin:4px 0;}}
+.navlist li{{margin:2px 0;}}
+.nlink{{background:none;border:none;padding:2px 4px;margin:0;color:var(--link);cursor:pointer;text-align:left;border-radius:4px;font:inherit;max-width:100%;word-break:break-all;}}
+.nlink:hover{{text-decoration:underline;background:var(--surface);}}
+.nlink code{{color:inherit;background:var(--code-bg);}}
 </style>
 </head>
 <body>
@@ -31394,7 +33685,8 @@ ul{{margin:4px 0;padding-left:16px;}}
   </div>
   <div class="controls">
     <input id="q" type="search" placeholder="Filter file, symbol, ADR...">
-    <button class="pill" id="reset">Reset View</button>
+    <button class="pill" id="reset" type="button">Reset View</button>
+    <button class="pill" id="theme-btn" type="button" title="Toggle light/dark theme">Light</button>
   </div>
 </header>
 <main>
@@ -31407,12 +33699,42 @@ ul{{margin:4px 0;padding-left:16px;}}
   const D = JSON.parse(document.getElementById('smort-graph-data').textContent);
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
   const insp = document.getElementById('inspector'), qEl = document.getElementById('q');
+  const rootEl = document.documentElement, themeBtn = document.getElementById('theme-btn');
   const nodeMap = new Map(D.nodes.map(n => [n.path, n]));
+  const upMap = new Map(), downMap = new Map(), seenPairs = new Set();
+  for (const n of D.nodes){{ upMap.set(n.path, []); downMap.set(n.path, []); }}
+  for (const e of D.edges){{
+    if (!nodeMap.has(e.s) || !nodeMap.has(e.t) || e.s === e.t) continue;
+    const pk = e.s + '\\u0000' + e.t;
+    if (seenPairs.has(pk)) continue;
+    seenPairs.add(pk);
+    upMap.get(e.s).push(e.t);
+    downMap.get(e.t).push(e.s);
+  }}
+  for (const arr of upMap.values()) arr.sort();
+  for (const arr of downMap.values()) arr.sort();
   let scale = 1, ox = 0, oy = 0, drag = false, moved = false, lx = 0, ly = 0, selected = null, filterB = 'ALL', query = '';
+  let isLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
   const hasOwn = Object.prototype.hasOwnProperty;
 
   function esc(s){{ return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
   function colorFor(b){{ return hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8'; }}
+  function nodeRadius(n){{ return Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1); }}
+  function themePalette(){{
+    return isLight
+      ? {{ bg:'#f1f5f9', edge:'rgba(100,116,139,0.30)', edgeDim:'rgba(100,116,139,0.09)', label:'#0f172a', empty:'#475569', selRing:'#0f172a', up:'#f59e0b', down:'#38bdf8' }}
+      : {{ bg:'#0b1220', edge:'rgba(148,163,184,0.24)', edgeDim:'rgba(148,163,184,0.08)', label:'#e2e8f0', empty:'#94a3b8', selRing:'#f8fafc', up:'#f59e0b', down:'#38bdf8' }};
+  }}
+  function applyTheme(light){{
+    isLight = !!light;
+    if (isLight) rootEl.setAttribute('data-theme', 'light');
+    else rootEl.removeAttribute('data-theme');
+    if (themeBtn){{
+      themeBtn.textContent = isLight ? 'Dark' : 'Light';
+      themeBtn.setAttribute('aria-pressed', isLight ? 'true' : 'false');
+    }}
+    if (cv.width > 0 && cv.height > 0) draw();
+  }}
   function fit(){{
     const r = cv.parentElement.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) return;
@@ -31436,63 +33758,137 @@ ul{{margin:4px 0;padding-left:16px;}}
     const hay = (n.path + ' ' + n.constituent + ' ' + n.symbols.join(' ') + ' ' + n.adrs.join(' ')).toLowerCase();
     return hay.includes(query);
   }}
+  function drawArrow(a, b, color){{
+    const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) return;
+    const ux = dx / dist, uy = dy / dist;
+    const rA = nodeRadius(a), rB = nodeRadius(b);
+    const sx = a.x + ux * rA, sy = a.y + uy * rA;
+    const tipX = b.x - ux * (rB + 2 / scale), tipY = b.y - uy * (rB + 2 / scale);
+    if (Math.hypot(tipX - sx, tipY - sy) < 2 / scale) return;
+    const headLen = Math.min(12 / scale, Math.max(6 / scale, dist * 0.18));
+    const ang = Math.atan2(dy, dx);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 / scale;
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tipX, tipY); ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - headLen * Math.cos(ang - 0.42), tipY - headLen * Math.sin(ang - 0.42));
+    ctx.lineTo(tipX - headLen * Math.cos(ang + 0.42), tipY - headLen * Math.sin(ang + 0.42));
+    ctx.closePath();
+    ctx.fill();
+  }}
   function draw(){{
     const dpr = window.devicePixelRatio || 1;
     const w = cv.width / dpr, h = cv.height / dpr;
+    const pal = themePalette();
     ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
     if (!D.nodes.length){{
-      ctx.fillStyle = '#94a3b8'; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = pal.empty; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
       ctx.fillText('No indexed code nodes to display.', w / 2, h / 2);
       ctx.textAlign = 'start';
       return;
     }}
+    const upSet = selected ? new Set(upMap.get(selected.path) || []) : null;
+    const downSet = selected ? new Set(downMap.get(selected.path) || []) : null;
     ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
     ctx.lineWidth = 1 / scale;
+    const hiUp = [], hiDown = [];
     for (const e of D.edges){{
       const a = nodeMap.get(e.s), b = nodeMap.get(e.t);
       if (!a || !b || !visible(a) || !visible(b)) continue;
-      const hi = selected && (selected.path === a.path || selected.path === b.path);
-      ctx.strokeStyle = hi ? '#38bdf8' : 'rgba(148,163,184,0.22)';
+      if (selected && selected.path === a.path){{ hiUp.push([a, b]); continue; }}
+      if (selected && selected.path === b.path){{ hiDown.push([a, b]); continue; }}
+      ctx.strokeStyle = selected ? pal.edgeDim : pal.edge;
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }}
+    for (const pair of hiUp) drawArrow(pair[0], pair[1], pal.up);
+    for (const pair of hiDown) drawArrow(pair[0], pair[1], pal.down);
     for (const n of D.nodes){{
       if (!visible(n)) continue;
       const sx = n.x * scale + ox, sy = n.y * scale + oy;
       if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
-      const rad = Math.min(16, 5 + Math.sqrt(n.deg + 1) * 2.1);
+      const rad = nodeRadius(n);
+      const isSel = !!(selected && selected.path === n.path);
+      const isUp = !!(upSet && upSet.has(n.path));
+      const isDown = !!(downSet && downSet.has(n.path));
+      ctx.globalAlpha = (!selected || isSel || isUp || isDown) ? 1.0 : 0.28;
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
       ctx.fillStyle = colorFor(n.badge); ctx.fill();
-      if (selected && selected.path === n.path){{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
-      if (scale > 0.55 || n.deg >= 3 || (selected && selected.path === n.path)){{
-        ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
+      if (isSel){{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = pal.selRing; ctx.stroke(); }}
+      else if (isDown){{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.down; ctx.stroke(); }}
+      else if (isUp){{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.up; ctx.stroke(); }}
+      if (scale > 0.55 || n.deg >= 3 || isSel || isUp || isDown){{
+        ctx.fillStyle = pal.label; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
         ctx.fillText(n.label, n.x + rad + 3 / scale, n.y + 3 / scale);
       }}
     }}
+    ctx.globalAlpha = 1.0;
     ctx.restore();
+  }}
+  function nodeLink(p){{
+    return nodeMap.has(p)
+      ? '<button type="button" class="nlink" data-node="' + esc(p) + '"><code>' + esc(p) + '</code></button>'
+      : '<code>' + esc(p) + '</code>';
+  }}
+  function focusNode(path){{
+    const target = nodeMap.get(path);
+    if (!target) return;
+    if (!visible(target)){{
+      filterB = 'ALL';
+      query = '';
+      if (qEl) qEl.value = '';
+      document.querySelectorAll('#filters .pill').forEach(b => b.classList.toggle('active', b.dataset.b === 'ALL'));
+    }}
+    selected = target;
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.width / dpr, h = cv.height / dpr;
+    if (w > 10 && h > 10 && Number.isFinite(target.x) && Number.isFinite(target.y)){{
+      if (!Number.isFinite(scale) || scale < 0.65) scale = Math.max(0.65, Number.isFinite(scale) ? scale : 1);
+      ox = w / 2 - target.x * scale;
+      oy = h / 2 - target.y * scale;
+    }}
+    showNode(target);
+    draw();
   }}
   function showOverview(){{
     let h = '<h2>Start Here (Reading Order)</h2><ul>';
-    for (const s of D.start_here) h += '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>';
+    for (const s of D.start_here) h += '<li>' + nodeLink(s.file) + ' <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>';
     h += '</ul><h2>Louvain Communities (' + esc(D.communities.length) + ')</h2><ul>';
     for (const c of D.communities.slice(0, 12)) h += '<li><b>C' + esc(c.id) + '</b> ' + esc(c.label) + ' <span class="muted">(' + esc(c.count) + ' files, coh=' + esc(c.cohesion) + ')</span></li>';
     h += '</ul>';
     if (D.articulation_points.length){{
-      h += '<h2>Bridge / Articulation Hotspots</h2><ul>' + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('') + '</ul>';
+      h += '<h2>Bridge / Articulation Hotspots</h2><ul>' + D.articulation_points.slice(0, 8).map(p => '<li>' + nodeLink(p) + '</li>').join('') + '</ul>';
     }}
-    h += '<p class="muted">Click any node to inspect symbols, ADRs, tasks, findings &amp; verification proof. Skipped files: ' + esc(D.skipped_files) + '. Offline CSP-safe zero-CDN viewer.</p>';
+    h += '<p class="muted">Click any node to inspect upstream imports (amber), downstream blast radius (cyan), symbols, ADRs, tasks, findings &amp; verification proof. Skipped files: ' + esc(D.skipped_files) + '. Offline CSP-safe zero-CDN viewer.</p>';
     insp.innerHTML = h;
   }}
   function showNode(n){{
     if (!n){{ showOverview(); return; }}
     const col = esc(colorFor(n.badge));
+    const ups = upMap.get(n.path) || [];
+    const downs = downMap.get(n.path) || [];
     let h = '<h2>' + esc(n.path) + '</h2>'
       + '<span class="badge" style="background:' + col + '">' + esc(n.badge) + '</span> '
       + '<code>' + esc(n.constituent) + '</code> · C' + esc(n.community) + ' · ' + esc(n.loc) + ' LOC · in=' + esc(n.indeg) + ' out=' + esc(n.outdeg)
       + '<p class="muted">' + esc(n.reason) + '</p>';
+    const navSec = (t, dotCol, arr) =>
+      '<h2><span class="dot" style="background:' + dotCol + '"></span>' + esc(t) + ' (' + esc(arr.length) + ')</h2>'
+      + (arr.length ? '<ul class="navlist">' + arr.map(p => '<li>' + nodeLink(p) + '</li>').join('') + '</ul>' : '<p class="muted">None</p>');
     const sec = (t, arr) => arr && arr.length ? '<h2>' + esc(t) + '</h2><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
-    h += sec('Symbols', n.symbols) + sec('Governing ADRs', n.adrs) + sec('Active Tasks', n.tasks) + sec('Open Findings', n.findings) + sec('Lessons', n.lessons) + sec('Covering Tests', n.tests);
+    h += navSec('Upstream Imports', '#f59e0b', ups)
+      + navSec('Downstream Blast Radius', '#38bdf8', downs)
+      + sec('Symbols', n.symbols) + sec('Governing ADRs', n.adrs) + sec('Active Tasks', n.tasks) + sec('Open Findings', n.findings) + sec('Lessons', n.lessons) + sec('Covering Tests', n.tests);
     insp.innerHTML = h;
   }}
+  insp.addEventListener('click', e => {{
+    const btn = e.target.closest('button.nlink[data-node]');
+    if (!btn) return;
+    focusNode(btn.dataset.node);
+  }});
   cv.addEventListener('mousedown', e => {{ drag = true; moved = false; lx = e.clientX; ly = e.clientY; }});
   window.addEventListener('mouseup', () => drag = false);
   window.addEventListener('mousemove', e => {{ if(!drag) return; const dx = e.clientX - lx, dy = e.clientY - ly; if (Math.abs(dx) + Math.abs(dy) > 2) moved = true; ox += dx; oy += dy; lx = e.clientX; ly = e.clientY; draw(); }});
@@ -31522,7 +33918,9 @@ ul{{margin:4px 0;padding-left:16px;}}
   }});
   qEl.addEventListener('input', () => {{ query = qEl.value.trim().toLowerCase(); draw(); }});
   document.getElementById('reset').addEventListener('click', fit);
+  if (themeBtn) themeBtn.addEventListener('click', () => applyTheme(!isLight));
   window.addEventListener('resize', fit);
+  applyTheme(isLight);
   showOverview(); fit();
 }})();
 </script>
@@ -31969,14 +34367,16 @@ def render_unified_dashboard(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
 <title>{safe_title}</title>
 <style>
-  :root {{ --bg:#0f172a; --panel:#1e293b; --line:#334155; --fg:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; }}
+  :root {{ --bg:#0f172a; --panel:#1e293b; --surface:#0b1220; --line:#334155; --fg:#e2e8f0; --heading:#cbd5e1; --muted:#94a3b8; --accent:#38bdf8; --tab-active-bg:#172554; --pill-active-bg:#0c4a6e; --pill-active-fg:#e0f2fe; --code-fg:#cbd5e1; --code-bg:rgba(15,23,42,0.55); --err-bg:#450a0a; --err-fg:#fecaca; --link:#38bdf8; --up:#f59e0b; --down:#38bdf8; }}
+  [data-theme="light"] {{ --bg:#f8fafc; --panel:#ffffff; --surface:#f1f5f9; --line:#cbd5e1; --fg:#0f172a; --heading:#1e293b; --muted:#475569; --accent:#0284c7; --tab-active-bg:#e0f2fe; --pill-active-bg:#e0f2fe; --pill-active-fg:#0369a1; --code-fg:#1e293b; --code-bg:#e2e8f0; --err-bg:#fef2f2; --err-fg:#991b1b; --link:#0369a1; --up:#d97706; --down:#0284c7; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font:13px/1.45 ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }}
   header {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }}
   header h1 {{ margin:0; font-size:15px; }}
+  .hdr-right {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
   nav {{ display:flex; gap:6px; flex-wrap:wrap; }}
-  .tab {{ padding:5px 11px; border-radius:6px; border:1px solid var(--line); background:#0b1220; color:var(--fg); cursor:pointer; font-size:12px; }}
-  .tab.active {{ border-color:var(--accent); color:var(--accent); background:#172554; }}
+  .tab {{ padding:5px 11px; border-radius:6px; border:1px solid var(--line); background:var(--surface); color:var(--fg); cursor:pointer; font-size:12px; }}
+  .tab.active {{ border-color:var(--accent); color:var(--accent); background:var(--tab-active-bg); }}
   main {{ padding:16px; max-width:1280px; margin:0 auto; }}
   .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; margin-bottom:16px; }}
   .kpi {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }}
@@ -31989,36 +34389,45 @@ def render_unified_dashboard(
   th {{ color:var(--muted); font-size:11px; text-transform:uppercase; }}
   .badge {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; color:#0f172a; }}
   .muted {{ color:var(--muted); }}
-  input {{ background:#0b1220; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; margin-bottom:10px; min-width:240px; }}
+  input {{ background:var(--surface); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; margin-bottom:10px; min-width:240px; }}
   .gtoolbar {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:10px; }}
   .pills {{ display:flex; gap:6px; flex-wrap:wrap; font-size:12px; }}
-  .pill {{ padding:4px 9px; border-radius:999px; background:#0b1220; border:1px solid var(--line); cursor:pointer; color:var(--fg); font-size:12px; }}
-  .pill.active {{ border-color:var(--accent); background:#0c4a6e; color:#e0f2fe; }}
+  .pill {{ padding:4px 9px; border-radius:999px; background:var(--surface); border:1px solid var(--line); cursor:pointer; color:var(--fg); font-size:12px; }}
+  .pill.active {{ border-color:var(--accent); background:var(--pill-active-bg); color:var(--pill-active-fg); }}
   .gcontrols {{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; }}
   .gcontrols input {{ margin-bottom:0; }}
   #gwrap {{ display:grid; grid-template-columns:1fr 340px; gap:12px; height:580px; }}
-  canvas {{ width:100%; height:100%; background:#0b1220; border:1px solid var(--line); border-radius:8px; cursor:grab; }}
+  canvas {{ width:100%; height:100%; background:var(--surface); border:1px solid var(--line); border-radius:8px; cursor:grab; }}
   canvas:active {{ cursor:grabbing; }}
   #ginsp {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; font-size:12px; }}
-  #ginsp h4 {{ margin:10px 0 4px; font-size:12px; color:#cbd5e1; border-bottom:1px solid var(--line); padding-bottom:2px; }}
+  #ginsp h4 {{ margin:10px 0 4px; font-size:12px; color:var(--heading); border-bottom:1px solid var(--line); padding-bottom:2px; }}
   #ginsp ul {{ margin:4px 0; padding-left:16px; }}
   .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; margin-bottom:16px; }}
   .card {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }}
   .card h4 {{ margin:0 0 8px; font-size:13px; display:flex; align-items:center; justify-content:space-between; gap:8px; }}
-  .errbox {{ background:#450a0a; border:1px solid #ef4444; border-radius:8px; padding:10px 12px; margin-bottom:14px; color:#fecaca; }}
-  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:#cbd5e1; }}
+  .errbox {{ background:var(--err-bg); border:1px solid #ef4444; border-radius:8px; padding:10px 12px; margin-bottom:14px; color:var(--err-fg); }}
+  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:var(--code-fg); background:var(--code-bg); padding:1px 4px; border-radius:4px; }}
+  .dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; vertical-align:middle; }}
+  .navlist {{ list-style:none; padding-left:0 !important; margin:4px 0; }}
+  .navlist li {{ margin:2px 0; }}
+  .nlink {{ background:none; border:none; padding:2px 4px; margin:0; color:var(--link); cursor:pointer; text-align:left; border-radius:4px; font:inherit; max-width:100%; word-break:break-all; }}
+  .nlink:hover {{ text-decoration:underline; background:var(--surface); }}
+  .nlink code {{ color:inherit; }}
 </style>
 </head>
 <body>
 <header>
   <h1>{safe_title}</h1>
-  <nav id="tabs">
-    <button class="tab active" data-t="overview">Living Appendix</button>
-    <button class="tab" data-t="graph">Architecture Graph</button>
-    <button class="tab" data-t="tasks">Tasks</button>
-    <button class="tab" data-t="findings">Findings &amp; Lessons</button>
-    <button class="tab" data-t="healing">Self-Healing (CI &amp; Prod)</button>
-  </nav>
+  <div class="hdr-right">
+    <nav id="tabs">
+      <button class="tab active" data-t="overview">Living Appendix</button>
+      <button class="tab" data-t="graph">Architecture Graph</button>
+      <button class="tab" data-t="tasks">Tasks</button>
+      <button class="tab" data-t="findings">Findings &amp; Lessons</button>
+      <button class="tab" data-t="healing">Self-Healing (CI &amp; Prod)</button>
+    </nav>
+    <button class="pill" id="theme-btn" type="button" title="Toggle light/dark theme">Light</button>
+  </div>
 </header>
 <main>
   <div class="kpis" id="kpis"></div>
@@ -32036,7 +34445,7 @@ def render_unified_dashboard(
       </div>
       <div class="gcontrols">
         <input id="gq" type="search" placeholder="Filter file, constituent, symbol, ADR...">
-        <button class="pill" id="greset">Reset View</button>
+        <button class="pill" id="greset" type="button">Reset View</button>
       </div>
     </div>
     <div id="gwrap"><canvas id="cv"></canvas><aside id="ginsp"></aside></div>
@@ -32052,6 +34461,8 @@ def render_unified_dashboard(
 <script>
 (() => {{
   const D = JSON.parse(document.getElementById('smort-dash-data').textContent);
+  const rootEl = document.documentElement, themeBtn = document.getElementById('theme-btn');
+  let isLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
   const hasOwn = Object.prototype.hasOwnProperty;
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
   const colorFor = b => hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8';
@@ -32158,10 +34569,22 @@ def render_unified_dashboard(
   hh += '</tbody></table>';
   document.getElementById('p-healing').innerHTML = hh;
 
-  // Upgraded Architecture Graph (pan, cursor wheel zoom, search, badge pills, rich node inspector)
+  // Upgraded Architecture Graph (pan, cursor wheel zoom, search, badge pills, directional blast-radius & rich inspector)
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), ginsp = document.getElementById('ginsp');
   const gq = document.getElementById('gq');
   const nmap = new Map(D.nodes.map(n => [n.path, n]));
+  const upMap = new Map(), downMap = new Map(), seenPairs = new Set();
+  for (const n of D.nodes) {{ upMap.set(n.path, []); downMap.set(n.path, []); }}
+  for (const e of D.edges) {{
+    if (!nmap.has(e.s) || !nmap.has(e.t) || e.s === e.t) continue;
+    const pk = e.s + '\\u0000' + e.t;
+    if (seenPairs.has(pk)) continue;
+    seenPairs.add(pk);
+    upMap.get(e.s).push(e.t);
+    downMap.get(e.t).push(e.s);
+  }}
+  for (const arr of upMap.values()) arr.sort();
+  for (const arr of downMap.values()) arr.sort();
   let scale = 1, ox = 0, oy = 0, drag = false, moved = false, lx = 0, ly = 0, sel = null, filterB = 'ALL', gquery = '';
 
   const badgeCounts = Object.create(null);
@@ -32173,6 +34596,24 @@ def render_unified_dashboard(
     btn.textContent = btn.textContent.split(' (')[0] + ' (' + cnt + ')';
   }});
 
+  function nodeRadius(n) {{
+    return Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1);
+  }}
+  function themePalette() {{
+    return isLight
+      ? {{ bg:'#f1f5f9', edge:'rgba(100,116,139,0.30)', edgeDim:'rgba(100,116,139,0.09)', label:'#0f172a', empty:'#475569', selRing:'#0f172a', up:'#f59e0b', down:'#38bdf8' }}
+      : {{ bg:'#0b1220', edge:'rgba(148,163,184,0.24)', edgeDim:'rgba(148,163,184,0.08)', label:'#e2e8f0', empty:'#94a3b8', selRing:'#f8fafc', up:'#f59e0b', down:'#38bdf8' }};
+  }}
+  function applyTheme(light) {{
+    isLight = !!light;
+    if (isLight) rootEl.setAttribute('data-theme', 'light');
+    else rootEl.removeAttribute('data-theme');
+    if (themeBtn) {{
+      themeBtn.textContent = isLight ? 'Dark' : 'Light';
+      themeBtn.setAttribute('aria-pressed', isLight ? 'true' : 'false');
+    }}
+    if (cv.width > 0 && cv.height > 0) draw();
+  }}
   function visible(n) {{
     if (filterB !== 'ALL' && n.badge !== filterB) return false;
     if (!gquery) return true;
@@ -32184,11 +34625,36 @@ def render_unified_dashboard(
     ).toLowerCase();
     return hay.includes(gquery);
   }}
+  function nodeLink(p) {{
+    return nmap.has(p)
+      ? '<button type="button" class="nlink" data-node="' + esc(p) + '"><code>' + esc(p) + '</code></button>'
+      : '<code>' + esc(p) + '</code>';
+  }}
+  function focusNode(path) {{
+    const target = nmap.get(path);
+    if (!target) return;
+    if (!visible(target)) {{
+      filterB = 'ALL';
+      gquery = '';
+      if (gq) gq.value = '';
+      document.querySelectorAll('#gfilters .pill').forEach(b => b.classList.toggle('active', b.dataset.b === 'ALL'));
+    }}
+    sel = target;
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.width / dpr, h = cv.height / dpr;
+    if (w > 10 && h > 10 && Number.isFinite(target.x) && Number.isFinite(target.y)) {{
+      if (!Number.isFinite(scale) || scale < 0.65) scale = Math.max(0.65, Number.isFinite(scale) ? scale : 1);
+      ox = w / 2 - target.x * scale;
+      oy = h / 2 - target.y * scale;
+    }}
+    showNode(target);
+    draw();
+  }}
   function showDashOverview() {{
     let h = '';
     if ((D.start_here || []).length) {{
       h += '<h4>Start Here (Reading Order)</h4><ul>'
-        + D.start_here.map(s => '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>').join('')
+        + D.start_here.map(s => '<li>' + nodeLink(s.file) + ' <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>').join('')
         + '</ul>';
     }}
     h += '<h4>Louvain Communities (' + esc(D.communities.length) + ')</h4><ul>'
@@ -32196,25 +34662,53 @@ def render_unified_dashboard(
       + '</ul>';
     if ((D.articulation_points || []).length) {{
       h += '<h4>Bridge / Articulation Hotspots</h4><ul>'
-        + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('')
+        + D.articulation_points.slice(0, 8).map(p => '<li>' + nodeLink(p) + '</li>').join('')
         + '</ul>';
     }}
-    h += '<p class="muted">Drag to pan, scroll to zoom, or click any node to inspect symbols, ADRs, tasks, findings, lessons &amp; tests.</p>';
+    h += '<p class="muted">Drag to pan, scroll to zoom, or click any node to inspect upstream imports (amber), downstream blast radius (cyan), symbols, ADRs, tasks, findings, lessons &amp; tests.</p>';
     ginsp.innerHTML = h;
   }}
   function showNode(n) {{
     if (!n) {{ showDashOverview(); return; }}
+    const ups = upMap.get(n.path) || [];
+    const downs = downMap.get(n.path) || [];
     let h = '<h3>' + esc(n.path) + '</h3>'
       + badge(n.badge) + ' <code>' + esc(n.constituent) + '</code> · C' + esc(n.community) + ' · ' + esc(n.loc) + ' LOC · in=' + esc(n.indeg ?? 0) + ' out=' + esc(n.outdeg ?? 0)
       + '<p class="muted">' + esc(n.reason) + '</p>';
+    const navSec = (t, dotCol, arr) =>
+      '<h4><span class="dot" style="background:' + dotCol + '"></span>' + esc(t) + ' (' + esc(arr.length) + ')</h4>'
+      + (arr.length ? '<ul class="navlist">' + arr.map(p => '<li>' + nodeLink(p) + '</li>').join('') + '</ul>' : '<p class="muted">None</p>');
     const sec = (t, arr) => arr && arr.length ? '<h4>' + esc(t) + ' (' + esc(arr.length) + ')</h4><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
-    h += sec('Symbols', n.symbols)
+    h += navSec('Upstream Imports', '#f59e0b', ups)
+      + navSec('Downstream Blast Radius', '#38bdf8', downs)
+      + sec('Symbols', n.symbols)
       + sec('Governing ADRs', n.adrs)
       + sec('Active Tasks', n.tasks)
       + sec('Open Findings', n.findings)
       + sec('Lessons', n.lessons)
       + sec('Covering Tests', n.tests);
     ginsp.innerHTML = h;
+  }}
+  function drawArrow(a, b, color) {{
+    const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) return;
+    const ux = dx / dist, uy = dy / dist;
+    const rA = nodeRadius(a), rB = nodeRadius(b);
+    const sx = a.x + ux * rA, sy = a.y + uy * rA;
+    const tipX = b.x - ux * (rB + 2 / scale), tipY = b.y - uy * (rB + 2 / scale);
+    if (Math.hypot(tipX - sx, tipY - sy) < 2 / scale) return;
+    const headLen = Math.min(12 / scale, Math.max(6 / scale, dist * 0.18));
+    const ang = Math.atan2(dy, dx);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 / scale;
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tipX, tipY); ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - headLen * Math.cos(ang - 0.42), tipY - headLen * Math.sin(ang - 0.42));
+    ctx.lineTo(tipX - headLen * Math.cos(ang + 0.42), tipY - headLen * Math.sin(ang + 0.42));
+    ctx.closePath();
+    ctx.fill();
   }}
   function fit() {{
     const r = cv.getBoundingClientRect(); if (r.width < 10 || r.height < 10) return;
@@ -32237,38 +34731,60 @@ def render_unified_dashboard(
     if (!Number.isFinite(scale) || scale <= 0) scale = 1;
     const dpr = window.devicePixelRatio || 1;
     const w = cv.width / dpr, h = cv.height / dpr;
+    const pal = themePalette();
     ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
     if (!D.nodes.length) {{
-      ctx.fillStyle = '#94a3b8'; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = pal.empty; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
       ctx.fillText('No indexed code nodes to display.', w / 2, h / 2);
       ctx.textAlign = 'start';
       return;
     }}
+    const upSet = sel ? new Set(upMap.get(sel.path) || []) : null;
+    const downSet = sel ? new Set(downMap.get(sel.path) || []) : null;
     ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
     ctx.lineWidth = 1 / scale;
+    const hiUp = [], hiDown = [];
     for (const e of D.edges) {{
       const a = nmap.get(e.s), b = nmap.get(e.t);
       if (!a || !b || !visible(a) || !visible(b)) continue;
-      const hi = sel && (sel.path === a.path || sel.path === b.path);
-      ctx.strokeStyle = hi ? '#38bdf8' : 'rgba(148,163,184,0.22)';
+      if (sel && sel.path === a.path) {{ hiUp.push([a, b]); continue; }}
+      if (sel && sel.path === b.path) {{ hiDown.push([a, b]); continue; }}
+      ctx.strokeStyle = sel ? pal.edgeDim : pal.edge;
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }}
+    for (const pair of hiUp) drawArrow(pair[0], pair[1], pal.up);
+    for (const pair of hiDown) drawArrow(pair[0], pair[1], pal.down);
     for (const n of D.nodes) {{
       if (!visible(n) || !Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
       const sx = n.x * scale + ox, sy = n.y * scale + oy;
       if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
-      const rad = Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1);
+      const rad = nodeRadius(n);
+      const isSel = !!(sel && sel.path === n.path);
+      const isUp = !!(upSet && upSet.has(n.path));
+      const isDown = !!(downSet && downSet.has(n.path));
+      ctx.globalAlpha = (!sel || isSel || isUp || isDown) ? 1.0 : 0.28;
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
       ctx.fillStyle = colorFor(n.badge); ctx.fill();
-      if (sel && sel.path === n.path) {{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
-      if (scale > 0.55 || (n.deg || 0) >= 3 || (sel && sel.path === n.path)) {{
-        ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
+      if (isSel) {{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = pal.selRing; ctx.stroke(); }}
+      else if (isDown) {{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.down; ctx.stroke(); }}
+      else if (isUp) {{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.up; ctx.stroke(); }}
+      if (scale > 0.55 || (n.deg || 0) >= 3 || isSel || isUp || isDown) {{
+        ctx.fillStyle = pal.label; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
         ctx.fillText(n.label, n.x + rad + 3 / scale, n.y + 3 / scale);
       }}
     }}
+    ctx.globalAlpha = 1.0;
     ctx.restore();
   }}
+  applyTheme(isLight);
   showDashOverview();
+  ginsp.addEventListener('click', e => {{
+    const btn = e.target.closest('button.nlink[data-node]');
+    if (!btn) return;
+    focusNode(btn.dataset.node);
+  }});
   cv.addEventListener('mousedown', e => {{ drag = true; moved = false; lx = e.clientX; ly = e.clientY; }});
   window.addEventListener('mouseup', () => {{ drag = false; }});
   window.addEventListener('mousemove', e => {{
@@ -32307,6 +34823,7 @@ def render_unified_dashboard(
   }});
   gq.addEventListener('input', () => {{ gquery = gq.value.trim().toLowerCase(); draw(); }});
   document.getElementById('greset').addEventListener('click', fit);
+  if (themeBtn) themeBtn.addEventListener('click', () => applyTheme(!isLight));
   window.addEventListener('resize', () => {{ if (document.getElementById('p-graph').classList.contains('active')) fit(); }});
   document.getElementById('tabs').addEventListener('click', e => {{
     const b = e.target.closest('button[data-t]'); if (!b) return;
@@ -32329,6 +34846,8 @@ def render_unified_dashboard(
 """Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
 Usage:
   scripts/verify/smort <verb> [args...]   (dispatches Python verbs in-process; SMORT_SUBPROCESS=1 forces subprocess)
+  scripts/verify/smort status [--base <ref>] [--offline] [--compact] [--json]
+  scripts/verify/smort impact [--base <ref>] [--files <f1,f2,...>] [--no-rebuild] [--compact] [--json]
   scripts/verify/smort dashboard [--out verify/logs/dashboard.html] [--offline]
   scripts/verify/smort accel [status|build|bench] [args...]
   scripts/verify/smort bench [--iterations N] [--json]
@@ -33282,11 +35801,18 @@ def _detect_bench_accelerators(root: Path) -> dict[str, dict]:
         except Exception as exc:
             version_probe = {"ok": False, "rc": -1, "output": S.redact_secrets(str(exc))[:300]}
 
+    batch_strip_avail = False
+    if version_probe and version_probe.get("ok") and isinstance(version_probe.get("data"), dict):
+        vp_ops = version_probe["data"].get("ops")
+        if isinstance(vp_ops, list) and "batch-strip" in vp_ops:
+            batch_strip_avail = True
+
     accels["smort_accel"] = {
         "available": accel_path is not None,
         "source": accel_source,
         "path": accel_path,
         "version_probe": version_probe,
+        "batch_strip_available": batch_strip_avail,
     }
     try:
         has_ts = importlib.util.find_spec("tree_sitter") is not None
@@ -33554,6 +36080,38 @@ def run_bench_cli(args: list[str]) -> int:
 
     # 4. Optional native accelerators & compilers
     accelerators = _detect_bench_accelerators(root)
+    sa_info = accelerators.get("smort_accel") or {}
+    if sa_info.get("available") and sa_info.get("batch_strip_available") and sa_info.get("path"):
+        bs_files = _collect_accel_bench_files(root, limit=25)
+        if bs_files:
+            t_bs = time.perf_counter()
+            try:
+                bs_res = subprocess.run(
+                    [str(sa_info["path"]), "batch-strip", "--", *bs_files],
+                    cwd=str(root),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+                bs_ms = round((time.perf_counter() - t_bs) * 1000.0, 3)
+                sa_info["batch_strip_probe"] = {
+                    "supported": True,
+                    "ok": bs_res.returncode == 0,
+                    "rc": bs_res.returncode,
+                    "files": len(bs_files),
+                    "elapsed_ms": bs_ms,
+                }
+            except Exception as exc:
+                sa_info["batch_strip_probe"] = {
+                    "supported": True,
+                    "ok": False,
+                    "rc": -1,
+                    "files": len(bs_files),
+                    "error": S.redact_secrets(str(exc))[:200],
+                }
+        else:
+            sa_info["batch_strip_probe"] = {"supported": True, "ok": False, "rc": 4, "files": 0}
 
     all_sanity_ok = bool(
         py_rc_ok
@@ -33628,7 +36186,11 @@ def run_bench_cli(args: list[str]) -> int:
                 eng = vp["data"].get("engine", "smort-accel")
                 lang = vp["data"].get("lang", "")
                 ops = len(vp["data"].get("ops") or [])
-                state = f"present ({info['source']}; probe={eng}/{lang}, {ops} ops)"
+                bs_tag = ""
+                if info.get("batch_strip_available"):
+                    bsp = info.get("batch_strip_probe") or {}
+                    bs_tag = f", batch-strip={bsp['elapsed_ms']}ms" if bsp.get("ok") else ", batch-strip=yes"
+                state = f"present ({info['source']}; probe={eng}/{lang}, {ops} ops{bs_tag})"
             else:
                 state = f"present ({info['source']}; probe_rc={vp.get('rc')})"
         accel_parts.append(f"{k}={state}")
@@ -34157,13 +36719,777 @@ def run_accel_cli(args: list[str]) -> int:
     print(f"USAGE: unknown accel subcommand '{sub}'. Expected status|build|bench.", file=sys.stderr)
     return 2
 
+def _strip_dot_slash(raw: str) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+def _nat_task_sort_key(text: str) -> tuple[int, str]:
+    m = re.search(r"T-(\d+)", text or "")
+    return (int(m.group(1)), text) if m else (10**9, text)
+
+def _seed_status_refs() -> tuple[set[str], list[str], list[str]]:
+    """Read local/origin branches + refs/smort/parked/* in 1 git call and seed _GIT_MEMO."""
+    res = subprocess.run(
+        [
+            "git", "for-each-ref",
+            "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(objecttype)",
+            "refs/heads", "refs/remotes/origin", "refs/smort/parked/",
+        ],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return set(), [], []
+    known: set[str] = set()
+    parked: list[str] = []
+    task_branch_set: set[str] = set()
+    can_memo = hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)()
+    for ln in res.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 4:
+            continue
+        full_ref, short_ref, oid, objtype = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if full_ref.startswith("refs/smort/parked/"):
+            parked.append(full_ref)
+            continue
+        if not short_ref:
+            continue
+        known.add(short_ref)
+        if can_memo and objtype == "commit" and oid and full_ref != "refs/remotes/origin/HEAD":
+            S._git_memo_set("rev_sha", (short_ref,), oid)
+            S._git_memo_set("ref_exists", (short_ref,), True)
+        norm_br = short_ref[len("origin/"):] if short_ref.startswith("origin/") else short_ref
+        if re.match(r"^smort/T-\d+", norm_br):
+            task_branch_set.add(norm_br)
+    if can_memo:
+        S._git_memo_set("_known_branch_refs", (), known)
+    return known, sorted(set(parked)), sorted(task_branch_set, key=_nat_task_sort_key)
+
+def _prefetch_status_blobs(base_ref: str) -> None:
+    """Batch-read core control-plane blobs at base_ref in 1 git cat-file --batch call."""
+    if not base_ref or not S.ref_exists(base_ref):
+        return
+    rels = (
+        "PROJECT-MAP.md", "AUDIT.md", "PROGRAM.md", "AGENTS.md",
+        "verify/flaky.json", "verify/heal-policy.json",
+        "verify/events/ci-heal.jsonl", "verify/events/prod-heal.jsonl",
+    )
+    specs = [base_ref] + [f"{base_ref}:{p}" for p in rels]
+    blobs = S.batch_git_cat_files(specs)
+    if base_ref not in blobs:
+        return
+    if hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)():
+        max_chars = getattr(S, "_GIT_SHOW_MAX_CACHE_CHARS", 2_000_000)
+        for p in rels:
+            sp = f"{base_ref}:{p}"
+            if sp in blobs:
+                val = blobs[sp]
+                if "\x00" not in val and len(val) <= max_chars:
+                    S._git_memo_set("git_show_text", (base_ref, p), val)
+            else:
+                S._git_memo_set("git_show_text", (base_ref, p), "")
+
+def _count_worktrees(in_git_repo: bool) -> tuple[int, int]:
+    """Return (worktrees_total, linked_worktrees) via `git worktree list --porcelain`."""
+    if not in_git_repo:
+        return 0, 0
+    try:
+        res = subprocess.run(["git", "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return 1, 0
+    if res.returncode != 0:
+        return 1, 0
+    total = sum(1 for ln in res.stdout.splitlines() if ln.startswith("worktree "))
+    if total <= 0:
+        return 1, 0
+    return total, max(0, total - 1)
+
+def _collect_authoritative_task_counts(base_ref: str, in_git_repo: bool) -> dict:
+    """Count ready/in-progress/awaiting-slot/staged tasks from authoritative base:tasks/ (or local fallback)."""
+    tasks_map: dict[str, dict] = {}
+    archived_ids: set[str] = set()
+    if in_git_repo and base_ref and S.ref_exists(base_ref):
+        tasks_map, archived_ids, _ = S.load_tasks_from_ref(base_ref, include_archive=True)
+        source = f"{base_ref}:tasks/"
+    else:
+        source = "working-tree:tasks/"
+        tdir = Path("tasks")
+        if tdir.is_dir() and not tdir.is_symlink():
+            for p in sorted(tdir.glob("T-*.md")):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                fm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False)
+                if fm.get("id"):
+                    tasks_map[str(fm["id"])] = fm
+            adir = tdir / "archive"
+            if adir.is_dir() and not adir.is_symlink():
+                for p in sorted(adir.glob("T-*.md")):
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    fm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False)
+                    if fm.get("id"):
+                        archived_ids.add(str(fm["id"]))
+    ready_n = in_prog_n = awaiting_n = staged_n = blocked_n = 0
+    for fm in tasks_map.values():
+        st = str(fm.get("status") or "").strip().lower()
+        if st == "ready":
+            ready_n += 1
+        elif st in ("claimed", "in-progress", "in-review", "verified"):
+            in_prog_n += 1
+        elif st in ("awaiting-slot", "needs-approval"):
+            awaiting_n += 1
+        elif st == "staged":
+            staged_n += 1
+        elif st == "blocked":
+            blocked_n += 1
+    drafts_n = 0
+    tdir = Path("tasks")
+    if tdir.is_dir() and not tdir.is_symlink():
+        drafts_n = sum(1 for p in tdir.glob("draft-*.md") if p.is_file() and not p.is_symlink())
+    return {
+        "source": source,
+        "total": len(tasks_map),
+        "ready": ready_n,
+        "in_progress": in_prog_n,
+        "awaiting_slot": awaiting_n,
+        "staged": staged_n,
+        "blocked": blocked_n,
+        "archived": len(archived_ids),
+        "drafts": drafts_n,
+    }
+
+def _recommend_status_next_cmd(
+    *,
+    branch: str,
+    dirty_files: int,
+    dev_ahead: int,
+    tasks: dict,
+    app_sum: dict,
+    heal_state: dict,
+) -> tuple[str, str]:
+    """Deterministically derive the single best next 1-line command from live control-plane state."""
+    if heal_state.get("policy_errors"):
+        return "scripts/verify/smort doctor --strict", "heal-policy.json validation error(s)"
+    if heal_state.get("incidents") or heal_state.get("prod_breaker_open"):
+        n_inc = len(heal_state.get("incidents") or [])
+        why = f"{n_inc} open INC-* incident(s)" if n_inc else "prod-heal circuit breaker OPEN"
+        return "scripts/verify/smort prod-heal status", why
+    if heal_state.get("ci_breaker_open") or heal_state.get("open_repair_packets"):
+        n_pkt = len(heal_state.get("open_repair_packets") or [])
+        why = "ci-heal circuit breaker OPEN" if heal_state.get("ci_breaker_open") else f"{n_pkt} open CI repair packet(s)"
+        return "scripts/verify/smort ci-heal status", why
+    m_tb = re.match(r"^smort/(T-\d+)\b", branch or "")
+    if m_tb:
+        tid = m_tb.group(1)
+        if dirty_files > 0:
+            return f"scripts/verify/smort gate --fast --task {tid}", f"{dirty_files} uncommitted file(s) on {branch}"
+        tf = S.find_task_file(tid)
+        t_status = ""
+        if tf is not None and tf.is_file() and not tf.is_symlink():
+            fm = S.parse_fm(tf.read_text(encoding="utf-8", errors="replace"), require=False)
+            t_status = str(fm.get("status") or "").strip().lower()
+        if t_status == "verified":
+            return f"scripts/verify/smort integrate {tid}", f"{tid} verified and ready for integration"
+        if t_status == "in-review":
+            return f"scripts/verify/smort verify {tid}", f"{tid} in-review awaiting verification"
+        if t_status in ("awaiting-slot", "needs-approval"):
+            return "scripts/verify/smort brief", f"{tid} awaiting slot approval"
+        return f"scripts/verify/smort gate --fast --task {tid}", f"active task branch {branch}"
+    if int(tasks.get("awaiting_slot") or 0) > 0:
+        return "scripts/verify/smort brief", f"{tasks['awaiting_slot']} task(s) awaiting slot"
+    if int(tasks.get("ready") or 0) > 0:
+        return "scripts/verify/smort claim --lane solo", f"{tasks['ready']} ready task(s) available"
+    if dev_ahead > 0:
+        return "scripts/verify/smort brief", f"{dev_ahead} staged M0 commit(s) on smort/dev ahead of main"
+    if int(app_sum.get("degraded") or 0) > 0 or int(app_sum.get("stale") or 0) > 0:
+        return "scripts/verify/smort appendix", "stale or degraded constituents need attention"
+    if dirty_files > 0:
+        return "scripts/verify/smort impact", f"{dirty_files} dirty file(s) in working tree"
+    return "scripts/verify/smort resume --lane solo --compact", "repo clean; resume orientation"
+
+def run_status_cli(args: list[str]) -> int:
+    """Strictly read-only single-screen fleet & control-plane cockpit."""
+    req_base = ""
+    offline = False
+    compact = False
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort status [--base <ref>] [--offline] [--compact] [--json]")
+            print("Fast, strictly read-only single-screen fleet & control-plane status cockpit.")
+            return 0
+        if a == "--offline":
+            offline = True
+            i += 1
+        elif a == "--compact":
+            compact = True
+            i += 1
+        elif a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--base" and i + 1 < len(args):
+            req_base = args[i + 1].strip()
+            i += 2
+        elif a.startswith("--base="):
+            req_base = a.split("=", 1)[1].strip()
+            i += 1
+        else:
+            print(f"USAGE: unknown status flag '{a}'", file=sys.stderr)
+            return 2
+
+    snap = S.git_repo_snapshot() if hasattr(S, "git_repo_snapshot") else {"ok": False}
+    in_git_repo = bool(snap.get("ok"))
+    if in_git_repo:
+        branch = snap.get("branch") or "unknown"
+        head_full = snap.get("head_sha") or ""
+        sha = head_full[:7] if head_full else "no-git"
+        dirty_cnt = len(snap.get("dirty_files") or [])
+    else:
+        branch = S.current_branch() or "unknown"
+        head_full = S.rev_sha("HEAD") or ""
+        sha = head_full[:7] if head_full else "no-git"
+        dirty_cnt = len(S.is_dirty_tree()) if head_full else 0
+        in_git_repo = bool(head_full)
+
+    known_refs, parked_refs, task_branches = _seed_status_refs() if in_git_repo else (set(), [], [])
+    worktrees_total, linked_worktrees = _count_worktrees(in_git_repo)
+
+    base_ref = ""
+    if in_git_repo:
+        try:
+            base_ref = S.resolve_base_ref(
+                req_base,
+                for_new_task=True,
+                allow_head_fallback=not bool(req_base),
+                known_refs=known_refs,
+                cur_branch=branch,
+            )
+        except ValueError as exc:
+            if req_base:
+                print(f"ERROR: invalid --base '{S.redact_secrets(req_base)}': {S.redact_secrets(str(exc))}", file=sys.stderr)
+                return 2
+            base_ref = ""
+        if base_ref:
+            _prefetch_status_blobs(base_ref)
+    elif req_base:
+        print(f"ERROR: --base '{S.redact_secrets(req_base)}' requires a Git repository.", file=sys.stderr)
+        return 2
+
+    dev_ahead = 0
+    if in_git_repo:
+        main_ref = S.resolve_main_ref(known_refs=known_refs)
+        dev_ref = "origin/smort/dev" if "origin/smort/dev" in known_refs else ("smort/dev" if "smort/dev" in known_refs else "")
+        if main_ref and dev_ref and dev_ref != main_ref:
+            m_sha, d_sha = S.rev_sha(main_ref), S.rev_sha(dev_ref)
+            if not m_sha or not d_sha or m_sha != d_sha:
+                cnt_res = subprocess.run(["git", "rev-list", "--count", f"{main_ref}..{dev_ref}"], capture_output=True, text=True)
+                if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+                    dev_ahead = int(cnt_res.stdout.strip())
+
+    tasks_summary = _collect_authoritative_task_counts(base_ref, in_git_repo)
+
+    app_sum = {
+        "constituents_total": 0, "working": 0, "stale": 0, "degraded": 0,
+        "in_progress": 0, "lacking": 0, "open_findings": 0, "flaky_active": 0,
+    }
+    app_attn: list[str] = []
+    if Path("PROJECT-MAP.md").is_file() or (base_ref and S.git_show_text(base_ref, "PROJECT-MAP.md")):
+        try:
+            app_data = S.build_codebase_appendix(base_ref, offline=offline, include_symbols=False)
+            raw_sum = app_data.get("summary") or {}
+            for k in app_sum:
+                app_sum[k] = int(raw_sum.get(k) or 0)
+            app_attn = [
+                f"{cid}:{info['truth_badge']}"
+                for cid, info in sorted((app_data.get("constituents") or {}).items())
+                if info.get("truth_badge") in ("DEGRADED", "STALE")
+            ][:10]
+        except Exception as exc:
+            app_attn = [f"error:{S.redact_secrets(str(exc))[:80]}"]
+
+    heal_state = S.summarize_heal_state(base_ref=base_ref if in_git_repo else "")
+    open_incidents = list(heal_state.get("incidents") or [])
+    open_packets = list(heal_state.get("open_repair_packets") or [])
+    blocked_shas = list(heal_state.get("blocked_shas") or [])
+    pol_errors = list(heal_state.get("policy_errors") or [])
+
+    next_cmd, next_reason = _recommend_status_next_cmd(
+        branch=branch,
+        dirty_files=dirty_cnt,
+        dev_ahead=dev_ahead,
+        tasks=tasks_summary,
+        app_sum=app_sum,
+        heal_state=heal_state,
+    )
+
+    payload = S._redact_obj({
+        "read_only": True,
+        "repo": {
+            "in_git_repo": in_git_repo,
+            "branch": branch,
+            "sha": sha,
+            "base": base_ref or "unknown",
+            "dirty_files": dirty_cnt,
+            "clean": dirty_cnt == 0,
+            "worktrees": worktrees_total,
+            "linked_worktrees": linked_worktrees,
+        },
+        "fleet": {
+            "active_task_branches": task_branches,
+            "active_task_branches_count": len(task_branches),
+            "parked_branches": parked_refs,
+            "parked_count": len(parked_refs),
+            "dev_ahead": dev_ahead,
+            "tasks": tasks_summary,
+        },
+        "appendix": {
+            **app_sum,
+            "attention": app_attn,
+        },
+        "healing": {
+            "ci_mode": heal_state.get("ci_mode", "off"),
+            "prod_mode": heal_state.get("prod_mode", "off"),
+            "ci_breaker": "OPEN" if heal_state.get("ci_breaker_open") else "closed",
+            "prod_breaker": "OPEN" if heal_state.get("prod_breaker_open") else "closed",
+            "ci_breaker_open": bool(heal_state.get("ci_breaker_open")),
+            "prod_breaker_open": bool(heal_state.get("prod_breaker_open")),
+            "prod_cooldown_active": bool(heal_state.get("prod_cooldown_active")),
+            "open_incidents_count": len(open_incidents),
+            "open_incidents": open_incidents,
+            "open_repair_packets_count": len(open_packets),
+            "blocked_shas": blocked_shas,
+            "policy_errors": pol_errors,
+        },
+        "next_cmd": next_cmd,
+        "next_reason": next_reason,
+    })
+
+    if as_json:
+        print(S.redact_secrets(json.dumps(payload, indent=2)))
+        return 0
+
+    r = payload["repo"]
+    fl = payload["fleet"]
+    tk = fl["tasks"]
+    ap = payload["appendix"]
+    hl = payload["healing"]
+
+    if compact:
+        lines = [
+            f"@status branch={r['branch']} sha={r['sha']} base={r['base']} dirty={r['dirty_files']} "
+            f"worktrees={r['worktrees']} linked_worktrees={r['linked_worktrees']}",
+            f"@fleet task_branches={fl['active_task_branches_count']} parked={fl['parked_count']} "
+            f"dev_ahead={fl['dev_ahead']} ready={tk['ready']} in_progress={tk['in_progress']} "
+            f"awaiting_slot={tk['awaiting_slot']} staged={tk['staged']} drafts={tk['drafts']}",
+            f"@appendix working={ap['working']}/{ap['constituents_total']} stale={ap['stale']} "
+            f"degraded={ap['degraded']} in_progress={ap['in_progress']} lacking={ap['lacking']}"
+            + (f" attention={','.join(ap['attention'])}" if ap["attention"] else ""),
+            f"@heal ci={hl['ci_mode']} prod={hl['prod_mode']} ci_breaker={hl['ci_breaker']} "
+            f"prod_breaker={hl['prod_breaker']} incidents={hl['open_incidents_count']} "
+            f"blocked_shas={len(hl['blocked_shas'])} packets={hl['open_repair_packets_count']}",
+            f'@next cmd="{S.compact_escape(payload["next_cmd"])}" reason="{S.compact_escape(payload["next_reason"])}"',
+        ]
+        print(S.redact_secrets("\n".join(lines)))
+        return 0
+
+    clean_lbl = "clean" if r["clean"] else f"{r['dirty_files']} dirty"
+    tb_preview = ", ".join(fl["active_task_branches"][:6])
+    if fl["active_task_branches_count"] > 6:
+        tb_preview += f" (+{fl['active_task_branches_count'] - 6} more)"
+    tb_str = f"{fl['active_task_branches_count']} ({tb_preview})" if tb_preview else "0"
+    attn_str = f" | attention: {', '.join(ap['attention'])}" if ap["attention"] else ""
+    blocked_str = ", ".join(hl["blocked_shas"][:4]) if hl["blocked_shas"] else "none"
+    lines = [
+        f"smort status · {r['branch']} @ {r['sha']} (base={r['base']}, {clean_lbl}, worktrees={r['worktrees']} [{r['linked_worktrees']} linked])",
+        f"  Fleet:      task_branches={tb_str} | parked={fl['parked_count']} | smort/dev M0 ahead={fl['dev_ahead']}",
+        f"  Tasks ({tk['source']}): ready={tk['ready']} | in_progress={tk['in_progress']} | awaiting_slot={tk['awaiting_slot']} | staged={tk['staged']} | drafts={tk['drafts']}",
+        f"  Appendix:   WORKING={ap['working']}/{ap['constituents_total']} | STALE={ap['stale']} | DEGRADED={ap['degraded']} | IN-PROGRESS={ap['in_progress']} | LACKING={ap['lacking']}{attn_str}",
+        f"  Healing:    ci={hl['ci_mode']} (breaker={hl['ci_breaker']}) | prod={hl['prod_mode']} (breaker={hl['prod_breaker']}) | open INC={hl['open_incidents_count']} | blocked_shas={blocked_str}",
+        f"  Next:       {payload['next_cmd']}   # {payload['next_reason']}",
+    ]
+    print(S.redact_secrets("\n".join(lines)))
+    return 0
+
+_IMPACT_SENSITIVE_RE = re.compile(
+    r"(?:^|/)(?:scripts/verify/|verify/(?:ratchet|budgets|claims|heal-policy|review-rules)\.json|"
+    r"verify/allowed_signers|\.githooks/|PROGRAM\.md$|AGENTS\.md$|\.env\b|"
+    r"(?:auth|security|crypto|billing|payment|migrations?|secrets?)(?:/|\.|$))",
+    re.I,
+)
+_IMPACT_TEST_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)test_[^/]+\.py$|_(?:test|spec)\.[A-Za-z0-9]+$|\.(?:test|spec)\.[A-Za-z0-9]+$",
+    re.I,
+)
+
+def _fmt_impact_item(item: object, limit: int = 80) -> str:
+    if isinstance(item, dict):
+        lbl = str(item.get("label") or item.get("path") or item.get("id") or "").strip()
+        return S.redact_secrets(lbl)[:limit]
+    return S.redact_secrets(str(item or "").strip())[:limit]
+
+def _fallback_compute_diff_impact(
+    G,
+    conn,
+    changed_files: list[str],
+    *,
+    root_dir: Path,
+    base_ref: str = "",
+) -> dict:
+    """Clean fallback diff blast-radius estimator when G.compute_diff_impact or DB is absent."""
+    changed = list(dict.fromkeys(_strip_dot_slash(f) for f in changed_files if _strip_dot_slash(f)))
+    changed_set = set(changed)
+    sensitive_hits = sorted(f for f in changed if _IMPACT_SENSITIVE_RE.search(f) or S.is_env_file(f) or S.is_secret_review_path(f))
+
+    constituents: list[str] = []
+    direct_importers: list[str] = []
+    transitive_importers: list[str] = []
+    covering_tests: list[str] = []
+    adrs: list[dict] = []
+    tasks: list[dict] = []
+    findings: list[dict] = []
+    lessons: list[dict] = []
+    incidents: list[dict] = []
+    articulation_hits: list[str] = []
+
+    if conn is not None and changed:
+        const_set: set[str] = set()
+        direct_set: set[str] = set()
+        for fp in changed:
+            nid = f"file:{fp}"
+            row = conn.execute("SELECT meta_json FROM nodes WHERE id = ?", (nid,)).fetchone()
+            if row:
+                try:
+                    meta = json.loads(row["meta_json"] or "{}")
+                except ValueError:
+                    meta = {}
+                cid = str(meta.get("constituent") or "").strip()
+                if cid:
+                    const_set.add(cid)
+            for er in conn.execute("SELECT dst FROM edges WHERE src = ? AND rel = 'owned_by'", (nid,)).fetchall():
+                d_id = str(er["dst"] or "")
+                if d_id.startswith("const:"):
+                    const_set.add(d_id[len("const:"):])
+            for er in conn.execute("SELECT src FROM edges WHERE dst = ? AND rel IN ('imports', 'calls')", (nid,)).fetchall():
+                src_id = str(er["src"] or "")
+                if src_id.startswith("file:"):
+                    sp = src_id[len("file:"):]
+                    if sp and sp not in changed_set:
+                        direct_set.add(sp)
+        trans_set: set[str] = set()
+        for dp in sorted(direct_set):
+            nid = f"file:{dp}"
+            for er in conn.execute("SELECT src FROM edges WHERE dst = ? AND rel IN ('imports', 'calls')", (nid,)).fetchall():
+                src_id = str(er["src"] or "")
+                if src_id.startswith("file:"):
+                    sp = src_id[len("file:"):]
+                    if sp and sp not in changed_set and sp not in direct_set:
+                        trans_set.add(sp)
+        constituents = sorted(const_set)
+        direct_importers = sorted(direct_set)
+        transitive_importers = sorted(trans_set)
+
+        ctx = G.query_cross_artifact_context(conn, sorted(changed_set | direct_set), constituents)
+        adrs = list(ctx.get("adrs") or [])
+        tasks = list(ctx.get("tasks") or [])
+        findings = list(ctx.get("findings") or [])
+        lessons = list(ctx.get("lessons") or [])
+        tests_set: set[str] = set()
+        for t in ctx.get("tests") or []:
+            tp = str(t.get("path") or t.get("id") or t.get("label") or "").strip() if isinstance(t, dict) else str(t).strip()
+            if tp:
+                tests_set.add(tp.removeprefix("file:"))
+        for fp in changed + direct_importers + transitive_importers:
+            if _IMPACT_TEST_RE.search(fp):
+                tests_set.add(fp)
+        covering_tests = sorted(tests_set)
+
+        struct = G.analyze_graph_structure(conn)
+        art_set = set(struct.get("articulation_points") or [])
+        articulation_hits = sorted(changed_set & art_set)
+
+        inc_dir = root_dir / "verify" / "incidents"
+        if inc_dir.is_dir() and not inc_dir.is_symlink() and not (root_dir / "verify").is_symlink():
+            task_ids = [str(t.get("id") or "") for t in tasks if isinstance(t, dict) and t.get("id")]
+            incidents = G.find_matching_incidents(
+                root_dir,
+                files=changed + direct_importers,
+                constituents=constituents,
+                tasks=task_ids,
+                limit=10,
+            )
+    elif changed:
+        covering_tests = sorted(f for f in changed if _IMPACT_TEST_RE.search(f))
+        inc_dir = root_dir / "verify" / "incidents"
+        if inc_dir.is_dir() and not inc_dir.is_symlink() and not (root_dir / "verify").is_symlink():
+            incidents = G.find_matching_incidents(root_dir, files=changed, limit=10)
+
+    reasons: list[str] = []
+    tier = 0  # 0=NONE, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+    if not changed:
+        reasons.append("no changed files")
+    else:
+        tier = 1
+        if incidents:
+            tier = max(tier, 4)
+            reasons.append(f"{len(incidents)} open incident(s) linked")
+        if sensitive_hits:
+            tier = max(tier, 3)
+            reasons.append(f"{len(sensitive_hits)} sensitive path(s) touched")
+        if articulation_hits:
+            tier = max(tier, 3)
+            reasons.append(f"{len(articulation_hits)} graph articulation point(s) modified")
+        imp_total = len(direct_importers) + len(transitive_importers)
+        if imp_total >= 10:
+            tier = max(tier, 3)
+            reasons.append(f"wide blast radius ({imp_total} importers)")
+        elif imp_total >= 3 or len(constituents) >= 2:
+            tier = max(tier, 2)
+            reasons.append(f"{imp_total} importer(s) across {max(1, len(constituents))} constituent(s)")
+        if sensitive_hits and (articulation_hits or imp_total >= 5):
+            tier = 4
+        if findings:
+            tier = max(tier, 2)
+            reasons.append(f"{len(findings)} open finding(s)")
+        if adrs:
+            reasons.append(f"{len(adrs)} governing ADR(s)")
+        if not reasons:
+            reasons.append(f"localized change ({len(changed)} file(s))")
+
+    risk_names = ("NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+    return {
+        "changed_files": changed,
+        "risk_level": risk_names[tier],
+        "risk_reasons": reasons,
+        "constituents": constituents,
+        "direct_importers": direct_importers,
+        "transitive_importers": transitive_importers,
+        "covering_tests": covering_tests,
+        "adrs": adrs,
+        "tasks": tasks,
+        "findings": findings,
+        "lessons": lessons,
+        "incidents": incidents,
+        "articulation_hits": articulation_hits,
+        "sensitive_hits": sensitive_hits,
+    }
+
+def run_impact_cli(args: list[str]) -> int:
+    """Compute cross-artifact & graph blast-radius for changed files or explicit --files."""
+    import sqlite3
+    req_base = ""
+    explicit_files: list[str] = []
+    no_rebuild = False
+    compact = False
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort impact [--base <ref>] [--files <f1,f2,...>] [--no-rebuild] [--compact] [--json]")
+            print("Computes diff blast radius (importers, covering tests, ADRs, tasks, findings, lessons, incidents, risk).")
+            return 0
+        if a == "--no-rebuild":
+            no_rebuild = True
+            i += 1
+        elif a == "--compact":
+            compact = True
+            i += 1
+        elif a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--base" and i + 1 < len(args):
+            req_base = args[i + 1].strip()
+            i += 2
+        elif a.startswith("--base="):
+            req_base = a.split("=", 1)[1].strip()
+            i += 1
+        elif a == "--files" and i + 1 < len(args):
+            for tok in args[i + 1].split(","):
+                nt = _strip_dot_slash(tok)
+                if nt:
+                    explicit_files.append(nt)
+            i += 2
+        elif a.startswith("--files="):
+            for tok in a.split("=", 1)[1].split(","):
+                nt = _strip_dot_slash(tok)
+                if nt:
+                    explicit_files.append(nt)
+            i += 1
+        else:
+            print(f"USAGE: unknown impact flag '{a}'", file=sys.stderr)
+            return 2
+
+    root = Path.cwd().resolve()
+    base_ref = ""
+    if req_base:
+        try:
+            base_ref = S.resolve_base_ref(req_base, for_new_task=False, allow_head_fallback=False)
+        except ValueError as exc:
+            print(f"ERROR: invalid --base '{S.redact_secrets(req_base)}': {S.redact_secrets(str(exc))}", file=sys.stderr)
+            return 2
+    else:
+        try:
+            base_ref = S.resolve_base_ref("", for_new_task=False, allow_head_fallback=True)
+        except ValueError:
+            base_ref = ""
+
+    if explicit_files:
+        changed_files = list(dict.fromkeys(explicit_files))
+    else:
+        diff_names: list[str] = []
+        if base_ref and S.ref_exists(base_ref) and S.rev_sha("HEAD"):
+            diff_names, _ = S.git_diff_names(base_ref, "HEAD", three_dot=True)
+        snap = S.git_repo_snapshot() if hasattr(S, "git_repo_snapshot") else {"ok": False}
+        dirty_names = (snap.get("dirty_files") or []) if snap.get("ok") else (S.is_dirty_tree() if S.rev_sha("HEAD") else [])
+        combined: list[str] = []
+        for fp in list(diff_names) + list(dirty_names):
+            nf = _strip_dot_slash(fp)
+            if nf and nf not in combined:
+                combined.append(nf)
+        changed_files = sorted(combined)
+
+    G = _graph()
+    dbp: Path | None = S.resolve_code_index_db_path()
+    if not no_rebuild:
+        need_build = not dbp.is_file()
+        if not need_build:
+            probe_c = None
+            try:
+                probe_c = G.open_db(dbp, create=False, read_only=True)
+                if G.check_fast_staleness(probe_c, root):
+                    need_build = True
+            except (sqlite3.Error, OSError):
+                need_build = True
+            finally:
+                if probe_c is not None:
+                    with contextlib.suppress(Exception):
+                        probe_c.close()
+        if need_build:
+            if not dbp.is_file():
+                dbp = _ensure_warm_db()
+            else:
+                _run_inproc_script("code-index", ["build", "--quiet"])
+                dbp = dbp if dbp.is_file() else None
+    elif not dbp.is_file():
+        dbp = None
+
+    conn = None
+    if dbp is not None and dbp.is_file():
+        try:
+            conn = G.open_db(dbp, create=False, read_only=True)
+        except (sqlite3.Error, OSError):
+            conn = None
+
+    try:
+        if hasattr(G, "compute_diff_impact"):
+            raw_impact = G.compute_diff_impact(conn, changed_files, root_dir=root, base_ref=base_ref)
+        else:
+            raw_impact = _fallback_compute_diff_impact(G, conn, changed_files, root_dir=root, base_ref=base_ref)
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    defaults = {
+        "changed_files": changed_files,
+        "risk_level": "NONE" if not changed_files else "LOW",
+        "risk_reasons": [],
+        "constituents": [],
+        "direct_importers": [],
+        "transitive_importers": [],
+        "covering_tests": [],
+        "adrs": [],
+        "tasks": [],
+        "findings": [],
+        "lessons": [],
+        "incidents": [],
+        "articulation_hits": [],
+        "sensitive_hits": [],
+    }
+    merged = {**defaults, **(raw_impact if isinstance(raw_impact, dict) else {})}
+    merged["read_only"] = True
+    merged["base_ref"] = base_ref or "unknown"
+    merged["db_available"] = conn is not None
+    impact = S._redact_obj(merged)
+
+    if as_json:
+        print(S.redact_secrets(json.dumps(impact, indent=2)))
+        return 0
+
+    if compact:
+        lines = [
+            f"@impact risk={impact['risk_level']} files={len(impact['changed_files'])} "
+            f"constituents={len(impact['constituents'])} direct={len(impact['direct_importers'])} "
+            f"transitive={len(impact['transitive_importers'])} tests={len(impact['covering_tests'])} "
+            f"adrs={len(impact['adrs'])} tasks={len(impact['tasks'])} findings={len(impact['findings'])} "
+            f"lessons={len(impact['lessons'])} incidents={len(impact['incidents'])} "
+            f"articulation={len(impact['articulation_hits'])} sensitive={len(impact['sensitive_hits'])} "
+            f"db={int(bool(impact['db_available']))}"
+        ]
+        if impact["risk_reasons"]:
+            lines.append("@reasons " + " ; ".join(S.compact_escape(str(r)) for r in impact["risk_reasons"][:6]))
+        if impact["changed_files"]:
+            lines.append("@files " + ",".join(str(x) for x in impact["changed_files"][:20]))
+        if impact["constituents"]:
+            lines.append("@constituents " + ",".join(str(x) for x in impact["constituents"][:12]))
+        if impact["direct_importers"]:
+            lines.append("@direct_importers " + ",".join(str(x) for x in impact["direct_importers"][:15]))
+        if impact["transitive_importers"]:
+            lines.append("@transitive_importers " + ",".join(str(x) for x in impact["transitive_importers"][:15]))
+        if impact["covering_tests"]:
+            lines.append("@tests " + ",".join(_fmt_impact_item(x) for x in impact["covering_tests"][:15]))
+        if impact["incidents"]:
+            lines.append("@incidents " + " ; ".join(_fmt_impact_item(x, 100) for x in impact["incidents"][:6]))
+        if impact["sensitive_hits"]:
+            lines.append("@sensitive " + ",".join(str(x) for x in impact["sensitive_hits"][:10]))
+        print(S.redact_secrets("\n".join(lines)))
+        return 0
+
+    reasons_s = "; ".join(str(r) for r in impact["risk_reasons"]) or "none"
+    db_note = "" if impact["db_available"] else " [no SQLite index; run 'scripts/verify/smort index']"
+    lines = [
+        f"smort impact · risk={impact['risk_level']} ({len(impact['changed_files'])} file(s), base={impact['base_ref']}){db_note}",
+        f"  Reasons:        {reasons_s}",
+        f"  Changed files:  {', '.join(impact['changed_files'][:15]) or 'none'}",
+    ]
+    if impact["constituents"]:
+        lines.append(f"  Constituents:   {', '.join(str(x) for x in impact['constituents'][:12])}")
+    if impact["direct_importers"]:
+        lines.append(f"  Direct imports: {', '.join(str(x) for x in impact['direct_importers'][:15])}")
+    if impact["transitive_importers"]:
+        lines.append(f"  2-hop imports:  {', '.join(str(x) for x in impact['transitive_importers'][:15])}")
+    if impact["covering_tests"]:
+        lines.append(f"  Covering tests: {', '.join(_fmt_impact_item(x) for x in impact['covering_tests'][:15])}")
+    for lbl, key in (
+        ("ADRs", "adrs"),
+        ("Tasks", "tasks"),
+        ("Findings", "findings"),
+        ("Lessons", "lessons"),
+        ("Incidents", "incidents"),
+    ):
+        items = impact.get(key) or []
+        if items:
+            lim = 100 if key == "incidents" else 70
+            lines.append(f"  {lbl + ':':15s} {', '.join(_fmt_impact_item(x, lim) for x in items[:8])}")
+    if impact["articulation_hits"]:
+        lines.append(f"  Articulation:   {', '.join(str(x) for x in impact['articulation_hits'][:10])}")
+    if impact["sensitive_hits"]:
+        lines.append(f"  Sensitive hits: {', '.join(str(x) for x in impact['sensitive_hits'][:10])}")
+    print(S.redact_secrets("\n".join(lines)))
+    return 0
+
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench", "accel"]))
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench", "accel", "status", "impact"]))
         print("smort — unified zero-dependency CLI & read-only stdio MCP server")
         print(f"Verbs: {verbs}")
         print("Examples:")
+        print("  scripts/verify/smort status --offline")
+        print("  scripts/verify/smort impact --compact")
         print("  scripts/verify/smort resume --lane solo --compact")
         print("  scripts/verify/smort search 'token verification' --format leane --graph")
         print("  scripts/verify/smort explain src/auth/guard.py")
@@ -34178,6 +37504,10 @@ def main() -> None:
     if verb == "mcp":
         run_mcp_server()
         return
+    if verb == "status":
+        sys.exit(run_status_cli(args[1:]))
+    if verb == "impact":
+        sys.exit(run_impact_cli(args[1:]))
     if verb == "dashboard":
         sys.exit(run_dashboard_cli(args[1:]))
     if verb == "bench":

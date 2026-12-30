@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import math
@@ -11,6 +12,7 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import stat
 import statistics
 import subprocess
@@ -98,7 +100,7 @@ def test_version(bin_path: Path) -> None:
     expected = {
         "engine": "smort-accel",
         "lang": "c23",
-        "ops": ["version", "strip-comments", "sha256", "entropy-scan", "bench-scan", "literal-search"],
+        "ops": ["version", "strip-comments", "sha256", "entropy-scan", "bench-scan", "literal-search", "batch-strip"],
     }
     assert data == expected, f"version mismatch:\n  got:      {data}\n  expected: {expected}"
 
@@ -1328,6 +1330,18 @@ def test_ubsan_bounds_clean(work_dir: Path) -> str:
     )
     bin_f = ub_dir / "bin.dat"
     bin_f.write_bytes(b"needle\x00binary\n")
+    bad_utf8_f = ub_dir / "bad_utf8.ts"
+    bad_utf8_f.write_bytes(b'const rx = /a//b/;\nconst s = "caf\xc3\xa9\xff\xfe\xe0\xa0\xed\xa0\x80"; // drop\n')
+    rs_ub = ub_dir / "nested.rs"
+    rs_ub.write_text("/* a /* b */ c */\nlet ch = '🦀'; let raw = r##\"/* keep */\"##; // drop\n", encoding="utf-8")
+    cs_ub = ub_dir / "verb.cs"
+    cs_ub.write_text('var a = @"x ""// y""\nz"; var b = """\n// raw\n"""; // drop\n', encoding="utf-8")
+    swift_ub = ub_dir / "ext.swift"
+    swift_ub.write_text('/* outer /* inner */ */ let s = #"// keep"#; let m = ##"""\n// multi\n"""## // drop\n', encoding="utf-8")
+    zig_ub = ub_dir / "multi.zig"
+    zig_ub.write_text('const s = \\\\hello // keep\n// drop\n', encoding="utf-8")
+    rb_ub = ub_dir / "pod.rb"
+    rb_ub.write_text("=begin\nhidden\n=end\nx = 1 # drop\n", encoding="utf-8")
 
     for argv, stdin_b in (
         (["version"], None),
@@ -1337,6 +1351,8 @@ def test_ubsan_bounds_clean(work_dir: Path) -> str:
         (["entropy-scan", "--min-entropy", "3.79", "--broad", str(empty_f), str(utf8_f)], None),
         (["bench-scan", str(empty_f), str(utf8_f)], None),
         (["literal-search", "--max-hits", "10", "--max-per-file", "3", "--term", "NEEDLE", "--", str(empty_f), str(bin_f), str(utf8_f), str(ub_dir / "missing.py")], None),
+        (["batch-strip", "--max-bytes", "128", "--", str(empty_f), str(bin_f), str(utf8_f), str(bad_utf8_f), str(rs_ub), str(ub_dir / "missing.rs"), str(ub_dir)], None),
+        (["batch-strip", "--both", "--", str(empty_f), str(bin_f), str(bad_utf8_f), str(rs_ub), str(cs_ub), str(swift_ub), str(zig_ub), str(rb_ub), str(ub_dir / "missing.rs")], None),
     ):
         r = subprocess.run([str(ub_bin), *argv], input=stdin_b, capture_output=True)
         assert r.returncode == 0, f"UBSan run failed for {argv} (rc={r.returncode}):\n{r.stderr.decode('utf-8', errors='replace')}"
@@ -1594,6 +1610,492 @@ def test_fake_work_scan_accel_e2e(bin_path: Path, work_dir: Path) -> None:
     assert p_info == {"rc": 1, "non_git": []}, f"Unexpected subprocesses when smort-accel absent: {p_info}"
 
 
+def test_batch_strip(bin_path: Path, work_dir: Path) -> None:
+    bs_dir = work_dir / "batch_strip_cases"
+    bs_dir.mkdir(exist_ok=True)
+
+    # Multi-language text files (including UTF-8, nested comments, control chars, no trailing newline, empty)
+    samples: list[tuple[str, bytes]] = [
+        ("empty.rs", b""),
+        ("no_nl.c", b"int x = 1;\n// trailing comment without newline"),
+        ("ctrl.ts", b'const s = "tab:\tquote:\\"bs:\\\\bell:\x07";\r\n// drop\r\nexport const ok = 1;\r\n'),
+        (
+            "mod.rs",
+            (
+                "/* outer /* nested */ still outer */\n"
+                "pub fn greet<'a>(s: &'a str) -> char {\n"
+                '    let raw = r##"/* keep raw */ // keep"##; // strip\n'
+                '    let ml = "line1\n    /* keep multiline */\n    "; // strip2\n'
+                "    let c = '🦀';\n"
+                "    c\n"
+                "}\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "svc.blood",
+            (
+                "/* outer /* inner */ doc */\n"
+                'import "./util.blood"; // strip\n'
+                "pub effect Clock { fn now() -> u64; }\n"
+                'pub fn serve() -> u64 { let r = r#"/* keep */"#; 42 }\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "app.tsx",
+            (
+                "/* block\nimport { ghost } from './ghost';\n*/\n"
+                'const msg = `hi ${a + /*c*/ b + fmt("café`x", { k: 1 })}`;\n'
+                "const rx = /foo\\/bar/gi; // drop\n"
+                "export default /^https?:\\/\\//; // drop2\n"
+                "export function View() { return <div>{msg}</div>; }\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "main.go",
+            (
+                "package main\n"
+                "const raw = `// keep\n/* keep */`; // drop\n"
+                'import "fmt" /* inline */\n'
+                'func Run() { fmt.Println("ok") }\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "engine.cpp",
+            (
+                '#include "engine.h" // drop\n'
+                'const char* r = R"tag(// keep\n/* keep */)tag";\n'
+                "long n = 1'000'000 + 0xFF'FF; // digit sep\n"
+                "int step(int x) { return x + (int)n; }\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "store.swift",
+            (
+                "/* outer /* nested */ done */\n"
+                'let s = #"// keep"# // drop\n'
+                'actor Store { func save() -> String { return "ok" } }\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "svc.cs",
+            (
+                'var v = @"verbatim ""// keep""\nline2"; // drop\n'
+                'var raw = """\n// raw\n""";\n'
+                "public class Svc { public int Go() => 1; }\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "util.zig",
+            (
+                "// header\n"
+                'const u = @import("./dep.zig"); // drop\n'
+                "const m = \\\\hello // keep\n"
+                "pub fn compute(x: i32) i32 { return x + 1; }\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "query.sql",
+            (
+                "-- header\n"
+                "SELECT 'it''s -- keep' /* mid\nblock */ FROM bookings; -- tail\n"
+                "CREATE TABLE users (id INT);\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "worker.rb",
+            (
+                "=begin\nhidden\n=end_not\nstill\n=end\n"
+                'require_relative "helper" # drop\n'
+                'def run; "hello # keep"; end\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "guard.php",
+            (
+                "<?php\n// slash\n# hash\n#[Route('/api')]\n"
+                "/* blk */ class Api { public function run() { return '// keep'; } }\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "deploy.sh",
+            (
+                "#!/usr/bin/env bash\n"
+                "source ./lib.sh\n"
+                'echo $# ${#items[@]} "ok # keep" # drop\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "bad_utf8.ts",
+            b'const s = "caf\xc3\xa9\xff\xfe\xe0\xa0\xed\xa0\x80\x80"; // drop \xff\nexport function ok() { return 1; }\n',
+        ),
+    ]
+
+    valid_paths: list[Path] = []
+    raw_by_path: dict[str, bytes] = {}
+    for name, payload in samples:
+        fp = bs_dir / name
+        fp.write_bytes(payload)
+        valid_paths.append(fp)
+        raw_by_path[str(fp)] = payload
+
+    # Exact max-bytes boundary (2048 passes; 2049 is skipped as oversized)
+    exact_p = bs_dir / "exact_2048.c"
+    exact_payload = b"int ok = 1;\n" + b"a" * (2048 - 13) + b"\n"
+    assert len(exact_payload) == 2048
+    exact_p.write_bytes(exact_payload)
+    valid_paths.append(exact_p)
+    raw_by_path[str(exact_p)] = exact_payload
+
+    oversized_p = bs_dir / "over_2049.c"
+    oversized_p.write_bytes(b"int x = 1;\n" + b"b" * (2049 - 11))
+
+    # Binary files: NUL at start AND NUL past 8192 bytes (when under max-bytes)
+    bin_early = bs_dir / "bin_early.rs"
+    bin_early.write_bytes(b"fn main() {\x00}\n")
+    bin_late = bs_dir / "bin_late.rs"
+    bin_late.write_bytes((b"a" * 9000) + b"\x00fn tail() {}\n")
+
+    missing_p = bs_dir / "does_not_exist.rs"
+
+    # 1. Default batch-strip with --max-bytes 2048 -- <files...>
+    all_args = [
+        *(str(p) for p in valid_paths),
+        str(oversized_p),
+        str(bin_early),
+        str(missing_p),
+        str(bs_dir),
+    ]
+    res = subprocess.run(
+        [str(bin_path), "batch-strip", "--max-bytes", "2048", "--", *all_args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = res.stdout.splitlines()
+    assert len(lines) == len(all_args), f"Expected {len(all_args)} NDJSON lines, got {len(lines)}"
+    recs = [json.loads(ln) for ln in lines]
+    by_file = {r["file"]: r for r in recs}
+
+    ok_keys = {"file", "ok", "skipped", "bytes", "lines", "sha256", "code"}
+    skip_keys = {"file", "ok", "skipped", "reason", "bytes", "lines", "sha256", "code"}
+
+    for fp in valid_paths:
+        rec = by_file[str(fp)]
+        raw = raw_by_path[str(fp)]
+        assert set(rec.keys()) == ok_keys, f"Unexpected keys for {fp.name}: {rec.keys()}"
+        assert rec["ok"] is True and rec["skipped"] is False, rec
+        assert rec["bytes"] == len(raw), f"bytes mismatch for {fp.name}: {rec['bytes']} != {len(raw)}"
+        exp_lines = raw.count(b"\n") + (1 if raw and raw[-1] != 10 else 0)
+        assert rec["lines"] == exp_lines, f"lines mismatch for {fp.name}: {rec['lines']} != {exp_lines}"
+        exp_sha = hashlib.sha256(raw).hexdigest()
+        assert rec["sha256"] == exp_sha, f"sha256 mismatch for {fp.name}: {rec['sha256']} != {exp_sha}"
+        assert rec["code"].count("\n") == raw.count(b"\n"), f"newline count drift on {fp.name}"
+        if fp.name != "bad_utf8.ts":
+            single_out = run_strip(bin_path, fp.suffix, raw.decode("utf-8"))
+            assert rec["code"] == single_out, f"batch-strip vs strip-comments mismatch on {fp.name}"
+        else:
+            assert "\ufffd" in rec["code"] and "drop" not in rec["code"] and "export function ok()" in rec["code"], rec
+
+    # Check skip reasons for oversized, binary, missing, and directory
+    for sp, exp_reason in (
+        (oversized_p, "oversized"),
+        (bin_early, "binary"),
+        (missing_p, "io_error"),
+        (bs_dir, "io_error"),
+    ):
+        rec = by_file[str(sp)]
+        assert set(rec.keys()) == skip_keys, f"Unexpected skip keys for {sp.name}: {rec.keys()}"
+        assert rec["ok"] is False and rec["skipped"] is True and rec["reason"] == exp_reason, rec
+        assert rec["bytes"] == 0 and rec["lines"] == 0 and rec["sha256"] == "" and rec["code"] == "", rec
+
+    # Late NUL byte (>8192 bytes) under default 2 MiB max_bytes is also detected as binary
+    r_late = subprocess.run(
+        [str(bin_path), "batch-strip", str(bin_late), str(valid_paths[3])],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    late_recs = [json.loads(ln) for ln in r_late.stdout.splitlines()]
+    assert len(late_recs) == 2
+    assert late_recs[0]["ok"] is False and late_recs[0]["reason"] == "binary", late_recs[0]
+    assert late_recs[1]["ok"] is True and late_recs[1]["sha256"] == hashlib.sha256(raw_by_path[str(valid_paths[3])]).hexdigest()
+
+    # 2. Verify batch-strip --both exact parity against code-index::strip_comments_both across all languages
+    ci_path = ROOT / "src" / "files" / "scripts" / "verify" / "code-index"
+    if str(ci_path.parent) not in sys.path:
+        sys.path.insert(0, str(ci_path.parent))
+    ld = importlib.machinery.SourceFileLoader("_ci_bs_parity", str(ci_path))
+    ci_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("_ci_bs_parity", ld))
+    ld.exec_module(ci_mod)
+
+    r_both = subprocess.run(
+        [str(bin_path), "batch-strip", "--both", "--", *(str(p) for p in valid_paths)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    both_recs = [json.loads(ln) for ln in r_both.stdout.splitlines()]
+    assert len(both_recs) == len(valid_paths)
+    for rec, fp in zip(both_recs, valid_paths):
+        raw = raw_by_path[str(fp)]
+        txt = raw.decode("utf-8", errors="replace")
+        py_clean, py_blank = ci_mod.strip_comments_both(txt, fp.suffix.lower())
+        c_clean = rec["code"].splitlines()
+        c_blank = rec["blank"].splitlines()
+        assert c_clean == py_clean, f"batch-strip --both clean mismatch on {fp.name}:\nC:  {c_clean}\nPy: {py_clean}"
+        assert c_blank == py_blank, f"batch-strip --both blank mismatch on {fp.name}:\nC:  {c_blank}\nPy: {py_blank}"
+
+    # 3. Empty file list after '--' exits 0 with 0 lines; invalid CLI args exit 2
+    r_empty = subprocess.run([str(bin_path), "batch-strip", "--"], capture_output=True, text=True, check=True)
+    assert r_empty.stdout == ""
+    for bad_args in (
+        ["batch-strip"],
+        ["batch-strip", "--max-bytes"],
+        ["batch-strip", "--max-bytes", "0", "--", str(valid_paths[0])],
+        ["batch-strip", "--max-bytes", "abc", "--", str(valid_paths[0])],
+        ["batch-strip", "--bogus-flag", "--", str(valid_paths[0])],
+    ):
+        r_bad = subprocess.run([str(bin_path), *bad_args], capture_output=True, text=True)
+        assert r_bad.returncode == 2, f"Expected rc=2 for {bad_args}, got {r_bad.returncode}"
+
+
+def test_code_index_build_accel_e2e(bin_path: Path, work_dir: Path) -> None:
+    verify_src = ROOT / "src" / "files" / "scripts" / "verify"
+    repo = work_dir / "ci_build_accel_repo"
+    repo.mkdir()
+    _init_temp_git_repo(repo)
+    vdir = repo / "scripts" / "verify"
+    vdir.mkdir(parents=True, exist_ok=True)
+    for fn in ("_smort_lib.py", "_smort_deps.py", "_smort_truth.py", "_smort_graph.py", "_smort_viz.py", "code-index"):
+        shutil.copy2(verify_src / fn, vdir / fn)
+    (vdir / "code-index").chmod(0o755)
+
+    log_path = work_dir / "ci_build_accel_calls.jsonl"
+    wrapper = repo / "verify" / "logs" / "smort-accel"
+    _install_accel_logging_wrapper(wrapper, bin_path, log_path)
+
+    (repo / ".gitignore").write_text("verify/logs/\nverify/code-index*\n.env\n", encoding="utf-8")
+    for sub in ("src/rs", "src/ts", "src/go", "src/c", "src/blood", "src/py"):
+        (repo / sub).mkdir(parents=True, exist_ok=True)
+
+    # Seed >= 8 non-Python files across .rs, .ts, .go, .c/.cpp, .blood PLUS .py (stays on ast)
+    (repo / "src/rs/hash.rs").write_text(
+        "/* outer /* nested */ doc */\n"
+        "pub fn rs_digest<'a>(s: &'a str) -> usize {\n"
+        '    let raw = r#"/* keep */ // keep"#;\n'
+        "    s.len() + raw.len()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/rs/lib.rs").write_text(
+        "mod hash; // module import\n"
+        "use self::hash::rs_digest;\n"
+        'pub fn rs_entry(s: &str) -> usize {\n'
+        '    let fake = "rs_fake_call() /* } */";\n'
+        "    rs_digest(s) + fake.len()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/ts/util.ts").write_text(
+        "/* TS helper */\n"
+        "export function tsFormatKey(k: string): string {\n"
+        "  const rx = /^auth\\/v1/gi; // regex + comment\n"
+        '  return rx.test(k) ? `ok:${k.trim()}` : k;\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/ts/app.ts").write_text(
+        "import { tsFormatKey } from './util';\n"
+        "export class TsRunner {\n"
+        "  run(input: string): string {\n"
+        '    const note = "} fakeTsCall()"; // }\n'
+        "    return tsFormatKey(input + note);\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/go/helper.go").write_text(
+        "package app\n"
+        "const banner = `// keep\nfunc FakeGo() {}`; // drop\n"
+        "func GoHelper(x int) int {\n"
+        "    return x + len(banner)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/go/main.go").write_text(
+        'package app\nimport (\n  "fmt"\n)\n'
+        "func GoMain(v int) int {\n"
+        "    fmt.Println(v)\n"
+        "    return GoHelper(v)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/c/math_ops.h").write_text(
+        "/* header */\n"
+        "static inline int c_add(int a, int b) { return a + b; }\n",
+        encoding="utf-8",
+    )
+    (repo / "src/c/engine.c").write_text(
+        '#include "math_ops.h" // local include\n'
+        "int c_compute(int x)\n"
+        "{\n"
+        "    int big = 1'000; // C23 digit sep\n"
+        "    return c_add(x, big);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/blood/effects.blood").write_text(
+        "/* nested /* effect */ doc */\n"
+        "pub effect Audit { fn log(msg: str); }\n"
+        "pub struct Token { id: u64 }\n"
+        "pub fn blood_verify(t: Token) -> bool { true }\n",
+        encoding="utf-8",
+    )
+    (repo / "src/blood/runner.blood").write_text(
+        'import "./effects.blood";\n'
+        "pub fn blood_dispatch() -> bool {\n"
+        "    blood_verify(Token { id: 1 })\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src/py/core.py").write_text(
+        '"""Python module stays on ast."""\n'
+        "def py_core_fn(x: int) -> int:\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    (repo / "src/py/api.py").write_text(
+        "from src.py.core import py_core_fn\n"
+        "def py_api_fn(x: int) -> int:\n"
+        "    return py_core_fn(x)\n",
+        encoding="utf-8",
+    )
+
+    # Secret file and escaping symlink MUST never be passed to smort-accel batch-strip
+    outside_rs = work_dir / "outside_escape.rs"
+    outside_rs.write_text("pub fn leaked_outside() {}\n", encoding="utf-8")
+    (repo / ".env").write_text('API_SECRET="k9M2pV7nQ4wR8zT1yU5bC3aD6fG0hJ2x"\n', encoding="utf-8")
+    (repo / "src/rs/escape_link.rs").symlink_to(outside_rs)
+
+    subprocess.run(
+        ["git", "add", ".gitignore", "scripts", "src/rs/hash.rs", "src/rs/lib.rs", "src/ts", "src/go", "src/c", "src/blood", "src/py"],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "feat: seed multi-lang build accel test"], cwd=repo, check=True)
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("SMORT_ACCEL", None)
+
+    def _snapshot_db(db_p: Path) -> tuple[list, list]:
+        conn = sqlite3.connect(str(db_p))
+        try:
+            syms = conn.execute(
+                "SELECT file, name, qualname, kind, line, end_line, signature, doc, callees_json, bases_json "
+                "FROM symbols ORDER BY file, line, qualname"
+            ).fetchall()
+            edges = conn.execute(
+                "SELECT src, dst, rel, confidence, source_file, line FROM edges ORDER BY src, dst, rel, line"
+            ).fetchall()
+            return syms, edges
+        finally:
+            conn.close()
+
+    # 1. Build with --accel ftlc
+    if log_path.exists():
+        log_path.unlink()
+    r_ftlc = subprocess.run(
+        [sys.executable, "-B", "scripts/verify/code-index", "build", "--force", "--quiet", "--accel", "ftlc"],
+        cwd=repo, env=env, capture_output=True, text=True,
+    )
+    assert r_ftlc.returncode == 0, f"build --accel ftlc failed:\n{r_ftlc.stdout}\n{r_ftlc.stderr}"
+    idx_ftlc = json.loads((repo / "verify/code-index.json").read_text(encoding="utf-8"))
+    db_rel = idx_ftlc["corpus_summary"]["db"]
+    db_ftlc = _snapshot_db(repo / db_rel)
+
+    # Prove smort-accel batch-strip WAS actually invoked without .py, .env, or symlinks!
+    assert log_path.is_file(), "smort-accel was NOT invoked during code-index build --accel ftlc"
+    calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    bs_calls = [c for c in calls if c and c[0] == "batch-strip"]
+    assert bs_calls, f"No batch-strip call recorded: {calls}"
+    passed_files = [arg for c in bs_calls for arg in c[c.index("--") + 1 :] if "--" in c]
+    assert len(passed_files) == 10, f"Expected 10 non-Python files in batch-strip, got {passed_files}"
+    assert all(not p.endswith(".py") for p in passed_files), f"Python file passed to batch-strip: {passed_files}"
+    assert ".env" not in passed_files and "src/rs/escape_link.rs" not in passed_files, passed_files
+
+    # 2. Build with --accel off and assert 100% identical files/symbols/edges/SHAs + DB!
+    log_path.unlink()
+    r_off = subprocess.run(
+        [sys.executable, "-B", "scripts/verify/code-index", "build", "--force", "--quiet", "--accel", "off"],
+        cwd=repo, env=env, capture_output=True, text=True,
+    )
+    assert r_off.returncode == 0, f"build --accel off failed:\n{r_off.stdout}\n{r_off.stderr}"
+    assert not log_path.exists(), "smort-accel must NOT be invoked when --accel off"
+    idx_off = json.loads((repo / "verify/code-index.json").read_text(encoding="utf-8"))
+    db_off = _snapshot_db(repo / idx_off["corpus_summary"]["db"])
+
+    assert idx_ftlc["files"] == idx_off["files"], "code-index.json files mismatch between --accel ftlc and --accel off!"
+    assert idx_ftlc["edges"] == idx_off["edges"], "code-index.json edges mismatch between --accel ftlc and --accel off!"
+    assert db_ftlc == db_off, "SQLite DB symbols/edges mismatch between --accel ftlc and --accel off!"
+
+    # Sanity-check extracted cross-language edges & symbols
+    edge_pairs = {(e["source"], e["target"]) for e in idx_ftlc["edges"]}
+    assert ("src/rs/lib.rs", "src/rs/hash.rs") in edge_pairs, edge_pairs
+    assert ("src/ts/app.ts", "src/ts/util.ts") in edge_pairs, edge_pairs
+    assert ("src/c/engine.c", "src/c/math_ops.h") in edge_pairs, edge_pairs
+    assert ("src/blood/runner.blood", "src/blood/effects.blood") in edge_pairs, edge_pairs
+    assert ("src/py/api.py", "src/py/core.py") in edge_pairs, edge_pairs
+    assert idx_ftlc["files"]["src/ts/app.ts"]["symbols"][0]["end_line"] == 7, idx_ftlc["files"]["src/ts/app.ts"]["symbols"]
+
+    # 3. Verify SMORT_ACCEL=off honors environment variable
+    env_off = {**env, "SMORT_ACCEL": "off"}
+    r_env_off = subprocess.run(
+        [sys.executable, "-B", "scripts/verify/code-index", "build", "--force", "--quiet"],
+        cwd=repo, env=env_off, capture_output=True, text=True,
+    )
+    assert r_env_off.returncode == 0 and not log_path.exists()
+
+    # 4. Fail-safe fallback when smort-accel simulates an older binary (rc=2) or emits corrupt JSON/lines
+    for stub_body in (
+        "#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n",
+        "#!/usr/bin/env python3\nprint('not-json')\n",
+        '#!/usr/bin/env python3\nimport json, sys\nfor f in sys.argv[sys.argv.index("--")+1:]:\n    print(json.dumps({"file": f, "ok": True, "skipped": False, "bytes": 1, "lines": 999, "sha256": "0"*64, "code": "bad", "blank": "bad"}))\n',
+    ):
+        wrapper.write_text(stub_body, encoding="utf-8")
+        wrapper.chmod(0o755)
+        r_fb = subprocess.run(
+            [sys.executable, "-B", "scripts/verify/code-index", "build", "--force", "--quiet", "--accel", "ftlc"],
+            cwd=repo, env=env, capture_output=True, text=True,
+        )
+        assert r_fb.returncode == 0, f"build fail-safe fallback failed:\n{r_fb.stdout}\n{r_fb.stderr}"
+        idx_fb = json.loads((repo / "verify/code-index.json").read_text(encoding="utf-8"))
+        assert idx_fb["files"] == idx_off["files"] and idx_fb["edges"] == idx_off["edges"]
+
+    # 5. Absent binary spawns ZERO non-git subprocesses during build!
+    wrapper.unlink()
+    probe_no_sub = (
+        "import importlib.machinery, importlib.util, json, subprocess, sys\n"
+        "sys.path.insert(0, 'scripts/verify')\n"
+        "orig_run = subprocess.run\n"
+        "cmds = []\n"
+        "def w(cmd, *a, **kw):\n"
+        "    cmds.append(list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)])\n"
+        "    return orig_run(cmd, *a, **kw)\n"
+        "subprocess.run = w\n"
+        "ld = importlib.machinery.SourceFileLoader('ci_b_p', 'scripts/verify/code-index')\n"
+        "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('ci_b_p', ld))\n"
+        "ld.exec_module(m)\n"
+        "sys.argv = ['code-index', 'build', '--force', '--quiet']\n"
+        "m.main()\n"
+        "non_git = [c for c in cmds if not c or c[0] != 'git']\n"
+        "print(json.dumps({'non_git': non_git}))\n"
+    )
+    r_probe = subprocess.run([sys.executable, "-B", "-c", probe_no_sub], cwd=repo, env=env, capture_output=True, text=True)
+    assert r_probe.returncode == 0, f"Zero-subprocess build probe failed:\n{r_probe.stderr}"
+    assert json.loads(r_probe.stdout.strip()) == {"non_git": []}, r_probe.stdout
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="smort-accel-test-") as td:
         tmp = Path(td)
@@ -1624,11 +2126,17 @@ def main() -> int:
         test_literal_search(bin_path, tmp)
         print("[PASS] literal-search (multi-term CI, scoring, --max-hits/--max-per-file, binary/8MiB/missing skip, secret redaction & boundary safety)")
 
+        test_batch_strip(bin_path, tmp)
+        print("[PASS] batch-strip (16 langs NDJSON, exact SHA-256 & line parity, binary/oversized/missing skip, invalid UTF-8, --both code-index parity)")
+
         ub_desc = test_ubsan_bounds_clean(tmp)
         print(f"[PASS] UBSan+bounds clean ({ub_desc})")
 
         test_code_index_accel_e2e(bin_path, tmp)
         print("[PASS] code-index search --accel ftlc vs --accel off E2E parity (secret-path exclusion, redaction, fail-safe)")
+
+        test_code_index_build_accel_e2e(bin_path, tmp)
+        print("[PASS] code-index build --accel ftlc vs --accel off E2E parity (batch-strip invoked, exact symbols/edges/SHAs/DB, fail-safe, zero-subproc)")
 
         test_fake_work_scan_accel_e2e(bin_path, tmp)
         print("[PASS] fake-work-scan --accel ftlc vs --accel off E2E parity (exact findings, fail-safe, zero-subproc when absent)")

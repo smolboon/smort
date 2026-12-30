@@ -16,6 +16,7 @@
  *   entropy-scan <file...>  Detect high-entropy secret-like tokens without echoing secrets
  *   bench-scan <file...>    Single-pass SHA-256 + comment-strip + entropy-scan summary JSON
  *   literal-search ...      Fast single-pass case-insensitive literal search with secret redaction
+ *   batch-strip ...         Single-pass SHA-256 + comment-strip NDJSON over multiple files
  */
 
 #include <ctype.h>
@@ -35,6 +36,8 @@
 #define SMORT_LITERAL_CAP_MAX_HITS 500u
 #define SMORT_LITERAL_DEFAULT_MAX_PER_FILE 3u
 #define SMORT_LITERAL_SNIPPET_MAX 200u
+#define SMORT_BATCH_DEFAULT_MAX_BYTES (2u * 1024u * 1024u)
+#define SMORT_BATCH_CAP_MAX_BYTES (8u * 1024u * 1024u)
 
 static const uint8_t ASCII_LOWER_LUT[256] = {
     0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
@@ -89,28 +92,163 @@ static inline bool ascii_is_hex(unsigned char c) {
            (c >= (unsigned char)'A' && c <= (unsigned char)'F');
 }
 
-static void json_write_escaped(FILE *fp, const char *s) {
-    fputc('"', fp);
-    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
-        unsigned char c = *p;
-        switch (c) {
-            case '"':  fputs("\\\"", fp); break;
-            case '\\': fputs("\\\\", fp); break;
-            case '\b': fputs("\\b", fp);  break;
-            case '\f': fputs("\\f", fp);  break;
-            case '\n': fputs("\\n", fp);  break;
-            case '\r': fputs("\\r", fp);  break;
-            case '\t': fputs("\\t", fp);  break;
-            default:
-                if (c < 0x20u) {
-                    fprintf(fp, "\\u%04x", (unsigned int)c);
-                } else {
-                    fputc((int)c, fp);
+static size_t utf8_step_len(const uint8_t *s, size_t len, size_t i, bool *is_valid) {
+    uint8_t b0 = s[i];
+    if (b0 < 0x80u) {
+        *is_valid = true;
+        return 1u;
+    }
+    if (b0 >= 0xc2u && b0 <= 0xdfu) {
+        if (i + 1u < len && s[i + 1u] >= 0x80u && s[i + 1u] <= 0xbfu) {
+            *is_valid = true;
+            return 2u;
+        }
+        *is_valid = false;
+        return 1u;
+    }
+    if (b0 == 0xe0u) {
+        if (i + 1u < len && s[i + 1u] >= 0xa0u && s[i + 1u] <= 0xbfu) {
+            if (i + 2u < len && s[i + 2u] >= 0x80u && s[i + 2u] <= 0xbfu) {
+                *is_valid = true;
+                return 3u;
+            }
+            *is_valid = false;
+            return 2u;
+        }
+        *is_valid = false;
+        return 1u;
+    }
+    if ((b0 >= 0xe1u && b0 <= 0xecu) || (b0 >= 0xeeu && b0 <= 0xefu)) {
+        if (i + 1u < len && s[i + 1u] >= 0x80u && s[i + 1u] <= 0xbfu) {
+            if (i + 2u < len && s[i + 2u] >= 0x80u && s[i + 2u] <= 0xbfu) {
+                *is_valid = true;
+                return 3u;
+            }
+            *is_valid = false;
+            return 2u;
+        }
+        *is_valid = false;
+        return 1u;
+    }
+    if (b0 == 0xedu) {
+        if (i + 1u < len && s[i + 1u] >= 0x80u && s[i + 1u] <= 0x9fu) {
+            if (i + 2u < len && s[i + 2u] >= 0x80u && s[i + 2u] <= 0xbfu) {
+                *is_valid = true;
+                return 3u;
+            }
+            *is_valid = false;
+            return 2u;
+        }
+        *is_valid = false;
+        return 1u;
+    }
+    if (b0 == 0xf0u) {
+        if (i + 1u < len && s[i + 1u] >= 0x90u && s[i + 1u] <= 0xbfu) {
+            if (i + 2u < len && s[i + 2u] >= 0x80u && s[i + 2u] <= 0xbfu) {
+                if (i + 3u < len && s[i + 3u] >= 0x80u && s[i + 3u] <= 0xbfu) {
+                    *is_valid = true;
+                    return 4u;
                 }
-                break;
+                *is_valid = false;
+                return 3u;
+            }
+            *is_valid = false;
+            return 2u;
+        }
+        *is_valid = false;
+        return 1u;
+    }
+    if (b0 >= 0xf1u && b0 <= 0xf3u) {
+        if (i + 1u < len && s[i + 1u] >= 0x80u && s[i + 1u] <= 0xbfu) {
+            if (i + 2u < len && s[i + 2u] >= 0x80u && s[i + 2u] <= 0xbfu) {
+                if (i + 3u < len && s[i + 3u] >= 0x80u && s[i + 3u] <= 0xbfu) {
+                    *is_valid = true;
+                    return 4u;
+                }
+                *is_valid = false;
+                return 3u;
+            }
+            *is_valid = false;
+            return 2u;
+        }
+        *is_valid = false;
+        return 1u;
+    }
+    if (b0 == 0xf4u) {
+        if (i + 1u < len && s[i + 1u] >= 0x80u && s[i + 1u] <= 0x8fu) {
+            if (i + 2u < len && s[i + 2u] >= 0x80u && s[i + 2u] <= 0xbfu) {
+                if (i + 3u < len && s[i + 3u] >= 0x80u && s[i + 3u] <= 0xbfu) {
+                    *is_valid = true;
+                    return 4u;
+                }
+                *is_valid = false;
+                return 3u;
+            }
+            *is_valid = false;
+            return 2u;
+        }
+        *is_valid = false;
+        return 1u;
+    }
+    *is_valid = false;
+    return 1u;
+}
+
+static const uint8_t JSON_SAFE_ASCII[256] = {
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, /* 0x00..0x0F */
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, /* 0x10..0x1F */
+    1,1,0,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x20..0x2F ('"' = 0x22) */
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x30..0x3F */
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x40..0x4F */
+    1,1,1,1,1,1,1,1, 1,1,1,1,0,1,1,1, /* 0x50..0x5F ('\\' = 0x5C) */
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, /* 0x60..0x6F */
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1  /* 0x70..0x7F; 0x80..0xFF = 0 */
+};
+
+static void json_write_escaped_bytes(FILE *fp, const uint8_t *buf, size_t len) {
+    static const uint8_t UFFFD_UTF8[3] = {0xefu, 0xbfu, 0xbdu};
+    fputc('"', fp);
+    size_t i = 0u;
+    while (i < len) {
+        size_t run_start = i;
+        while (i < len && JSON_SAFE_ASCII[buf[i]]) {
+            i++;
+        }
+        if (i > run_start) {
+            (void)fwrite(buf + run_start, 1u, i - run_start, fp);
+        }
+        if (i >= len) {
+            break;
+        }
+        uint8_t c = buf[i];
+        if (c < 0x80u) {
+            switch (c) {
+                case '"':  fputs("\\\"", fp); break;
+                case '\\': fputs("\\\\", fp); break;
+                case '\b': fputs("\\b", fp);  break;
+                case '\f': fputs("\\f", fp);  break;
+                case '\n': fputs("\\n", fp);  break;
+                case '\r': fputs("\\r", fp);  break;
+                case '\t': fputs("\\t", fp);  break;
+                default:   fprintf(fp, "\\u%04x", (unsigned int)c); break;
+            }
+            i++;
+        } else {
+            bool valid = false;
+            size_t step = utf8_step_len(buf, len, i, &valid);
+            if (valid) {
+                (void)fwrite(buf + i, 1u, step, fp);
+            } else {
+                (void)fwrite(UFFFD_UTF8, 1u, 3u, fp);
+            }
+            i += step;
         }
     }
     fputc('"', fp);
+}
+
+static void json_write_escaped(FILE *fp, const char *s) {
+    json_write_escaped_bytes(fp, (const uint8_t *)s, strlen(s));
 }
 
 /* =========================================================================
@@ -653,7 +791,8 @@ static bool is_js_regex_allowed(const uint8_t *out, size_t o) {
     static const struct { const char *kw; size_t len; } KWS[] = {
         {"return", 6u}, {"case", 4u}, {"throw", 5u}, {"typeof", 6u},
         {"in", 2u}, {"of", 2u}, {"delete", 6u}, {"void", 4u},
-        {"yield", 5u}, {"await", 5u}, {"else", 4u}
+        {"yield", 5u}, {"await", 5u}, {"else", 4u},
+        {"default", 7u}, {"do", 2u}, {"extends", 7u}, {"new", 3u}
     };
     for (size_t k = 0u; k < sizeof(KWS) / sizeof(KWS[0]); k++) {
         if (wlen == KWS[k].len && memcmp(word, KWS[k].kw, wlen) == 0) {
@@ -999,7 +1138,7 @@ static size_t strip_comments_buf(const uint8_t *src, size_t len, const lang_rule
                 i++;
                 if (c == '\n') {
                     nl++;
-                    if (!r->sh_quotes) {
+                    if (!r->sh_quotes && !(r->rs_syntax && str_delim == '"')) {
                         str_delim = 0u;
                         break;
                     }
@@ -1231,6 +1370,842 @@ static size_t strip_comments_buf(const uint8_t *src, size_t len, const lang_rule
         *out_newlines = nl;
     }
     return o;
+}
+
+/* =========================================================================
+ * Dual Comment+String Stripper for code-index (batch-strip --both)
+ * Produces exact 1:1 Unicode code-point parity (clean, blank) matching
+ * scripts/verify/code-index::strip_comments_both().
+ * ========================================================================= */
+
+typedef enum {
+    CI_LANG_OTHER = 0,
+    CI_LANG_JS,
+    CI_LANG_RS,
+    CI_LANG_SWIFT,
+    CI_LANG_GO,
+    CI_LANG_CPP,
+    CI_LANG_JK,
+    CI_LANG_CS,
+    CI_LANG_ZIG,
+    CI_LANG_PHP,
+    CI_LANG_RB,
+    CI_LANG_SH,
+    CI_LANG_SQL,
+    CI_LANG_HCL,
+    CI_LANG_PY
+} ci_lang_kind;
+
+static ci_lang_kind classify_ci_lang(const char *path) {
+    char ext[24];
+    normalize_ext(path, true, ext);
+    if (strcmp(ext, ".js") == 0 || strcmp(ext, ".jsx") == 0 ||
+        strcmp(ext, ".mjs") == 0 || strcmp(ext, ".cjs") == 0 ||
+        strcmp(ext, ".ts") == 0 || strcmp(ext, ".tsx") == 0 ||
+        strcmp(ext, ".mts") == 0 || strcmp(ext, ".cts") == 0) {
+        return CI_LANG_JS;
+    }
+    if (strcmp(ext, ".rs") == 0 || strcmp(ext, ".blood") == 0) {
+        return CI_LANG_RS;
+    }
+    if (strcmp(ext, ".swift") == 0) {
+        return CI_LANG_SWIFT;
+    }
+    if (strcmp(ext, ".go") == 0) {
+        return CI_LANG_GO;
+    }
+    if (strcmp(ext, ".c") == 0 || strcmp(ext, ".h") == 0 ||
+        strcmp(ext, ".cc") == 0 || strcmp(ext, ".cpp") == 0 ||
+        strcmp(ext, ".cxx") == 0 || strcmp(ext, ".hpp") == 0 ||
+        strcmp(ext, ".hxx") == 0) {
+        return CI_LANG_CPP;
+    }
+    if (strcmp(ext, ".java") == 0 || strcmp(ext, ".kt") == 0) {
+        return CI_LANG_JK;
+    }
+    if (strcmp(ext, ".cs") == 0) {
+        return CI_LANG_CS;
+    }
+    if (strcmp(ext, ".zig") == 0) {
+        return CI_LANG_ZIG;
+    }
+    if (strcmp(ext, ".php") == 0) {
+        return CI_LANG_PHP;
+    }
+    if (strcmp(ext, ".rb") == 0) {
+        return CI_LANG_RB;
+    }
+    if (strcmp(ext, ".sh") == 0) {
+        return CI_LANG_SH;
+    }
+    if (strcmp(ext, ".sql") == 0) {
+        return CI_LANG_SQL;
+    }
+    if (strcmp(ext, ".tf") == 0 || strcmp(ext, ".hcl") == 0) {
+        return CI_LANG_HCL;
+    }
+    if (strcmp(ext, ".py") == 0) {
+        return CI_LANG_PY;
+    }
+    return CI_LANG_OTHER;
+}
+
+static inline void emit_both_ch(uint8_t c, uint8_t *clean, size_t *oc,
+                                uint8_t *blank, size_t *ob) {
+    clean[(*oc)++] = c;
+    blank[(*ob)++] = c;
+}
+
+static void emit_both_blank_nl(const uint8_t *src, size_t start, size_t end,
+                               uint8_t *clean, size_t *oc,
+                               uint8_t *blank, size_t *ob) {
+    size_t p = start;
+    while (p < end) {
+        uint8_t c = src[p];
+        if (c == '\n') {
+            emit_both_ch('\n', clean, oc, blank, ob);
+            p++;
+        } else if (c < 0x80u) {
+            emit_both_ch(' ', clean, oc, blank, ob);
+            p++;
+        } else {
+            bool valid = false;
+            size_t step = utf8_step_len(src, end, p, &valid);
+            emit_both_ch(' ', clean, oc, blank, ob);
+            p += step;
+        }
+    }
+}
+
+static size_t scan_quoted_dual(const uint8_t *src, size_t len, size_t i,
+                               uint8_t q, bool allow_multiline, bool allow_escape,
+                               uint8_t *clean, size_t *oc,
+                               uint8_t *blank, size_t *ob) {
+    emit_both_ch(q, clean, oc, blank, ob);
+    i++;
+    while (i < len) {
+        uint8_t c = src[i];
+        if (allow_escape && c == '\\') {
+            clean[(*oc)++] = '\\';
+            blank[(*ob)++] = ' ';
+            i++;
+            if (i < len) {
+                uint8_t n2 = src[i];
+                if (n2 == '\n') {
+                    emit_both_ch('\n', clean, oc, blank, ob);
+                    i++;
+                } else if (n2 < 0x80u) {
+                    clean[(*oc)++] = n2;
+                    blank[(*ob)++] = ' ';
+                    i++;
+                } else {
+                    bool valid = false;
+                    size_t step = utf8_step_len(src, len, i, &valid);
+                    memcpy(clean + *oc, src + i, step);
+                    *oc += step;
+                    blank[(*ob)++] = ' ';
+                    i += step;
+                }
+            }
+            continue;
+        }
+        if (c == q) {
+            emit_both_ch(q, clean, oc, blank, ob);
+            i++;
+            break;
+        }
+        if (!allow_multiline && c == '\n') {
+            break;
+        }
+        if (c == '\n') {
+            emit_both_ch('\n', clean, oc, blank, ob);
+            i++;
+        } else if (c < 0x80u) {
+            clean[(*oc)++] = c;
+            blank[(*ob)++] = ' ';
+            i++;
+        } else {
+            bool valid = false;
+            size_t step = utf8_step_len(src, len, i, &valid);
+            memcpy(clean + *oc, src + i, step);
+            *oc += step;
+            blank[(*ob)++] = ' ';
+            i += step;
+        }
+    }
+    return i;
+}
+
+static size_t scan_triple_blank_dual(const uint8_t *src, size_t len, size_t i,
+                                     uint8_t q, bool allow_escape,
+                                     uint8_t *clean, size_t *oc,
+                                     uint8_t *blank, size_t *ob) {
+    emit_both_ch(q, clean, oc, blank, ob);
+    emit_both_ch(q, clean, oc, blank, ob);
+    emit_both_ch(q, clean, oc, blank, ob);
+    i += 3u;
+    while (i < len) {
+        uint8_t c = src[i];
+        if (allow_escape && c == '\\') {
+            emit_both_ch(' ', clean, oc, blank, ob);
+            i++;
+            if (i < len) {
+                if (src[i] == '\n') {
+                    emit_both_ch('\n', clean, oc, blank, ob);
+                    i++;
+                } else if (src[i] < 0x80u) {
+                    emit_both_ch(' ', clean, oc, blank, ob);
+                    i++;
+                } else {
+                    bool valid = false;
+                    size_t step = utf8_step_len(src, len, i, &valid);
+                    emit_both_ch(' ', clean, oc, blank, ob);
+                    i += step;
+                }
+            }
+            continue;
+        }
+        if (c == q && i + 2u < len && src[i + 1u] == q && src[i + 2u] == q) {
+            emit_both_ch(q, clean, oc, blank, ob);
+            emit_both_ch(q, clean, oc, blank, ob);
+            emit_both_ch(q, clean, oc, blank, ob);
+            i += 3u;
+            break;
+        }
+        if (c == '\n') {
+            emit_both_ch('\n', clean, oc, blank, ob);
+            i++;
+        } else if (c < 0x80u) {
+            emit_both_ch(' ', clean, oc, blank, ob);
+            i++;
+        } else {
+            bool valid = false;
+            size_t step = utf8_step_len(src, len, i, &valid);
+            emit_both_ch(' ', clean, oc, blank, ob);
+            i += step;
+        }
+    }
+    return i;
+}
+
+static size_t scan_doubled_quote_blank_dual(const uint8_t *src, size_t len, size_t i,
+                                            uint8_t q, uint8_t *clean, size_t *oc,
+                                            uint8_t *blank, size_t *ob) {
+    emit_both_ch(q, clean, oc, blank, ob);
+    while (i < len) {
+        uint8_t c = src[i];
+        if (c == q) {
+            if (i + 1u < len && src[i + 1u] == q) {
+                emit_both_ch(' ', clean, oc, blank, ob);
+                emit_both_ch(' ', clean, oc, blank, ob);
+                i += 2u;
+                continue;
+            }
+            emit_both_ch(q, clean, oc, blank, ob);
+            i++;
+            break;
+        }
+        if (c == '\n') {
+            emit_both_ch('\n', clean, oc, blank, ob);
+            i++;
+        } else if (c < 0x80u) {
+            emit_both_ch(' ', clean, oc, blank, ob);
+            i++;
+        } else {
+            bool valid = false;
+            size_t step = utf8_step_len(src, len, i, &valid);
+            emit_both_ch(' ', clean, oc, blank, ob);
+            i += step;
+        }
+    }
+    return i;
+}
+
+static size_t scan_block_comment_dual(const uint8_t *src, size_t len, size_t i,
+                                      bool nested, uint8_t *clean, size_t *oc,
+                                      uint8_t *blank, size_t *ob) {
+    size_t depth = 1u;
+    i += 2u;
+    while (i < len && depth > 0u) {
+        uint8_t c = src[i];
+        if (c == '*' && i + 1u < len && src[i + 1u] == '/') {
+            depth--;
+            i += 2u;
+        } else if (nested && c == '/' && i + 1u < len && src[i + 1u] == '*') {
+            depth++;
+            i += 2u;
+        } else {
+            if (c == '\n') {
+                emit_both_ch('\n', clean, oc, blank, ob);
+            }
+            i++;
+        }
+    }
+    if (depth == 0u) {
+        emit_both_ch(' ', clean, oc, blank, ob);
+    }
+    return i;
+}
+
+static inline size_t skip_line_comment_ci(const uint8_t *src, size_t len, size_t i) {
+    const uint8_t *nl_ptr = (const uint8_t *)memchr(src + i, '\n', len - i);
+    return (nl_ptr == NULL) ? len : (size_t)(nl_ptr - src);
+}
+
+static inline bool is_sh_ci_comment_prev(uint8_t prev) {
+    return prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' ||
+           prev == '\v' || prev == '\f' || prev == ';' || prev == '|' ||
+           prev == '&' || prev == '(' || prev == ')';
+}
+
+static void strip_comments_both_buf(const uint8_t *src, size_t len, ci_lang_kind lang,
+                                    uint8_t *clean, size_t *out_clean_len,
+                                    uint8_t *blank, size_t *out_blank_len) {
+    size_t oc = 0u;
+    size_t ob = 0u;
+    size_t i = 0u;
+
+    if (lang == CI_LANG_OTHER || len == 0u) {
+        if (len > 0u) {
+            memcpy(clean, src, len);
+            memcpy(blank, src, len);
+            oc = len;
+            ob = len;
+        }
+        *out_clean_len = oc;
+        *out_blank_len = ob;
+        return;
+    }
+
+    bool in_tpl = false;
+    size_t tpl_braces[64];
+    size_t tpl_depth = 0u;
+
+    uint8_t fast_stop[256] = {0};
+    switch (lang) {
+        case CI_LANG_JS:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['`'] = 1u; fast_stop['{'] = 1u; fast_stop['}'] = 1u;
+            break;
+        case CI_LANG_RS:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['r'] = 1u; fast_stop['b'] = 1u; fast_stop['c'] = 1u;
+            break;
+        case CI_LANG_SWIFT:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['#'] = 1u;
+            break;
+        case CI_LANG_GO:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['`'] = 1u;
+            break;
+        case CI_LANG_CPP:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['R'] = 1u; fast_stop['u'] = 1u; fast_stop['U'] = 1u; fast_stop['L'] = 1u;
+            break;
+        case CI_LANG_JK:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['`'] = 1u;
+            break;
+        case CI_LANG_CS:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['@'] = 1u; fast_stop['$'] = 1u;
+            break;
+        case CI_LANG_ZIG:
+            fast_stop['/'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['\\'] = 1u;
+            break;
+        case CI_LANG_PHP:
+            fast_stop['/'] = 1u; fast_stop['#'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            break;
+        case CI_LANG_RB:
+            fast_stop['='] = 1u; fast_stop['#'] = 1u; fast_stop['"'] = 1u;
+            fast_stop['\''] = 1u; fast_stop['`'] = 1u;
+            break;
+        case CI_LANG_SH:
+            fast_stop['#'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u; fast_stop['`'] = 1u;
+            break;
+        case CI_LANG_SQL:
+            fast_stop['-'] = 1u; fast_stop['/'] = 1u; fast_stop['\''] = 1u;
+            fast_stop['"'] = 1u; fast_stop['`'] = 1u;
+            break;
+        case CI_LANG_HCL:
+            fast_stop['/'] = 1u; fast_stop['#'] = 1u; fast_stop['"'] = 1u;
+            fast_stop['\''] = 1u; fast_stop['`'] = 1u;
+            break;
+        case CI_LANG_PY:
+            fast_stop['#'] = 1u; fast_stop['"'] = 1u; fast_stop['\''] = 1u;
+            break;
+        case CI_LANG_OTHER:
+            break;
+    }
+
+    while (i < len) {
+        if (in_tpl) {
+            uint8_t c = src[i];
+            if (c == '\\') {
+                if (i + 1u < len) {
+                    if (src[i + 1u] == '\n') {
+                        emit_both_ch('\n', clean, &oc, blank, &ob);
+                        i += 2u;
+                    } else if (src[i + 1u] < 0x80u) {
+                        emit_both_ch(' ', clean, &oc, blank, &ob);
+                        i += 2u;
+                    } else {
+                        bool valid = false;
+                        size_t step = utf8_step_len(src, len, i + 1u, &valid);
+                        emit_both_ch(' ', clean, &oc, blank, &ob);
+                        i += 1u + step;
+                    }
+                } else {
+                    emit_both_ch(' ', clean, &oc, blank, &ob);
+                    i++;
+                }
+                continue;
+            }
+            if (c == '$' && i + 1u < len && src[i + 1u] == '{' && tpl_depth < 64u) {
+                emit_both_ch('$', clean, &oc, blank, &ob);
+                emit_both_ch('{', clean, &oc, blank, &ob);
+                tpl_braces[tpl_depth++] = 1u;
+                in_tpl = false;
+                i += 2u;
+                continue;
+            }
+            if (c == '`') {
+                emit_both_ch('`', clean, &oc, blank, &ob);
+                in_tpl = false;
+                i++;
+                continue;
+            }
+            if (c == '\n') {
+                emit_both_ch('\n', clean, &oc, blank, &ob);
+                i++;
+            } else if (c < 0x80u) {
+                emit_both_ch(' ', clean, &oc, blank, &ob);
+                i++;
+            } else {
+                bool valid = false;
+                size_t step = utf8_step_len(src, len, i, &valid);
+                emit_both_ch(' ', clean, &oc, blank, &ob);
+                i += step;
+            }
+            continue;
+        }
+
+        size_t run_start = i;
+        while (i < len && !fast_stop[src[i]]) {
+            i++;
+        }
+        if (i > run_start) {
+            size_t run_len = i - run_start;
+            memcpy(clean + oc, src + run_start, run_len);
+            memcpy(blank + ob, src + run_start, run_len);
+            oc += run_len;
+            ob += run_len;
+        }
+        if (i >= len) {
+            break;
+        }
+
+        uint8_t ch = src[i];
+        uint8_t nxt = (i + 1u < len) ? src[i + 1u] : 0u;
+
+        /* JS/TS template expression brace tracking */
+        if (lang == CI_LANG_JS && tpl_depth > 0u) {
+            if (ch == '{') {
+                tpl_braces[tpl_depth - 1u]++;
+                emit_both_ch('{', clean, &oc, blank, &ob);
+                i++;
+                continue;
+            }
+            if (ch == '}') {
+                tpl_braces[tpl_depth - 1u]--;
+                emit_both_ch('}', clean, &oc, blank, &ob);
+                i++;
+                if (tpl_braces[tpl_depth - 1u] == 0u) {
+                    tpl_depth--;
+                    in_tpl = true;
+                }
+                continue;
+            }
+        }
+
+        /* Slash line/block comments & JS regex */
+        if (ch == '/' && lang != CI_LANG_RB && lang != CI_LANG_SH && lang != CI_LANG_PY) {
+            if (nxt == '/' && lang != CI_LANG_SQL) {
+                i = skip_line_comment_ci(src, len, i + 2u);
+                continue;
+            }
+            if (nxt == '*') {
+                bool nested = (lang == CI_LANG_RS || lang == CI_LANG_SWIFT);
+                i = scan_block_comment_dual(src, len, i, nested, clean, &oc, blank, &ob);
+                continue;
+            }
+            if (lang == CI_LANG_JS && is_js_regex_allowed(clean, oc)) {
+                size_t j = i + 1u;
+                bool in_cc = false;
+                bool closed = false;
+                while (j < len && src[j] != '\n') {
+                    uint8_t rc = src[j];
+                    if (rc == '\\' && j + 1u < len && src[j + 1u] != '\n') {
+                        j += 2u;
+                        continue;
+                    }
+                    if (rc == '[') {
+                        in_cc = true;
+                    } else if (rc == ']') {
+                        in_cc = false;
+                    } else if (rc == '/' && !in_cc) {
+                        closed = true;
+                        j++;
+                        while (j < len && ascii_is_alpha(src[j])) {
+                            j++;
+                        }
+                        break;
+                    }
+                    j++;
+                }
+                if (closed) {
+                    memcpy(clean + oc, "/re/", 4u);
+                    memcpy(blank + ob, "/re/", 4u);
+                    oc += 4u;
+                    ob += 4u;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        /* SQL -- line comment */
+        if (lang == CI_LANG_SQL && ch == '-' && nxt == '-') {
+            i = skip_line_comment_ci(src, len, i + 2u);
+            continue;
+        }
+
+        /* Hash comments & Swift extended strings */
+        if (ch == '#') {
+            if (lang == CI_LANG_SWIFT) {
+                size_t hashes = 0u;
+                while (i + hashes < len && src[i + hashes] == '#') {
+                    hashes++;
+                }
+                if (i + hashes + 2u < len && src[i + hashes] == '"' &&
+                    src[i + hashes + 1u] == '"' && src[i + hashes + 2u] == '"') {
+                    size_t body = i + hashes + 3u;
+                    size_t p = body;
+                    bool found = false;
+                    while (p + 3u + hashes <= len) {
+                        const uint8_t *qpos = (const uint8_t *)memchr(src + p, '"', len - p);
+                        if (qpos == NULL) {
+                            break;
+                        }
+                        size_t idx = (size_t)(qpos - src);
+                        if (idx + 3u + hashes > len) {
+                            break;
+                        }
+                        if (src[idx + 1u] == '"' && src[idx + 2u] == '"') {
+                            size_t k = 0u;
+                            while (k < hashes && src[idx + 3u + k] == '#') {
+                                k++;
+                            }
+                            if (k == hashes) {
+                                memcpy(clean + oc, "\"\"\"", 3u);
+                                memcpy(blank + ob, "\"\"\"", 3u);
+                                oc += 3u; ob += 3u;
+                                emit_both_blank_nl(src, body, idx, clean, &oc, blank, &ob);
+                                memcpy(clean + oc, "\"\"\"", 3u);
+                                memcpy(blank + ob, "\"\"\"", 3u);
+                                oc += 3u; ob += 3u;
+                                i = idx + 3u + hashes;
+                                found = true;
+                                break;
+                            }
+                        }
+                        p = idx + 1u;
+                    }
+                    if (!found) {
+                        memcpy(clean + oc, "\"\"\"", 3u);
+                        memcpy(blank + ob, "\"\"\"", 3u);
+                        oc += 3u; ob += 3u;
+                        emit_both_blank_nl(src, body, len, clean, &oc, blank, &ob);
+                        i = len;
+                    }
+                    continue;
+                }
+                if (i + hashes < len && src[i + hashes] == '"') {
+                    size_t body = i + hashes + 1u;
+                    size_t p = body;
+                    bool found = false;
+                    while (p + 1u + hashes <= len) {
+                        const uint8_t *qpos = (const uint8_t *)memchr(src + p, '"', len - p);
+                        if (qpos == NULL) {
+                            break;
+                        }
+                        size_t idx = (size_t)(qpos - src);
+                        if (idx + 1u + hashes > len) {
+                            break;
+                        }
+                        size_t k = 0u;
+                        while (k < hashes && src[idx + 1u + k] == '#') {
+                            k++;
+                        }
+                        if (k == hashes) {
+                            emit_both_ch('"', clean, &oc, blank, &ob);
+                            emit_both_blank_nl(src, body, idx, clean, &oc, blank, &ob);
+                            emit_both_ch('"', clean, &oc, blank, &ob);
+                            i = idx + 1u + hashes;
+                            found = true;
+                            break;
+                        }
+                        p = idx + 1u;
+                    }
+                    if (!found) {
+                        emit_both_ch('"', clean, &oc, blank, &ob);
+                        emit_both_blank_nl(src, body, len, clean, &oc, blank, &ob);
+                        i = len;
+                    }
+                    continue;
+                }
+            } else if (lang == CI_LANG_PY || lang == CI_LANG_RB || lang == CI_LANG_HCL) {
+                i = skip_line_comment_ci(src, len, i + 1u);
+                continue;
+            } else if (lang == CI_LANG_PHP && nxt != '[') {
+                i = skip_line_comment_ci(src, len, i + 1u);
+                continue;
+            } else if (lang == CI_LANG_SH && (i == 0u || is_sh_ci_comment_prev(src[i - 1u]))) {
+                i = skip_line_comment_ci(src, len, i + 1u);
+                continue;
+            }
+        }
+
+        /* Ruby =begin ... =end block comment */
+        if (lang == CI_LANG_RB && ch == '=' && match_rb_pod_word(src, len, i, "=begin", 6u)) {
+            const uint8_t *nl_ptr = (const uint8_t *)memchr(src + i, '\n', len - i);
+            if (nl_ptr == NULL) {
+                i = len;
+            } else {
+                emit_both_ch('\n', clean, &oc, blank, &ob);
+                i = (size_t)(nl_ptr - src) + 1u;
+                while (i < len) {
+                    if (match_rb_pod_word(src, len, i, "=end", 4u)) {
+                        i = skip_line_comment_ci(src, len, i + 4u);
+                        break;
+                    }
+                    const uint8_t *nl2 = (const uint8_t *)memchr(src + i, '\n', len - i);
+                    if (nl2 == NULL) {
+                        i = len;
+                    } else {
+                        emit_both_ch('\n', clean, &oc, blank, &ob);
+                        i = (size_t)(nl2 - src) + 1u;
+                    }
+                }
+            }
+            continue;
+        }
+
+        /* Rust / Blood raw strings */
+        if (lang == CI_LANG_RS && (ch == 'r' || ch == 'b' || ch == 'c') &&
+            (nxt == '"' || nxt == '#' || nxt == 'r')) {
+            size_t pref = 0u;
+            size_t hashes = 0u;
+            if (match_rust_raw_string(src, len, i, &pref, &hashes)) {
+                size_t body = i + pref;
+                size_t p = body;
+                bool found = false;
+                while (p + 1u + hashes <= len) {
+                    const uint8_t *qpos = (const uint8_t *)memchr(src + p, '"', len - p);
+                    if (qpos == NULL) {
+                        break;
+                    }
+                    size_t idx = (size_t)(qpos - src);
+                    if (idx + 1u + hashes > len) {
+                        break;
+                    }
+                    size_t k = 0u;
+                    while (k < hashes && src[idx + 1u + k] == '#') {
+                        k++;
+                    }
+                    if (k == hashes) {
+                        emit_both_ch('"', clean, &oc, blank, &ob);
+                        emit_both_blank_nl(src, body, idx, clean, &oc, blank, &ob);
+                        emit_both_ch('"', clean, &oc, blank, &ob);
+                        i = idx + 1u + hashes;
+                        found = true;
+                        break;
+                    }
+                    p = idx + 1u;
+                }
+                if (!found) {
+                    emit_both_ch('"', clean, &oc, blank, &ob);
+                    emit_both_blank_nl(src, body, len, clean, &oc, blank, &ob);
+                    i = len;
+                }
+                continue;
+            }
+        }
+
+        /* C / C++ raw strings R"delim(...)delim" */
+        if (lang == CI_LANG_CPP && (ch == 'R' || ch == 'u' || ch == 'U' || ch == 'L') &&
+            (nxt == '"' || nxt == 'R' || nxt == '8')) {
+            size_t pref = 0u;
+            const uint8_t *d_ptr = NULL;
+            size_t d_len = 0u;
+            if (match_cpp_raw_string(src, len, i, &pref, &d_ptr, &d_len)) {
+                size_t body = i + pref;
+                size_t p = body;
+                bool found = false;
+                while (p + 2u + d_len <= len) {
+                    const uint8_t *rpos = (const uint8_t *)memchr(src + p, ')', len - p);
+                    if (rpos == NULL) {
+                        break;
+                    }
+                    size_t idx = (size_t)(rpos - src);
+                    if (idx + 2u + d_len > len) {
+                        break;
+                    }
+                    if ((d_len == 0u || memcmp(src + idx + 1u, d_ptr, d_len) == 0) &&
+                        src[idx + 1u + d_len] == '"') {
+                        emit_both_ch('"', clean, &oc, blank, &ob);
+                        emit_both_blank_nl(src, body, idx, clean, &oc, blank, &ob);
+                        emit_both_ch('"', clean, &oc, blank, &ob);
+                        i = idx + 2u + d_len;
+                        found = true;
+                        break;
+                    }
+                    p = idx + 1u;
+                }
+                if (!found) {
+                    emit_both_ch('"', clean, &oc, blank, &ob);
+                    emit_both_blank_nl(src, body, len, clean, &oc, blank, &ob);
+                    i = len;
+                }
+                continue;
+            }
+        }
+
+        /* C# verbatim strings @"..." / $@"..." / @$"..." */
+        if (lang == CI_LANG_CS && (ch == '@' || ch == '$')) {
+            size_t q_off = 0u;
+            if (ch == '@' && nxt == '"') {
+                q_off = 1u;
+            } else if (((ch == '@' && nxt == '$') || (ch == '$' && nxt == '@')) &&
+                       i + 2u < len && src[i + 2u] == '"') {
+                q_off = 2u;
+            }
+            if (q_off > 0u) {
+                i = scan_doubled_quote_blank_dual(src, len, i + q_off + 1u, '"',
+                                                  clean, &oc, blank, &ob);
+                continue;
+            }
+        }
+
+        /* Zig multiline string literal \\... */
+        if (lang == CI_LANG_ZIG && ch == '\\' && nxt == '\\') {
+            emit_both_ch('\\', clean, &oc, blank, &ob);
+            emit_both_ch('\\', clean, &oc, blank, &ob);
+            i += 2u;
+            const uint8_t *nl_ptr = (const uint8_t *)memchr(src + i, '\n', len - i);
+            size_t line_end = (nl_ptr == NULL) ? len : (size_t)(nl_ptr - src);
+            size_t slen = line_end - i;
+            if (slen > 0u) {
+                memcpy(clean + oc, src + i, slen);
+                oc += slen;
+                size_t p = i;
+                while (p < line_end) {
+                    if (src[p] < 0x80u) {
+                        blank[ob++] = ' ';
+                        p++;
+                    } else {
+                        bool valid = false;
+                        size_t step = utf8_step_len(src, line_end, p, &valid);
+                        blank[ob++] = ' ';
+                        p += step;
+                    }
+                }
+            }
+            i = line_end;
+            continue;
+        }
+
+        /* Double-quoted strings (including triple-quoted for Py/Swift/Java/Kt/C#) */
+        if (ch == '"') {
+            if ((lang == CI_LANG_PY || lang == CI_LANG_SWIFT || lang == CI_LANG_JK || lang == CI_LANG_CS) &&
+                i + 2u < len && src[i + 1u] == '"' && src[i + 2u] == '"') {
+                bool allow_esc = (lang != CI_LANG_CS);
+                i = scan_triple_blank_dual(src, len, i, '"', allow_esc, clean, &oc, blank, &ob);
+                continue;
+            }
+            bool allow_ml = (lang == CI_LANG_RS);
+            i = scan_quoted_dual(src, len, i, '"', allow_ml, true, clean, &oc, blank, &ob);
+            continue;
+        }
+
+        /* Single-quoted strings / char literals */
+        if (ch == '\'' && lang != CI_LANG_SWIFT) {
+            if (lang == CI_LANG_PY && i + 2u < len && src[i + 1u] == '\'' && src[i + 2u] == '\'') {
+                i = scan_triple_blank_dual(src, len, i, '\'', true, clean, &oc, blank, &ob);
+                continue;
+            }
+            if (lang == CI_LANG_SQL) {
+                i = scan_doubled_quote_blank_dual(src, len, i + 1u, '\'', clean, &oc, blank, &ob);
+                continue;
+            }
+            if (lang == CI_LANG_SH) {
+                i = scan_quoted_dual(src, len, i, '\'', false, false, clean, &oc, blank, &ob);
+                continue;
+            }
+            if (lang == CI_LANG_CPP && is_cpp_digit_separator(src, len, i)) {
+                emit_both_ch('\'', clean, &oc, blank, &ob);
+                i++;
+                continue;
+            }
+            if (lang == CI_LANG_RS && !is_rust_char_literal_start(src, len, i)) {
+                emit_both_ch('\'', clean, &oc, blank, &ob);
+                i++;
+                continue;
+            }
+            i = scan_quoted_dual(src, len, i, '\'', false, true, clean, &oc, blank, &ob);
+            continue;
+        }
+
+        /* Backtick strings */
+        if (ch == '`') {
+            if (lang == CI_LANG_JS) {
+                emit_both_ch('`', clean, &oc, blank, &ob);
+                in_tpl = true;
+                i++;
+                continue;
+            }
+            if (lang == CI_LANG_GO) {
+                emit_both_ch('`', clean, &oc, blank, &ob);
+                size_t body = i + 1u;
+                const uint8_t *end_bt = (const uint8_t *)memchr(src + body, '`', len - body);
+                if (end_bt != NULL) {
+                    size_t idx = (size_t)(end_bt - src);
+                    emit_both_blank_nl(src, body, idx, clean, &oc, blank, &ob);
+                    emit_both_ch('`', clean, &oc, blank, &ob);
+                    i = idx + 1u;
+                } else {
+                    emit_both_blank_nl(src, body, len, clean, &oc, blank, &ob);
+                    i = len;
+                }
+                continue;
+            }
+            if (lang == CI_LANG_JK || lang == CI_LANG_SH || lang == CI_LANG_SQL || lang == CI_LANG_HCL) {
+                i = scan_quoted_dual(src, len, i, '`', true, true, clean, &oc, blank, &ob);
+                continue;
+            }
+            if (lang == CI_LANG_RB) {
+                i = scan_quoted_dual(src, len, i, '`', false, true, clean, &oc, blank, &ob);
+                continue;
+            }
+        }
+
+        emit_both_ch(ch, clean, &oc, blank, &ob);
+        i++;
+    }
+
+    *out_clean_len = oc;
+    *out_blank_len = ob;
 }
 
 /* =========================================================================
@@ -2238,6 +3213,84 @@ static bool byte_buf_reserve(byte_buf *b, size_t need) {
     return true;
 }
 
+static bool byte_buf_append(byte_buf *b, const void *src, size_t n) {
+    if (n == 0u) {
+        return true;
+    }
+    if (n > SIZE_MAX - b->len || !byte_buf_reserve(b, b->len + n)) {
+        return false;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return true;
+}
+
+static bool json_append_escaped_bytes(byte_buf *dst, const uint8_t *buf, size_t len) {
+    static const char HEX[] = "0123456789abcdef";
+    static const uint8_t UFFFD_UTF8[3] = {0xefu, 0xbfu, 0xbdu};
+    /* Worst-case expansion is 6 bytes per input byte (\u00xx) + 2 quotes. */
+    if (len > (SIZE_MAX - 2u) / 6u) {
+        return false;
+    }
+    size_t max_add = len * 6u + 2u;
+    if (max_add > SIZE_MAX - dst->len || !byte_buf_reserve(dst, dst->len + max_add)) {
+        return false;
+    }
+    uint8_t *out = dst->data;
+    size_t o = dst->len;
+    out[o++] = '"';
+    size_t i = 0u;
+    while (i < len) {
+        size_t run_start = i;
+        while (i < len && JSON_SAFE_ASCII[buf[i]]) {
+            i++;
+        }
+        if (i > run_start) {
+            size_t rlen = i - run_start;
+            memcpy(out + o, buf + run_start, rlen);
+            o += rlen;
+        }
+        if (i >= len) {
+            break;
+        }
+        uint8_t c = buf[i];
+        if (c < 0x80u) {
+            out[o++] = '\\';
+            switch (c) {
+                case '"':  out[o++] = '"';  break;
+                case '\\': out[o++] = '\\'; break;
+                case '\b': out[o++] = 'b';  break;
+                case '\f': out[o++] = 'f';  break;
+                case '\n': out[o++] = 'n';  break;
+                case '\r': out[o++] = 'r';  break;
+                case '\t': out[o++] = 't';  break;
+                default:
+                    out[o++] = 'u';
+                    out[o++] = '0';
+                    out[o++] = '0';
+                    out[o++] = (uint8_t)HEX[(c >> 4) & 0x0fu];
+                    out[o++] = (uint8_t)HEX[c & 0x0fu];
+                    break;
+            }
+            i++;
+        } else {
+            bool valid = false;
+            size_t step = utf8_step_len(buf, len, i, &valid);
+            if (valid) {
+                memcpy(out + o, buf + i, step);
+                o += step;
+            } else {
+                memcpy(out + o, UFFFD_UTF8, 3u);
+                o += 3u;
+            }
+            i += step;
+        }
+    }
+    out[o++] = '"';
+    dst->len = o;
+    return true;
+}
+
 static bool read_stream_all(FILE *fp, byte_buf *b) {
     b->len = 0u;
     for (;;) {
@@ -2318,6 +3371,57 @@ static bool read_file_for_literal_search(const char *path, byte_buf *b, bool *sk
     return true;
 }
 
+static bool read_file_for_batch_strip(const char *path, byte_buf *b, size_t max_bytes,
+                                      const char **skip_reason) {
+    *skip_reason = NULL;
+    b->len = 0u;
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        *skip_reason = "io_error";
+        return true;
+    }
+    (void)setvbuf(fp, NULL, _IONBF, 0u);
+
+    for (;;) {
+        size_t remaining_allowed = (max_bytes + 1u) - b->len;
+        size_t to_read = (remaining_allowed < SMORT_CHUNK_SIZE) ? remaining_allowed : SMORT_CHUNK_SIZE;
+        if (!byte_buf_reserve(b, b->len + to_read)) {
+            fclose(fp);
+            return false;
+        }
+        size_t prev_len = b->len;
+        size_t n = fread(b->data + prev_len, 1u, to_read, fp);
+        b->len += n;
+
+        if (n > 0u) {
+            size_t check_len = (b->len > max_bytes) ? (max_bytes - prev_len) : n;
+            if (check_len > 0u && memchr(b->data + prev_len, '\0', check_len) != NULL) {
+                fclose(fp);
+                b->len = 0u;
+                *skip_reason = "binary";
+                return true;
+            }
+        }
+        if (b->len > max_bytes) {
+            fclose(fp);
+            b->len = 0u;
+            *skip_reason = "oversized";
+            return true;
+        }
+        if (n < to_read) {
+            if (ferror(fp)) {
+                fclose(fp);
+                b->len = 0u;
+                *skip_reason = "io_error";
+                return true;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return true;
+}
+
 /* =========================================================================
  * Subcommand entrypoints
  * ========================================================================= */
@@ -2331,7 +3435,7 @@ static int finish_stdout(int rc) {
 }
 
 static int cmd_version(void) {
-    puts("{\"engine\":\"smort-accel\",\"lang\":\"c23\",\"ops\":[\"version\",\"strip-comments\",\"sha256\",\"entropy-scan\",\"bench-scan\",\"literal-search\"]}");
+    puts("{\"engine\":\"smort-accel\",\"lang\":\"c23\",\"ops\":[\"version\",\"strip-comments\",\"sha256\",\"entropy-scan\",\"bench-scan\",\"literal-search\",\"batch-strip\"]}");
     return finish_stdout(0);
 }
 
@@ -2795,6 +3899,178 @@ static int cmd_bench_scan(int argc, char **argv) {
     return finish_stdout(rc);
 }
 
+static int cmd_batch_strip(int argc, char **argv) {
+    size_t max_bytes = SMORT_BATCH_DEFAULT_MAX_BYTES;
+    bool emit_both = false;
+    bool saw_sep = false;
+    int file_start = 2;
+
+    while (file_start < argc) {
+        if (strcmp(argv[file_start], "--") == 0) {
+            saw_sep = true;
+            file_start++;
+            break;
+        }
+        if (strcmp(argv[file_start], "--max-bytes") == 0) {
+            if (file_start + 1 >= argc || !parse_positive_size(argv[file_start + 1], &max_bytes)) {
+                fprintf(stderr, "smort-accel: invalid --max-bytes\n");
+                return 2;
+            }
+            if (max_bytes > SMORT_BATCH_CAP_MAX_BYTES) {
+                max_bytes = SMORT_BATCH_CAP_MAX_BYTES;
+            }
+            file_start += 2;
+        } else if (strcmp(argv[file_start], "--both") == 0) {
+            emit_both = true;
+            file_start++;
+        } else if (argv[file_start][0] == '-' && argv[file_start][1] != '\0') {
+            fprintf(stderr, "smort-accel: unknown batch-strip option '%s'\n", argv[file_start]);
+            return 2;
+        } else {
+            break;
+        }
+    }
+
+    if (!saw_sep && file_start >= argc) {
+        fprintf(stderr, "Usage: smort-accel batch-strip [--max-bytes N] [--both] [--] <file1> [file2 ...]\n");
+        return 2;
+    }
+
+    (void)setvbuf(stdout, NULL, _IOFBF, SMORT_CHUNK_SIZE);
+
+    byte_buf raw = {NULL, 0u, 0u};
+    byte_buf clean_buf = {NULL, 0u, 0u};
+    byte_buf blank_buf = {NULL, 0u, 0u};
+    byte_buf out_line = {NULL, 0u, 0u};
+    int rc = 0;
+
+    for (int f = file_start; f < argc; f++) {
+        const char *path = argv[f];
+        const char *skip_reason = NULL;
+        if (!read_file_for_batch_strip(path, &raw, max_bytes, &skip_reason)) {
+            fprintf(stderr, "smort-accel: out of memory\n");
+            rc = 1;
+            break;
+        }
+        if (skip_reason != NULL) {
+            out_line.len = 0u;
+            const char *tail = emit_both
+                ? ",\"bytes\":0,\"lines\":0,\"sha256\":\"\",\"code\":\"\",\"blank\":\"\"}\n"
+                : ",\"bytes\":0,\"lines\":0,\"sha256\":\"\",\"code\":\"\"}\n";
+            if (!byte_buf_append(&out_line, "{\"file\":", 8u) ||
+                !json_append_escaped_bytes(&out_line, (const uint8_t *)path, strlen(path)) ||
+                !byte_buf_append(&out_line, ",\"ok\":false,\"skipped\":true,\"reason\":", 36u) ||
+                !json_append_escaped_bytes(&out_line, (const uint8_t *)skip_reason, strlen(skip_reason)) ||
+                !byte_buf_append(&out_line, tail, strlen(tail))) {
+                fprintf(stderr, "smort-accel: out of memory\n");
+                rc = 1;
+                break;
+            }
+            if (fwrite(out_line.data, 1u, out_line.len, stdout) != out_line.len) {
+                fprintf(stderr, "smort-accel: write error\n");
+                rc = 1;
+                break;
+            }
+            continue;
+        }
+
+        /* 1. FIPS 180-4 SHA-256 over raw file bytes */
+        sha256_ctx ctx;
+        uint8_t digest[32];
+        sha256_init(&ctx);
+        if (raw.len > 0u) {
+            sha256_update(&ctx, raw.data, raw.len);
+        }
+        if (!sha256_final(&ctx, digest)) {
+            out_line.len = 0u;
+            const char *tail = emit_both
+                ? ",\"ok\":false,\"skipped\":true,\"reason\":\"oversized\",\"bytes\":0,\"lines\":0,\"sha256\":\"\",\"code\":\"\",\"blank\":\"\"}\n"
+                : ",\"ok\":false,\"skipped\":true,\"reason\":\"oversized\",\"bytes\":0,\"lines\":0,\"sha256\":\"\",\"code\":\"\"}\n";
+            if (!byte_buf_append(&out_line, "{\"file\":", 8u) ||
+                !json_append_escaped_bytes(&out_line, (const uint8_t *)path, strlen(path)) ||
+                !byte_buf_append(&out_line, tail, strlen(tail))) {
+                fprintf(stderr, "smort-accel: out of memory\n");
+                rc = 1;
+                break;
+            }
+            if (fwrite(out_line.data, 1u, out_line.len, stdout) != out_line.len) {
+                fprintf(stderr, "smort-accel: write error\n");
+                rc = 1;
+                break;
+            }
+            continue;
+        }
+        char hex[65];
+        digest_to_hex(digest, hex);
+
+        /* 2. Line count from raw bytes (exact parity with bench-scan & Python splitlines on LF/CRLF) */
+        uint64_t nl = (raw.len > 0u) ? count_newlines_memchr(raw.data, raw.len) : 0u;
+        uint64_t file_lines = nl;
+        if (raw.len > 0u && raw.data[raw.len - 1u] != '\n') {
+            file_lines++;
+        }
+
+        /* 3. Language-aware comment stripping preserving exact '\n' line count */
+        size_t clean_len = 0u;
+        size_t blank_len = 0u;
+        if (emit_both) {
+            size_t need = raw.len * 2u + 16u;
+            if (!byte_buf_reserve(&clean_buf, need) || !byte_buf_reserve(&blank_buf, need)) {
+                fprintf(stderr, "smort-accel: out of memory\n");
+                rc = 1;
+                break;
+            }
+            ci_lang_kind lang = classify_ci_lang(path);
+            strip_comments_both_buf(raw.data, raw.len, lang,
+                                    clean_buf.data, &clean_len,
+                                    blank_buf.data, &blank_len);
+        } else if (raw.len > 0u) {
+            if (!byte_buf_reserve(&clean_buf, raw.len)) {
+                fprintf(stderr, "smort-accel: out of memory\n");
+                rc = 1;
+                break;
+            }
+            lang_rules rules = classify_ext(path, true);
+            clean_len = strip_comments_buf(raw.data, raw.len, &rules, clean_buf.data, NULL);
+        }
+
+        char meta_buf[192];
+        int meta_n = snprintf(meta_buf, sizeof(meta_buf),
+                              ",\"ok\":true,\"skipped\":false,\"bytes\":%llu,\"lines\":%llu,\"sha256\":\"%s\",\"code\":",
+                              (unsigned long long)raw.len,
+                              (unsigned long long)file_lines,
+                              hex);
+        if (meta_n < 0 || (size_t)meta_n >= sizeof(meta_buf)) {
+            fprintf(stderr, "smort-accel: internal format error\n");
+            rc = 1;
+            break;
+        }
+        out_line.len = 0u;
+        if (!byte_buf_append(&out_line, "{\"file\":", 8u) ||
+            !json_append_escaped_bytes(&out_line, (const uint8_t *)path, strlen(path)) ||
+            !byte_buf_append(&out_line, meta_buf, (size_t)meta_n) ||
+            !json_append_escaped_bytes(&out_line, clean_buf.data, clean_len) ||
+            (emit_both && (!byte_buf_append(&out_line, ",\"blank\":", 9u) ||
+                           !json_append_escaped_bytes(&out_line, blank_buf.data, blank_len))) ||
+            !byte_buf_append(&out_line, "}\n", 2u)) {
+            fprintf(stderr, "smort-accel: out of memory\n");
+            rc = 1;
+            break;
+        }
+        if (fwrite(out_line.data, 1u, out_line.len, stdout) != out_line.len) {
+            fprintf(stderr, "smort-accel: write error\n");
+            rc = 1;
+            break;
+        }
+    }
+
+    free(raw.data);
+    free(clean_buf.data);
+    free(blank_buf.data);
+    free(out_line.data);
+    return finish_stdout(rc);
+}
+
 static void print_usage(void) {
     fprintf(stderr,
             "Usage: smort-accel <command> [args...]\n"
@@ -2804,7 +4080,8 @@ static void print_usage(void) {
             "  sha256 <file...>        Compute FIPS 180-4 SHA-256 digests\n"
             "  entropy-scan <file...>  Scan for high-entropy secret tokens\n"
             "  bench-scan <file...>    Single-pass SHA-256 + strip + entropy summary\n"
-            "  literal-search ...      Case-insensitive multi-term search with secret redaction\n");
+            "  literal-search ...      Case-insensitive multi-term search with secret redaction\n"
+            "  batch-strip ...         Single-pass SHA-256 + comment-strip NDJSON over files\n");
 }
 
 int main(int argc, char **argv) {
@@ -2830,6 +4107,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "literal-search") == 0) {
         return cmd_literal_search(argc, argv);
+    }
+    if (strcmp(cmd, "batch-strip") == 0) {
+        return cmd_batch_strip(argc, argv);
     }
     fprintf(stderr, "smort-accel: unknown command '%s'\n", cmd);
     print_usage();

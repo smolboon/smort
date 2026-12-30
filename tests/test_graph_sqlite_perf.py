@@ -1193,6 +1193,480 @@ def test_explain_incidents_and_dashboard_healing_graph():
     print("  explain_target incident correlation & 5-tab dashboard healing/graph checks passed!")
 
 
+def test_compute_diff_impact():
+    print("[9/10] Testing compute_diff_impact (2-hop blast radius, tests, cross-artifacts, Tarjan, A1, >500 batching, conn=None, redaction)...")
+    import json
+
+    expected_keys = {
+        "changed_files",
+        "risk_level",
+        "risk_reasons",
+        "constituents",
+        "direct_importers",
+        "transitive_importers",
+        "covering_tests",
+        "adrs",
+        "tasks",
+        "findings",
+        "lessons",
+        "incidents",
+        "articulation_hits",
+        "sensitive_hits",
+    }
+
+    canary = "ghp_" + "AbCdEf9876543210" * 2 + "ZyXw"
+
+    # 1. Full cross-artifact + 2-hop transitive + covering tests (rel='tests', importing direct, test_* naming) + open incident + redaction
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db_path = root / "verify" / "logs" / "impact.db"
+
+        files_src = {
+            "src/core.py": "def core_fn():\n    return 1\n",
+            "src/hop1.py": "from .core import core_fn\ndef hop1_fn():\n    return core_fn()\n",
+            "src/caller1.py": "def caller1_fn():\n    return core_fn()\n",
+            "src/hop2.py": "from .hop1 import hop1_fn\ndef hop2_fn():\n    return hop1_fn()\n",
+            "src/hop3.py": "from .hop2 import hop2_fn\ndef hop3_fn():\n    return hop2_fn()\n",
+            "src/leaf_isolated.py": "def leaf_fn():\n    return 0\n",
+            "tests/test_direct_rel.py": "from src.core import core_fn\ndef test_a(): assert core_fn() == 1\n",
+            "tests/test_hop1_cov.py": "from src.hop1 import hop1_fn\ndef test_b(): assert hop1_fn() == 1\n",
+            "tests/test_core_extra.py": "def test_naming_match(): assert True\n",
+        }
+        code_files = {}
+        corpus_cands = {}
+        for rel, txt in files_src.items():
+            fp = root / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(txt, encoding="utf-8")
+            st = os.lstat(fp)
+            corpus_cands[rel] = (st.st_mtime_ns, st.st_size, "code", 1)
+            syms = []
+            for idx, ln in enumerate(txt.splitlines(), 1):
+                if ln.startswith("def "):
+                    nm = ln[4:].split("(", 1)[0].strip()
+                    syms.append({"name": nm, "kind": "function", "line": idx, "end_line": idx + 1})
+            code_files[rel] = {
+                "lang": "python",
+                "loc": len(txt.splitlines()),
+                "symbols": syms,
+                "calls": [{"name": "core_fn", "line": 2}] if rel == "src/caller1.py" else [],
+            }
+
+        code_edges = [
+            {"source": "src/hop1.py", "target": "src/core.py", "line": 1, "kind": "import", "confidence": "EXTRACTED"},
+            {"source": "src/hop2.py", "target": "src/hop1.py", "line": 1, "kind": "import", "confidence": "EXTRACTED"},
+            {"source": "src/hop3.py", "target": "src/hop2.py", "line": 1, "kind": "import", "confidence": "EXTRACTED"},
+            {"source": "tests/test_direct_rel.py", "target": "src/core.py", "line": 1, "kind": "import", "confidence": "EXTRACTED"},
+            {"source": "tests/test_hop1_cov.py", "target": "src/hop1.py", "line": 1, "kind": "import", "confidence": "EXTRACTED"},
+        ]
+
+        # ADR governing src/core.py & S1.C1 (with secret canary)
+        (root / "docs" / "decisions").mkdir(parents=True)
+        (root / "docs" / "decisions" / "D-001.md").write_text(
+            f"# D-001 Core Invariants {canary}\n\nGoverns `src/core.py` and S1.C1.\n",
+            encoding="utf-8",
+        )
+        # Task touching src/core.py with 1 open P1 finding + 1 closed finding (with secret canary)
+        (root / "tasks").mkdir(parents=True)
+        f_open = json.dumps({"severity": "P1", "status": "open", "path": "src/core.py", "evidence": f"missing check {canary}"})
+        f_closed = json.dumps({"severity": "P0", "status": "closed", "path": "src/core.py", "evidence": "already fixed"})
+        (root / "tasks" / "T-010.md").write_text(
+            "---\n"
+            "id: T-010\n"
+            f"title: Harden core {canary}\n"
+            "status: in-progress\n"
+            "constituents: [S1.C1]\n"
+            "touch_set: [src/core.py]\n"
+            "---\n\n"
+            "## Findings\n"
+            "```jsonl\n"
+            f"{f_open}\n"
+            f"{f_closed}\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        # Lesson linked to src/core.py (with secret canary)
+        (root / "verify" / "lessons").mkdir(parents=True)
+        (root / "verify" / "lessons" / "l.jsonl").write_text(
+            json.dumps({"outcome": "warn", "topic": "core", "files": ["src/core.py"], "note": f"Watch src/core.py {canary}"}) + "\n",
+            encoding="utf-8",
+        )
+        # Open HIGH incident referencing src/core.py (with secret canary)
+        (root / "verify" / "incidents").mkdir(parents=True)
+        (root / "verify" / "incidents" / "INC-20261229-001.md").write_text(
+            "---\n"
+            "id: INC-20261229-001\n"
+            "severity: high\n"
+            "status: open\n"
+            "files: [src/core.py]\n"
+            f"summary: Latency spike in core {canary}\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+        leaves = {
+            "S1.C1": {"Name": "Core", "Source path": "src/core.py", "Status": "working"},
+            "S1.C2": {"Name": "Edge", "Source path": "src/hop1.py", "Status": "working"},
+            "S1.C3": {"Name": "Leaf", "Source path": "src/leaf_isolated.py", "Status": "working"},
+        }
+        G.sync_repo_db(
+            db_path,
+            code_files=code_files,
+            code_edges=code_edges,
+            corpus_candidates=corpus_cands,
+            skipped_files={},
+            decoded_cache=files_src,
+            leaves=leaves,
+            pm_edges=[],
+            feats=[],
+            root_dir=root,
+        )
+
+        conn = G.open_db(db_path, create=False, read_only=True)
+        try:
+            res = G.compute_diff_impact(conn, ["./src/core.py", "src/core.py"], root_dir=root)
+            assert set(res.keys()) == expected_keys, f"Schema mismatch: {set(res.keys()) ^ expected_keys}"
+            assert res["changed_files"] == ["src/core.py"]
+            assert res["direct_importers"] == ["src/caller1.py", "src/hop1.py"], res["direct_importers"]
+            assert res["transitive_importers"] == ["src/hop2.py"], res["transitive_importers"]
+            assert "src/hop3.py" not in res["transitive_importers"]
+            assert res["covering_tests"] == [
+                "tests/test_core_extra.py",
+                "tests/test_direct_rel.py",
+                "tests/test_hop1_cov.py",
+            ], res["covering_tests"]
+            assert res["constituents"] == ["S1.C1", "S1.C2"], res["constituents"]
+            assert [a["id"] for a in res["adrs"]] == ["D-001"], res["adrs"]
+            assert [t["id"] for t in res["tasks"]] == ["T-010"], res["tasks"]
+            assert len(res["findings"]) == 1 and res["findings"][0]["id"].startswith("T-010:"), res["findings"]
+            assert len(res["lessons"]) == 1, res["lessons"]
+            assert [i["id"] for i in res["incidents"]] == ["INC-20261229-001"], res["incidents"]
+            assert res["incidents"][0]["severity"] == "high"
+            assert res["risk_level"] == "HIGH", res
+            assert canary not in json.dumps(res), "Raw secret leaked in compute_diff_impact output!"
+
+            # LOW risk on isolated leaf file with zero incidents/ADRs/findings/importers
+            low_res = G.compute_diff_impact(conn, ["src/leaf_isolated.py"], root_dir=root)
+            assert low_res["risk_level"] == "LOW", low_res
+            assert low_res["risk_reasons"] == []
+            assert low_res["constituents"] == ["S1.C3"]
+
+            # Open P0 incident escalates directly to A1-SENSITIVE
+            (root / "verify" / "incidents" / "INC-20261229-002.md").write_text(
+                "---\n"
+                "id: INC-20261229-002\n"
+                "severity: P0\n"
+                "status: open\n"
+                "files: [src/leaf_isolated.py]\n"
+                f"summary: Critical outage {canary}\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            p0_res = G.compute_diff_impact(conn, ["src/leaf_isolated.py"], root_dir=root)
+            assert p0_res["risk_level"] == "A1-SENSITIVE", p0_res
+            assert canary not in json.dumps(p0_res)
+
+            # conn=None graceful fallback still computes sensitive_hits, incidents, and risk_level
+            none_low = G.compute_diff_impact(None, ["src/non_sensitive_helper.py"], root_dir=root)
+            assert set(none_low.keys()) == expected_keys
+            assert none_low["risk_level"] == "LOW"
+            assert none_low["direct_importers"] == [] and none_low["incidents"] == []
+
+            none_sens = G.compute_diff_impact(None, ["src/auth/oauth_handler.py", "scripts/verify/gate"], root_dir=root)
+            assert none_sens["sensitive_hits"] == ["scripts/verify/gate", "src/auth/oauth_handler.py"], none_sens
+            assert none_sens["risk_level"] == "A1-SENSITIVE"
+
+            none_inc_high = G.compute_diff_impact(None, ["src/core.py"], root_dir=root)
+            assert none_inc_high["risk_level"] == "HIGH" and len(none_inc_high["incidents"]) == 1
+
+            none_inc_p0 = G.compute_diff_impact(None, ["src/leaf_isolated.py"], root_dir=root)
+            assert none_inc_p0["risk_level"] == "A1-SENSITIVE" and len(none_inc_p0["incidents"]) == 1
+        finally:
+            conn.close()
+
+    # 2. Deterministic risk tiers (Tarjan articulation hit, biconnected MEDIUM >=3 direct, HIGH >=10 blast,
+    #    HIGH P0/P1 finding, MEDIUM multi-constituent, MEDIUM ADR, A1-SENSITIVE immutable/sensitive, secret redaction on raw DB labels)
+    c_mem = sqlite3.connect(":memory:")  # intentionally leave row_factory=None to verify row_factory safety!
+    G.ensure_schema(c_mem)
+    # 2a. Tarjan bridge: left -> bridge -> right
+    c_mem.executemany(
+        "INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)",
+        [
+            ("file:src/left.py", "code", "left.py", "src/left.py", 1, "", 0, "{}"),
+            ("file:src/bridge.py", "code", "bridge.py", "src/bridge.py", 1, "", 0, "{}"),
+            ("file:src/right.py", "code", "right.py", "src/right.py", 1, "", 0, "{}"),
+        ],
+    )
+    c_mem.executemany(
+        "INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)",
+        [
+            ("file:src/left.py", "file:src/bridge.py", "imports", "EXACT", 1.0, "src/left.py", 1, "imp"),
+            ("file:src/bridge.py", "file:src/right.py", "imports", "EXACT", 1.0, "src/bridge.py", 1, "imp"),
+        ],
+    )
+    # 2b. Biconnected 4-clique (k0..k3) where k1,k2,k3 all import k0 AND form a triangle -> k0 is NOT an articulation point, has 3 direct importers -> MEDIUM
+    for i in range(4):
+        c_mem.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)", (f"file:src/k{i}.py", "code", f"k{i}.py", f"src/k{i}.py", 1, "", 1, "{}"))
+    for src_i, dst_i in ((1, 0), (2, 0), (3, 0), (1, 2), (2, 3), (3, 1)):
+        c_mem.execute("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)", (f"file:src/k{src_i}.py", f"file:src/k{dst_i}.py", "imports", "EXACT", 1.0, f"src/k{src_i}.py", 1, "imp"))
+    # 2c. Wide blast radius (10 biconnected importers in a cycle + edges to w0 -> w0 not articulation, 10 direct importers -> HIGH)
+    c_mem.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)", ("file:src/w0.py", "code", "w0.py", "src/w0.py", 1, "", 2, "{}"))
+    for i in range(1, 11):
+        c_mem.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)", (f"file:src/w{i}.py", "code", f"w{i}.py", f"src/w{i}.py", 1, "", 2, "{}"))
+        c_mem.execute("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)", (f"file:src/w{i}.py", "file:src/w0.py", "imports", "EXACT", 1.0, f"src/w{i}.py", 1, "imp"))
+        nxt = 1 if i == 10 else i + 1
+        c_mem.execute("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)", (f"file:src/w{i}.py", f"file:src/w{nxt}.py", "imports", "EXACT", 1.0, f"src/w{i}.py", 2, "imp"))
+    # 2d. Raw DB secret redaction + open P1 finding on non-articulation node
+    c_mem.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)", ("file:src/fnode.py", "code", "fnode.py", "src/fnode.py", 1, "", 3, "{}"))
+    c_mem.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)", ("finding:T-99:1", "finding", f"[P1] T-99: leaked {canary}", "tasks/T-99.md", 1, "open", -1, '{"severity":"P1"}'))
+    c_mem.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)", ("adr:D-099", "adr", f"D-099 Secret {canary}", "docs/decisions/D-099.md", 1, "accepted", -1, "{}"))
+    c_mem.execute("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)", ("finding:T-99:1", "file:src/fnode.py", "finding_on", "EXACT", 1.0, "tasks/T-99.md", 1, "f"))
+    c_mem.execute("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)", ("adr:D-099", "file:src/fnode.py", "governs", "EXACT", 1.0, "docs/decisions/D-099.md", 1, "a"))
+    # 2e. ADR-only leaf -> MEDIUM
+    c_mem.execute("INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)", ("file:src/adr_leaf.py", "code", "adr_leaf.py", "src/adr_leaf.py", 1, "", 4, "{}"))
+    c_mem.execute("INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)", ("adr:D-099", "file:src/adr_leaf.py", "governs", "EXACT", 1.0, "docs/decisions/D-099.md", 1, "a"))
+    c_mem.commit()
+
+    with tempfile.TemporaryDirectory() as empty_tmp:
+        eroot = Path(empty_tmp)
+        r_bridge = G.compute_diff_impact(c_mem, ["src/bridge.py"], root_dir=eroot)
+        assert r_bridge["articulation_hits"] == ["src/bridge.py"] and r_bridge["risk_level"] == "HIGH", r_bridge
+        r_left = G.compute_diff_impact(c_mem, ["src/left.py"], root_dir=eroot)
+        assert r_left["articulation_hits"] == [] and r_left["risk_level"] == "LOW", r_left
+
+        r_med3 = G.compute_diff_impact(c_mem, ["src/k0.py"], root_dir=eroot)
+        assert r_med3["articulation_hits"] == [] and len(r_med3["direct_importers"]) == 3 and r_med3["risk_level"] == "MEDIUM", r_med3
+
+        r_wide = G.compute_diff_impact(c_mem, ["src/w0.py"], root_dir=eroot)
+        assert r_wide["articulation_hits"] == [] and len(r_wide["direct_importers"]) == 10 and r_wide["risk_level"] == "HIGH", r_wide
+
+        r_fnd = G.compute_diff_impact(c_mem, ["src/fnode.py"], root_dir=eroot)
+        assert r_fnd["risk_level"] == "HIGH" and canary not in json.dumps(r_fnd) and "[redacted]" in r_fnd["findings"][0]["label"], r_fnd
+
+        r_adr = G.compute_diff_impact(c_mem, ["src/adr_leaf.py"], root_dir=eroot)
+        assert r_adr["risk_level"] == "MEDIUM" and [a["id"] for a in r_adr["adrs"]] == ["D-099"], r_adr
+
+        r_a1 = G.compute_diff_impact(c_mem, ["src/billing/invoice.py", "AGENTS.md", ".github/workflows/ci.yml"], root_dir=eroot)
+        assert r_a1["sensitive_hits"] == [".github/workflows/ci.yml", "AGENTS.md", "src/billing/invoice.py"], r_a1
+        assert r_a1["risk_level"] == "A1-SENSITIVE"
+    c_mem.close()
+
+    # 3. >500 changed files chunking safety (must never hit SQLITE_MAX_VARIABLE_NUMBER=999!)
+    c_big = sqlite3.connect(":memory:")
+    c_big.row_factory = sqlite3.Row
+    G.ensure_schema(c_big)
+    n_files = 560
+    c_big.executemany(
+        "INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)",
+        [(f"file:src/m{i:04d}.py", "code", f"m{i:04d}.py", f"src/m{i:04d}.py", 1, "", 0, '{"constituent":"S1.C1"}') for i in range(n_files)]
+        + [("file:src/downstream_extra.py", "code", "downstream_extra.py", "src/downstream_extra.py", 1, "", 0, "{}")]
+        + [("file:src/downstream_hop2.py", "code", "downstream_hop2.py", "src/downstream_hop2.py", 1, "", 0, "{}")]
+        + [("adr:D-500", "adr", "D-500 Scale", "docs/decisions/D-500.md", 1, "accepted", -1, "{}")],
+    )
+    c_big.executemany(
+        "INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)",
+        [
+            ("file:src/downstream_extra.py", "file:src/m0550.py", "imports", "EXACT", 1.0, "src/downstream_extra.py", 1, "imp"),
+            ("file:src/downstream_hop2.py", "file:src/downstream_extra.py", "imports", "EXACT", 1.0, "src/downstream_hop2.py", 1, "imp"),
+            ("adr:D-500", "file:src/m0555.py", "governs", "EXACT", 1.0, "docs/decisions/D-500.md", 1, "gov"),
+        ],
+    )
+    c_big.commit()
+    with tempfile.TemporaryDirectory() as empty_tmp2:
+        t0 = time.perf_counter()
+        big_res = G.compute_diff_impact(c_big, [f"src/m{i:04d}.py" for i in range(n_files)], root_dir=Path(empty_tmp2))
+        big_ms = (time.perf_counter() - t0) * 1000.0
+    c_big.close()
+    assert len(big_res["changed_files"]) == n_files
+    assert big_res["direct_importers"] == ["src/downstream_extra.py"]
+    assert big_res["transitive_importers"] == ["src/downstream_hop2.py"]
+    assert [a["id"] for a in big_res["adrs"]] == ["D-500"]
+    print(f"  compute_diff_impact checks passed! (560-file chunked diff: {big_ms:.2f} ms)")
+
+
+def test_viz_theme_toggle_and_blast_radius_ux():
+    print("[10/10] Testing _smort_viz Dark/Light theme toggle, directional arrowheads, blast-radius UX & node --check...")
+    import json
+    import re
+    import shutil
+    import subprocess
+    import _smort_viz as V
+
+    c_viz = sqlite3.connect(":memory:")
+    c_viz.row_factory = sqlite3.Row
+    G.ensure_schema(c_viz)
+    canary = "ghp_" + "FeedFace12345678" * 2 + "9999"
+    c_viz.executemany(
+        "INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?)",
+        [
+            ("file:src/api.py", "code", "api.py", "src/api.py", 1, "", 0, '{"constituent":"S1.C1","loc":30}'),
+            ("file:src/service.py", "code", "service.py", "src/service.py", 1, "", 0, '{"constituent":"S1.C1","loc":45}'),
+            ("file:src/db.py", "code", "db.py", "src/db.py", 1, "", 0, '{"constituent":"S1.C2","loc":60}'),
+            ("file:src/util.py", "code", "util.py", "src/util.py", 1, "", 1, '{"constituent":"S1.C2","loc":15}'),
+            ("file:src/helper.py", "code", "helper.py", "src/helper.py", 1, "", 1, '{"constituent":"S1.C2","loc":10}'),
+        ],
+    )
+    c_viz.executemany(
+        "INSERT INTO edges VALUES(?,?,?,?,?,?,?,?)",
+        [
+            ("file:src/api.py", "file:src/service.py", "imports", "EXACT", 1.0, "src/api.py", 1, "imp"),
+            ("file:src/service.py", "file:src/db.py", "imports", "EXACT", 1.0, "src/service.py", 1, "imp"),
+            ("file:src/util.py", "file:src/helper.py", "imports", "EXACT", 1.0, "src/util.py", 1, "imp"),
+        ],
+    )
+    c_viz.commit()
+
+    app_data = {
+        "constituents": {
+            "S1.C1": {"name": "API & Service", "truth_badge": "WORKING", "reason": f"verified ok {canary}"},
+            "S1.C2": {"name": "Storage </script><img onerror=1>", "truth_badge": "STALE", "reason": "needs re-verify"},
+        },
+        "summary": {"working": 1, "stale": 1, "constituents_total": 2},
+    }
+    evil_title = f"Codebase Explorer {canary} </title></script><script>alert(9)</script>"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        html_exp = V.render_offline_html_explorer(c_viz, title=evil_title, appendix_data=app_data)
+        html_dash = V.render_unified_dashboard(c_viz, title=evil_title, appendix_data=app_data, root_dir=Path(tmp))
+    c_viz.close()
+
+    node_bin = shutil.which("node")
+    for name, html_doc, json_id, insp_id in (
+        ("explorer", html_exp, "smort-graph-data", "inspector"),
+        ("dashboard", html_dash, "smort-dash-data", "ginsp"),
+    ):
+        # CSP, zero-CDN, XSS & secret redaction preserved
+        assert "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" in html_doc
+        assert "http://" not in html_doc and "https://" not in html_doc
+        assert "eval(" not in html_doc and "new Function" not in html_doc
+        assert canary not in html_doc, f"Secret leaked in {name} HTML!"
+        assert "<script>alert(9)</script>" not in html_doc
+        assert "</script><img onerror=1>" not in html_doc
+        assert "\x00" not in html_doc, f"Raw NUL byte in {name} HTML!"
+
+        # Theme toggle + directional blast-radius highlight + clickable inspector links
+        assert 'id="theme-btn"' in html_doc, f"Missing #theme-btn in {name}"
+        assert '[data-theme="light"]' in html_doc, f"Missing light theme CSS variables in {name}"
+        assert "prefers-color-scheme: light" in html_doc, f"Missing prefers-color-scheme detection in {name}"
+        assert "#f59e0b" in html_doc and "#38bdf8" in html_doc, f"Missing amber/cyan blast colors in {name}"
+        assert "drawArrow" in html_doc, f"Missing directional arrowhead renderer in {name}"
+        assert "Upstream Imports" in html_doc and "Downstream Blast Radius" in html_doc, f"Missing blast sections in {name}"
+        assert "focusNode" in html_doc and "data-node" in html_doc, f"Missing clickable neighbor navigation in {name}"
+
+        m_json = re.search(rf'<script type="application/json" id="{json_id}">(.*?)</script>', html_doc, re.S)
+        assert m_json is not None, f"Missing JSON payload in {name}"
+        parsed = json.loads(m_json.group(1))
+        assert len(parsed["nodes"]) == 5 and len(parsed["edges"]) == 3
+
+        scripts = re.findall(r"<script>(.*?)</script>", html_doc, re.S)
+        assert len(scripts) == 1, f"Expected exactly 1 inline <script> in {name}"
+        js_src = scripts[0]
+
+        if node_bin:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True) as tf:
+                tf.write(js_src)
+                tf.flush()
+                chk = subprocess.run([node_bin, "--check", tf.name], capture_output=True, text=True)
+                assert chk.returncode == 0, f"node --check failed for {name}:\n{chk.stderr}"
+
+            # Runtime DOM + Canvas2D harness verifying theme toggle, arrowheads, dimming, and clickable neighbor focus
+            harness = (
+                "const jsonPayload = " + json.dumps(m_json.group(1)) + ";\n"
+                "const jsonId = " + json.dumps(json_id) + ";\n"
+                "const inspId = " + json.dumps(insp_id) + ";\n"
+                """
+                const draws = [];
+                const strokes = [];
+                const fills = [];
+                const attrs = {};
+                function mkEl(id) {
+                  const listeners = {};
+                  const el = {
+                    id, value: '', textContent: '', innerHTML: '', dataset: {},
+                    width: 800, height: 600,
+                    classList: { _s: new Set(id === 'p-graph' ? ['active'] : []), toggle(c, v){ if(v) this._s.add(c); else this._s.delete(c); }, contains(c){ return this._s.has(c); } },
+                    setAttribute(k, v) { attrs[id + ':' + k] = String(v); },
+                    removeAttribute(k) { delete attrs[id + ':' + k]; },
+                    getAttribute(k) { return attrs[id + ':' + k] ?? null; },
+                    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+                    dispatch(ev, obj) { for (const fn of (listeners[ev] || [])) fn(obj || {}); },
+                    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+                    parentElement: { getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; } },
+                    getContext() {
+                      return {
+                        _fillStyle: '', _strokeStyle: '', lineWidth: 1, font: '', textAlign: 'start', globalAlpha: 1,
+                        set fillStyle(v) { this._fillStyle = v; },
+                        get fillStyle() { return this._fillStyle; },
+                        set strokeStyle(v) { this._strokeStyle = v; },
+                        get strokeStyle() { return this._strokeStyle; },
+                        setTransform() {}, clearRect() {}, save() {}, restore() {}, translate() {}, scale() {},
+                        beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, arc() {}, fillText() {},
+                        fillRect() { draws.push(this._fillStyle); },
+                        stroke() { strokes.push(this._strokeStyle); },
+                        fill() { fills.push(this._fillStyle); },
+                      };
+                    },
+                  };
+                  return el;
+                }
+                const els = Object.create(null);
+                const getEl = id => (els[id] || (els[id] = mkEl(id)));
+                getEl(jsonId).textContent = jsonPayload;
+                global.document = {
+                  documentElement: mkEl('html'),
+                  getElementById: getEl,
+                  querySelectorAll() { return []; },
+                };
+                global.window = {
+                  devicePixelRatio: 1,
+                  matchMedia: () => ({ matches: true }),
+                  addEventListener() {},
+                };
+                """
+                + js_src
+                + """
+                // 1. Respects prefers-color-scheme: light initially, toggles to dark and back
+                if (attrs['html:data-theme'] !== 'light') throw new Error('Expected initial light theme');
+                if (getEl('theme-btn').textContent !== 'Dark') throw new Error('Expected theme-btn text Dark');
+                if (getEl('tabs') && getEl('tabs').dispatch) {
+                  getEl('tabs').dispatch('click', { target: { closest: () => ({ dataset: { t: 'graph' } }) } });
+                }
+                draws.length = 0;
+                getEl('theme-btn').dispatch('click');
+                if ('html:data-theme' in attrs) throw new Error('Expected dark theme after toggle');
+                if (!draws.includes('#0b1220')) throw new Error('Expected dark canvas redraw bg #0b1220, got ' + JSON.stringify(draws));
+                draws.length = 0;
+                getEl('theme-btn').dispatch('click');
+                if (attrs['html:data-theme'] !== 'light') throw new Error('Expected light theme after second toggle');
+                if (!draws.includes('#f1f5f9')) throw new Error('Expected light canvas redraw bg #f1f5f9, got ' + JSON.stringify(draws));
+
+                // 2. Focus src/service.py via inspector link delegation -> checks amber upstream & cyan downstream arrowheads + inspector HTML
+                strokes.length = 0; fills.length = 0;
+                getEl(inspId).dispatch('click', { target: { closest: () => ({ dataset: { node: 'src/service.py' } }) } });
+                const h1 = getEl(inspId).innerHTML;
+                if (!h1.includes('Upstream Imports (1)') || !h1.includes('src/db.py')) throw new Error('Missing Upstream Imports for service.py: ' + h1);
+                if (!h1.includes('Downstream Blast Radius (1)') || !h1.includes('src/api.py')) throw new Error('Missing Downstream Blast Radius for service.py: ' + h1);
+                if (!strokes.includes('#f59e0b') || !fills.includes('#f59e0b')) throw new Error('Expected amber #f59e0b upstream arrow');
+                if (!strokes.includes('#38bdf8') || !fills.includes('#38bdf8')) throw new Error('Expected cyan #38bdf8 downstream arrow');
+                if (!strokes.some(s => String(s).includes('0.09'))) throw new Error('Expected dimmed unrelated edges in light theme: ' + JSON.stringify(strokes));
+
+                // 3. Click neighbor src/db.py -> selects & updates inspector to src/db.py
+                getEl(inspId).dispatch('click', { target: { closest: () => ({ dataset: { node: 'src/db.py' } }) } });
+                const h2 = getEl(inspId).innerHTML;
+                if (!h2.includes('Upstream Imports (0)') || !h2.includes('Downstream Blast Radius (1)') || !h2.includes('src/service.py')) {
+                  throw new Error('Neighbor click navigation failed for src/db.py: ' + h2);
+                }
+                """
+            )
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True) as hf:
+                hf.write(harness)
+                hf.flush()
+                run_res = subprocess.run([node_bin, hf.name], capture_output=True, text=True)
+                assert run_res.returncode == 0, f"Node runtime UX test failed for {name}:\n{run_res.stderr}"
+
+    print(f"  _smort_viz theme toggle & directional blast-radius checks passed! (node verified={bool(node_bin)})")
+
+
 def main() -> int:
     test_500_file_sync_queries_and_incremental()
     test_warm_db_handle()
@@ -1202,6 +1676,8 @@ def main() -> int:
     test_static_invariants()
     test_audit_graph_fts_security_and_viz_regressions()
     test_explain_incidents_and_dashboard_healing_graph()
+    test_compute_diff_impact()
+    test_viz_theme_toggle_and_blast_radius_ux()
     print("ALL TESTS PASSED!")
     return 0
 

@@ -508,14 +508,18 @@ def test_bench_cli() -> None:
         assert r_txt.returncode == 0, r_txt.stderr
         assert "Measured on:" in r_txt.stdout and "Accelerators:" in r_txt.stdout, r_txt.stdout
 
-        # 4. Optional verify/logs/smort-accel version probe
+        # 4. Optional verify/logs/smort-accel version probe (+ batch-strip capability & timing probe)
         fake_accel = work / "verify" / "logs" / "smort-accel"
         fake_accel.parent.mkdir(parents=True, exist_ok=True)
         fake_accel.write_text(
             "#!/usr/bin/env python3\n"
             "import json, sys\n"
             "if len(sys.argv) > 1 and sys.argv[1] == 'version':\n"
-            "    print(json.dumps({'engine': 'smort-accel', 'lang': 'c23', 'ops': ['version', 'sha256']}))\n"
+            "    print(json.dumps({'engine': 'smort-accel', 'lang': 'c23', 'ops': ['version', 'sha256', 'batch-strip']}))\n"
+            "    sys.exit(0)\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'batch-strip':\n"
+            "    files = [a for a in sys.argv[2:] if a != '--']\n"
+            "    print(json.dumps({'files': len(files)}))\n"
             "    sys.exit(0)\n"
             "sys.exit(2)\n",
             encoding="utf-8",
@@ -526,6 +530,9 @@ def test_bench_cli() -> None:
         ac_info = json.loads(r_ac.stdout)["accelerators"]["smort_accel"]
         assert ac_info["available"] is True and ac_info["source"] == "verify/logs/smort-accel", ac_info
         assert ac_info["version_probe"]["ok"] is True and ac_info["version_probe"]["data"]["engine"] == "smort-accel", ac_info
+        assert ac_info["batch_strip_available"] is True, ac_info
+        assert ac_info["batch_strip_probe"]["supported"] is True and ac_info["batch_strip_probe"]["ok"] is True, ac_info
+        assert ac_info["batch_strip_probe"]["files"] >= 1 and ac_info["batch_strip_probe"]["elapsed_ms"] >= 0, ac_info
 
         # 5. Usage error handling
         assert _run(["scripts/verify/smort", "bench", "--iterations", "0"], work).returncode == 2
@@ -931,6 +938,302 @@ def test_mcp_explain_surfaces_open_incidents_and_schema_budget() -> None:
         assert canary not in txt and "[redacted]" in txt, txt
 
 
+def test_status_cli_fleet_cockpit_and_redaction() -> None:
+    """Verify smort status (--offline, --json, --compact, text), lazy imports, task branches, parked/dev_ahead, worktrees, open INC next_cmd, and secret redaction."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+
+        # --help lists status and impact
+        r_help = _run(["scripts/verify/smort", "--help"], work)
+        assert r_help.returncode == 0 and "status" in r_help.stdout and "impact" in r_help.stdout, r_help.stdout
+
+        # Lazy import check: smort status must NOT load _smort_graph or _smort_viz
+        probe_code = (
+            "import contextlib, io, json, runpy, sys\n"
+            "sys.argv = ['scripts/verify/smort', 'status', '--offline', '--compact']\n"
+            "buf_out, buf_err = io.StringIO(), io.StringIO()\n"
+            "rc = 0\n"
+            "with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):\n"
+            "    try:\n"
+            "        runpy.run_path('scripts/verify/smort', run_name='__main__')\n"
+            "    except SystemExit as e:\n"
+            "        rc = 0 if e.code is None else int(e.code)\n"
+            "print(json.dumps({'rc': rc, 'has_graph': '_smort_graph' in sys.modules, 'has_viz': '_smort_viz' in sys.modules}))\n"
+        )
+        r_lazy = _run([sys.executable, "-B", "-c", probe_code], work)
+        assert r_lazy.returncode == 0, r_lazy.stderr
+        d_lazy = json.loads(r_lazy.stdout)
+        assert d_lazy["rc"] == 0 and not d_lazy["has_graph"] and not d_lazy["has_viz"], d_lazy
+
+        # 1. Clean repo on main with ready T-001 -> recommends smort claim --lane solo, strictly read-only
+        status_before = _run(["git", "status", "--porcelain"], work, check=True).stdout
+        r_j = _run(["scripts/verify/smort", "status", "--offline", "--json"], work)
+        assert r_j.returncode == 0, r_j.stderr
+        st = json.loads(r_j.stdout)
+        assert st["read_only"] is True
+        assert st["repo"]["branch"] == "main" and st["repo"]["clean"] is True and st["repo"]["dirty_files"] == 0
+        assert st["repo"]["worktrees"] == 1 and st["repo"]["linked_worktrees"] == 0
+        assert st["fleet"]["tasks"]["ready"] == 1 and st["fleet"]["tasks"]["in_progress"] == 0
+        assert st["fleet"]["tasks"]["awaiting_slot"] == 0
+        assert "smort claim --lane solo" in st["next_cmd"], st
+        assert _run(["git", "status", "--porcelain"], work, check=True).stdout == status_before
+        assert not (work / "verify" / "logs" / "code-index.db").exists(), "smort status must stay strictly read-only!"
+
+        # Compact & text outputs
+        r_cmp = _run(["scripts/verify/smort", "status", "--offline", "--compact"], work)
+        assert r_cmp.returncode == 0
+        for tok in ("@status ", "@fleet ", "@appendix ", "@heal ", "@next "):
+            assert tok in r_cmp.stdout, (tok, r_cmp.stdout)
+        r_txt = _run(["scripts/verify/smort", "status", "--offline"], work)
+        assert r_txt.returncode == 0 and "smort status" in r_txt.stdout and "Next:" in r_txt.stdout, r_txt.stdout
+
+        # 2. Add smort/dev M0 commit ahead of main, parked ref, linked worktree, and active smort/T-001 with dirty file
+        _run(["git", "checkout", "-b", "smort/dev"], work, check=True)
+        (work / "docs" / "M0_NOTE.md").write_text("# M0 staged note\n", encoding="utf-8")
+        _run(["git", "add", "docs/M0_NOTE.md"], work, check=True)
+        _run(["git", "commit", "-m", "chore: stage M0 commit on smort/dev"], work, check=True)
+        _run(["git", "checkout", "main"], work, check=True)
+
+        head_sha = _run(["git", "rev-parse", "HEAD"], work, check=True).stdout.strip()
+        _run(["git", "update-ref", "refs/smort/parked/T-001-wip", head_sha], work, check=True)
+
+        wt_dir = Path(td) / "wt_linked"
+        _run(["git", "worktree", "add", "-b", "smort/T-002", str(wt_dir), "main"], work, check=True)
+        try:
+            _run(["git", "checkout", "-b", "smort/T-001"], work, check=True)
+            (work / "src" / "auth" / "core.py").write_text(
+                (work / "src" / "auth" / "core.py").read_text(encoding="utf-8") + "\n# dirty edit\n",
+                encoding="utf-8",
+            )
+            r_tb = _run(["scripts/verify/smort", "status", "--offline", "--json"], work)
+            assert r_tb.returncode == 0, r_tb.stderr
+            st_tb = json.loads(r_tb.stdout)
+            assert st_tb["repo"]["branch"] == "smort/T-001" and st_tb["repo"]["dirty_files"] == 1
+            assert st_tb["repo"]["worktrees"] == 2 and st_tb["repo"]["linked_worktrees"] == 1
+            assert "smort/T-001" in st_tb["fleet"]["active_task_branches"]
+            assert "smort/T-002" in st_tb["fleet"]["active_task_branches"]
+            assert st_tb["fleet"]["parked_count"] == 1 and st_tb["fleet"]["dev_ahead"] == 1
+            assert "smort gate --fast" in st_tb["next_cmd"] and "T-001" in st_tb["next_cmd"], st_tb
+            _run(["git", "checkout", "--", "src/auth/core.py"], work, check=True)
+            _run(["git", "checkout", "main"], work, check=True)
+        finally:
+            _run(["git", "worktree", "remove", "--force", str(wt_dir)], work)
+
+        # 3. Awaiting-slot task on main recommends smort brief
+        t1 = work / "tasks" / "T-001.md"
+        t1_orig = t1.read_text(encoding="utf-8")
+        t1.write_text(t1_orig.replace("status: ready", "status: awaiting-slot"), encoding="utf-8")
+        _run(["git", "add", "tasks/T-001.md"], work, check=True)
+        _run(["git", "commit", "-m", "chore: T-001 awaiting slot"], work, check=True)
+        r_aw = _run(["scripts/verify/smort", "status", "--base", "main", "--offline", "--json"], work)
+        assert r_aw.returncode == 0, r_aw.stderr
+        st_aw = json.loads(r_aw.stdout)
+        assert st_aw["fleet"]["tasks"]["awaiting_slot"] == 1 and "smort brief" in st_aw["next_cmd"], st_aw
+
+        # 4. Open incident takes highest priority -> recommends smort prod-heal status & redacts secrets across all formats!
+        canary = "ghp_11223344556677889900aabbccddeeff1122"
+        inc_dir = work / "verify" / "incidents"
+        inc_dir.mkdir(parents=True, exist_ok=True)
+        (inc_dir / f"INC-20261229-{canary}.md").write_text(
+            f"---\nid: INC-20261229-aabbccdd\nstatus: open\nsummary: Prod 500 {canary}\n---\n",
+            encoding="utf-8",
+        )
+        _run(["git", "checkout", "-b", f"feat/{canary}"], work, check=True)
+        for fmt_flag in ("--json", "--compact", ""):
+            cmd = ["scripts/verify/smort", "status", "--offline"] + ([fmt_flag] if fmt_flag else [])
+            r_inc = _run(cmd, work)
+            assert r_inc.returncode == 0, r_inc.stderr
+            assert canary not in r_inc.stdout, f"Canary leaked in status {fmt_flag}:\n{r_inc.stdout}"
+            assert "[redacted]" in r_inc.stdout, (fmt_flag, r_inc.stdout)
+            if fmt_flag == "--json":
+                st_inc = json.loads(r_inc.stdout)
+                assert st_inc["healing"]["open_incidents_count"] == 1
+                assert any("[redacted]" in p for p in st_inc["healing"]["open_incidents"]), st_inc["healing"]
+                assert "smort prod-heal status" in st_inc["next_cmd"], st_inc
+        _run(["git", "checkout", "main"], work, check=True)
+
+        # Usage errors
+        assert _run(["scripts/verify/smort", "status", "--bogus"], work).returncode == 2
+        assert _run(["scripts/verify/smort", "status", "--base", "nonexistent_ref_xyz"], work).returncode == 2
+
+
+def test_impact_cli_with_without_db_and_redaction() -> None:
+    """Verify smort impact works with and without SQLite DB, resolves --files and git diffs, and redacts secrets."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+        pm_p = work / "PROJECT-MAP.md"
+        pm_p.write_text(
+            pm_p.read_text(encoding="utf-8").replace("<!-- PROJECT-MAP:ROOTS: src -->", "<!-- PROJECT-MAP:ROOTS: src, tests -->"),
+            encoding="utf-8",
+        )
+        (work / "docs" / "decisions").mkdir(parents=True, exist_ok=True)
+        (work / "docs" / "decisions" / "D-001-jwt.md").write_text(
+            "# D-001: JWT contract\n\nStatus: accepted\n\nGoverns S1.C1 and `src/auth/core.py`.\n",
+            encoding="utf-8",
+        )
+        _run(["git", "add", "-A"], work, check=True)
+        _run(["git", "commit", "-m", "chore: add ADR D-001"], work, check=True)
+
+        canary = "ghp_fedcba9876543210fedcba9876543210abcd"
+        inc_dir = work / "verify" / "incidents"
+        inc_dir.mkdir(parents=True, exist_ok=True)
+        (inc_dir / "INC-20261229-impact01.md").write_text(
+            "---\n"
+            "id: INC-20261229-impact01\n"
+            "severity: high\n"
+            "status: open\n"
+            "files: [src/auth/core.py]\n"
+            f"summary: Auth regression token={canary}\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+        # 1. --no-rebuild without SQLite DB works cleanly and never creates DB
+        r_nodb = _run(["scripts/verify/smort", "impact", "--no-rebuild", "--files", "src/auth/core.py", "--json"], work)
+        assert r_nodb.returncode == 0, r_nodb.stderr
+        assert not (work / "verify" / "logs" / "code-index.db").exists(), "--no-rebuild must not create DB!"
+        j_nodb = json.loads(r_nodb.stdout)
+        assert j_nodb["db_available"] is False and j_nodb["changed_files"] == ["src/auth/core.py"]
+        assert "src/auth/core.py" in j_nodb["sensitive_hits"]
+        assert j_nodb["risk_level"] in ("A1-SENSITIVE", "HIGH", "CRITICAL"), j_nodb
+        assert canary not in r_nodb.stdout and "[redacted]" in r_nodb.stdout
+
+        # 2. Full impact with SQLite DB (auto-builds when --no-rebuild omitted)
+        r_db = _run(["scripts/verify/smort", "impact", "--files", "src/auth/core.py", "--json"], work)
+        assert r_db.returncode == 0, r_db.stderr
+        j_db = json.loads(r_db.stdout)
+        for req_k in (
+            "changed_files", "risk_level", "risk_reasons", "constituents",
+            "direct_importers", "transitive_importers", "covering_tests",
+            "adrs", "tasks", "findings", "lessons", "incidents",
+            "articulation_hits", "sensitive_hits",
+        ):
+            assert req_k in j_db, (req_k, j_db)
+        assert j_db["db_available"] is True
+        assert "S1.C1" in j_db["constituents"], j_db
+        assert "src/api/routes.py" in j_db["direct_importers"], j_db
+        assert any("test_auth.py" in str(t) for t in j_db["covering_tests"]), j_db
+        assert len(j_db["incidents"]) >= 1
+        assert canary not in r_db.stdout and "[redacted]" in r_db.stdout
+
+        # 3. Compact & human-readable output + automatic working-tree diff detection (no --files)
+        (work / "src" / "auth" / "core.py").write_text(
+            (work / "src" / "auth" / "core.py").read_text(encoding="utf-8") + "\n# working tree change\n",
+            encoding="utf-8",
+        )
+        r_cmp = _run(["scripts/verify/smort", "impact", "--no-rebuild", "--compact"], work)
+        assert r_cmp.returncode == 0, r_cmp.stderr
+        assert "@impact risk=" in r_cmp.stdout and "src/auth/core.py" in r_cmp.stdout, r_cmp.stdout
+        assert canary not in r_cmp.stdout
+
+        r_txt = _run(["scripts/verify/smort", "impact", "--no-rebuild"], work)
+        assert r_txt.returncode == 0 and "smort impact" in r_txt.stdout and "src/auth/core.py" in r_txt.stdout, r_txt.stdout
+        assert canary not in r_txt.stdout
+
+        # 4. Usage errors
+        assert _run(["scripts/verify/smort", "impact", "--unknown-flag"], work).returncode == 2
+        assert _run(["scripts/verify/smort", "impact", "--base", "no_such_ref_999"], work).returncode == 2
+
+
+def test_install_hooks_multi_harness_and_write_mcp() -> None:
+    """Verify install-hooks --agents --target (all|claude|cursor|gemini|codex|vscode) & --write-mcp merge/schema/safety guards."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        work.mkdir()
+        _setup_temp_repo(work)
+
+        # 1. Per-target stdout output checks (zero PreToolUse, mentions smort status & smort impact)
+        for tgt, expect_tok in (
+            ("all", '"mcpServers"'),
+            ("claude", "CLAUDE.md"),
+            ("cursor", ".cursor/mcp.json"),
+            ("gemini", ".gemini/settings.json"),
+            ("codex", "[mcp_servers.smort]"),
+            ("vscode", '"servers"'),
+        ):
+            r_t = _run(["scripts/verify/install-hooks", "--agents", "--target", tgt], work)
+            assert r_t.returncode == 0, (tgt, r_t.stderr)
+            assert expect_tok in r_t.stdout, (tgt, expect_tok, r_t.stdout)
+            assert "smort status" in r_t.stdout and "smort impact" in r_t.stdout, (tgt, r_t.stdout)
+            assert "PreToolUse" not in r_t.stdout, (tgt, r_t.stdout)
+
+        # 2. --write-mcp .mcp.json fresh write + safe merge preserving existing user MCP servers & top-level keys
+        r_m1 = _run(["scripts/verify/install-hooks", "--agents", "--write-mcp", ".mcp.json"], work)
+        assert r_m1.returncode == 0, r_m1.stderr
+        mcp_p = work / ".mcp.json"
+        d1 = json.loads(mcp_p.read_text(encoding="utf-8"))
+        assert d1 == {"mcpServers": {"smort": {"command": "scripts/verify/smort", "args": ["mcp"]}}}, d1
+
+        mcp_p.write_text(
+            json.dumps({
+                "extraMeta": {"keep": True},
+                "mcpServers": {"github": {"command": "npx", "args": ["-y", "gh-mcp"]}},
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        r_m2 = _run(["scripts/verify/install-hooks", "--agents", "--target", "claude", "--write-mcp", ".mcp.json"], work)
+        assert r_m2.returncode == 0, r_m2.stderr
+        d2 = json.loads(mcp_p.read_text(encoding="utf-8"))
+        assert d2["extraMeta"] == {"keep": True}, d2
+        assert d2["mcpServers"]["github"] == {"command": "npx", "args": ["-y", "gh-mcp"]}, d2
+        assert d2["mcpServers"]["smort"] == {"command": "scripts/verify/smort", "args": ["mcp"]}, d2
+
+        # 3. --write-mcp .cursor/mcp.json uses mcpServers & creates parent dir atomically
+        r_cur = _run(["scripts/verify/install-hooks", "--agents", "--target", "cursor", "--write-mcp", ".cursor/mcp.json"], work)
+        assert r_cur.returncode == 0, r_cur.stderr
+        d_cur = json.loads((work / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+        assert d_cur["mcpServers"]["smort"] == {"command": "scripts/verify/smort", "args": ["mcp"]}, d_cur
+
+        # 4. --write-mcp .vscode/mcp.json automatically uses "servers" root key (even with default --target all!) & preserves existing servers
+        vs_p = work / ".vscode" / "mcp.json"
+        vs_p.parent.mkdir(parents=True, exist_ok=True)
+        vs_p.write_text(json.dumps({"servers": {"localTool": {"command": "node", "args": ["srv.js"]}}}, indent=2) + "\n", encoding="utf-8")
+        r_vs = _run(["scripts/verify/install-hooks", "--agents", "--write-mcp", ".vscode/mcp.json"], work)
+        assert r_vs.returncode == 0, r_vs.stderr
+        d_vs = json.loads(vs_p.read_text(encoding="utf-8"))
+        assert "servers" in d_vs and "mcpServers" not in d_vs, d_vs
+        assert d_vs["servers"]["localTool"] == {"command": "node", "args": ["srv.js"]}, d_vs
+        assert d_vs["servers"]["smort"] == {"command": "scripts/verify/smort", "args": ["mcp"]}, d_vs
+
+        # 5. Corrupt JSON & non-object JSON refusal (never overwrites!)
+        for bad_body in ("{corrupt json", "[1, 2, 3]", '{"mcpServers": "not-an-object"}'):
+            mcp_p.write_text(bad_body, encoding="utf-8")
+            r_bad = _run(["scripts/verify/install-hooks", "--agents", "--write-mcp", ".mcp.json"], work)
+            assert r_bad.returncode == 2, (bad_body, r_bad.returncode, r_bad.stdout, r_bad.stderr)
+            assert mcp_p.read_text(encoding="utf-8") == bad_body, "Corrupt JSON was overwritten!"
+
+        # 6. Path-escape, secret path, and symlink refusals for --write-mcp and --write-agents
+        for bad_path in ("../escape.json", "/tmp/smort_escape_mcp.json", ".env", ".git/mcp.json"):
+            r_esc = _run(["scripts/verify/install-hooks", "--agents", "--write-mcp", bad_path], work)
+            assert r_esc.returncode == 2, (bad_path, r_esc.returncode, r_esc.stderr)
+
+        agents_orig = (work / "AGENTS.md").read_text(encoding="utf-8")
+        sym_mcp = work / "sym-mcp.json"
+        sym_mcp.symlink_to(work / "AGENTS.md")
+        r_sym1 = _run(["scripts/verify/install-hooks", "--agents", "--write-mcp", "sym-mcp.json"], work)
+        assert r_sym1.returncode == 2, r_sym1.stderr
+        assert (work / "AGENTS.md").read_text(encoding="utf-8") == agents_orig
+        sym_mcp.unlink()
+
+        sym_dir = work / "symdir"
+        sym_dir.symlink_to(work / "docs")
+        r_sym2 = _run(["scripts/verify/install-hooks", "--agents", "--write-mcp", "symdir/mcp.json"], work)
+        assert r_sym2.returncode == 2, r_sym2.stderr
+        assert not (work / "docs" / "mcp.json").exists()
+        sym_dir.unlink()
+
+        sym_ag = work / "CLAUDE_SYM.md"
+        sym_ag.symlink_to(work / "AGENTS.md")
+        r_sym3 = _run(["scripts/verify/install-hooks", "--agents", "--write-agents", "CLAUDE_SYM.md"], work)
+        assert r_sym3.returncode == 2, r_sym3.stderr
+        assert (work / "AGENTS.md").read_text(encoding="utf-8") == agents_orig
+        sym_ag.unlink()
+
+
 def main() -> int:
     tests = [
         ("1. Static invariants (dont_write_bytecode, AST stdlib-only, lazy graph/viz, no bad patterns)", test_static_invariants),
@@ -942,6 +1245,9 @@ def main() -> int:
         ("7. 5-tab smort dashboard (Self-Healing CI & Prod, upgraded graph controls, redaction & XSS)", test_dashboard_5tab_healing_and_graph_controls),
         ("8. smort accel CLI (status, dry-run build, safe-path rejection, atomic execute & bench-scan)", test_accel_cli_status_build_and_safety),
         ("9. smort mcp smort_explain open incident dossiers & <=8 tools / <5000B schema budget", test_mcp_explain_surfaces_open_incidents_and_schema_budget),
+        ("10. smort status CLI cockpit (clean/active/parked/dev_ahead/worktrees/open INC next_cmd/redaction/lazy)", test_status_cli_fleet_cockpit_and_redaction),
+        ("11. smort impact CLI blast radius (no-DB, SQLite DB, working-tree diff, redaction & usage errors)", test_impact_cli_with_without_db_and_redaction),
+        ("12. install-hooks multi-harness --agents --target & --write-mcp merge/schema/corrupt/symlink guards", test_install_hooks_multi_harness_and_write_mcp),
     ]
     passed, failed = 0, 0
     for name, fn in tests:

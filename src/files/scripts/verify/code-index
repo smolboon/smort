@@ -1018,10 +1018,10 @@ _TS_ARROW_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_]\w*)\s*(
 _TS_EXPORT_VAR_RE = re.compile(r"^\s*export\s+(?:const|let)\s+([A-Za-z_]\w*)")
 _TS_INLINE_TYPE_RE = re.compile(r"^type\s+")
 
-def extract_ts_js(path: str, text: str) -> dict:
+def extract_ts_js(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
     ext = Path(path).suffix.lower()
-    clean_lines, blank_lines = strip_comments_both(text, ext)
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ext)
     clean_text = "\n".join(clean_lines)
     blank_text = "\n".join(blank_lines)
     for m in TS_FROM_IMPORT_RE.finditer(clean_text):
@@ -1146,9 +1146,9 @@ _RS_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;"
 _RS_SYM_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern(?:\s+\"[^\"]*\")?\s+)?(fn|struct|enum|trait|type)\s+([A-Za-z_]\w*)")
 _RS_IMPL_RE = re.compile(r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([A-Za-z_]\w*)\s+for\s+([A-Za-z_]\w*)")
 
-def extract_rust(path: str, text: str) -> dict:
+def extract_rust(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines = strip_comments_preserve_lines(text, ".rs", blank_strings=True)
+    clean_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, ".rs", blank_strings=True)
     clean_text = "\n".join(clean_lines)
     for m in RUST_USE_STMT_RE.finditer(clean_text):
         ln = clean_text.count("\n", 0, m.start(1)) + 1
@@ -1180,9 +1180,9 @@ _GO_IMP_SINGLE_RE = re.compile(r'^import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"')
 _GO_FUNC_RE = re.compile(r"^func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)(?:\[[^\]]+\])?\s*\(")
 _GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_]\w*)(?:\[[^\]]+\])?\s+(struct|interface)\b")
 
-def extract_go(path: str, text: str) -> dict:
+def extract_go(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls, in_imp = [], [], [], False
-    clean_lines, blank_lines = strip_comments_both(text, ".go")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".go")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
         if not s:
@@ -1226,9 +1226,9 @@ _CPP_FN_ALLMAN_RE = re.compile(r"^[A-Za-z_][\w:<>]{0,80}[*&]*\s+[*&]*(?:[A-Za-z_
 _CS_MOD_RE = re.compile(r"^(?:(?:public|private|protected|internal|static|async|virtual|override|abstract|sealed|extern|unsafe|partial)\s+)+")
 _CS_FN_RE = re.compile(r"^[A-Za-z_][\w.]*(?:<[^<>]{0,80}>)?(?:\[\])?\??\s+([A-Za-z_]\w*)\s*(?:<[^<>]{0,80}>)?\s*\(")
 
-def extract_java_kotlin(path: str, text: str) -> dict:
+def extract_java_kotlin(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    blank_lines = strip_comments_preserve_lines(text, Path(path).suffix.lower(), blank_strings=True)
+    blank_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, Path(path).suffix.lower(), blank_strings=True)
     for ln, line in enumerate(blank_lines, 1):
         s = line.strip()
         if not s:
@@ -1258,10 +1258,10 @@ def extract_java_kotlin(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_c_cpp(path: str, text: str) -> dict:
+def extract_c_cpp(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
     ext = Path(path).suffix.lower()
-    clean_lines, blank_lines = strip_comments_both(text, ext)
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ext)
     n_bl = len(blank_lines)
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
@@ -1293,9 +1293,9 @@ def extract_c_cpp(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_csharp(path: str, text: str) -> dict:
+def extract_csharp(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls, namespaces = [], [], [], []
-    blank_lines = strip_comments_preserve_lines(text, ".cs", blank_strings=True)
+    blank_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, ".cs", blank_strings=True)
     for ln, line in enumerate(blank_lines, 1):
         s = line.strip()
         if not s:
@@ -1325,9 +1325,10 @@ def extract_csharp(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "namespaces": sorted(set(namespaces)), "_blank_lines": blank_lines}
 
-def extract_hcl(path: str, text: str) -> dict:
+def extract_hcl(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    for ln, line in enumerate(strip_comments_preserve_lines(text, Path(path).suffix.lower()), 1):
+    hcl_lines = pre_stripped[0] if pre_stripped is not None else strip_comments_preserve_lines(text, Path(path).suffix.lower())
+    for ln, line in enumerate(hcl_lines, 1):
         s = line.strip()
         if not s:
             continue
@@ -1342,9 +1343,10 @@ def extract_hcl(path: str, text: str) -> dict:
             imports.append({"spec": sm.group(1), "line": ln, "kind": "import"})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
-def extract_sql(path: str, text: str) -> dict:
+def extract_sql(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    for ln, line in enumerate(strip_comments_preserve_lines(text, ".sql"), 1):
+    sql_lines = pre_stripped[0] if pre_stripped is not None else strip_comments_preserve_lines(text, ".sql")
+    for ln, line in enumerate(sql_lines, 1):
         s = line.strip()
         if not s:
             continue
@@ -1359,9 +1361,9 @@ def extract_sql(path: str, text: str) -> dict:
             calls.append({"name": fm.group(1), "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
-def extract_shell(path: str, text: str) -> dict:
+def extract_shell(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".sh")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".sh")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
         bs = bline.strip()
@@ -1406,9 +1408,9 @@ _PHP_KW = frozenset({
 })
 _BLOOD_USE_RE = re.compile(r"(?<!r#)\b(?:pub(?:\([^)]*\))?\s+)?(use)\s+([^;]+);", re.S)
 
-def extract_blood(path: str, text: str) -> dict:
+def extract_blood(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".blood")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".blood")
     blank_text = "\n".join(blank_lines)
     for m in _BLOOD_USE_RE.finditer(blank_text):
         ln = blank_text.count("\n", 0, m.start(1)) + 1
@@ -1464,9 +1466,9 @@ def extract_blood(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_zig(path: str, text: str) -> dict:
+def extract_zig(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".zig")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".zig")
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         bs = bline.strip()
         if not bs:
@@ -1497,9 +1499,9 @@ def extract_zig(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_swift(path: str, text: str) -> dict:
+def extract_swift(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    blank_lines = strip_comments_preserve_lines(text, ".swift", blank_strings=True)
+    blank_lines = pre_stripped[1] if pre_stripped is not None else strip_comments_preserve_lines(text, ".swift", blank_strings=True)
     cur_type, type_depth, type_opened = "", 0, False
     for ln, bline in enumerate(blank_lines, 1):
         bs = bline.strip()
@@ -1560,9 +1562,9 @@ def extract_swift(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls, "_blank_lines": blank_lines}
 
-def extract_ruby(path: str, text: str) -> dict:
+def extract_ruby(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls = [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".rb")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".rb")
     scope_stack: list[tuple[int, str]] = []
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         s = line.strip()
@@ -1609,9 +1611,9 @@ def extract_ruby(path: str, text: str) -> dict:
                     calls.append({"name": cn, "line": ln})
     return {"imports": imports, "symbols": symbols, "calls": calls}
 
-def extract_php(path: str, text: str) -> dict:
+def extract_php(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     imports, symbols, calls, namespaces = [], [], [], []
-    clean_lines, blank_lines = strip_comments_both(text, ".php")
+    clean_lines, blank_lines = pre_stripped if pre_stripped is not None else strip_comments_both(text, ".php")
     cur_class, class_depth, class_opened = "", 0, False
     for ln, (line, bline) in enumerate(zip(clean_lines, blank_lines), 1):
         bs = bline.strip()
@@ -1809,38 +1811,38 @@ def _augment_symbols_with_treesitter(ext: str, text: str, parsed: dict) -> dict:
         return parsed
     return parsed
 
-def extract_file(path: str, text: str) -> dict:
+def extract_file(path: str, text: str, *, pre_stripped: tuple[list[str], list[str]] | None = None) -> dict:
     ext = Path(path).suffix.lower()
     if ext == ".py":
         res = extract_python(path, text)
     elif ext in JS_EXTS:
-        res = extract_ts_js(path, text)
+        res = extract_ts_js(path, text, pre_stripped=pre_stripped)
     elif ext == ".rs":
-        res = extract_rust(path, text)
+        res = extract_rust(path, text, pre_stripped=pre_stripped)
     elif ext == ".go":
-        res = extract_go(path, text)
+        res = extract_go(path, text, pre_stripped=pre_stripped)
     elif ext in (".java", ".kt"):
-        res = extract_java_kotlin(path, text)
+        res = extract_java_kotlin(path, text, pre_stripped=pre_stripped)
     elif ext in (".c", ".h", ".cc", ".cpp", ".hpp"):
-        res = extract_c_cpp(path, text)
+        res = extract_c_cpp(path, text, pre_stripped=pre_stripped)
     elif ext == ".cs":
-        res = extract_csharp(path, text)
+        res = extract_csharp(path, text, pre_stripped=pre_stripped)
     elif ext in (".tf", ".hcl"):
-        res = extract_hcl(path, text)
+        res = extract_hcl(path, text, pre_stripped=pre_stripped)
     elif ext == ".sql":
-        res = extract_sql(path, text)
+        res = extract_sql(path, text, pre_stripped=pre_stripped)
     elif ext == ".sh":
-        res = extract_shell(path, text)
+        res = extract_shell(path, text, pre_stripped=pre_stripped)
     elif ext == ".blood":
-        res = extract_blood(path, text)
+        res = extract_blood(path, text, pre_stripped=pre_stripped)
     elif ext == ".zig":
-        res = extract_zig(path, text)
+        res = extract_zig(path, text, pre_stripped=pre_stripped)
     elif ext == ".swift":
-        res = extract_swift(path, text)
+        res = extract_swift(path, text, pre_stripped=pre_stripped)
     elif ext == ".rb":
-        res = extract_ruby(path, text)
+        res = extract_ruby(path, text, pre_stripped=pre_stripped)
     elif ext == ".php":
-        res = extract_php(path, text)
+        res = extract_php(path, text, pre_stripped=pre_stripped)
     else:
         res = {"imports": [], "symbols": [], "calls": []}
     if _TS_STATE.get("enabled") and ext != ".py":
@@ -2717,9 +2719,64 @@ def _try_sqlite_fast_path(db_path: Path, roots: list[str], *, no_rebuild: bool, 
     finally:
         conn.close()
 
-def _extract_dirty_item(task: tuple[str, int, int, str, bool]) -> tuple[str, dict | None, str | None, int, int]:
+_ACCEL_BATCH_STRIP_EXTS = frozenset({
+    ".rs", ".blood", ".swift", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp",
+    ".go", ".java", ".kt", ".cs", ".zig",
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+    ".rb", ".php", ".sh", ".sql",
+})
+_ACCEL_BATCH_STRIP_MIN_FILES = 8
+_ACCEL_BATCH_STRIP_CHUNK = 200
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_EXOTIC_LINEBREAK_RE = re.compile(r"\r(?!\n)|[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+def _validated_accel_pre_stripped(
+    raw: bytes,
+    h: str,
+    txt: str,
+    accel_pre: tuple[int, int, str, str, str] | None,
+) -> tuple[list[str], list[str]] | None:
+    """Verify exact byte-length, SHA-256, newline count, and 1:1 clean/blank parity
+    before accepting C23 batch-strip output; return None to fall back to Python."""
+    if accel_pre is None:
+        return None
+    acc_bytes, acc_lines, acc_sha, acc_code, acc_blank = accel_pre
+    if acc_bytes != len(raw) or acc_sha != h:
+        return None
+    if len(acc_code) != len(acc_blank):
+        return None
+    if _EXOTIC_LINEBREAK_RE.search(txt):
+        return None
+    raw_nl = txt.count("\n")
+    if acc_code.count("\n") != raw_nl or acc_blank.count("\n") != raw_nl:
+        return None
+    exp_lines = raw_nl + (1 if txt and not txt.endswith("\n") else 0)
+    if acc_lines != exp_lines:
+        return None
+    clean_lines = acc_code.splitlines()
+    blank_lines = acc_blank.splitlines()
+    if len(clean_lines) != len(blank_lines):
+        return None
+    if txt and txt.endswith("\n") and len(clean_lines) != raw_nl:
+        return None
+    if list(map(len, clean_lines)) != list(map(len, blank_lines)):
+        return None
+    return clean_lines, blank_lines
+
+def _extract_dirty_item(task: tuple) -> tuple[str, dict | None, str | None, int, int]:
     """Top-level picklable worker for ThreadPoolExecutor / ProcessPoolExecutor file extraction."""
-    f, mtime_ns, size, old_sha, force = task
+    if len(task) == 6:
+        f, mtime_ns, size, old_sha, force, accel_pre = task
+    else:
+        f, mtime_ns, size, old_sha, force = task
+        accel_pre = None
+    if not force and old_sha and accel_pre is not None and accel_pre[2] == old_sha and accel_pre[0] == size:
+        try:
+            st = os.lstat(f)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_mtime_ns == mtime_ns and st.st_size == size:
+                return f, None, None, mtime_ns, size
+        except OSError:
+            return f, None, None, -1, -1
     try:
         raw = Path(f).read_bytes()
     except OSError:
@@ -2728,10 +2785,11 @@ def _extract_dirty_item(task: tuple[str, int, int, str, bool]) -> tuple[str, dic
     if not force and old_sha and old_sha == h:
         return f, None, None, mtime_ns, size
     txt = raw.decode("utf-8", errors="replace")
-    parsed = extract_file(f, txt)
+    pre_stripped = _validated_accel_pre_stripped(raw, h, txt, accel_pre)
+    parsed = extract_file(f, txt, pre_stripped=pre_stripped)
     return f, {"sha256": h, "mtime_ns": mtime_ns, "size": size, "loc": len(txt.splitlines()), **parsed}, txt, mtime_ns, size
 
-def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool = False, no_rebuild: bool = False) -> dict:
+def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool = False, no_rebuild: bool = False, accel: str = "auto") -> dict:
     prev = {}
     if cache_path.is_file():
         try:
@@ -2768,7 +2826,7 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
         return prev
 
     new_files = {}
-    dirty_tasks: list[tuple[str, int, int, str, bool]] = []
+    dirty_tasks: list[tuple] = []
     for f in files:
         mtime_ns, size = file_stats[f]
         old_entry = old_files.get(f)
@@ -2777,6 +2835,31 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
             continue
         old_sha = "" if (force or not old_entry) else str(old_entry.get("sha256") or "")
         dirty_tasks.append((f, mtime_ns, size, old_sha, force))
+
+    accel_map: dict[str, tuple[int, int, str, str, str]] = {}
+    if accel in ("auto", "ftlc"):
+        eligible_dirty = [
+            t[0] for t in dirty_tasks
+            if Path(t[0]).suffix.lower() in _ACCEL_BATCH_STRIP_EXTS
+        ]
+        for cf, (_mns, _sz, ck, tracked) in sorted(corpus_cands.items()):
+            if ck == "code" and tracked == 0 and cf not in new_files and Path(cf).suffix.lower() in _ACCEL_BATCH_STRIP_EXTS:
+                eligible_dirty.append(cf)
+        if len(eligible_dirty) >= _ACCEL_BATCH_STRIP_MIN_FILES:
+            accels = detect_native_accelerators(Path.cwd())
+            if accels.get("smort_accel"):
+                accel_map = _run_smort_accel_batch_strip(
+                    accels["smort_accel"],
+                    Path.cwd(),
+                    eligible_dirty,
+                    max_bytes=MAX_INDEX_FILE_BYTES,
+                    timeout=10.0,
+                )
+    if accel_map:
+        dirty_tasks = [
+            (*t, accel_map[t[0]]) if t[0] in accel_map else t
+            for t in dirty_tasks
+        ]
 
     decoded_cache: dict[str, str] = {}
     def _record_result(res_tuple: tuple[str, dict | None, str | None, int, int]) -> None:
@@ -2822,12 +2905,14 @@ def load_or_build(cache_path: Path, db_path: Path, roots: list[str], force: bool
         if ck == "code" and tracked == 0 and cf not in db_code_files:
             try:
                 raw_u = Path(cf).read_bytes()
+                h_u = sha256_bytes(raw_u)
                 txt_u = raw_u.decode("utf-8", errors="replace")
                 decoded_cache[cf] = txt_u
-                parsed_u = extract_file(cf, txt_u)
-                db_code_files[cf] = {"sha256": sha256_bytes(raw_u), "mtime_ns": mns, "size": sz, "loc": len(txt_u.splitlines()), **parsed_u}
+                pre_u = _validated_accel_pre_stripped(raw_u, h_u, txt_u, accel_map.get(cf))
+                parsed_u = extract_file(cf, txt_u, pre_stripped=pre_u)
+                db_code_files[cf] = {"sha256": h_u, "mtime_ns": mns, "size": sz, "loc": len(txt_u.splitlines()), **parsed_u}
             except OSError:
-                pass
+                continue
 
     ts_aliases = load_ts_aliases(Path.cwd(), tsconfig_paths)
     resolver = build_resolver(files, manifest_paths, file_infos=new_files)
@@ -3578,6 +3663,110 @@ def _probe_smort_accel(accel_bin: str | None, op: str, payload: dict, *, timeout
         return parsed
     except Exception:
         return None
+
+def _run_smort_accel_batch_strip(
+    accel_bin: str | None,
+    root_dir: Path,
+    rel_paths: list[str],
+    *,
+    max_bytes: int = MAX_INDEX_FILE_BYTES,
+    timeout: float = 10.0,
+) -> dict[str, tuple[int, int, str, str, str]]:
+    """Optional C23 `smort-accel batch-strip --both` accelerator for code-index build.
+    Strictly repo-confined, non-symlink, non-secret, bounded chunks (<=200 files/call),
+    deadline-enforced, and 100% fail-safe (returns {} or partial verified map on any error)."""
+    if not accel_bin or not rel_paths:
+        return {}
+    root_res = root_dir.resolve()
+    safe_files: list[str] = []
+    seen: set[str] = set()
+    for raw_rel in rel_paths:
+        rel = S.norm_rel_path(raw_rel)
+        if not rel or rel == "." or rel in seen:
+            continue
+        if Path(rel).suffix.lower() not in _ACCEL_BATCH_STRIP_EXTS:
+            continue
+        if S.is_secret_review_path(rel) or S.is_env_file(rel):
+            continue
+        safe_p = S.safe_repo_path(rel, root_res, allow_secret=False)
+        if safe_p is None or safe_p != (root_res / rel):
+            continue
+        try:
+            st = os.lstat(safe_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                continue
+        except OSError:
+            continue
+        seen.add(rel)
+        safe_files.append(rel)
+
+    if len(safe_files) < _ACCEL_BATCH_STRIP_MIN_FILES:
+        return {}
+
+    out: dict[str, tuple[int, int, str, str, str]] = {}
+    deadline = time.monotonic() + timeout
+    for i in range(0, len(safe_files), _ACCEL_BATCH_STRIP_CHUNK):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            break
+        chunk = safe_files[i : i + _ACCEL_BATCH_STRIP_CHUNK]
+        chunk_set = set(chunk)
+        cmd = [
+            accel_bin,
+            "batch-strip",
+            "--both",
+            "--max-bytes", str(max_bytes),
+            "--",
+            *chunk,
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(root_res),
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+            )
+        except (subprocess.SubprocessError, OSError):
+            break
+        if res.returncode != 0:
+            break
+        bad_chunk = False
+        chunk_out: dict[str, tuple[int, int, str, str, str]] = {}
+        for raw_ln in (res.stdout or "").splitlines():
+            if not raw_ln.strip():
+                continue
+            try:
+                rec = json.loads(raw_ln)
+            except ValueError:
+                bad_chunk = True
+                break
+            if not isinstance(rec, dict):
+                bad_chunk = True
+                break
+            if rec.get("ok") is not True or rec.get("skipped") is not False:
+                continue
+            fp_rel = S.norm_rel_path(str(rec.get("file") or ""))
+            if not fp_rel or fp_rel not in chunk_set:
+                continue
+            n_bytes = rec.get("bytes")
+            n_lines = rec.get("lines")
+            sha = rec.get("sha256")
+            code_s = rec.get("code")
+            blank_s = rec.get("blank")
+            if (
+                isinstance(n_bytes, bool) or not isinstance(n_bytes, int) or n_bytes < 0 or n_bytes > max_bytes
+                or isinstance(n_lines, bool) or not isinstance(n_lines, int) or n_lines < 0
+                or not isinstance(sha, str) or not _HEX64_RE.match(sha)
+                or not isinstance(code_s, str)
+                or not isinstance(blank_s, str)
+            ):
+                continue
+            chunk_out[fp_rel] = (n_bytes, n_lines, sha, code_s, blank_s)
+        if bad_chunk:
+            break
+        out.update(chunk_out)
+    return out
 
 def _run_smort_accel_literal_floor(
     accel_bin: str | None,
@@ -4709,7 +4898,7 @@ def main():
                 cmd_explain(db_path, target, args.json, args.compact)
             return
 
-    data = load_or_build(cache_path, db_path, roots, force=args.force, no_rebuild=args.no_rebuild)
+    data = load_or_build(cache_path, db_path, roots, force=args.force, no_rebuild=args.no_rebuild, accel=args.accel)
     stale_warn = cache_staleness_warning(data, args.max_age_days)
 
     if args.cmd == "affected":

@@ -288,26 +288,33 @@ def render_offline_html_explorer(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
 <title>{safe_title}</title>
 <style>
-:root{{--bg:#0f172a;--panel:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;}}
+:root{{--bg:#0f172a;--panel:#1e293b;--surface:#0b1220;--border:#334155;--text:#e2e8f0;--heading:#cbd5e1;--muted:#94a3b8;--accent:#38bdf8;--pill-active-bg:#0c4a6e;--pill-active-fg:#e0f2fe;--code-bg:#0f172a;--link:#38bdf8;--up:#f59e0b;--down:#38bdf8;}}
+[data-theme="light"]{{--bg:#f8fafc;--panel:#ffffff;--surface:#f1f5f9;--border:#cbd5e1;--text:#0f172a;--heading:#1e293b;--muted:#475569;--accent:#0284c7;--pill-active-bg:#e0f2fe;--pill-active-fg:#0369a1;--code-bg:#e2e8f0;--link:#0369a1;--up:#d97706;--down:#0284c7;}}
 *{{box-sizing:border-box;}}
 body{{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;height:100vh;overflow:hidden;}}
 header{{padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;}}
 header h1{{margin:0;font-size:15px;font-weight:600;}}
 .pills{{display:flex;gap:6px;flex-wrap:wrap;font-size:12px;}}
-.pill{{padding:3px 8px;border-radius:999px;background:#0f172a;border:1px solid var(--border);cursor:pointer;color:var(--text);}}
-.pill.active{{border-color:#38bdf8;background:#0c4a6e;}}
-.controls{{display:flex;gap:8px;align-items:center;}}
-input[type=search]{{background:#0f172a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;width:220px;}}
+.pill{{padding:3px 8px;border-radius:999px;background:var(--surface);border:1px solid var(--border);cursor:pointer;color:var(--text);}}
+.pill.active{{border-color:var(--accent);background:var(--pill-active-bg);color:var(--pill-active-fg);}}
+.controls{{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}}
+input[type=search]{{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;width:220px;}}
 main{{flex:1;display:flex;min-height:0;}}
-#stage{{flex:1;position:relative;overflow:hidden;}}
-canvas{{width:100%;height:100%;display:block;cursor:grab;}}
+#stage{{flex:1;position:relative;overflow:hidden;background:var(--surface);}}
+canvas{{width:100%;height:100%;display:block;cursor:grab;background:var(--surface);}}
 canvas:active{{cursor:grabbing;}}
 aside{{width:360px;background:var(--panel);border-left:1px solid var(--border);padding:14px;overflow-y:auto;font-size:12px;line-height:1.5;}}
-h2{{font-size:13px;margin:12px 0 6px;color:#cbd5e1;border-bottom:1px solid var(--border);padding-bottom:3px;}}
-code{{background:#0f172a;padding:1px 4px;border-radius:4px;font-size:11px;}}
+h2{{font-size:13px;margin:12px 0 6px;color:var(--heading);border-bottom:1px solid var(--border);padding-bottom:3px;}}
+code{{background:var(--code-bg);padding:1px 4px;border-radius:4px;font-size:11px;color:var(--text);}}
 .badge{{display:inline-block;padding:1px 6px;border-radius:4px;font-weight:600;font-size:11px;color:#0f172a;}}
 ul{{margin:4px 0;padding-left:16px;}}
 .muted{{color:var(--muted);}}
+.dot{{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;}}
+.navlist{{list-style:none;padding-left:0;margin:4px 0;}}
+.navlist li{{margin:2px 0;}}
+.nlink{{background:none;border:none;padding:2px 4px;margin:0;color:var(--link);cursor:pointer;text-align:left;border-radius:4px;font:inherit;max-width:100%;word-break:break-all;}}
+.nlink:hover{{text-decoration:underline;background:var(--surface);}}
+.nlink code{{color:inherit;background:var(--code-bg);}}
 </style>
 </head>
 <body>
@@ -323,7 +330,8 @@ ul{{margin:4px 0;padding-left:16px;}}
   </div>
   <div class="controls">
     <input id="q" type="search" placeholder="Filter file, symbol, ADR...">
-    <button class="pill" id="reset">Reset View</button>
+    <button class="pill" id="reset" type="button">Reset View</button>
+    <button class="pill" id="theme-btn" type="button" title="Toggle light/dark theme">Light</button>
   </div>
 </header>
 <main>
@@ -336,12 +344,42 @@ ul{{margin:4px 0;padding-left:16px;}}
   const D = JSON.parse(document.getElementById('smort-graph-data').textContent);
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
   const insp = document.getElementById('inspector'), qEl = document.getElementById('q');
+  const rootEl = document.documentElement, themeBtn = document.getElementById('theme-btn');
   const nodeMap = new Map(D.nodes.map(n => [n.path, n]));
+  const upMap = new Map(), downMap = new Map(), seenPairs = new Set();
+  for (const n of D.nodes){{ upMap.set(n.path, []); downMap.set(n.path, []); }}
+  for (const e of D.edges){{
+    if (!nodeMap.has(e.s) || !nodeMap.has(e.t) || e.s === e.t) continue;
+    const pk = e.s + '\\u0000' + e.t;
+    if (seenPairs.has(pk)) continue;
+    seenPairs.add(pk);
+    upMap.get(e.s).push(e.t);
+    downMap.get(e.t).push(e.s);
+  }}
+  for (const arr of upMap.values()) arr.sort();
+  for (const arr of downMap.values()) arr.sort();
   let scale = 1, ox = 0, oy = 0, drag = false, moved = false, lx = 0, ly = 0, selected = null, filterB = 'ALL', query = '';
+  let isLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
   const hasOwn = Object.prototype.hasOwnProperty;
 
   function esc(s){{ return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
   function colorFor(b){{ return hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8'; }}
+  function nodeRadius(n){{ return Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1); }}
+  function themePalette(){{
+    return isLight
+      ? {{ bg:'#f1f5f9', edge:'rgba(100,116,139,0.30)', edgeDim:'rgba(100,116,139,0.09)', label:'#0f172a', empty:'#475569', selRing:'#0f172a', up:'#f59e0b', down:'#38bdf8' }}
+      : {{ bg:'#0b1220', edge:'rgba(148,163,184,0.24)', edgeDim:'rgba(148,163,184,0.08)', label:'#e2e8f0', empty:'#94a3b8', selRing:'#f8fafc', up:'#f59e0b', down:'#38bdf8' }};
+  }}
+  function applyTheme(light){{
+    isLight = !!light;
+    if (isLight) rootEl.setAttribute('data-theme', 'light');
+    else rootEl.removeAttribute('data-theme');
+    if (themeBtn){{
+      themeBtn.textContent = isLight ? 'Dark' : 'Light';
+      themeBtn.setAttribute('aria-pressed', isLight ? 'true' : 'false');
+    }}
+    if (cv.width > 0 && cv.height > 0) draw();
+  }}
   function fit(){{
     const r = cv.parentElement.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) return;
@@ -365,63 +403,137 @@ ul{{margin:4px 0;padding-left:16px;}}
     const hay = (n.path + ' ' + n.constituent + ' ' + n.symbols.join(' ') + ' ' + n.adrs.join(' ')).toLowerCase();
     return hay.includes(query);
   }}
+  function drawArrow(a, b, color){{
+    const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) return;
+    const ux = dx / dist, uy = dy / dist;
+    const rA = nodeRadius(a), rB = nodeRadius(b);
+    const sx = a.x + ux * rA, sy = a.y + uy * rA;
+    const tipX = b.x - ux * (rB + 2 / scale), tipY = b.y - uy * (rB + 2 / scale);
+    if (Math.hypot(tipX - sx, tipY - sy) < 2 / scale) return;
+    const headLen = Math.min(12 / scale, Math.max(6 / scale, dist * 0.18));
+    const ang = Math.atan2(dy, dx);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 / scale;
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tipX, tipY); ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - headLen * Math.cos(ang - 0.42), tipY - headLen * Math.sin(ang - 0.42));
+    ctx.lineTo(tipX - headLen * Math.cos(ang + 0.42), tipY - headLen * Math.sin(ang + 0.42));
+    ctx.closePath();
+    ctx.fill();
+  }}
   function draw(){{
     const dpr = window.devicePixelRatio || 1;
     const w = cv.width / dpr, h = cv.height / dpr;
+    const pal = themePalette();
     ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
     if (!D.nodes.length){{
-      ctx.fillStyle = '#94a3b8'; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = pal.empty; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
       ctx.fillText('No indexed code nodes to display.', w / 2, h / 2);
       ctx.textAlign = 'start';
       return;
     }}
+    const upSet = selected ? new Set(upMap.get(selected.path) || []) : null;
+    const downSet = selected ? new Set(downMap.get(selected.path) || []) : null;
     ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
     ctx.lineWidth = 1 / scale;
+    const hiUp = [], hiDown = [];
     for (const e of D.edges){{
       const a = nodeMap.get(e.s), b = nodeMap.get(e.t);
       if (!a || !b || !visible(a) || !visible(b)) continue;
-      const hi = selected && (selected.path === a.path || selected.path === b.path);
-      ctx.strokeStyle = hi ? '#38bdf8' : 'rgba(148,163,184,0.22)';
+      if (selected && selected.path === a.path){{ hiUp.push([a, b]); continue; }}
+      if (selected && selected.path === b.path){{ hiDown.push([a, b]); continue; }}
+      ctx.strokeStyle = selected ? pal.edgeDim : pal.edge;
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }}
+    for (const pair of hiUp) drawArrow(pair[0], pair[1], pal.up);
+    for (const pair of hiDown) drawArrow(pair[0], pair[1], pal.down);
     for (const n of D.nodes){{
       if (!visible(n)) continue;
       const sx = n.x * scale + ox, sy = n.y * scale + oy;
       if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
-      const rad = Math.min(16, 5 + Math.sqrt(n.deg + 1) * 2.1);
+      const rad = nodeRadius(n);
+      const isSel = !!(selected && selected.path === n.path);
+      const isUp = !!(upSet && upSet.has(n.path));
+      const isDown = !!(downSet && downSet.has(n.path));
+      ctx.globalAlpha = (!selected || isSel || isUp || isDown) ? 1.0 : 0.28;
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
       ctx.fillStyle = colorFor(n.badge); ctx.fill();
-      if (selected && selected.path === n.path){{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
-      if (scale > 0.55 || n.deg >= 3 || (selected && selected.path === n.path)){{
-        ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
+      if (isSel){{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = pal.selRing; ctx.stroke(); }}
+      else if (isDown){{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.down; ctx.stroke(); }}
+      else if (isUp){{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.up; ctx.stroke(); }}
+      if (scale > 0.55 || n.deg >= 3 || isSel || isUp || isDown){{
+        ctx.fillStyle = pal.label; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
         ctx.fillText(n.label, n.x + rad + 3 / scale, n.y + 3 / scale);
       }}
     }}
+    ctx.globalAlpha = 1.0;
     ctx.restore();
+  }}
+  function nodeLink(p){{
+    return nodeMap.has(p)
+      ? '<button type="button" class="nlink" data-node="' + esc(p) + '"><code>' + esc(p) + '</code></button>'
+      : '<code>' + esc(p) + '</code>';
+  }}
+  function focusNode(path){{
+    const target = nodeMap.get(path);
+    if (!target) return;
+    if (!visible(target)){{
+      filterB = 'ALL';
+      query = '';
+      if (qEl) qEl.value = '';
+      document.querySelectorAll('#filters .pill').forEach(b => b.classList.toggle('active', b.dataset.b === 'ALL'));
+    }}
+    selected = target;
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.width / dpr, h = cv.height / dpr;
+    if (w > 10 && h > 10 && Number.isFinite(target.x) && Number.isFinite(target.y)){{
+      if (!Number.isFinite(scale) || scale < 0.65) scale = Math.max(0.65, Number.isFinite(scale) ? scale : 1);
+      ox = w / 2 - target.x * scale;
+      oy = h / 2 - target.y * scale;
+    }}
+    showNode(target);
+    draw();
   }}
   function showOverview(){{
     let h = '<h2>Start Here (Reading Order)</h2><ul>';
-    for (const s of D.start_here) h += '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>';
+    for (const s of D.start_here) h += '<li>' + nodeLink(s.file) + ' <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>';
     h += '</ul><h2>Louvain Communities (' + esc(D.communities.length) + ')</h2><ul>';
     for (const c of D.communities.slice(0, 12)) h += '<li><b>C' + esc(c.id) + '</b> ' + esc(c.label) + ' <span class="muted">(' + esc(c.count) + ' files, coh=' + esc(c.cohesion) + ')</span></li>';
     h += '</ul>';
     if (D.articulation_points.length){{
-      h += '<h2>Bridge / Articulation Hotspots</h2><ul>' + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('') + '</ul>';
+      h += '<h2>Bridge / Articulation Hotspots</h2><ul>' + D.articulation_points.slice(0, 8).map(p => '<li>' + nodeLink(p) + '</li>').join('') + '</ul>';
     }}
-    h += '<p class="muted">Click any node to inspect symbols, ADRs, tasks, findings &amp; verification proof. Skipped files: ' + esc(D.skipped_files) + '. Offline CSP-safe zero-CDN viewer.</p>';
+    h += '<p class="muted">Click any node to inspect upstream imports (amber), downstream blast radius (cyan), symbols, ADRs, tasks, findings &amp; verification proof. Skipped files: ' + esc(D.skipped_files) + '. Offline CSP-safe zero-CDN viewer.</p>';
     insp.innerHTML = h;
   }}
   function showNode(n){{
     if (!n){{ showOverview(); return; }}
     const col = esc(colorFor(n.badge));
+    const ups = upMap.get(n.path) || [];
+    const downs = downMap.get(n.path) || [];
     let h = '<h2>' + esc(n.path) + '</h2>'
       + '<span class="badge" style="background:' + col + '">' + esc(n.badge) + '</span> '
       + '<code>' + esc(n.constituent) + '</code> · C' + esc(n.community) + ' · ' + esc(n.loc) + ' LOC · in=' + esc(n.indeg) + ' out=' + esc(n.outdeg)
       + '<p class="muted">' + esc(n.reason) + '</p>';
+    const navSec = (t, dotCol, arr) =>
+      '<h2><span class="dot" style="background:' + dotCol + '"></span>' + esc(t) + ' (' + esc(arr.length) + ')</h2>'
+      + (arr.length ? '<ul class="navlist">' + arr.map(p => '<li>' + nodeLink(p) + '</li>').join('') + '</ul>' : '<p class="muted">None</p>');
     const sec = (t, arr) => arr && arr.length ? '<h2>' + esc(t) + '</h2><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
-    h += sec('Symbols', n.symbols) + sec('Governing ADRs', n.adrs) + sec('Active Tasks', n.tasks) + sec('Open Findings', n.findings) + sec('Lessons', n.lessons) + sec('Covering Tests', n.tests);
+    h += navSec('Upstream Imports', '#f59e0b', ups)
+      + navSec('Downstream Blast Radius', '#38bdf8', downs)
+      + sec('Symbols', n.symbols) + sec('Governing ADRs', n.adrs) + sec('Active Tasks', n.tasks) + sec('Open Findings', n.findings) + sec('Lessons', n.lessons) + sec('Covering Tests', n.tests);
     insp.innerHTML = h;
   }}
+  insp.addEventListener('click', e => {{
+    const btn = e.target.closest('button.nlink[data-node]');
+    if (!btn) return;
+    focusNode(btn.dataset.node);
+  }});
   cv.addEventListener('mousedown', e => {{ drag = true; moved = false; lx = e.clientX; ly = e.clientY; }});
   window.addEventListener('mouseup', () => drag = false);
   window.addEventListener('mousemove', e => {{ if(!drag) return; const dx = e.clientX - lx, dy = e.clientY - ly; if (Math.abs(dx) + Math.abs(dy) > 2) moved = true; ox += dx; oy += dy; lx = e.clientX; ly = e.clientY; draw(); }});
@@ -451,7 +563,9 @@ ul{{margin:4px 0;padding-left:16px;}}
   }});
   qEl.addEventListener('input', () => {{ query = qEl.value.trim().toLowerCase(); draw(); }});
   document.getElementById('reset').addEventListener('click', fit);
+  if (themeBtn) themeBtn.addEventListener('click', () => applyTheme(!isLight));
   window.addEventListener('resize', fit);
+  applyTheme(isLight);
   showOverview(); fit();
 }})();
 </script>
@@ -898,14 +1012,16 @@ def render_unified_dashboard(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
 <title>{safe_title}</title>
 <style>
-  :root {{ --bg:#0f172a; --panel:#1e293b; --line:#334155; --fg:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; }}
+  :root {{ --bg:#0f172a; --panel:#1e293b; --surface:#0b1220; --line:#334155; --fg:#e2e8f0; --heading:#cbd5e1; --muted:#94a3b8; --accent:#38bdf8; --tab-active-bg:#172554; --pill-active-bg:#0c4a6e; --pill-active-fg:#e0f2fe; --code-fg:#cbd5e1; --code-bg:rgba(15,23,42,0.55); --err-bg:#450a0a; --err-fg:#fecaca; --link:#38bdf8; --up:#f59e0b; --down:#38bdf8; }}
+  [data-theme="light"] {{ --bg:#f8fafc; --panel:#ffffff; --surface:#f1f5f9; --line:#cbd5e1; --fg:#0f172a; --heading:#1e293b; --muted:#475569; --accent:#0284c7; --tab-active-bg:#e0f2fe; --pill-active-bg:#e0f2fe; --pill-active-fg:#0369a1; --code-fg:#1e293b; --code-bg:#e2e8f0; --err-bg:#fef2f2; --err-fg:#991b1b; --link:#0369a1; --up:#d97706; --down:#0284c7; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font:13px/1.45 ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }}
   header {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }}
   header h1 {{ margin:0; font-size:15px; }}
+  .hdr-right {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
   nav {{ display:flex; gap:6px; flex-wrap:wrap; }}
-  .tab {{ padding:5px 11px; border-radius:6px; border:1px solid var(--line); background:#0b1220; color:var(--fg); cursor:pointer; font-size:12px; }}
-  .tab.active {{ border-color:var(--accent); color:var(--accent); background:#172554; }}
+  .tab {{ padding:5px 11px; border-radius:6px; border:1px solid var(--line); background:var(--surface); color:var(--fg); cursor:pointer; font-size:12px; }}
+  .tab.active {{ border-color:var(--accent); color:var(--accent); background:var(--tab-active-bg); }}
   main {{ padding:16px; max-width:1280px; margin:0 auto; }}
   .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; margin-bottom:16px; }}
   .kpi {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }}
@@ -918,36 +1034,45 @@ def render_unified_dashboard(
   th {{ color:var(--muted); font-size:11px; text-transform:uppercase; }}
   .badge {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; color:#0f172a; }}
   .muted {{ color:var(--muted); }}
-  input {{ background:#0b1220; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; margin-bottom:10px; min-width:240px; }}
+  input {{ background:var(--surface); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; margin-bottom:10px; min-width:240px; }}
   .gtoolbar {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:10px; }}
   .pills {{ display:flex; gap:6px; flex-wrap:wrap; font-size:12px; }}
-  .pill {{ padding:4px 9px; border-radius:999px; background:#0b1220; border:1px solid var(--line); cursor:pointer; color:var(--fg); font-size:12px; }}
-  .pill.active {{ border-color:var(--accent); background:#0c4a6e; color:#e0f2fe; }}
+  .pill {{ padding:4px 9px; border-radius:999px; background:var(--surface); border:1px solid var(--line); cursor:pointer; color:var(--fg); font-size:12px; }}
+  .pill.active {{ border-color:var(--accent); background:var(--pill-active-bg); color:var(--pill-active-fg); }}
   .gcontrols {{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; }}
   .gcontrols input {{ margin-bottom:0; }}
   #gwrap {{ display:grid; grid-template-columns:1fr 340px; gap:12px; height:580px; }}
-  canvas {{ width:100%; height:100%; background:#0b1220; border:1px solid var(--line); border-radius:8px; cursor:grab; }}
+  canvas {{ width:100%; height:100%; background:var(--surface); border:1px solid var(--line); border-radius:8px; cursor:grab; }}
   canvas:active {{ cursor:grabbing; }}
   #ginsp {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; font-size:12px; }}
-  #ginsp h4 {{ margin:10px 0 4px; font-size:12px; color:#cbd5e1; border-bottom:1px solid var(--line); padding-bottom:2px; }}
+  #ginsp h4 {{ margin:10px 0 4px; font-size:12px; color:var(--heading); border-bottom:1px solid var(--line); padding-bottom:2px; }}
   #ginsp ul {{ margin:4px 0; padding-left:16px; }}
   .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; margin-bottom:16px; }}
   .card {{ background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }}
   .card h4 {{ margin:0 0 8px; font-size:13px; display:flex; align-items:center; justify-content:space-between; gap:8px; }}
-  .errbox {{ background:#450a0a; border:1px solid #ef4444; border-radius:8px; padding:10px 12px; margin-bottom:14px; color:#fecaca; }}
-  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:#cbd5e1; }}
+  .errbox {{ background:var(--err-bg); border:1px solid #ef4444; border-radius:8px; padding:10px 12px; margin-bottom:14px; color:var(--err-fg); }}
+  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; color:var(--code-fg); background:var(--code-bg); padding:1px 4px; border-radius:4px; }}
+  .dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; vertical-align:middle; }}
+  .navlist {{ list-style:none; padding-left:0 !important; margin:4px 0; }}
+  .navlist li {{ margin:2px 0; }}
+  .nlink {{ background:none; border:none; padding:2px 4px; margin:0; color:var(--link); cursor:pointer; text-align:left; border-radius:4px; font:inherit; max-width:100%; word-break:break-all; }}
+  .nlink:hover {{ text-decoration:underline; background:var(--surface); }}
+  .nlink code {{ color:inherit; }}
 </style>
 </head>
 <body>
 <header>
   <h1>{safe_title}</h1>
-  <nav id="tabs">
-    <button class="tab active" data-t="overview">Living Appendix</button>
-    <button class="tab" data-t="graph">Architecture Graph</button>
-    <button class="tab" data-t="tasks">Tasks</button>
-    <button class="tab" data-t="findings">Findings &amp; Lessons</button>
-    <button class="tab" data-t="healing">Self-Healing (CI &amp; Prod)</button>
-  </nav>
+  <div class="hdr-right">
+    <nav id="tabs">
+      <button class="tab active" data-t="overview">Living Appendix</button>
+      <button class="tab" data-t="graph">Architecture Graph</button>
+      <button class="tab" data-t="tasks">Tasks</button>
+      <button class="tab" data-t="findings">Findings &amp; Lessons</button>
+      <button class="tab" data-t="healing">Self-Healing (CI &amp; Prod)</button>
+    </nav>
+    <button class="pill" id="theme-btn" type="button" title="Toggle light/dark theme">Light</button>
+  </div>
 </header>
 <main>
   <div class="kpis" id="kpis"></div>
@@ -965,7 +1090,7 @@ def render_unified_dashboard(
       </div>
       <div class="gcontrols">
         <input id="gq" type="search" placeholder="Filter file, constituent, symbol, ADR...">
-        <button class="pill" id="greset">Reset View</button>
+        <button class="pill" id="greset" type="button">Reset View</button>
       </div>
     </div>
     <div id="gwrap"><canvas id="cv"></canvas><aside id="ginsp"></aside></div>
@@ -981,6 +1106,8 @@ def render_unified_dashboard(
 <script>
 (() => {{
   const D = JSON.parse(document.getElementById('smort-dash-data').textContent);
+  const rootEl = document.documentElement, themeBtn = document.getElementById('theme-btn');
+  let isLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
   const hasOwn = Object.prototype.hasOwnProperty;
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
   const colorFor = b => hasOwn.call(D.colors, b) ? D.colors[b] : '#94a3b8';
@@ -1087,10 +1214,22 @@ def render_unified_dashboard(
   hh += '</tbody></table>';
   document.getElementById('p-healing').innerHTML = hh;
 
-  // Upgraded Architecture Graph (pan, cursor wheel zoom, search, badge pills, rich node inspector)
+  // Upgraded Architecture Graph (pan, cursor wheel zoom, search, badge pills, directional blast-radius & rich inspector)
   const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), ginsp = document.getElementById('ginsp');
   const gq = document.getElementById('gq');
   const nmap = new Map(D.nodes.map(n => [n.path, n]));
+  const upMap = new Map(), downMap = new Map(), seenPairs = new Set();
+  for (const n of D.nodes) {{ upMap.set(n.path, []); downMap.set(n.path, []); }}
+  for (const e of D.edges) {{
+    if (!nmap.has(e.s) || !nmap.has(e.t) || e.s === e.t) continue;
+    const pk = e.s + '\\u0000' + e.t;
+    if (seenPairs.has(pk)) continue;
+    seenPairs.add(pk);
+    upMap.get(e.s).push(e.t);
+    downMap.get(e.t).push(e.s);
+  }}
+  for (const arr of upMap.values()) arr.sort();
+  for (const arr of downMap.values()) arr.sort();
   let scale = 1, ox = 0, oy = 0, drag = false, moved = false, lx = 0, ly = 0, sel = null, filterB = 'ALL', gquery = '';
 
   const badgeCounts = Object.create(null);
@@ -1102,6 +1241,24 @@ def render_unified_dashboard(
     btn.textContent = btn.textContent.split(' (')[0] + ' (' + cnt + ')';
   }});
 
+  function nodeRadius(n) {{
+    return Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1);
+  }}
+  function themePalette() {{
+    return isLight
+      ? {{ bg:'#f1f5f9', edge:'rgba(100,116,139,0.30)', edgeDim:'rgba(100,116,139,0.09)', label:'#0f172a', empty:'#475569', selRing:'#0f172a', up:'#f59e0b', down:'#38bdf8' }}
+      : {{ bg:'#0b1220', edge:'rgba(148,163,184,0.24)', edgeDim:'rgba(148,163,184,0.08)', label:'#e2e8f0', empty:'#94a3b8', selRing:'#f8fafc', up:'#f59e0b', down:'#38bdf8' }};
+  }}
+  function applyTheme(light) {{
+    isLight = !!light;
+    if (isLight) rootEl.setAttribute('data-theme', 'light');
+    else rootEl.removeAttribute('data-theme');
+    if (themeBtn) {{
+      themeBtn.textContent = isLight ? 'Dark' : 'Light';
+      themeBtn.setAttribute('aria-pressed', isLight ? 'true' : 'false');
+    }}
+    if (cv.width > 0 && cv.height > 0) draw();
+  }}
   function visible(n) {{
     if (filterB !== 'ALL' && n.badge !== filterB) return false;
     if (!gquery) return true;
@@ -1113,11 +1270,36 @@ def render_unified_dashboard(
     ).toLowerCase();
     return hay.includes(gquery);
   }}
+  function nodeLink(p) {{
+    return nmap.has(p)
+      ? '<button type="button" class="nlink" data-node="' + esc(p) + '"><code>' + esc(p) + '</code></button>'
+      : '<code>' + esc(p) + '</code>';
+  }}
+  function focusNode(path) {{
+    const target = nmap.get(path);
+    if (!target) return;
+    if (!visible(target)) {{
+      filterB = 'ALL';
+      gquery = '';
+      if (gq) gq.value = '';
+      document.querySelectorAll('#gfilters .pill').forEach(b => b.classList.toggle('active', b.dataset.b === 'ALL'));
+    }}
+    sel = target;
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.width / dpr, h = cv.height / dpr;
+    if (w > 10 && h > 10 && Number.isFinite(target.x) && Number.isFinite(target.y)) {{
+      if (!Number.isFinite(scale) || scale < 0.65) scale = Math.max(0.65, Number.isFinite(scale) ? scale : 1);
+      ox = w / 2 - target.x * scale;
+      oy = h / 2 - target.y * scale;
+    }}
+    showNode(target);
+    draw();
+  }}
   function showDashOverview() {{
     let h = '';
     if ((D.start_here || []).length) {{
       h += '<h4>Start Here (Reading Order)</h4><ul>'
-        + D.start_here.map(s => '<li><code>' + esc(s.file) + '</code> <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>').join('')
+        + D.start_here.map(s => '<li>' + nodeLink(s.file) + ' <span class="muted">(' + esc(s.role) + ', ' + esc(s.badge) + ')</span></li>').join('')
         + '</ul>';
     }}
     h += '<h4>Louvain Communities (' + esc(D.communities.length) + ')</h4><ul>'
@@ -1125,25 +1307,53 @@ def render_unified_dashboard(
       + '</ul>';
     if ((D.articulation_points || []).length) {{
       h += '<h4>Bridge / Articulation Hotspots</h4><ul>'
-        + D.articulation_points.slice(0, 8).map(p => '<li><code>' + esc(p) + '</code></li>').join('')
+        + D.articulation_points.slice(0, 8).map(p => '<li>' + nodeLink(p) + '</li>').join('')
         + '</ul>';
     }}
-    h += '<p class="muted">Drag to pan, scroll to zoom, or click any node to inspect symbols, ADRs, tasks, findings, lessons &amp; tests.</p>';
+    h += '<p class="muted">Drag to pan, scroll to zoom, or click any node to inspect upstream imports (amber), downstream blast radius (cyan), symbols, ADRs, tasks, findings, lessons &amp; tests.</p>';
     ginsp.innerHTML = h;
   }}
   function showNode(n) {{
     if (!n) {{ showDashOverview(); return; }}
+    const ups = upMap.get(n.path) || [];
+    const downs = downMap.get(n.path) || [];
     let h = '<h3>' + esc(n.path) + '</h3>'
       + badge(n.badge) + ' <code>' + esc(n.constituent) + '</code> · C' + esc(n.community) + ' · ' + esc(n.loc) + ' LOC · in=' + esc(n.indeg ?? 0) + ' out=' + esc(n.outdeg ?? 0)
       + '<p class="muted">' + esc(n.reason) + '</p>';
+    const navSec = (t, dotCol, arr) =>
+      '<h4><span class="dot" style="background:' + dotCol + '"></span>' + esc(t) + ' (' + esc(arr.length) + ')</h4>'
+      + (arr.length ? '<ul class="navlist">' + arr.map(p => '<li>' + nodeLink(p) + '</li>').join('') + '</ul>' : '<p class="muted">None</p>');
     const sec = (t, arr) => arr && arr.length ? '<h4>' + esc(t) + ' (' + esc(arr.length) + ')</h4><ul>' + arr.map(x => '<li><code>' + esc(x) + '</code></li>').join('') + '</ul>' : '';
-    h += sec('Symbols', n.symbols)
+    h += navSec('Upstream Imports', '#f59e0b', ups)
+      + navSec('Downstream Blast Radius', '#38bdf8', downs)
+      + sec('Symbols', n.symbols)
       + sec('Governing ADRs', n.adrs)
       + sec('Active Tasks', n.tasks)
       + sec('Open Findings', n.findings)
       + sec('Lessons', n.lessons)
       + sec('Covering Tests', n.tests);
     ginsp.innerHTML = h;
+  }}
+  function drawArrow(a, b, color) {{
+    const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy);
+    if (dist < 1e-3) return;
+    const ux = dx / dist, uy = dy / dist;
+    const rA = nodeRadius(a), rB = nodeRadius(b);
+    const sx = a.x + ux * rA, sy = a.y + uy * rA;
+    const tipX = b.x - ux * (rB + 2 / scale), tipY = b.y - uy * (rB + 2 / scale);
+    if (Math.hypot(tipX - sx, tipY - sy) < 2 / scale) return;
+    const headLen = Math.min(12 / scale, Math.max(6 / scale, dist * 0.18));
+    const ang = Math.atan2(dy, dx);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 / scale;
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tipX, tipY); ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - headLen * Math.cos(ang - 0.42), tipY - headLen * Math.sin(ang - 0.42));
+    ctx.lineTo(tipX - headLen * Math.cos(ang + 0.42), tipY - headLen * Math.sin(ang + 0.42));
+    ctx.closePath();
+    ctx.fill();
   }}
   function fit() {{
     const r = cv.getBoundingClientRect(); if (r.width < 10 || r.height < 10) return;
@@ -1166,38 +1376,60 @@ def render_unified_dashboard(
     if (!Number.isFinite(scale) || scale <= 0) scale = 1;
     const dpr = window.devicePixelRatio || 1;
     const w = cv.width / dpr, h = cv.height / dpr;
+    const pal = themePalette();
     ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
     if (!D.nodes.length) {{
-      ctx.fillStyle = '#94a3b8'; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = pal.empty; ctx.font = '13px ui-sans-serif,sans-serif'; ctx.textAlign = 'center';
       ctx.fillText('No indexed code nodes to display.', w / 2, h / 2);
       ctx.textAlign = 'start';
       return;
     }}
+    const upSet = sel ? new Set(upMap.get(sel.path) || []) : null;
+    const downSet = sel ? new Set(downMap.get(sel.path) || []) : null;
     ctx.save(); ctx.translate(ox, oy); ctx.scale(scale, scale);
     ctx.lineWidth = 1 / scale;
+    const hiUp = [], hiDown = [];
     for (const e of D.edges) {{
       const a = nmap.get(e.s), b = nmap.get(e.t);
       if (!a || !b || !visible(a) || !visible(b)) continue;
-      const hi = sel && (sel.path === a.path || sel.path === b.path);
-      ctx.strokeStyle = hi ? '#38bdf8' : 'rgba(148,163,184,0.22)';
+      if (sel && sel.path === a.path) {{ hiUp.push([a, b]); continue; }}
+      if (sel && sel.path === b.path) {{ hiDown.push([a, b]); continue; }}
+      ctx.strokeStyle = sel ? pal.edgeDim : pal.edge;
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }}
+    for (const pair of hiUp) drawArrow(pair[0], pair[1], pal.up);
+    for (const pair of hiDown) drawArrow(pair[0], pair[1], pal.down);
     for (const n of D.nodes) {{
       if (!visible(n) || !Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
       const sx = n.x * scale + ox, sy = n.y * scale + oy;
       if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
-      const rad = Math.min(16, 5 + Math.sqrt((n.deg || 0) + 1) * 2.1);
+      const rad = nodeRadius(n);
+      const isSel = !!(sel && sel.path === n.path);
+      const isUp = !!(upSet && upSet.has(n.path));
+      const isDown = !!(downSet && downSet.has(n.path));
+      ctx.globalAlpha = (!sel || isSel || isUp || isDown) ? 1.0 : 0.28;
       ctx.beginPath(); ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
       ctx.fillStyle = colorFor(n.badge); ctx.fill();
-      if (sel && sel.path === n.path) {{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = '#f8fafc'; ctx.stroke(); }}
-      if (scale > 0.55 || (n.deg || 0) >= 3 || (sel && sel.path === n.path)) {{
-        ctx.fillStyle = '#e2e8f0'; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
+      if (isSel) {{ ctx.lineWidth = 2.5 / scale; ctx.strokeStyle = pal.selRing; ctx.stroke(); }}
+      else if (isDown) {{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.down; ctx.stroke(); }}
+      else if (isUp) {{ ctx.lineWidth = 2 / scale; ctx.strokeStyle = pal.up; ctx.stroke(); }}
+      if (scale > 0.55 || (n.deg || 0) >= 3 || isSel || isUp || isDown) {{
+        ctx.fillStyle = pal.label; ctx.font = (11 / scale) + 'px ui-sans-serif,sans-serif';
         ctx.fillText(n.label, n.x + rad + 3 / scale, n.y + 3 / scale);
       }}
     }}
+    ctx.globalAlpha = 1.0;
     ctx.restore();
   }}
+  applyTheme(isLight);
   showDashOverview();
+  ginsp.addEventListener('click', e => {{
+    const btn = e.target.closest('button.nlink[data-node]');
+    if (!btn) return;
+    focusNode(btn.dataset.node);
+  }});
   cv.addEventListener('mousedown', e => {{ drag = true; moved = false; lx = e.clientX; ly = e.clientY; }});
   window.addEventListener('mouseup', () => {{ drag = false; }});
   window.addEventListener('mousemove', e => {{
@@ -1236,6 +1468,7 @@ def render_unified_dashboard(
   }});
   gq.addEventListener('input', () => {{ gquery = gq.value.trim().toLowerCase(); draw(); }});
   document.getElementById('greset').addEventListener('click', fit);
+  if (themeBtn) themeBtn.addEventListener('click', () => applyTheme(!isLight));
   window.addEventListener('resize', () => {{ if (document.getElementById('p-graph').classList.contains('active')) fit(); }});
   document.getElementById('tabs').addEventListener('click', e => {{
     const b = e.target.closest('button[data-t]'); if (!b) return;

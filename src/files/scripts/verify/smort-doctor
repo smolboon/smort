@@ -276,13 +276,210 @@ def sync_audit_metrics() -> dict:
         "reverts_7d": reverts,
     }
 
+def _has_symlink_component(root: Path, rel_str: str) -> bool:
+    """Return True if rel_str is absolute, escapes via '..', or traverses/targets any symlink under root."""
+    raw = str(rel_str or "").strip()
+    if not raw:
+        return True
+    p = Path(raw)
+    if p.is_absolute():
+        return True
+    cur = root
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+def run_fix_safe(execute: bool) -> dict:
+    """Safe, zero-risk local hygiene auto-repair (dry-run by default; requires execute=True to mutate).
+    NEVER touches main, git history, immutable verify/*.json, AGENTS.md, PROGRAM.md, or source code."""
+    import sqlite3
+    root = Path.cwd().resolve()
+    planned: list[dict] = []
+    applied: list[dict] = []
+    skipped: list[dict] = []
+
+    # 1. Missing gitignored cache dir verify/logs/ (symlink-safe)
+    v_dir = root / "verify"
+    v_logs = v_dir / "logs"
+    if v_dir.is_symlink() or v_logs.is_symlink():
+        skipped.append({"action": "mkdir_verify_logs", "path": "verify/logs", "reason": "refused: symlink component detected"})
+    elif not v_logs.exists():
+        if v_dir.exists() and not v_dir.is_dir():
+            skipped.append({"action": "mkdir_verify_logs", "path": "verify/logs", "reason": "refused: verify is not a directory"})
+        else:
+            item = {"action": "mkdir_verify_logs", "path": "verify/logs", "detail": "create missing gitignored cache directory verify/logs/"}
+            planned.append(item)
+            if execute:
+                if v_dir.is_symlink() or v_logs.is_symlink():
+                    skipped.append({"action": "mkdir_verify_logs", "path": "verify/logs", "reason": "refused: symlink detected before mkdir"})
+                else:
+                    v_logs.mkdir(parents=True, exist_ok=True)
+                    applied.append(item)
+
+    # 2. Missing smort cache entries in .gitignore (refuse symlink .gitignore!)
+    gi = root / ".gitignore"
+    if gi.is_symlink():
+        skipped.append({"action": "update_gitignore", "path": ".gitignore", "reason": "refused: .gitignore is a symlink"})
+    elif gi.exists() and not gi.is_file():
+        skipped.append({"action": "update_gitignore", "path": ".gitignore", "reason": "refused: .gitignore is not a regular file"})
+    else:
+        gi_miss = S.gitignore_missing_entries(gi)
+        if gi_miss:
+            item = {
+                "action": "update_gitignore",
+                "path": ".gitignore",
+                "entries": list(gi_miss),
+                "detail": f"append {', '.join(gi_miss)} to .gitignore",
+            }
+            planned.append(item)
+            if execute:
+                if gi.is_symlink():
+                    skipped.append({"action": "update_gitignore", "path": ".gitignore", "reason": "refused: .gitignore became a symlink"})
+                else:
+                    existing = gi.read_text(encoding="utf-8", errors="replace") if gi.is_file() else ""
+                    if existing and not existing.endswith("\n"):
+                        existing += "\n"
+                    new_body = existing + "\n".join(gi_miss) + "\n"
+                    S.atomic_write_text(gi, new_body)
+                    applied.append(item)
+
+    # 3. Stray __pycache__ directories under scripts/verify/ (symlink-safe)
+    scripts_dir = root / "scripts"
+    sv_dir = scripts_dir / "verify"
+    if scripts_dir.is_symlink() or sv_dir.is_symlink():
+        skipped.append({"action": "remove_pycache", "path": "scripts/verify", "reason": "refused: scripts/verify traverses a symlink"})
+    elif sv_dir.is_dir():
+        pyc_targets: list[tuple[str, Path]] = []
+        for cur_root, dirnames, _ in os.walk(sv_dir, followlinks=False):
+            cur_p = Path(cur_root)
+            keep_dirs: list[str] = []
+            for d in sorted(dirnames):
+                cand = cur_p / d
+                rel = cand.relative_to(root).as_posix()
+                if d == "__pycache__":
+                    if cand.is_symlink() or _has_symlink_component(root, rel):
+                        skipped.append({"action": "remove_pycache", "path": rel, "reason": "refused: symlink __pycache__"})
+                    else:
+                        pyc_targets.append((rel, cand))
+                elif not cand.is_symlink():
+                    keep_dirs.append(d)
+            dirnames[:] = keep_dirs
+        for rel, cand in pyc_targets:
+            item = {"action": "remove_pycache", "path": rel, "detail": f"remove stray bytecode directory {rel}"}
+            planned.append(item)
+            if execute:
+                if cand.is_symlink() or _has_symlink_component(root, rel):
+                    skipped.append({"action": "remove_pycache", "path": rel, "reason": "refused: symlink detected before remove"})
+                else:
+                    shutil.rmtree(cand)
+                    applied.append(item)
+
+    # 4. Missing verify/events/.gitkeep (if verify/events exists and non-symlink)
+    ev_dir = v_dir / "events"
+    ev_gk = ev_dir / ".gitkeep"
+    if v_dir.is_symlink() or ev_dir.is_symlink() or ev_gk.is_symlink():
+        if ev_dir.exists() or ev_dir.is_symlink() or ev_gk.is_symlink():
+            skipped.append({"action": "create_events_gitkeep", "path": "verify/events/.gitkeep", "reason": "refused: symlink component detected"})
+    elif ev_dir.is_dir() and not ev_gk.exists():
+        item = {"action": "create_events_gitkeep", "path": "verify/events/.gitkeep", "detail": "create missing verify/events/.gitkeep"}
+        planned.append(item)
+        if execute:
+            if v_dir.is_symlink() or ev_dir.is_symlink() or ev_gk.is_symlink():
+                skipped.append({"action": "create_events_gitkeep", "path": "verify/events/.gitkeep", "reason": "refused: symlink detected before write"})
+            else:
+                S.atomic_write_text(ev_gk, "")
+                applied.append(item)
+
+    # 5. Refresh local code-index SQLite DB if missing or stale (only when scripts/verify/code-index is present and non-symlink)
+    ci_script = sv_dir / "code-index"
+    if not _has_symlink_component(root, "scripts/verify/code-index") and ci_script.is_file():
+        db_path = S.resolve_code_index_db_path()
+        db_rel_check = ""
+        with contextlib.suppress(ValueError):
+            db_rel_check = db_path.resolve().relative_to(root).as_posix() if not db_path.is_symlink() else db_path.as_posix()
+        db_is_unsafe_sym = db_path.is_symlink() or (bool(db_rel_check) and _has_symlink_component(root, db_rel_check))
+        if db_is_unsafe_sym:
+            skipped.append({"action": "refresh_code_index", "path": db_path.as_posix(), "reason": "refused: code-index DB path traverses a symlink"})
+        else:
+            ci_reason = ""
+            if not db_path.is_file():
+                ci_reason = "missing"
+            else:
+                ci_json = _find_code_index_fast()
+                if ci_json is not None:
+                    age_d = S.code_index_age_days(ci_json)
+                    if age_d is None:
+                        ci_reason = "corrupt"
+                    elif age_d > 7.0:
+                        ci_reason = f"stale ({age_d:.1f}d)"
+                if not ci_reason:
+                    probe_c = None
+                    try:
+                        probe_c = G.open_db(db_path, create=False, read_only=True)
+                        stale_files = G.check_fast_staleness(probe_c, root)
+                        if stale_files:
+                            ci_reason = f"stale ({len(stale_files)} modified file(s))"
+                    except (sqlite3.Error, OSError):
+                        ci_reason = "corrupt"
+                    finally:
+                        if probe_c is not None:
+                            with contextlib.suppress(Exception):
+                                probe_c.close()
+            if ci_reason:
+                item = {
+                    "action": "refresh_code_index",
+                    "path": db_path.as_posix(),
+                    "detail": f"rebuild {ci_reason} local code-index SQLite DB via scripts/verify/code-index build --quiet",
+                }
+                planned.append(item)
+                if execute:
+                    rc_ci, out_ci, err_ci = _run_inproc_script(ci_script, ["build", "--quiet"])
+                    if rc_ci == 0:
+                        applied.append(item)
+                    else:
+                        msg_ci = S.redact_secrets(((err_ci or out_ci).strip() or f"exit={rc_ci}")[:200])
+                        skipped.append({"action": "refresh_code_index", "path": db_path.as_posix(), "reason": f"code-index build failed: {msg_ci}"})
+
+    return {
+        "dry_run": not execute,
+        "executed": execute,
+        "planned_fixes": planned,
+        "applied_fixes": applied,
+        "skipped_fixes": skipped,
+    }
+
 def main():
     ap = argparse.ArgumentParser(description="1-command smort environment & repo health diagnostic")
     ap.add_argument("--strict", action="store_true", help="Exit 2 if any warnings exist (in addition to exit 1 on errors)")
     ap.add_argument("--sync-audit", action="store_true", help="Auto-populate AUDIT.md §1 metrics from _smort_lib, refs/notes/smort-verify, and verify/events/")
+    ap.add_argument("--fix-safe", action="store_true", help="Run safe zero-risk local hygiene auto-repair (dry-run by default; pass --execute to apply)")
+    ap.add_argument("--dry-run", action="store_true", help="With --fix-safe, preview safe hygiene repairs without modifying disk (default)")
+    ap.add_argument("--execute", action="store_true", help="With --fix-safe, apply safe local hygiene repairs")
     ap.add_argument("--compact", action="store_true", help="Terse agent-to-tool output")
     ap.add_argument("--json", action="store_true", help="Emit diagnostic report as JSON")
     args = ap.parse_args()
+
+    if args.dry_run and args.execute:
+        print("USAGE: cannot pass both --dry-run and --execute", file=sys.stderr)
+        sys.exit(2)
+    if (args.dry_run or args.execute) and not args.fix_safe:
+        print("USAGE: --dry-run and --execute require --fix-safe", file=sys.stderr)
+        sys.exit(2)
+    if args.sync_audit and args.fix_safe:
+        print("USAGE: cannot combine --sync-audit with --fix-safe", file=sys.stderr)
+        sys.exit(2)
+
+    fix_report: dict | None = None
+    if args.fix_safe:
+        fix_report = run_fix_safe(execute=bool(args.execute and not args.dry_run))
+        if fix_report["executed"] and fix_report["applied_fixes"]:
+            getattr(S, "invalidate_git_cache", lambda: None)()
 
     if args.sync_audit:
         try:
@@ -761,13 +958,39 @@ def main():
     rc = 1 if n_err else (2 if (args.strict and n_warn) else 0)
 
     if args.json:
-        print(json.dumps({"ok": rc == 0, "errors": n_err, "warnings": n_warn, "info": n_info, "checks": checks}, indent=2))
+        out_obj = {"ok": rc == 0, "errors": n_err, "warnings": n_warn, "info": n_info, "checks": checks}
+        if fix_report is not None:
+            out_obj["fix_safe"] = fix_report
+            out_obj["planned_fixes"] = fix_report["planned_fixes"]
+            out_obj["applied_fixes"] = fix_report["applied_fixes"]
+        print(S.redact_secrets(json.dumps(out_obj, indent=2)))
     elif args.compact:
+        if fix_report is not None:
+            mode_s = "execute" if fix_report["executed"] else "dry_run"
+            pf, af, sf = fix_report["planned_fixes"], fix_report["applied_fixes"], fix_report["skipped_fixes"]
+            print(f"@fix_safe mode={mode_s} planned={len(pf)} applied={len(af)} skipped={len(sf)}")
+            for it in pf:
+                print(f'@planned_fix action={it["action"]} path="{S.compact_escape(it["path"])}" detail="{S.compact_escape(it["detail"])}"')
+            for it in af:
+                print(f'@applied_fix action={it["action"]} path="{S.compact_escape(it["path"])}" detail="{S.compact_escape(it["detail"])}"')
+            for it in sf:
+                print(f'@skipped_fix action={it["action"]} path="{S.compact_escape(it["path"])}" reason="{S.compact_escape(it["reason"])}"')
         print(f"@ok healthy={int(rc == 0)} errors={n_err} warnings={n_warn} info={n_info}")
         for c in checks:
             if c["status"] != "ok":
                 print(f'@{c["status"]} check={c["check"]} detail="{S.compact_escape(c["detail"])}"')
     else:
+        if fix_report is not None:
+            mode_lbl = "executed" if fix_report["executed"] else "dry-run"
+            pf, af, sf = fix_report["planned_fixes"], fix_report["applied_fixes"], fix_report["skipped_fixes"]
+            print(f"smort-doctor --fix-safe ({mode_lbl}): planned_fixes={len(pf)}, applied_fixes={len(af)}, skipped={len(sf)}")
+            for it in pf:
+                tag = "APPLIED" if fix_report["executed"] and it in af else "PLAN   "
+                print(f"  [{tag}] {it['action']:22s} {it['path']} — {it['detail']}")
+            for it in sf:
+                print(f"  [SKIPPED] {it['action']:22s} {it['path']} — {it['reason']}")
+            if not fix_report["executed"] and pf:
+                print("  (dry-run only: pass --fix-safe --execute to apply safe hygiene fixes)")
         print(f"smort-doctor: {'HEALTHY' if rc == 0 else 'ISSUES FOUND'} (errors={n_err}, warnings={n_warn}, info={n_info})")
         for c in checks:
             print(f"  [{c['status'].upper():5s}] {c['check']:18s} {c['detail']}")

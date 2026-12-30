@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import shutil
 import subprocess
@@ -752,6 +753,141 @@ def test_hot_path_large_clean_diff_speed() -> None:
         print(f"  [perf] 5,000-line clean polyglot diff scanned in {dt * 1000:.1f} ms")
 
 
+def test_sarif_export_clean_dirty_secrets_and_path_safety() -> None:
+    with tempfile.TemporaryDirectory(prefix="smort-fws-sarif-") as td:
+        root = Path(td)
+        repo = root / "repo"
+        repo.mkdir()
+        _init_repo(repo)
+        (repo / "tests").mkdir(exist_ok=True)
+        (repo / "tests/test_keep.py").write_text(
+            "def test_one():\n    assert 1 + 1 == 2\n\ndef test_two():\n    assert 2 + 2 == 4\n",
+            encoding="utf-8",
+        )
+        _commit_all(repo, "chore: base")
+
+        # 1. Clean branch emits valid SARIF 2.1.0 with empty results: []
+        _run(["git", "checkout", "-b", "smort/sarif-clean", "main"], repo, check=True)
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src/clean.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+        _commit_all(repo, "feat: clean code")
+        r_cl = _scan(repo, "--sarif", "verify/logs/clean.sarif")
+        assert r_cl.returncode == 0, f"Clean sarif scan failed:\n{r_cl.stdout}\n{r_cl.stderr}"
+        clean_p = repo / "verify/logs/clean.sarif"
+        assert clean_p.is_file()
+        clean_doc = json.loads(clean_p.read_text(encoding="utf-8"))
+        assert clean_doc["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
+        assert clean_doc["version"] == "2.1.0"
+        assert len(clean_doc["runs"]) == 1
+        drv = clean_doc["runs"][0]["tool"]["driver"]
+        assert drv["name"] == "smort-fake-work-scan"
+        assert drv["version"] == "13"
+        assert isinstance(drv["rules"], list) and len(drv["rules"]) > 0
+        assert clean_doc["runs"][0]["results"] == []
+
+        # 2. Dirty branch with secrets (constructed via concat), cheats, debug+secret, deleted test, .env file
+        _run(["git", "checkout", "-b", "smort/sarif-dirty", "main"], repo, check=True)
+        (repo / "src").mkdir(exist_ok=True)
+        fake_gh = "ghp_" + "Q9w8E7r6T5y4" * 3
+        fake_slack = "https://hooks.slack.com/services/" + "T12345678/B12345678/AbCdEfGhIjKlMnOpQrStUvWx"
+        fake_hi = "k9Qm4xPz8vR2nL7w" + "J5tB1cF6hY3dN0sA"
+        pad_prefix = "x" * 72
+        taut_stmt = "assert " + "True"
+        todo_tok = "TO" + "DO"
+        dbg_call = "console." + "log"
+        (repo / "src/bad.py").write_text(
+            "def f():\n"
+            f"    {taut_stmt}\n"
+            f'    tok = "{fake_gh}"\n'
+            f'    API_SECRET = "{fake_hi}"\n'
+            f'    # {todo_tok} {pad_prefix} {fake_gh}\n'
+            "    return tok\n",
+            encoding="utf-8",
+        )
+        (repo / "src/bad.js").write_text(
+            f'{dbg_call}("notify", "{fake_slack}");\n',
+            encoding="utf-8",
+        )
+        (repo / "src/bad.c").write_text(
+            "void trap(void) {\n"
+            "    [[assume(false)]];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo / "tests/test_keep.py").write_text("def test_one():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+        (repo / ".env.prod").write_text("SECRET=1\n", encoding="utf-8")
+        _commit_all(repo, "feat: dirty diff for sarif")
+
+        r_dirty = _scan(repo, "--no-history", "--sarif", "verify/logs/dirty.sarif")
+        assert r_dirty.returncode == 1, f"Expected rc=1 on dirty branch:\n{r_dirty.stdout}"
+        dirty_raw = (repo / "verify/logs/dirty.sarif").read_text(encoding="utf-8")
+        # CRITICAL: ZERO raw secrets or truncated prefixes leaked into SARIF!
+        assert fake_gh not in dirty_raw, "Raw ghp token leaked into SARIF!"
+        assert fake_gh[:16] not in dirty_raw, "Truncated ghp token prefix leaked into SARIF!"
+        assert fake_slack not in dirty_raw, "Raw Slack webhook leaked into SARIF!"
+        assert fake_hi not in dirty_raw, "Raw high-entropy secret leaked into SARIF!"
+
+        dirty_doc = json.loads(dirty_raw)
+        assert dirty_doc["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
+        assert dirty_doc["version"] == "2.1.0"
+        run0 = dirty_doc["runs"][0]
+        rule_ids = {r["id"] for r in run0["tool"]["driver"]["rules"]}
+        results = run0["results"]
+        assert len(results) >= 7, f"Expected >= 7 SARIF findings, got {len(results)}: {results}"
+        for res in results:
+            assert res["ruleId"] in rule_ids, f"Unknown ruleId {res['ruleId']}"
+            assert res["level"] in ("error", "warning"), f"Bad level {res['level']}"
+            assert isinstance(res["message"]["text"], str) and res["message"]["text"].strip()
+            for loc in res.get("locations", []):
+                phys = loc["physicalLocation"]
+                assert phys["artifactLocation"]["uri"]
+                if "region" in phys:
+                    assert isinstance(phys["region"]["startLine"], int) and phys["region"]["startLine"] >= 1
+
+        # Verify exact file & line mapping
+        by_key = {
+            (
+                r["ruleId"],
+                r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                r["locations"][0]["physicalLocation"].get("region", {}).get("startLine"),
+            )
+            for r in results
+            if r.get("locations")
+        }
+        assert ("smort/tautological-assert", "src/bad.py", 2) in by_key, by_key
+        assert ("smort/secret-literal", "src/bad.py", 3) in by_key, by_key
+        assert ("smort/secret-high-entropy", "src/bad.py", 4) in by_key, by_key
+        assert ("smort/leftover-debug", "src/bad.js", 1) in by_key, by_key
+        assert ("smort/c23-vacuous-assume", "src/bad.c", 2) in by_key, by_key
+        assert ("smort/deleted-tests", "tests/test_keep.py", None) in by_key, by_key
+        assert ("smort/secret-env-file", ".env.prod", None) in by_key, by_key
+
+        # 3. Path-escape, absolute, .git/, secret path, symlink, and directory targets rejected with rc=2
+        outside_file = root / "escaped.sarif"
+        inside_target = repo / "tests/test_keep.py"
+        sym_leaf = repo / "verify/logs/sym.sarif"
+        sym_leaf.parent.mkdir(parents=True, exist_ok=True)
+        sym_leaf.symlink_to(inside_target)
+        outside_dir = root / "outside_dir"
+        outside_dir.mkdir()
+        sym_dir = repo / "verify/logs/symdir"
+        sym_dir.symlink_to(outside_dir)
+        for bad_path in (
+            "../escaped.sarif",
+            str(outside_file),
+            ".env",
+            ".git/pwn.sarif",
+            "verify/logs/sym.sarif",
+            "verify/logs/symdir/out.sarif",
+            "verify/logs",
+        ):
+            r_bad = _scan(repo, "--no-history", "--sarif", bad_path)
+            assert r_bad.returncode == 2, f"Expected rc=2 for bad --sarif '{bad_path}', got {r_bad.returncode}:\n{r_bad.stderr}"
+        assert not outside_file.exists(), "Escaped SARIF file must never be created!"
+        assert not (outside_dir / "out.sarif").exists(), "Symlinked parent SARIF file must never be created!"
+        assert "def test_one(" in inside_target.read_text(encoding="utf-8"), "Symlink target must never be overwritten!"
+
+
 def main() -> None:
     tests = [
         test_static_invariants_and_ast_stdlib,
@@ -762,6 +898,7 @@ def main() -> None:
         test_existing_regressions_py_ts_rs_dfy_lean_coq,
         test_formal_proof_and_comment_bypass_regressions,
         test_hot_path_large_clean_diff_speed,
+        test_sarif_export_clean_dirty_secrets_and_path_safety,
     ]
     for fn in tests:
         fn()

@@ -371,6 +371,278 @@ class TestSmortVerifyAudit(unittest.TestCase):
             ], work)
             self.assertEqual(r_int.returncode, 0, f"smort-integrate rejected T3 allow-no-red note:\n{r_int.stdout}\n{r_int.stderr}")
 
+    def test_init_signers_dry_run_execute_security_and_dedup(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            _init_smort_repo(work)
+            _commit(work, "chore: base")
+
+            key1 = root / "rev1_ed25519"
+            key2 = root / "rev2_ed25519"
+            key1_rot = root / "rev1_new_ed25519"
+            for kp in (key1, key2, key1_rot):
+                _run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(kp)], root, check=True)
+
+            # 1) Dry-run by default does NOT create verify/allowed_signers
+            r_dry = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-alpha", "--pubkey", str(key1) + ".pub", "--json",
+            ], work)
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            j_dry = json.loads(r_dry.stdout)
+            self.assertEqual(j_dry["mode"], "dry-run")
+            self.assertFalse(j_dry["written"])
+            self.assertIn('rev-alpha namespaces="smort-verify" ssh-ed25519 ', j_dry["entry"])
+            self.assertFalse((work / "verify/allowed_signers").exists())
+
+            # 2) --execute writes canonical entry atomically
+            r_ex1 = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-alpha", "--pubkey", str(key1) + ".pub", "--execute", "--json",
+            ], work)
+            self.assertEqual(r_ex1.returncode, 0, r_ex1.stderr)
+            j_ex1 = json.loads(r_ex1.stdout)
+            self.assertTrue(j_ex1["written"] and j_ex1["action"] == "added")
+            as_path = work / "verify/allowed_signers"
+            self.assertTrue(as_path.is_file())
+            self.assertIn(j_ex1["entry"], as_path.read_text(encoding="utf-8"))
+
+            # 3) Re-run same verifier + same key is idempotent (no duplicate line)
+            r_dup = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-alpha", "--pubkey", str(key1) + ".pub", "--execute", "--json",
+            ], work)
+            self.assertEqual(r_dup.returncode, 0, r_dup.stderr)
+            self.assertEqual(json.loads(r_dup.stdout)["action"], "unchanged")
+            active_lines = [ln for ln in as_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            self.assertEqual(len(active_lines), 1)
+
+            # 4) Add second verifier rev-beta without clobbering rev-alpha
+            r_ex2 = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-beta@team.org", "--pubkey", str(key2) + ".pub", "--execute", "--compact",
+            ], work)
+            self.assertEqual(r_ex2.returncode, 0, r_ex2.stderr)
+            self.assertIn("@ok mode=execute action=added verifier=rev-beta@team.org", r_ex2.stdout)
+
+            # 5) Rotate rev-alpha key -> updates rev-alpha in place, preserves rev-beta
+            r_rot = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-alpha", "--pubkey", str(key1_rot) + ".pub", "--execute", "--json",
+            ], work)
+            self.assertEqual(r_rot.returncode, 0, r_rot.stderr)
+            self.assertEqual(json.loads(r_rot.stdout)["action"], "updated")
+            active_lines = [ln for ln in as_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            self.assertEqual(len(active_lines), 2)
+            self.assertTrue(any(ln.startswith('rev-alpha namespaces="smort-verify" ') for ln in active_lines))
+            self.assertTrue(any(ln.startswith('rev-beta@team.org namespaces="smort-verify" ') for ln in active_lines))
+
+            # 6) Refuse private key file passed to --pubkey
+            r_priv = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-alpha", "--pubkey", str(key1), "--execute",
+            ], work)
+            self.assertEqual(r_priv.returncode, 2)
+            self.assertIn("private key", r_priv.stderr.lower())
+
+            # 7) Refuse wildcard, whitespace, quote, comma, newline in --verifier
+            for bad_v in ("*", "rev-*", "rev?", "rev alpha", 'rev"1', "rev,other", "rev\n1"):
+                r_bv = _run([
+                    sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                    "--verifier", bad_v, "--pubkey", str(key1) + ".pub",
+                ], work)
+                self.assertEqual(r_bv.returncode, 2, f"Expected rc=2 for bad verifier {bad_v!r}")
+
+            # 8) Refuse --generate-key INSIDE the repository root (relative, absolute, or symlinked into repo!)
+            link_into_repo = root / "link_in"
+            link_into_repo.symlink_to(work / "verify")
+            for inside_kp in ("verify/my_priv_key", str(work / "evil_key"), str(link_into_repo / "sneaky_key")):
+                r_in = _run([
+                    sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                    "--verifier", "rev-gen", "--generate-key", inside_kp, "--execute",
+                ], work)
+                self.assertEqual(r_in.returncode, 2, f"Expected rc=2 for in-repo --generate-key {inside_kp!r}")
+                self.assertIn("OUTSIDE", r_in.stderr)
+            self.assertFalse((work / "evil_key").exists())
+
+            # 9) --generate-key OUTSIDE repo: dry-run skips ssh-keygen; --execute generates 0600 key & updates allowed_signers
+            ext_key = root / "ext_keys" / "rev_gen_ed25519"
+            r_gd = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-gen", "--generate-key", str(ext_key), "--json",
+            ], work)
+            self.assertEqual(r_gd.returncode, 0, r_gd.stderr)
+            self.assertFalse(ext_key.exists())
+            r_ge = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-gen", "--generate-key", str(ext_key), "--execute", "--json",
+            ], work)
+            self.assertEqual(r_ge.returncode, 0, r_ge.stderr)
+            j_ge = json.loads(r_ge.stdout)
+            self.assertTrue(j_ge["key_generated"] and j_ge["written"])
+            self.assertTrue(ext_key.is_file() and Path(str(ext_key) + ".pub").is_file())
+            self.assertEqual(stat.S_IMODE(ext_key.stat().st_mode), 0o600)
+            self.assertIn('rev-gen namespaces="smort-verify" ssh-ed25519 ', as_path.read_text(encoding="utf-8"))
+
+            # 10) Refuse unsafe --signers-file (escape, secret, symlink)
+            sym_sf = work / "verify/sym_signers"
+            sym_sf.symlink_to(work / "AGENTS.md")
+            for bad_sf in ("../outside_signers", ".env", ".git/allowed_signers", "verify/sym_signers"):
+                r_bsf = _run([
+                    sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                    "--verifier", "rev-alpha", "--pubkey", str(key1) + ".pub",
+                    "--signers-file", bad_sf, "--execute",
+                ], work)
+                self.assertEqual(r_bsf.returncode, 2, f"Expected rc=2 for bad --signers-file {bad_sf!r}")
+
+    def test_inspect_note_unsigned_signed_tampered_and_missing(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            _init_smort_repo(work, maturity="mvp")
+            (work / "src/app.py").write_text("X = 1\n", encoding="utf-8")
+            (work / "tasks/T-001.md").write_text(_task_md("T-001", approval="A0", status="ready", touch_set=["src/**"]), encoding="utf-8")
+            base_sha = _commit(work, "chore: base")
+            _run(["git", "checkout", "-q", "-b", "smort/T-001"], work, check=True)
+            (work / "src/app.py").write_text("X = 2\n", encoding="utf-8")
+            (work / "tasks/T-001.md").write_text(_task_md("T-001", approval="A0", status="verified", claim="dev-1", touch_set=["src/**"]), encoding="utf-8")
+            src_sha = _commit(work, "feat(T-001): update app")
+            code_h = _code_hash(work, src_sha)
+
+            # 1) Missing note returns exit 4
+            r_miss = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", "T-001", "--json",
+            ], work)
+            self.assertEqual(r_miss.returncode, 4, r_miss.stdout + r_miss.stderr)
+            j_miss = json.loads(r_miss.stdout)
+            self.assertFalse(j_miss["note_present"])
+            self.assertFalse(j_miss["valid"])
+            self.assertEqual(j_miss["commit_sha"], src_sha)
+
+            # 2) Valid unsigned note (no verify/allowed_signers) returns exit 0 with signature_status="unsigned"
+            sec_leak = "ghp_" + "Z9y8X7w6V5u4" * 3
+            _write_note(work, src_sha, {
+                "schema": 2, "task": "T-001", "source_sha": src_sha, "base_sha": base_sha,
+                "verified_code_hash": code_h, "approval": "A0", "policy_tier": "T1",
+                "verifier": "rev-1", "mode": "different-model", "status": "verified",
+                "coverage_rate": 1.0,
+                "ac_results": [{"id": "AC-1", "type": "auto", "passed": True}],
+                "red_green": {"red_sha": "", "verified_cmd": False, "allow_no_red": True, "allow_no_red_reason": "docs"},
+                "findings": [{"id": "F-1", "severity": "P2", "status": "open", "note": f"check {sec_leak}"}],
+            })
+            r_uns = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", "T-001", "--base", "main", "--json",
+            ], work)
+            self.assertEqual(r_uns.returncode, 0, r_uns.stdout + r_uns.stderr)
+            self.assertNotIn(sec_leak, r_uns.stdout, "Secret leaked in --inspect-note output!")
+            j_uns = json.loads(r_uns.stdout)
+            self.assertTrue(j_uns["note_present"] and j_uns["valid"])
+            self.assertEqual(j_uns["schema_version"], 2)
+            self.assertEqual(j_uns["signature_status"], "unsigned")
+            self.assertEqual(j_uns["verifier"], "rev-1")
+            self.assertEqual(j_uns["policy_tier"], "T1")
+            self.assertEqual(j_uns["ac_summary"]["passed"], 1)
+            self.assertEqual(j_uns["ac_summary"]["total"], 1)
+            self.assertEqual(len(j_uns["open_findings"]), 1)
+            self.assertEqual(j_uns["errors"], [])
+
+            # 3) Signed note BEFORE verify/allowed_signers is configured -> signature_status="not_configured"
+            ext_key = root / "sig_key_ed25519"
+            _run(["git", "checkout", "-q", "main"], work, check=True)
+            _run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ext_key)], root, check=True)
+            _write_note(work, src_sha, {
+                "schema": 2, "task": "T-001", "source_sha": src_sha, "base_sha": base_sha,
+                "verified_code_hash": code_h, "approval": "A0", "policy_tier": "T2",
+                "verifier": "rev-signed", "mode": "different-model", "status": "verified",
+                "coverage_rate": 1.0,
+                "ac_results": [{"id": "AC-1", "type": "auto", "passed": True}],
+                "red_green": {"red_sha": base_sha, "verified_cmd": True},
+                "findings": [],
+            }, sign_key=str(ext_key))
+            r_nc = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", src_sha, "--base", "main", "--json",
+            ], work)
+            self.assertEqual(r_nc.returncode, 0, r_nc.stdout + r_nc.stderr)
+            self.assertEqual(json.loads(r_nc.stdout)["signature_status"], "not_configured")
+
+            # 4) Configure verify/allowed_signers via --init-signers --execute and commit on main -> signature_status="verified"!
+            r_is = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--init-signers",
+                "--verifier", "rev-signed", "--pubkey", str(ext_key) + ".pub", "--execute",
+            ], work)
+            self.assertEqual(r_is.returncode, 0, r_is.stderr)
+            _commit(work, "chore: add rev-signed allowed_signers")
+
+            r_ver = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", "T-001", "--base", "main", "--json",
+            ], work)
+            self.assertEqual(r_ver.returncode, 0, r_ver.stdout + r_ver.stderr)
+            j_ver = json.loads(r_ver.stdout)
+            self.assertTrue(j_ver["valid"] and j_ver["note_present"])
+            self.assertEqual(j_ver["signature_status"], "verified")
+            self.assertEqual(j_ver["errors"], [])
+
+            # Also check --compact and human-readable output on valid signed note
+            r_cmp = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", "T-001", "--base", "main", "--compact",
+            ], work)
+            self.assertEqual(r_cmp.returncode, 0)
+            self.assertIn("@ok", r_cmp.stdout)
+            self.assertIn("sig=verified", r_cmp.stdout)
+
+            # 5) Tamper note payload (keeps old sig, alters policy_tier) -> rc=1, signature_status="invalid"!
+            orig_note = json.loads(_run(["git", "notes", "--ref=refs/notes/smort-verify", "show", src_sha], work, check=True).stdout)
+            orig_note["policy_tier"] = "T3"
+            _run([
+                "git", "notes", "--ref=refs/notes/smort-verify", "add", "-f",
+                "-m", json.dumps(orig_note, sort_keys=True, indent=2), src_sha,
+            ], work, check=True)
+            r_tam = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", "T-001", "--base", "main", "--json",
+            ], work)
+            self.assertEqual(r_tam.returncode, 1, r_tam.stdout + r_tam.stderr)
+            j_tam = json.loads(r_tam.stdout)
+            self.assertTrue(j_tam["note_present"])
+            self.assertFalse(j_tam["valid"])
+            self.assertEqual(j_tam["signature_status"], "invalid")
+            self.assertTrue(j_tam["errors"])
+
+            # 6) Tamper verified_code_hash (even with fresh valid signature!) -> rc=1, valid=False, code_hash_match=False!
+            _write_note(work, src_sha, {
+                "schema": 2, "task": "T-001", "source_sha": src_sha, "base_sha": base_sha,
+                "verified_code_hash": "0" * 64, "approval": "A0", "policy_tier": "T2",
+                "verifier": "rev-signed", "mode": "different-model", "status": "verified",
+                "coverage_rate": 1.0,
+            }, sign_key=str(ext_key))
+            r_ch = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", src_sha, "--base", "main", "--json",
+            ], work)
+            self.assertEqual(r_ch.returncode, 1, r_ch.stdout + r_ch.stderr)
+            j_ch = json.loads(r_ch.stdout)
+            self.assertFalse(j_ch["valid"])
+            self.assertFalse(j_ch["code_hash_match"])
+            self.assertTrue(any("TAMPERING" in e for e in j_ch["errors"]), j_ch["errors"])
+
+            # 7) Unsigned note when verify/allowed_signers is active on base -> rc=1, signature_status="unsigned", valid=False!
+            _write_note(work, src_sha, {
+                "schema": 2, "task": "T-001", "source_sha": src_sha, "base_sha": base_sha,
+                "verified_code_hash": code_h, "approval": "A0", "policy_tier": "T1",
+                "verifier": "rev-signed", "mode": "different-model", "status": "verified",
+                "coverage_rate": 1.0,
+            })
+            r_req = _run([
+                sys.executable, "-B", "scripts/verify/smort-verify", "--inspect-note", "T-001", "--base", "main", "--json",
+            ], work)
+            self.assertEqual(r_req.returncode, 1)
+            j_req = json.loads(r_req.stdout)
+            self.assertEqual(j_req["signature_status"], "unsigned")
+            self.assertFalse(j_req["valid"])
+
 
 class TestSmortIntegrateAudit(unittest.TestCase):
     @classmethod

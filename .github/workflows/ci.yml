@@ -58,6 +58,10 @@ jobs:
           PY
 
   focused-tests:
+    # Serialize after verify to cap peak concurrent macos-latest runners at 1
+    # so neither macOS job starves in the runner queue, while keeping both jobs
+    # running on ubuntu-latest and macos-latest.
+    needs: [verify]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:

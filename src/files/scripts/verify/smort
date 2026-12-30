@@ -2,6 +2,8 @@
 """Thin zero-dependency umbrella CLI & strictly read-only stdio JSON-RPC MCP server for smort.
 Usage:
   scripts/verify/smort <verb> [args...]   (dispatches Python verbs in-process; SMORT_SUBPROCESS=1 forces subprocess)
+  scripts/verify/smort status [--base <ref>] [--offline] [--compact] [--json]
+  scripts/verify/smort impact [--base <ref>] [--files <f1,f2,...>] [--no-rebuild] [--compact] [--json]
   scripts/verify/smort dashboard [--out verify/logs/dashboard.html] [--offline]
   scripts/verify/smort accel [status|build|bench] [args...]
   scripts/verify/smort bench [--iterations N] [--json]
@@ -955,11 +957,18 @@ def _detect_bench_accelerators(root: Path) -> dict[str, dict]:
         except Exception as exc:
             version_probe = {"ok": False, "rc": -1, "output": S.redact_secrets(str(exc))[:300]}
 
+    batch_strip_avail = False
+    if version_probe and version_probe.get("ok") and isinstance(version_probe.get("data"), dict):
+        vp_ops = version_probe["data"].get("ops")
+        if isinstance(vp_ops, list) and "batch-strip" in vp_ops:
+            batch_strip_avail = True
+
     accels["smort_accel"] = {
         "available": accel_path is not None,
         "source": accel_source,
         "path": accel_path,
         "version_probe": version_probe,
+        "batch_strip_available": batch_strip_avail,
     }
     try:
         has_ts = importlib.util.find_spec("tree_sitter") is not None
@@ -1227,6 +1236,38 @@ def run_bench_cli(args: list[str]) -> int:
 
     # 4. Optional native accelerators & compilers
     accelerators = _detect_bench_accelerators(root)
+    sa_info = accelerators.get("smort_accel") or {}
+    if sa_info.get("available") and sa_info.get("batch_strip_available") and sa_info.get("path"):
+        bs_files = _collect_accel_bench_files(root, limit=25)
+        if bs_files:
+            t_bs = time.perf_counter()
+            try:
+                bs_res = subprocess.run(
+                    [str(sa_info["path"]), "batch-strip", "--", *bs_files],
+                    cwd=str(root),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+                bs_ms = round((time.perf_counter() - t_bs) * 1000.0, 3)
+                sa_info["batch_strip_probe"] = {
+                    "supported": True,
+                    "ok": bs_res.returncode == 0,
+                    "rc": bs_res.returncode,
+                    "files": len(bs_files),
+                    "elapsed_ms": bs_ms,
+                }
+            except Exception as exc:
+                sa_info["batch_strip_probe"] = {
+                    "supported": True,
+                    "ok": False,
+                    "rc": -1,
+                    "files": len(bs_files),
+                    "error": S.redact_secrets(str(exc))[:200],
+                }
+        else:
+            sa_info["batch_strip_probe"] = {"supported": True, "ok": False, "rc": 4, "files": 0}
 
     all_sanity_ok = bool(
         py_rc_ok
@@ -1301,7 +1342,11 @@ def run_bench_cli(args: list[str]) -> int:
                 eng = vp["data"].get("engine", "smort-accel")
                 lang = vp["data"].get("lang", "")
                 ops = len(vp["data"].get("ops") or [])
-                state = f"present ({info['source']}; probe={eng}/{lang}, {ops} ops)"
+                bs_tag = ""
+                if info.get("batch_strip_available"):
+                    bsp = info.get("batch_strip_probe") or {}
+                    bs_tag = f", batch-strip={bsp['elapsed_ms']}ms" if bsp.get("ok") else ", batch-strip=yes"
+                state = f"present ({info['source']}; probe={eng}/{lang}, {ops} ops{bs_tag})"
             else:
                 state = f"present ({info['source']}; probe_rc={vp.get('rc')})"
         accel_parts.append(f"{k}={state}")
@@ -1830,13 +1875,777 @@ def run_accel_cli(args: list[str]) -> int:
     print(f"USAGE: unknown accel subcommand '{sub}'. Expected status|build|bench.", file=sys.stderr)
     return 2
 
+def _strip_dot_slash(raw: str) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+def _nat_task_sort_key(text: str) -> tuple[int, str]:
+    m = re.search(r"T-(\d+)", text or "")
+    return (int(m.group(1)), text) if m else (10**9, text)
+
+def _seed_status_refs() -> tuple[set[str], list[str], list[str]]:
+    """Read local/origin branches + refs/smort/parked/* in 1 git call and seed _GIT_MEMO."""
+    res = subprocess.run(
+        [
+            "git", "for-each-ref",
+            "--format=%(refname)\t%(refname:short)\t%(objectname)\t%(objecttype)",
+            "refs/heads", "refs/remotes/origin", "refs/smort/parked/",
+        ],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return set(), [], []
+    known: set[str] = set()
+    parked: list[str] = []
+    task_branch_set: set[str] = set()
+    can_memo = hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)()
+    for ln in res.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 4:
+            continue
+        full_ref, short_ref, oid, objtype = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if full_ref.startswith("refs/smort/parked/"):
+            parked.append(full_ref)
+            continue
+        if not short_ref:
+            continue
+        known.add(short_ref)
+        if can_memo and objtype == "commit" and oid and full_ref != "refs/remotes/origin/HEAD":
+            S._git_memo_set("rev_sha", (short_ref,), oid)
+            S._git_memo_set("ref_exists", (short_ref,), True)
+        norm_br = short_ref[len("origin/"):] if short_ref.startswith("origin/") else short_ref
+        if re.match(r"^smort/T-\d+", norm_br):
+            task_branch_set.add(norm_br)
+    if can_memo:
+        S._git_memo_set("_known_branch_refs", (), known)
+    return known, sorted(set(parked)), sorted(task_branch_set, key=_nat_task_sort_key)
+
+def _prefetch_status_blobs(base_ref: str) -> None:
+    """Batch-read core control-plane blobs at base_ref in 1 git cat-file --batch call."""
+    if not base_ref or not S.ref_exists(base_ref):
+        return
+    rels = (
+        "PROJECT-MAP.md", "AUDIT.md", "PROGRAM.md", "AGENTS.md",
+        "verify/flaky.json", "verify/heal-policy.json",
+        "verify/events/ci-heal.jsonl", "verify/events/prod-heal.jsonl",
+    )
+    specs = [base_ref] + [f"{base_ref}:{p}" for p in rels]
+    blobs = S.batch_git_cat_files(specs)
+    if base_ref not in blobs:
+        return
+    if hasattr(S, "_git_memo_set") and getattr(S, "_git_cache_enabled", lambda: True)():
+        max_chars = getattr(S, "_GIT_SHOW_MAX_CACHE_CHARS", 2_000_000)
+        for p in rels:
+            sp = f"{base_ref}:{p}"
+            if sp in blobs:
+                val = blobs[sp]
+                if "\x00" not in val and len(val) <= max_chars:
+                    S._git_memo_set("git_show_text", (base_ref, p), val)
+            else:
+                S._git_memo_set("git_show_text", (base_ref, p), "")
+
+def _count_worktrees(in_git_repo: bool) -> tuple[int, int]:
+    """Return (worktrees_total, linked_worktrees) via `git worktree list --porcelain`."""
+    if not in_git_repo:
+        return 0, 0
+    try:
+        res = subprocess.run(["git", "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return 1, 0
+    if res.returncode != 0:
+        return 1, 0
+    total = sum(1 for ln in res.stdout.splitlines() if ln.startswith("worktree "))
+    if total <= 0:
+        return 1, 0
+    return total, max(0, total - 1)
+
+def _collect_authoritative_task_counts(base_ref: str, in_git_repo: bool) -> dict:
+    """Count ready/in-progress/awaiting-slot/staged tasks from authoritative base:tasks/ (or local fallback)."""
+    tasks_map: dict[str, dict] = {}
+    archived_ids: set[str] = set()
+    if in_git_repo and base_ref and S.ref_exists(base_ref):
+        tasks_map, archived_ids, _ = S.load_tasks_from_ref(base_ref, include_archive=True)
+        source = f"{base_ref}:tasks/"
+    else:
+        source = "working-tree:tasks/"
+        tdir = Path("tasks")
+        if tdir.is_dir() and not tdir.is_symlink():
+            for p in sorted(tdir.glob("T-*.md")):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                fm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False)
+                if fm.get("id"):
+                    tasks_map[str(fm["id"])] = fm
+            adir = tdir / "archive"
+            if adir.is_dir() and not adir.is_symlink():
+                for p in sorted(adir.glob("T-*.md")):
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    fm = S.parse_fm(p.read_text(encoding="utf-8", errors="replace"), require=False)
+                    if fm.get("id"):
+                        archived_ids.add(str(fm["id"]))
+    ready_n = in_prog_n = awaiting_n = staged_n = blocked_n = 0
+    for fm in tasks_map.values():
+        st = str(fm.get("status") or "").strip().lower()
+        if st == "ready":
+            ready_n += 1
+        elif st in ("claimed", "in-progress", "in-review", "verified"):
+            in_prog_n += 1
+        elif st in ("awaiting-slot", "needs-approval"):
+            awaiting_n += 1
+        elif st == "staged":
+            staged_n += 1
+        elif st == "blocked":
+            blocked_n += 1
+    drafts_n = 0
+    tdir = Path("tasks")
+    if tdir.is_dir() and not tdir.is_symlink():
+        drafts_n = sum(1 for p in tdir.glob("draft-*.md") if p.is_file() and not p.is_symlink())
+    return {
+        "source": source,
+        "total": len(tasks_map),
+        "ready": ready_n,
+        "in_progress": in_prog_n,
+        "awaiting_slot": awaiting_n,
+        "staged": staged_n,
+        "blocked": blocked_n,
+        "archived": len(archived_ids),
+        "drafts": drafts_n,
+    }
+
+def _recommend_status_next_cmd(
+    *,
+    branch: str,
+    dirty_files: int,
+    dev_ahead: int,
+    tasks: dict,
+    app_sum: dict,
+    heal_state: dict,
+) -> tuple[str, str]:
+    """Deterministically derive the single best next 1-line command from live control-plane state."""
+    if heal_state.get("policy_errors"):
+        return "scripts/verify/smort doctor --strict", "heal-policy.json validation error(s)"
+    if heal_state.get("incidents") or heal_state.get("prod_breaker_open"):
+        n_inc = len(heal_state.get("incidents") or [])
+        why = f"{n_inc} open INC-* incident(s)" if n_inc else "prod-heal circuit breaker OPEN"
+        return "scripts/verify/smort prod-heal status", why
+    if heal_state.get("ci_breaker_open") or heal_state.get("open_repair_packets"):
+        n_pkt = len(heal_state.get("open_repair_packets") or [])
+        why = "ci-heal circuit breaker OPEN" if heal_state.get("ci_breaker_open") else f"{n_pkt} open CI repair packet(s)"
+        return "scripts/verify/smort ci-heal status", why
+    m_tb = re.match(r"^smort/(T-\d+)\b", branch or "")
+    if m_tb:
+        tid = m_tb.group(1)
+        if dirty_files > 0:
+            return f"scripts/verify/smort gate --fast --task {tid}", f"{dirty_files} uncommitted file(s) on {branch}"
+        tf = S.find_task_file(tid)
+        t_status = ""
+        if tf is not None and tf.is_file() and not tf.is_symlink():
+            fm = S.parse_fm(tf.read_text(encoding="utf-8", errors="replace"), require=False)
+            t_status = str(fm.get("status") or "").strip().lower()
+        if t_status == "verified":
+            return f"scripts/verify/smort integrate {tid}", f"{tid} verified and ready for integration"
+        if t_status == "in-review":
+            return f"scripts/verify/smort verify {tid}", f"{tid} in-review awaiting verification"
+        if t_status in ("awaiting-slot", "needs-approval"):
+            return "scripts/verify/smort brief", f"{tid} awaiting slot approval"
+        return f"scripts/verify/smort gate --fast --task {tid}", f"active task branch {branch}"
+    if int(tasks.get("awaiting_slot") or 0) > 0:
+        return "scripts/verify/smort brief", f"{tasks['awaiting_slot']} task(s) awaiting slot"
+    if int(tasks.get("ready") or 0) > 0:
+        return "scripts/verify/smort claim --lane solo", f"{tasks['ready']} ready task(s) available"
+    if dev_ahead > 0:
+        return "scripts/verify/smort brief", f"{dev_ahead} staged M0 commit(s) on smort/dev ahead of main"
+    if int(app_sum.get("degraded") or 0) > 0 or int(app_sum.get("stale") or 0) > 0:
+        return "scripts/verify/smort appendix", "stale or degraded constituents need attention"
+    if dirty_files > 0:
+        return "scripts/verify/smort impact", f"{dirty_files} dirty file(s) in working tree"
+    return "scripts/verify/smort resume --lane solo --compact", "repo clean; resume orientation"
+
+def run_status_cli(args: list[str]) -> int:
+    """Strictly read-only single-screen fleet & control-plane cockpit."""
+    req_base = ""
+    offline = False
+    compact = False
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort status [--base <ref>] [--offline] [--compact] [--json]")
+            print("Fast, strictly read-only single-screen fleet & control-plane status cockpit.")
+            return 0
+        if a == "--offline":
+            offline = True
+            i += 1
+        elif a == "--compact":
+            compact = True
+            i += 1
+        elif a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--base" and i + 1 < len(args):
+            req_base = args[i + 1].strip()
+            i += 2
+        elif a.startswith("--base="):
+            req_base = a.split("=", 1)[1].strip()
+            i += 1
+        else:
+            print(f"USAGE: unknown status flag '{a}'", file=sys.stderr)
+            return 2
+
+    snap = S.git_repo_snapshot() if hasattr(S, "git_repo_snapshot") else {"ok": False}
+    in_git_repo = bool(snap.get("ok"))
+    if in_git_repo:
+        branch = snap.get("branch") or "unknown"
+        head_full = snap.get("head_sha") or ""
+        sha = head_full[:7] if head_full else "no-git"
+        dirty_cnt = len(snap.get("dirty_files") or [])
+    else:
+        branch = S.current_branch() or "unknown"
+        head_full = S.rev_sha("HEAD") or ""
+        sha = head_full[:7] if head_full else "no-git"
+        dirty_cnt = len(S.is_dirty_tree()) if head_full else 0
+        in_git_repo = bool(head_full)
+
+    known_refs, parked_refs, task_branches = _seed_status_refs() if in_git_repo else (set(), [], [])
+    worktrees_total, linked_worktrees = _count_worktrees(in_git_repo)
+
+    base_ref = ""
+    if in_git_repo:
+        try:
+            base_ref = S.resolve_base_ref(
+                req_base,
+                for_new_task=True,
+                allow_head_fallback=not bool(req_base),
+                known_refs=known_refs,
+                cur_branch=branch,
+            )
+        except ValueError as exc:
+            if req_base:
+                print(f"ERROR: invalid --base '{S.redact_secrets(req_base)}': {S.redact_secrets(str(exc))}", file=sys.stderr)
+                return 2
+            base_ref = ""
+        if base_ref:
+            _prefetch_status_blobs(base_ref)
+    elif req_base:
+        print(f"ERROR: --base '{S.redact_secrets(req_base)}' requires a Git repository.", file=sys.stderr)
+        return 2
+
+    dev_ahead = 0
+    if in_git_repo:
+        main_ref = S.resolve_main_ref(known_refs=known_refs)
+        dev_ref = "origin/smort/dev" if "origin/smort/dev" in known_refs else ("smort/dev" if "smort/dev" in known_refs else "")
+        if main_ref and dev_ref and dev_ref != main_ref:
+            m_sha, d_sha = S.rev_sha(main_ref), S.rev_sha(dev_ref)
+            if not m_sha or not d_sha or m_sha != d_sha:
+                cnt_res = subprocess.run(["git", "rev-list", "--count", f"{main_ref}..{dev_ref}"], capture_output=True, text=True)
+                if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+                    dev_ahead = int(cnt_res.stdout.strip())
+
+    tasks_summary = _collect_authoritative_task_counts(base_ref, in_git_repo)
+
+    app_sum = {
+        "constituents_total": 0, "working": 0, "stale": 0, "degraded": 0,
+        "in_progress": 0, "lacking": 0, "open_findings": 0, "flaky_active": 0,
+    }
+    app_attn: list[str] = []
+    if Path("PROJECT-MAP.md").is_file() or (base_ref and S.git_show_text(base_ref, "PROJECT-MAP.md")):
+        try:
+            app_data = S.build_codebase_appendix(base_ref, offline=offline, include_symbols=False)
+            raw_sum = app_data.get("summary") or {}
+            for k in app_sum:
+                app_sum[k] = int(raw_sum.get(k) or 0)
+            app_attn = [
+                f"{cid}:{info['truth_badge']}"
+                for cid, info in sorted((app_data.get("constituents") or {}).items())
+                if info.get("truth_badge") in ("DEGRADED", "STALE")
+            ][:10]
+        except Exception as exc:
+            app_attn = [f"error:{S.redact_secrets(str(exc))[:80]}"]
+
+    heal_state = S.summarize_heal_state(base_ref=base_ref if in_git_repo else "")
+    open_incidents = list(heal_state.get("incidents") or [])
+    open_packets = list(heal_state.get("open_repair_packets") or [])
+    blocked_shas = list(heal_state.get("blocked_shas") or [])
+    pol_errors = list(heal_state.get("policy_errors") or [])
+
+    next_cmd, next_reason = _recommend_status_next_cmd(
+        branch=branch,
+        dirty_files=dirty_cnt,
+        dev_ahead=dev_ahead,
+        tasks=tasks_summary,
+        app_sum=app_sum,
+        heal_state=heal_state,
+    )
+
+    payload = S._redact_obj({
+        "read_only": True,
+        "repo": {
+            "in_git_repo": in_git_repo,
+            "branch": branch,
+            "sha": sha,
+            "base": base_ref or "unknown",
+            "dirty_files": dirty_cnt,
+            "clean": dirty_cnt == 0,
+            "worktrees": worktrees_total,
+            "linked_worktrees": linked_worktrees,
+        },
+        "fleet": {
+            "active_task_branches": task_branches,
+            "active_task_branches_count": len(task_branches),
+            "parked_branches": parked_refs,
+            "parked_count": len(parked_refs),
+            "dev_ahead": dev_ahead,
+            "tasks": tasks_summary,
+        },
+        "appendix": {
+            **app_sum,
+            "attention": app_attn,
+        },
+        "healing": {
+            "ci_mode": heal_state.get("ci_mode", "off"),
+            "prod_mode": heal_state.get("prod_mode", "off"),
+            "ci_breaker": "OPEN" if heal_state.get("ci_breaker_open") else "closed",
+            "prod_breaker": "OPEN" if heal_state.get("prod_breaker_open") else "closed",
+            "ci_breaker_open": bool(heal_state.get("ci_breaker_open")),
+            "prod_breaker_open": bool(heal_state.get("prod_breaker_open")),
+            "prod_cooldown_active": bool(heal_state.get("prod_cooldown_active")),
+            "open_incidents_count": len(open_incidents),
+            "open_incidents": open_incidents,
+            "open_repair_packets_count": len(open_packets),
+            "blocked_shas": blocked_shas,
+            "policy_errors": pol_errors,
+        },
+        "next_cmd": next_cmd,
+        "next_reason": next_reason,
+    })
+
+    if as_json:
+        print(S.redact_secrets(json.dumps(payload, indent=2)))
+        return 0
+
+    r = payload["repo"]
+    fl = payload["fleet"]
+    tk = fl["tasks"]
+    ap = payload["appendix"]
+    hl = payload["healing"]
+
+    if compact:
+        lines = [
+            f"@status branch={r['branch']} sha={r['sha']} base={r['base']} dirty={r['dirty_files']} "
+            f"worktrees={r['worktrees']} linked_worktrees={r['linked_worktrees']}",
+            f"@fleet task_branches={fl['active_task_branches_count']} parked={fl['parked_count']} "
+            f"dev_ahead={fl['dev_ahead']} ready={tk['ready']} in_progress={tk['in_progress']} "
+            f"awaiting_slot={tk['awaiting_slot']} staged={tk['staged']} drafts={tk['drafts']}",
+            f"@appendix working={ap['working']}/{ap['constituents_total']} stale={ap['stale']} "
+            f"degraded={ap['degraded']} in_progress={ap['in_progress']} lacking={ap['lacking']}"
+            + (f" attention={','.join(ap['attention'])}" if ap["attention"] else ""),
+            f"@heal ci={hl['ci_mode']} prod={hl['prod_mode']} ci_breaker={hl['ci_breaker']} "
+            f"prod_breaker={hl['prod_breaker']} incidents={hl['open_incidents_count']} "
+            f"blocked_shas={len(hl['blocked_shas'])} packets={hl['open_repair_packets_count']}",
+            f'@next cmd="{S.compact_escape(payload["next_cmd"])}" reason="{S.compact_escape(payload["next_reason"])}"',
+        ]
+        print(S.redact_secrets("\n".join(lines)))
+        return 0
+
+    clean_lbl = "clean" if r["clean"] else f"{r['dirty_files']} dirty"
+    tb_preview = ", ".join(fl["active_task_branches"][:6])
+    if fl["active_task_branches_count"] > 6:
+        tb_preview += f" (+{fl['active_task_branches_count'] - 6} more)"
+    tb_str = f"{fl['active_task_branches_count']} ({tb_preview})" if tb_preview else "0"
+    attn_str = f" | attention: {', '.join(ap['attention'])}" if ap["attention"] else ""
+    blocked_str = ", ".join(hl["blocked_shas"][:4]) if hl["blocked_shas"] else "none"
+    lines = [
+        f"smort status · {r['branch']} @ {r['sha']} (base={r['base']}, {clean_lbl}, worktrees={r['worktrees']} [{r['linked_worktrees']} linked])",
+        f"  Fleet:      task_branches={tb_str} | parked={fl['parked_count']} | smort/dev M0 ahead={fl['dev_ahead']}",
+        f"  Tasks ({tk['source']}): ready={tk['ready']} | in_progress={tk['in_progress']} | awaiting_slot={tk['awaiting_slot']} | staged={tk['staged']} | drafts={tk['drafts']}",
+        f"  Appendix:   WORKING={ap['working']}/{ap['constituents_total']} | STALE={ap['stale']} | DEGRADED={ap['degraded']} | IN-PROGRESS={ap['in_progress']} | LACKING={ap['lacking']}{attn_str}",
+        f"  Healing:    ci={hl['ci_mode']} (breaker={hl['ci_breaker']}) | prod={hl['prod_mode']} (breaker={hl['prod_breaker']}) | open INC={hl['open_incidents_count']} | blocked_shas={blocked_str}",
+        f"  Next:       {payload['next_cmd']}   # {payload['next_reason']}",
+    ]
+    print(S.redact_secrets("\n".join(lines)))
+    return 0
+
+_IMPACT_SENSITIVE_RE = re.compile(
+    r"(?:^|/)(?:scripts/verify/|verify/(?:ratchet|budgets|claims|heal-policy|review-rules)\.json|"
+    r"verify/allowed_signers|\.githooks/|PROGRAM\.md$|AGENTS\.md$|\.env\b|"
+    r"(?:auth|security|crypto|billing|payment|migrations?|secrets?)(?:/|\.|$))",
+    re.I,
+)
+_IMPACT_TEST_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)test_[^/]+\.py$|_(?:test|spec)\.[A-Za-z0-9]+$|\.(?:test|spec)\.[A-Za-z0-9]+$",
+    re.I,
+)
+
+def _fmt_impact_item(item: object, limit: int = 80) -> str:
+    if isinstance(item, dict):
+        lbl = str(item.get("label") or item.get("path") or item.get("id") or "").strip()
+        return S.redact_secrets(lbl)[:limit]
+    return S.redact_secrets(str(item or "").strip())[:limit]
+
+def _fallback_compute_diff_impact(
+    G,
+    conn,
+    changed_files: list[str],
+    *,
+    root_dir: Path,
+    base_ref: str = "",
+) -> dict:
+    """Clean fallback diff blast-radius estimator when G.compute_diff_impact or DB is absent."""
+    changed = list(dict.fromkeys(_strip_dot_slash(f) for f in changed_files if _strip_dot_slash(f)))
+    changed_set = set(changed)
+    sensitive_hits = sorted(f for f in changed if _IMPACT_SENSITIVE_RE.search(f) or S.is_env_file(f) or S.is_secret_review_path(f))
+
+    constituents: list[str] = []
+    direct_importers: list[str] = []
+    transitive_importers: list[str] = []
+    covering_tests: list[str] = []
+    adrs: list[dict] = []
+    tasks: list[dict] = []
+    findings: list[dict] = []
+    lessons: list[dict] = []
+    incidents: list[dict] = []
+    articulation_hits: list[str] = []
+
+    if conn is not None and changed:
+        const_set: set[str] = set()
+        direct_set: set[str] = set()
+        for fp in changed:
+            nid = f"file:{fp}"
+            row = conn.execute("SELECT meta_json FROM nodes WHERE id = ?", (nid,)).fetchone()
+            if row:
+                try:
+                    meta = json.loads(row["meta_json"] or "{}")
+                except ValueError:
+                    meta = {}
+                cid = str(meta.get("constituent") or "").strip()
+                if cid:
+                    const_set.add(cid)
+            for er in conn.execute("SELECT dst FROM edges WHERE src = ? AND rel = 'owned_by'", (nid,)).fetchall():
+                d_id = str(er["dst"] or "")
+                if d_id.startswith("const:"):
+                    const_set.add(d_id[len("const:"):])
+            for er in conn.execute("SELECT src FROM edges WHERE dst = ? AND rel IN ('imports', 'calls')", (nid,)).fetchall():
+                src_id = str(er["src"] or "")
+                if src_id.startswith("file:"):
+                    sp = src_id[len("file:"):]
+                    if sp and sp not in changed_set:
+                        direct_set.add(sp)
+        trans_set: set[str] = set()
+        for dp in sorted(direct_set):
+            nid = f"file:{dp}"
+            for er in conn.execute("SELECT src FROM edges WHERE dst = ? AND rel IN ('imports', 'calls')", (nid,)).fetchall():
+                src_id = str(er["src"] or "")
+                if src_id.startswith("file:"):
+                    sp = src_id[len("file:"):]
+                    if sp and sp not in changed_set and sp not in direct_set:
+                        trans_set.add(sp)
+        constituents = sorted(const_set)
+        direct_importers = sorted(direct_set)
+        transitive_importers = sorted(trans_set)
+
+        ctx = G.query_cross_artifact_context(conn, sorted(changed_set | direct_set), constituents)
+        adrs = list(ctx.get("adrs") or [])
+        tasks = list(ctx.get("tasks") or [])
+        findings = list(ctx.get("findings") or [])
+        lessons = list(ctx.get("lessons") or [])
+        tests_set: set[str] = set()
+        for t in ctx.get("tests") or []:
+            tp = str(t.get("path") or t.get("id") or t.get("label") or "").strip() if isinstance(t, dict) else str(t).strip()
+            if tp:
+                tests_set.add(tp.removeprefix("file:"))
+        for fp in changed + direct_importers + transitive_importers:
+            if _IMPACT_TEST_RE.search(fp):
+                tests_set.add(fp)
+        covering_tests = sorted(tests_set)
+
+        struct = G.analyze_graph_structure(conn)
+        art_set = set(struct.get("articulation_points") or [])
+        articulation_hits = sorted(changed_set & art_set)
+
+        inc_dir = root_dir / "verify" / "incidents"
+        if inc_dir.is_dir() and not inc_dir.is_symlink() and not (root_dir / "verify").is_symlink():
+            task_ids = [str(t.get("id") or "") for t in tasks if isinstance(t, dict) and t.get("id")]
+            incidents = G.find_matching_incidents(
+                root_dir,
+                files=changed + direct_importers,
+                constituents=constituents,
+                tasks=task_ids,
+                limit=10,
+            )
+    elif changed:
+        covering_tests = sorted(f for f in changed if _IMPACT_TEST_RE.search(f))
+        inc_dir = root_dir / "verify" / "incidents"
+        if inc_dir.is_dir() and not inc_dir.is_symlink() and not (root_dir / "verify").is_symlink():
+            incidents = G.find_matching_incidents(root_dir, files=changed, limit=10)
+
+    reasons: list[str] = []
+    tier = 0  # 0=NONE, 1=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+    if not changed:
+        reasons.append("no changed files")
+    else:
+        tier = 1
+        if incidents:
+            tier = max(tier, 4)
+            reasons.append(f"{len(incidents)} open incident(s) linked")
+        if sensitive_hits:
+            tier = max(tier, 3)
+            reasons.append(f"{len(sensitive_hits)} sensitive path(s) touched")
+        if articulation_hits:
+            tier = max(tier, 3)
+            reasons.append(f"{len(articulation_hits)} graph articulation point(s) modified")
+        imp_total = len(direct_importers) + len(transitive_importers)
+        if imp_total >= 10:
+            tier = max(tier, 3)
+            reasons.append(f"wide blast radius ({imp_total} importers)")
+        elif imp_total >= 3 or len(constituents) >= 2:
+            tier = max(tier, 2)
+            reasons.append(f"{imp_total} importer(s) across {max(1, len(constituents))} constituent(s)")
+        if sensitive_hits and (articulation_hits or imp_total >= 5):
+            tier = 4
+        if findings:
+            tier = max(tier, 2)
+            reasons.append(f"{len(findings)} open finding(s)")
+        if adrs:
+            reasons.append(f"{len(adrs)} governing ADR(s)")
+        if not reasons:
+            reasons.append(f"localized change ({len(changed)} file(s))")
+
+    risk_names = ("NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+    return {
+        "changed_files": changed,
+        "risk_level": risk_names[tier],
+        "risk_reasons": reasons,
+        "constituents": constituents,
+        "direct_importers": direct_importers,
+        "transitive_importers": transitive_importers,
+        "covering_tests": covering_tests,
+        "adrs": adrs,
+        "tasks": tasks,
+        "findings": findings,
+        "lessons": lessons,
+        "incidents": incidents,
+        "articulation_hits": articulation_hits,
+        "sensitive_hits": sensitive_hits,
+    }
+
+def run_impact_cli(args: list[str]) -> int:
+    """Compute cross-artifact & graph blast-radius for changed files or explicit --files."""
+    import sqlite3
+    req_base = ""
+    explicit_files: list[str] = []
+    no_rebuild = False
+    compact = False
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: scripts/verify/smort impact [--base <ref>] [--files <f1,f2,...>] [--no-rebuild] [--compact] [--json]")
+            print("Computes diff blast radius (importers, covering tests, ADRs, tasks, findings, lessons, incidents, risk).")
+            return 0
+        if a == "--no-rebuild":
+            no_rebuild = True
+            i += 1
+        elif a == "--compact":
+            compact = True
+            i += 1
+        elif a == "--json":
+            as_json = True
+            i += 1
+        elif a == "--base" and i + 1 < len(args):
+            req_base = args[i + 1].strip()
+            i += 2
+        elif a.startswith("--base="):
+            req_base = a.split("=", 1)[1].strip()
+            i += 1
+        elif a == "--files" and i + 1 < len(args):
+            for tok in args[i + 1].split(","):
+                nt = _strip_dot_slash(tok)
+                if nt:
+                    explicit_files.append(nt)
+            i += 2
+        elif a.startswith("--files="):
+            for tok in a.split("=", 1)[1].split(","):
+                nt = _strip_dot_slash(tok)
+                if nt:
+                    explicit_files.append(nt)
+            i += 1
+        else:
+            print(f"USAGE: unknown impact flag '{a}'", file=sys.stderr)
+            return 2
+
+    root = Path.cwd().resolve()
+    base_ref = ""
+    if req_base:
+        try:
+            base_ref = S.resolve_base_ref(req_base, for_new_task=False, allow_head_fallback=False)
+        except ValueError as exc:
+            print(f"ERROR: invalid --base '{S.redact_secrets(req_base)}': {S.redact_secrets(str(exc))}", file=sys.stderr)
+            return 2
+    else:
+        try:
+            base_ref = S.resolve_base_ref("", for_new_task=False, allow_head_fallback=True)
+        except ValueError:
+            base_ref = ""
+
+    if explicit_files:
+        changed_files = list(dict.fromkeys(explicit_files))
+    else:
+        diff_names: list[str] = []
+        if base_ref and S.ref_exists(base_ref) and S.rev_sha("HEAD"):
+            diff_names, _ = S.git_diff_names(base_ref, "HEAD", three_dot=True)
+        snap = S.git_repo_snapshot() if hasattr(S, "git_repo_snapshot") else {"ok": False}
+        dirty_names = (snap.get("dirty_files") or []) if snap.get("ok") else (S.is_dirty_tree() if S.rev_sha("HEAD") else [])
+        combined: list[str] = []
+        for fp in list(diff_names) + list(dirty_names):
+            nf = _strip_dot_slash(fp)
+            if nf and nf not in combined:
+                combined.append(nf)
+        changed_files = sorted(combined)
+
+    G = _graph()
+    dbp: Path | None = S.resolve_code_index_db_path()
+    if not no_rebuild:
+        need_build = not dbp.is_file()
+        if not need_build:
+            probe_c = None
+            try:
+                probe_c = G.open_db(dbp, create=False, read_only=True)
+                if G.check_fast_staleness(probe_c, root):
+                    need_build = True
+            except (sqlite3.Error, OSError):
+                need_build = True
+            finally:
+                if probe_c is not None:
+                    with contextlib.suppress(Exception):
+                        probe_c.close()
+        if need_build:
+            if not dbp.is_file():
+                dbp = _ensure_warm_db()
+            else:
+                _run_inproc_script("code-index", ["build", "--quiet"])
+                dbp = dbp if dbp.is_file() else None
+    elif not dbp.is_file():
+        dbp = None
+
+    conn = None
+    if dbp is not None and dbp.is_file():
+        try:
+            conn = G.open_db(dbp, create=False, read_only=True)
+        except (sqlite3.Error, OSError):
+            conn = None
+
+    try:
+        if hasattr(G, "compute_diff_impact"):
+            raw_impact = G.compute_diff_impact(conn, changed_files, root_dir=root, base_ref=base_ref)
+        else:
+            raw_impact = _fallback_compute_diff_impact(G, conn, changed_files, root_dir=root, base_ref=base_ref)
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    defaults = {
+        "changed_files": changed_files,
+        "risk_level": "NONE" if not changed_files else "LOW",
+        "risk_reasons": [],
+        "constituents": [],
+        "direct_importers": [],
+        "transitive_importers": [],
+        "covering_tests": [],
+        "adrs": [],
+        "tasks": [],
+        "findings": [],
+        "lessons": [],
+        "incidents": [],
+        "articulation_hits": [],
+        "sensitive_hits": [],
+    }
+    merged = {**defaults, **(raw_impact if isinstance(raw_impact, dict) else {})}
+    merged["read_only"] = True
+    merged["base_ref"] = base_ref or "unknown"
+    merged["db_available"] = conn is not None
+    impact = S._redact_obj(merged)
+
+    if as_json:
+        print(S.redact_secrets(json.dumps(impact, indent=2)))
+        return 0
+
+    if compact:
+        lines = [
+            f"@impact risk={impact['risk_level']} files={len(impact['changed_files'])} "
+            f"constituents={len(impact['constituents'])} direct={len(impact['direct_importers'])} "
+            f"transitive={len(impact['transitive_importers'])} tests={len(impact['covering_tests'])} "
+            f"adrs={len(impact['adrs'])} tasks={len(impact['tasks'])} findings={len(impact['findings'])} "
+            f"lessons={len(impact['lessons'])} incidents={len(impact['incidents'])} "
+            f"articulation={len(impact['articulation_hits'])} sensitive={len(impact['sensitive_hits'])} "
+            f"db={int(bool(impact['db_available']))}"
+        ]
+        if impact["risk_reasons"]:
+            lines.append("@reasons " + " ; ".join(S.compact_escape(str(r)) for r in impact["risk_reasons"][:6]))
+        if impact["changed_files"]:
+            lines.append("@files " + ",".join(str(x) for x in impact["changed_files"][:20]))
+        if impact["constituents"]:
+            lines.append("@constituents " + ",".join(str(x) for x in impact["constituents"][:12]))
+        if impact["direct_importers"]:
+            lines.append("@direct_importers " + ",".join(str(x) for x in impact["direct_importers"][:15]))
+        if impact["transitive_importers"]:
+            lines.append("@transitive_importers " + ",".join(str(x) for x in impact["transitive_importers"][:15]))
+        if impact["covering_tests"]:
+            lines.append("@tests " + ",".join(_fmt_impact_item(x) for x in impact["covering_tests"][:15]))
+        if impact["incidents"]:
+            lines.append("@incidents " + " ; ".join(_fmt_impact_item(x, 100) for x in impact["incidents"][:6]))
+        if impact["sensitive_hits"]:
+            lines.append("@sensitive " + ",".join(str(x) for x in impact["sensitive_hits"][:10]))
+        print(S.redact_secrets("\n".join(lines)))
+        return 0
+
+    reasons_s = "; ".join(str(r) for r in impact["risk_reasons"]) or "none"
+    db_note = "" if impact["db_available"] else " [no SQLite index; run 'scripts/verify/smort index']"
+    lines = [
+        f"smort impact · risk={impact['risk_level']} ({len(impact['changed_files'])} file(s), base={impact['base_ref']}){db_note}",
+        f"  Reasons:        {reasons_s}",
+        f"  Changed files:  {', '.join(impact['changed_files'][:15]) or 'none'}",
+    ]
+    if impact["constituents"]:
+        lines.append(f"  Constituents:   {', '.join(str(x) for x in impact['constituents'][:12])}")
+    if impact["direct_importers"]:
+        lines.append(f"  Direct imports: {', '.join(str(x) for x in impact['direct_importers'][:15])}")
+    if impact["transitive_importers"]:
+        lines.append(f"  2-hop imports:  {', '.join(str(x) for x in impact['transitive_importers'][:15])}")
+    if impact["covering_tests"]:
+        lines.append(f"  Covering tests: {', '.join(_fmt_impact_item(x) for x in impact['covering_tests'][:15])}")
+    for lbl, key in (
+        ("ADRs", "adrs"),
+        ("Tasks", "tasks"),
+        ("Findings", "findings"),
+        ("Lessons", "lessons"),
+        ("Incidents", "incidents"),
+    ):
+        items = impact.get(key) or []
+        if items:
+            lim = 100 if key == "incidents" else 70
+            lines.append(f"  {lbl + ':':15s} {', '.join(_fmt_impact_item(x, lim) for x in items[:8])}")
+    if impact["articulation_hits"]:
+        lines.append(f"  Articulation:   {', '.join(str(x) for x in impact['articulation_hits'][:10])}")
+    if impact["sensitive_hits"]:
+        lines.append(f"  Sensitive hits: {', '.join(str(x) for x in impact['sensitive_hits'][:10])}")
+    print(S.redact_secrets("\n".join(lines)))
+    return 0
+
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench", "accel"]))
+        verbs = ", ".join(sorted(list(VERB_MAP.keys()) + ["mcp", "dashboard", "bench", "accel", "status", "impact"]))
         print("smort — unified zero-dependency CLI & read-only stdio MCP server")
         print(f"Verbs: {verbs}")
         print("Examples:")
+        print("  scripts/verify/smort status --offline")
+        print("  scripts/verify/smort impact --compact")
         print("  scripts/verify/smort resume --lane solo --compact")
         print("  scripts/verify/smort search 'token verification' --format leane --graph")
         print("  scripts/verify/smort explain src/auth/guard.py")
@@ -1851,6 +2660,10 @@ def main() -> None:
     if verb == "mcp":
         run_mcp_server()
         return
+    if verb == "status":
+        sys.exit(run_status_cli(args[1:]))
+    if verb == "impact":
+        sys.exit(run_impact_cli(args[1:]))
     if verb == "dashboard":
         sys.exit(run_dashboard_cli(args[1:]))
     if verb == "bench":

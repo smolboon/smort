@@ -652,6 +652,115 @@ def test_project_map_tasks_lessons_handoff_regressions() -> None:
     print("PASS: project-map, tasks-index, lessons-reflect, and smort-handoff regressions")
 
 
+def test_doctor_fix_safe() -> None:
+    """Verify smort-doctor --fix-safe dry-run default, --execute local hygiene repairs, symlink refusal, and immutable file safety."""
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        _build_fixture_repo(work)
+
+        # Introduce all 5 safe hygiene issues while preserving immutable configs/docs/source
+        shutil.rmtree(work / "verify" / "logs")
+        (work / ".gitignore").write_text(".env\n# user comment\n", encoding="utf-8")
+        pyc_dir = work / "scripts" / "verify" / "__pycache__"
+        pyc_dir.mkdir(parents=True, exist_ok=True)
+        (pyc_dir / "stale.pyc").write_bytes(b"fake-pyc")
+        ev_gk = work / "verify" / "events" / ".gitkeep"
+        if ev_gk.exists():
+            ev_gk.unlink()
+
+        immutable_paths = [
+            "verify/ratchet.json", "verify/claims.json", "verify/budgets.json", "verify/heal-policy.json",
+            "AGENTS.md", "PROGRAM.md", "src/core/domain/calc.py",
+        ]
+        immutable_before = {p: (work / p).read_bytes() for p in immutable_paths}
+        head_before = _run(["git", "rev-parse", "HEAD"], work).stdout.strip()
+
+        # 1. Default --fix-safe is dry-run: plans all 5 fixes and mutates NOTHING on disk
+        r_dry = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--fix-safe", "--json"], work, check=False)
+        assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
+        d_dry = json.loads(r_dry.stdout)
+        assert d_dry["fix_safe"]["dry_run"] is True and d_dry["fix_safe"]["executed"] is False, d_dry["fix_safe"]
+        assert d_dry["applied_fixes"] == [], d_dry["applied_fixes"]
+        planned_actions = {x["action"] for x in d_dry["planned_fixes"]}
+        assert planned_actions == {
+            "mkdir_verify_logs", "update_gitignore", "remove_pycache",
+            "create_events_gitkeep", "refresh_code_index",
+        }, planned_actions
+        assert not (work / "verify" / "logs").exists()
+        assert (work / ".gitignore").read_text(encoding="utf-8") == ".env\n# user comment\n"
+        assert pyc_dir.is_dir()
+        assert not ev_gk.exists()
+        assert not (work / "verify" / "logs" / "code-index.db").exists()
+
+        # Dry-run compact & text output
+        r_dc = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--fix-safe", "--dry-run", "--compact"], work, check=False)
+        assert r_dc.returncode == 0 and "@fix_safe mode=dry_run planned=5 applied=0" in r_dc.stdout, r_dc.stdout
+        r_dt = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--fix-safe"], work, check=False)
+        assert r_dt.returncode == 0 and "smort-doctor --fix-safe (dry-run):" in r_dt.stdout, r_dt.stdout
+
+        # 2. --fix-safe --execute applies all 5 safe local hygiene fixes and preserves immutable files & git HEAD
+        r_ex = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--fix-safe", "--execute", "--json"], work, check=False)
+        assert r_ex.returncode == 0, r_ex.stdout + r_ex.stderr
+        d_ex = json.loads(r_ex.stdout)
+        assert d_ex["fix_safe"]["dry_run"] is False and d_ex["fix_safe"]["executed"] is True, d_ex["fix_safe"]
+        applied_actions = {x["action"] for x in d_ex["applied_fixes"]}
+        assert applied_actions == {
+            "mkdir_verify_logs", "update_gitignore", "remove_pycache",
+            "create_events_gitkeep", "refresh_code_index",
+        }, applied_actions
+        assert (work / "verify" / "logs").is_dir()
+        gi_after = (work / ".gitignore").read_text(encoding="utf-8")
+        assert ".env" in gi_after and "verify/logs/" in gi_after and "verify/code-index*.json" in gi_after, gi_after
+        assert not pyc_dir.exists()
+        assert ev_gk.is_file()
+        assert (work / "verify" / "logs" / "code-index.db").is_file()
+        by_chk = {c["check"]: c for c in d_ex["checks"]}
+        assert by_chk["pycache_hygiene"]["status"] == "ok", by_chk["pycache_hygiene"]
+        assert by_chk["gitignore"]["status"] == "ok", by_chk["gitignore"]
+        assert by_chk["code_index"]["status"] == "ok", by_chk["code_index"]
+        assert {p: (work / p).read_bytes() for p in immutable_paths} == immutable_before, "Immutable file was mutated!"
+        assert _run(["git", "rev-parse", "HEAD"], work).stdout.strip() == head_before, "Git HEAD changed!"
+
+        # 3. Idempotent on second --fix-safe --execute run
+        r_idem = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--fix-safe", "--execute", "--json"], work)
+        d_idem = json.loads(r_idem.stdout)
+        assert d_idem["planned_fixes"] == [] and d_idem["applied_fixes"] == [], d_idem["fix_safe"]
+
+        # 4. Symlink refusal: symlinked .gitignore and symlinked scripts/verify/__pycache__ are refused safely
+        gi_p = work / ".gitignore"
+        gi_p.unlink()
+        target_gi = work / "real_gi_target.txt"
+        target_gi.write_text(".env\n", encoding="utf-8")
+        os.symlink(target_gi, gi_p)
+
+        sym_target_dir = work / "keep_me_dir"
+        sym_target_dir.mkdir()
+        (sym_target_dir / "keep.txt").write_text("do not delete\n", encoding="utf-8")
+        os.symlink(sym_target_dir, pyc_dir)
+
+        r_sym = _run([sys.executable, "-B", "scripts/verify/smort-doctor", "--fix-safe", "--execute", "--json"], work, check=False)
+        d_sym = json.loads(r_sym.stdout)
+        skipped_actions = {x["action"] for x in d_sym["fix_safe"]["skipped_fixes"]}
+        assert "update_gitignore" in skipped_actions, d_sym["fix_safe"]
+        assert "remove_pycache" in skipped_actions, d_sym["fix_safe"]
+        assert target_gi.read_text(encoding="utf-8") == ".env\n", "Symlink .gitignore target was mutated!"
+        assert (sym_target_dir / "keep.txt").read_text(encoding="utf-8") == "do not delete\n", "Symlink __pycache__ target was deleted!"
+        gi_p.unlink()
+        pyc_dir.unlink()
+
+        # 5. Usage error guards
+        for bad_flags in (
+            ["--fix-safe", "--dry-run", "--execute"],
+            ["--execute"],
+            ["--dry-run"],
+            ["--sync-audit", "--fix-safe"],
+        ):
+            r_u = _run([sys.executable, "-B", "scripts/verify/smort-doctor", *bad_flags], work, check=False)
+            assert r_u.returncode == 2, (bad_flags, r_u.returncode, r_u.stderr)
+
+    print("PASS: smort-doctor --fix-safe (dry-run, execute, idempotency, symlink refusal, immutable safety, usage errors)")
+
+
 def main() -> None:
     test_static_invariants()
     test_resume_fast_and_parity()
@@ -659,6 +768,7 @@ def main() -> None:
     test_lite_unborn_head_and_fallback()
     test_resume_doctor_edge_cases()
     test_project_map_tasks_lessons_handoff_regressions()
+    test_doctor_fix_safe()
     print("ALL RESUME/DOCTOR FAST TESTS PASSED.")
 
 

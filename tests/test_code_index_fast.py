@@ -911,6 +911,37 @@ def test_audit_lexer_parser_security_and_perf_regressions(ci) -> None:
     print(f"PASS: audit lexer/parser/security/perf regressions (800-sym TS={big_ms:.1f}ms, 8k-blank ReDoS={redos_ms:.2f}ms)")
 
 
+def test_build_accel_validation_and_zero_subproc(ci) -> None:
+    raw = b'const s = "hi"; // drop\nexport const ok = 1;\n'
+    h = ci.sha256_bytes(raw)
+    txt = raw.decode("utf-8")
+    good_code = 'const s = "hi"; \nexport const ok = 1;\n'
+    good_blank = 'const s = "  "; \nexport const ok = 1;\n'
+
+    # Valid C23 pre-stripped payload accepted
+    ok = ci._validated_accel_pre_stripped(raw, h, txt, (len(raw), 2, h, good_code, good_blank))
+    assert ok == (good_code.splitlines(), good_blank.splitlines()), ok
+
+    # Mismatched byte len, SHA, line count, newline count, per-line len, or exotic linebreak -> safe None fallback
+    assert ci._validated_accel_pre_stripped(raw, h, txt, (len(raw) + 1, 2, h, good_code, good_blank)) is None
+    assert ci._validated_accel_pre_stripped(raw, h, txt, (len(raw), 2, "0" * 64, good_code, good_blank)) is None
+    assert ci._validated_accel_pre_stripped(raw, h, txt, (len(raw), 3, h, good_code, good_blank)) is None
+    assert ci._validated_accel_pre_stripped(raw, h, txt, (len(raw), 2, h, "single line", "single line")) is None
+    assert ci._validated_accel_pre_stripped(raw, h, txt, (len(raw), 2, h, "ab\nc\n", "a\nbc\n")) is None
+    exotic = "const a = 1;\u2028const b = 2;\n"
+    eb = exotic.encode("utf-8")
+    eh = ci.sha256_bytes(eb)
+    assert ci._validated_accel_pre_stripped(eb, eh, exotic, (len(eb), 1, eh, exotic, exotic)) is None
+
+    # Below-threshold (<8 files) returns {} without spawning subprocesses
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "a.rs").write_text("pub fn a() {}\n", encoding="utf-8")
+        assert ci._run_smort_accel_batch_strip("/nonexistent/smort-accel", root, ["a.rs"]) == {}
+
+    print("PASS: code-index build batch-strip parity guards & fail-safe threshold checks")
+
+
 def main() -> None:
     test_invariants_and_stdlib_ast()
     ci = load_code_index_module()
@@ -918,6 +949,7 @@ def main() -> None:
     test_polyglot_e2e_fast_path_and_git_counts()
     test_multiprocess_140_files_cold_build()
     test_audit_lexer_parser_security_and_perf_regressions(ci)
+    test_build_accel_validation_and_zero_subproc(ci)
     print("ALL TESTS PASSED")
 
 

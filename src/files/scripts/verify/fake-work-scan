@@ -1,12 +1,235 @@
 #!/usr/bin/env python3
 """Scan git diff (or --staged) + BASE..HEAD commit history for fake/skipped tests, untracked/blanket/protected suppressions, formal proof & C23/Blood anti-cheat (Dafny/Lean/Coq/Verus/Kani/C23/Blood), empty catch / Python except: pass, debug/slop, hardened vendor+entropy secrets, immutable verifier/.githooks/manifest tampering, monorepo config/manifest edits (including Blood/Zig/FTLC/vcpkg), and deleted tests. Also supports --redact."""
 from __future__ import annotations
-import argparse, contextlib, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, contextlib, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.parse
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _smort_lib as S
+
+SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+SARIF_TOOL_NAME = "smort-fake-work-scan"
+SARIF_TOOL_VERSION = "13"
+SARIF_RULES: tuple[tuple[str, str, str], ...] = (
+    ("smort/secret-literal", "error", "Hardcoded secret literal detected in diff"),
+    ("smort/secret-high-entropy", "error", "High-entropy secret assignment detected in diff"),
+    ("smort/secret-env-file", "error", "Committed .env file forbidden"),
+    ("smort/history-secret", "error", "Secret literal, high-entropy value, or .env file detected in branch commit history"),
+    ("smort/immutable-tamper", "error", "Immutable verification script, hook, or policy file modified outside integration lane"),
+    ("smort/protected-config", "error", "Protected CI, linter, or manifest config modified without integration lane or A1 touch_set"),
+    ("smort/tree-mode-violation", "error", "Forbidden symlink escape or gitlink/submodule mode in git tree"),
+    ("smort/binary-code-diff", "error", "Binary diff on code file (possible .gitattributes -diff evasion)"),
+    ("smort/tautological-assert", "error", "Tautological assertion (e.g. assert True / expect(true))"),
+    ("smort/skipped-test", "error", "Skipped, focused, or ignored test detected"),
+    ("smort/empty-catch", "error", "Empty catch block swallows errors"),
+    ("smort/silent-except-pass", "error", "Silent Python except/pass block without error handling or tracking ID"),
+    ("smort/leftover-debug", "warning", "Leftover debug call in production code"),
+    ("smort/ai-slop", "warning", "Generic AI-slop placeholder copy detected"),
+    ("smort/ts-untyped-any", "warning", "Untyped TypeScript 'any' without tracking ID"),
+    ("smort/blanket-suppression", "error", "Blanket linter or compiler disable requires owner ADR D-nnn"),
+    ("smort/protected-suppression", "error", "Protected security/safety rule suppression requires owner ADR D-nnn"),
+    ("smort/untracked-suppression", "warning", "Untracked lint suppression or TODO/FIXME without T-nnn or D-nnn"),
+    ("smort/formal-proof-cheat", "error", "Formal proof verification cheat forbidden"),
+    ("smort/unapproved-proof-axiom", "error", "Formal proof axiom or trusted external assumption requires owner ADR D-nnn"),
+    ("smort/c23-vacuous-assume", "error", "C23/C++23 vacuous assumption cheat requires owner ADR D-nnn"),
+    ("smort/c-ndebug-cheat", "error", "C/C++ #define NDEBUG assertion disable requires owner ADR D-nnn"),
+    ("smort/deleted-tests", "error", "Net test count decreased without justification"),
+    ("smort/fake-work", "error", "Fake-work scan policy violation"),
+)
+_SARIF_RULE_LEVELS = {rid: lvl for rid, lvl, _ in SARIF_RULES}
+_HISTORY_HIT_RE = re.compile(r"^history:([^:]+):(.+?):(\d+):\s*(.+)$")
+_FILE_LINE_HIT_RE = re.compile(r"^(.+):(\d+):\s*(.+)$")
+_DELETED_TESTS_HIT_RE = re.compile(r"^(.+):\s*(net test count decreased by .+)$")
+
+
+def _redact_snip(text: str, limit: int = 100) -> str:
+    """Redact secret shapes BEFORE slicing so truncated secret prefixes can never leak."""
+    return S.redact_secrets(text or "").strip()[:limit]
+
+
+def _resolve_safe_sarif_path(raw: str, root: Path | None = None) -> tuple[Path | None, str]:
+    """Validate --sarif output path via S.safe_repo_path(..., allow_secret=False) plus strict symlink/type checks."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "path must be a non-empty repo-relative path"
+    p = Path(s)
+    if p.is_absolute():
+        return None, "absolute paths are forbidden"
+    base = (root or Path.cwd()).resolve()
+    # Walk lexical path before resolve() to reject symlinks (including loops & repo-internal symlinks)
+    cur = base
+    for seg in p.parts:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(base):
+                return None, "path escapes repository root"
+            continue
+        cur = cur / seg
+        if cur.is_symlink():
+            return None, f"symlink rejected: {seg}"
+    try:
+        resolved = S.safe_repo_path(s, root=base, allow_secret=False)
+    except (OSError, RuntimeError) as exc:
+        return None, f"path resolution failed ({exc})"
+    if resolved is None or resolved == base:
+        return None, "path escapes repository root, targets .git/, or matches a secret path"
+    try:
+        rel_parts = resolved.relative_to(base).parts
+    except ValueError:
+        return None, "path escapes repository root"
+    walk = base
+    for seg in rel_parts[:-1]:
+        walk = walk / seg
+        if walk.is_symlink():
+            return None, f"symlinked parent rejected: {seg}"
+        if walk.exists() and not walk.is_dir():
+            return None, f"non-directory parent: {seg}"
+    if resolved.is_symlink():
+        return None, "symlink target rejected"
+    if resolved.exists():
+        try:
+            st = os.lstat(resolved)
+        except OSError as exc:
+            return None, f"cannot stat target ({exc})"
+        if stat.S_ISLNK(st.st_mode):
+            return None, "symlink target rejected"
+        if stat.S_ISDIR(st.st_mode):
+            return None, "target must not be a directory"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "target must be a regular file"
+    return resolved, ""
+
+
+def _sarif_uri(path: str) -> str:
+    norm = S.norm_rel_path(path)
+    return urllib.parse.quote(norm, safe="/-_.~") if norm else ""
+
+
+def _classify_sarif_rule(msg: str) -> tuple[str, str]:
+    low = (msg or "").lower()
+    if "secret literal detected" in low:
+        rid = "smort/secret-literal"
+    elif "high-entropy secret assignment detected" in low:
+        rid = "smort/secret-high-entropy"
+    elif "committed .env file" in low:
+        rid = "smort/secret-env-file"
+    elif "immutable verification script/hook/config" in low:
+        rid = "smort/immutable-tamper"
+    elif "protected ci/linter/manifest/policy config" in low:
+        rid = "smort/protected-config"
+    elif "binary diff on code file" in low:
+        rid = "smort/binary-code-diff"
+    elif "tautological assert" in low:
+        rid = "smort/tautological-assert"
+    elif "skipped/focused test" in low:
+        rid = "smort/skipped-test"
+    elif "empty catch block" in low:
+        rid = "smort/empty-catch"
+    elif "silent python except/pass" in low:
+        rid = "smort/silent-except-pass"
+    elif "leftover debug call" in low:
+        rid = "smort/leftover-debug"
+    elif "ai-slop copy" in low:
+        rid = "smort/ai-slop"
+    elif "untyped 'any'" in low:
+        rid = "smort/ts-untyped-any"
+    elif "blanket lint/compiler disable" in low:
+        rid = "smort/blanket-suppression"
+    elif "protected security/safety rule suppression" in low:
+        rid = "smort/protected-suppression"
+    elif "untracked suppression/todo" in low:
+        rid = "smort/untracked-suppression"
+    elif "c23/c++23 vacuous assumption cheat" in low:
+        rid = "smort/c23-vacuous-assume"
+    elif "disabled assertions cheat" in low:
+        rid = "smort/c-ndebug-cheat"
+    elif "formal proof cheat" in low or "dafny diagnostic spoofing" in low:
+        rid = "smort/formal-proof-cheat"
+    elif "requires owner adr d-nnn" in low:
+        rid = "smort/unapproved-proof-axiom"
+    elif "net test count decreased" in low:
+        rid = "smort/deleted-tests"
+    else:
+        rid = "smort/fake-work"
+    return rid, _SARIF_RULE_LEVELS.get(rid, "error")
+
+
+def _make_sarif_result(rule_id: str, level: str, message: str, *, uri: str = "", start_line: int | None = None) -> dict:
+    res: dict = {
+        "ruleId": rule_id,
+        "level": level,
+        "message": {"text": S.redact_secrets(message or rule_id)},
+    }
+    if uri:
+        phys: dict = {"artifactLocation": {"uri": uri}}
+        if isinstance(start_line, int) and start_line >= 1:
+            phys["region"] = {"startLine": start_line}
+        res["locations"] = [{"physicalLocation": phys}]
+    return res
+
+
+def hit_to_sarif_result(hit: str) -> dict:
+    """Convert a fake-work-scan finding line into a redacted SARIF 2.1.0 result object."""
+    raw = str(hit or "").strip()
+    m_hist = _HISTORY_HIT_RE.match(raw)
+    if m_hist:
+        sha, fpath, ln_s, msg = m_hist.groups()
+        ln = int(ln_s)
+        uri = _sarif_uri(f"git-history/{sha}/commit-message") if fpath == "<commit-msg>" else _sarif_uri(fpath)
+        return _make_sarif_result(
+            "smort/history-secret",
+            "error",
+            f"[commit {sha}] {msg}",
+            uri=uri,
+            start_line=ln if (fpath != "<commit-msg>" and ln >= 1) else None,
+        )
+    if raw.startswith("tree-mode:"):
+        detail = raw[len("tree-mode:"):].strip()
+        fpath = detail.split(" -> ", 1)[0].split(" (", 1)[0].strip()
+        uri = _sarif_uri(fpath) if fpath and not fpath.startswith("unable to inspect") else ""
+        return _make_sarif_result("smort/tree-mode-violation", "error", f"tree-mode: {detail}", uri=uri)
+    m_fl = _FILE_LINE_HIT_RE.match(raw)
+    if m_fl:
+        fpath, ln_s, msg = m_fl.groups()
+        ln = int(ln_s)
+        rid, lvl = _classify_sarif_rule(msg)
+        return _make_sarif_result(rid, lvl, msg, uri=_sarif_uri(fpath), start_line=ln if ln >= 1 else None)
+    m_del = _DELETED_TESTS_HIT_RE.match(raw)
+    if m_del:
+        fpath, msg = m_del.groups()
+        return _make_sarif_result("smort/deleted-tests", "error", msg, uri=_sarif_uri(fpath))
+    rid, lvl = _classify_sarif_rule(raw)
+    return _make_sarif_result(rid, lvl, raw)
+
+
+def build_sarif_report(hits: list[str]) -> dict:
+    """Build a standards-compliant, secret-redacted SARIF 2.1.0 report document."""
+    return {
+        "$schema": SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": SARIF_TOOL_NAME,
+                        "version": SARIF_TOOL_VERSION,
+                        "rules": [
+                            {
+                                "id": rid,
+                                "shortDescription": {"text": desc},
+                                "defaultConfiguration": {"level": lvl},
+                            }
+                            for rid, lvl, desc in SARIF_RULES
+                        ],
+                    }
+                },
+                "results": [hit_to_sarif_result(h) for h in hits],
+            }
+        ],
+    }
 
 SKIP_CODE_SCAN = set(S.SKIP_SECRET_SCAN_FILES)
 SKIP_EXTS = (".md", ".txt")
@@ -390,12 +613,12 @@ def _check_suppression_text(path: str, line_no: int, text: str, auth_ref: str, *
     chk = (text.rstrip() + " */") if (unclosed_blk and "*/" not in text) else text
     if BLANKET_DISABLE_RE.search(chk):
         if not has_accepted_adr(text, auth_ref):
-            out.append(f"{path}:{line_no}: blanket lint/compiler disable requires owner ADR D-nnn: {text.strip()[:100]}")
+            out.append(f"{path}:{line_no}: blanket lint/compiler disable requires owner ADR D-nnn: {_redact_snip(text)}")
     elif (pm := PROTECTED_SUPPRESS_RE.search(chk)) and PROTECTED_RULE_TOKEN_RE.search(pm.group(0)):
         if not has_accepted_adr(text, auth_ref):
-            out.append(f"{path}:{line_no}: protected security/safety rule suppression requires owner ADR D-nnn: {text.strip()[:100]}")
+            out.append(f"{path}:{line_no}: protected security/safety rule suppression requires owner ADR D-nnn: {_redact_snip(text)}")
     elif SUPPRESS_RE.search(text) and not has_valid_tracking(text, auth_ref):
-        out.append(f"{path}:{line_no}: untracked suppression/TODO (cite T-nnn or D-nnn): {text.strip()[:100]}")
+        out.append(f"{path}:{line_no}: untracked suppression/TODO (cite T-nnn or D-nnn): {_redact_snip(text)}")
     return out
 
 def is_sensitive_config(path: str) -> bool:
@@ -417,42 +640,42 @@ def scan_formal_proof_line(path: str, line_no: int, code: str, auth_ref: str = "
     out: list[str] = []
     if low.endswith(".dfy"):
         if DAFNY_SPOOF_RE.search(code):
-            out.append(f"{path}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Dafny diagnostic spoofing in comment: {_redact_snip(code)}")
         stripped = _strip_single_pass(DAFNY_STRIP_RE, code) if _stripped is None else _stripped
         if _DFY_ASSUME_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'assume' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'assume' forbidden): {_redact_snip(code)}")
         if _DFY_VERIFY_FALSE_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {_redact_snip(code)}")
         if _DFY_DECREASES_STAR_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {_redact_snip(code)}")
         if low.endswith(".proof.dfy") and _DFY_EXPECT_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'expect' forbidden in .proof.dfy): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Dafny 'expect' forbidden in .proof.dfy): {_redact_snip(code)}")
         if _DFY_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(".lean"):
         stripped = _strip_single_pass(LEAN_STRIP_RE, code) if _stripped is None else _stripped
         if _LEAN_SORRY_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Lean 'sorry'/'admit' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Lean 'sorry'/'admit' forbidden): {_redact_snip(code)}")
         if _LEAN_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(".v"):
         stripped = _strip_single_pass(COQ_STRIP_RE, code) if _stripped is None else _stripped
         if _COQ_ADMIT_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {_redact_snip(code)}")
         if _COQ_AXIOM_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Coq Axiom/Parameter/Conjecture requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Coq Axiom/Parameter/Conjecture requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(".rs"):
         stripped = _strip_single_pass(RUST_STRIP_RE, code) if _stripped is None else _stripped
         if _RS_ADMIT_RE.search(stripped):
-            out.append(f"{path}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {_redact_snip(code)}")
         if _RS_TRUSTED_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(code)}")
     elif low.endswith(C_CPP_EXTS):
         stripped = _strip_single_pass(C_STRIP_RE, code) if _stripped is None else _stripped
         if "assume" in stripped and C_ASSUME_CHEAT_RE.search(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(code)}")
         if "NDEBUG" in stripped and C_NDEBUG_RE.match(stripped) and not has_accepted_adr(code, auth_ref):
-            out.append(f"{path}:{line_no}: C/C++ disabled assertions cheat ('#define NDEBUG' requires owner ADR D-nnn): {code.strip()[:100]}")
+            out.append(f"{path}:{line_no}: C/C++ disabled assertions cheat ('#define NDEBUG' requires owner ADR D-nnn): {_redact_snip(code)}")
     return out
 
 def load_task_auth(task_ref: str, base: str = "") -> tuple[str, list[str]]:
@@ -539,6 +762,7 @@ def main():
     ap.add_argument("--task", default="", help="Optional task ID/path (permits A1 builder edits to sensitive configs declared in base touch_set)")
     ap.add_argument("--redact", action="store_true", help="Redact secret shapes from stdin (or --file) and print to stdout")
     ap.add_argument("--file", default="", help="Optional input file for --redact")
+    ap.add_argument("--sarif", default="", help="Optional repo-relative path to write SARIF 2.1.0 JSON report (emits valid report even on 0 findings)")
     env_accel = os.environ.get("SMORT_ACCEL", "auto").strip().lower()
     default_accel = env_accel if env_accel in _ACCEL_CHOICES else "auto"
     ap.add_argument(
@@ -548,6 +772,13 @@ def main():
         help="Optional native accelerator hook for bulk high-entropy scanning (auto|off|ftlc; env SMORT_ACCEL; fails safe to stdlib)",
     )
     args = ap.parse_args()
+
+    sarif_path: Path | None = None
+    if args.sarif:
+        sarif_path, sarif_err = _resolve_safe_sarif_path(args.sarif)
+        if sarif_err or sarif_path is None:
+            print(f"ERROR: invalid --sarif path '{args.sarif}': {sarif_err}", file=sys.stderr)
+            sys.exit(2)
 
     if args.redact:
         if args.file:
@@ -661,44 +892,44 @@ def main():
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
             j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
             if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(j_raw)}")
             if RUST_SKIP_RE.search(j_str):
-                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
             hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
         rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
         if dfy_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
             if _DFY_VERIFY_FALSE_RE.search(j_str):
-                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
+                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {_redact_snip(j_raw)}")
             if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {_redact_snip(j_raw)}")
         dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
         if lean_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
             if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {_redact_snip(j_raw)}")
         lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
         if c_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
             j_chk = (j_str + ("]" * c_attr_depth)) if c_attr_depth > 0 else j_str
             if "assume" in j_chk and C_ASSUME_CHEAT_RE.search(j_chk) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
         c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
         if c_call_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_call_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_call_buf))
             j_chk = (j_str + (")" * c_call_depth)) if c_call_depth > 0 else j_str
             if "assume" in j_chk and C_ASSUME_CHEAT_RE.search(j_chk) and not has_accepted_adr(j_raw, auth_ref):
-                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
         c_call_depth, c_call_file, c_call_ln, c_call_buf = 0, "", 0, []
         if blood_attr_buf:
             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
             j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
             if BLOOD_SKIP_RE.search(j_str):
-                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
             hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
         blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
 
@@ -770,7 +1001,7 @@ def main():
                     elif S.high_entropy_secret_hit(code):
                         hits.append(f"{cur_file}:{line_no}: high-entropy secret assignment detected (use env var & rotate)")
                 if low_hit and not f_is_playbook and SLOP_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {code.strip()[:100]}")
+                    hits.append(f"{cur_file}:{line_no}: AI-slop copy: {_redact_snip(code)}")
             if f_skip_code:
                 continue
 
@@ -829,17 +1060,17 @@ def main():
                     rs_lstr = rs_str.lstrip()
                     if prev_rs_tok:
                         if prev_rs_tok == "admit_open" and rs_lstr.startswith(")"):
-                            hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+                            hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {_redact_snip(code)}")
                             prev_rs_tok, prev_rs_raw = "", ""
                         elif prev_rs_tok == "admit" and rs_lstr.startswith("("):
                             if ")" in rs_lstr:
-                                hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {code.strip()[:100]}")
+                                hits.append(f"{cur_file}:{line_no}: formal proof cheat (Verus 'admit()' forbidden): {_redact_snip(code)}")
                                 prev_rs_tok, prev_rs_raw = "", ""
                             else:
                                 prev_rs_tok, prev_rs_raw = "admit_open", prev_rs_raw + " " + code
                         elif prev_rs_tok in ("assume", "assert_unchecked") and rs_lstr.startswith("("):
                             if not has_accepted_adr(prev_rs_raw + " " + code, auth_ref):
-                                hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {code.strip()[:100]}")
+                                hits.append(f"{cur_file}:{line_no}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(code)}")
                             prev_rs_tok, prev_rs_raw = "", ""
                         elif rs_str.strip():
                             prev_rs_tok, prev_rs_raw = "", ""
@@ -860,9 +1091,9 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in rs_attr_buf))
                             j_str = _RS_COLON_RE.sub("::", _WS_RE.sub(" ", " ".join(s for _, s in rs_attr_buf)))
                             if _RS_ATTR_TRUSTED_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: Verus/Kani trusted assumption requires owner ADR D-nnn: {_redact_snip(j_raw)}")
                             if RUST_SKIP_RE.search(j_str):
-                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                                hits.append(f"{rs_attr_file}:{rs_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
                             hits.extend(_check_suppression_text(rs_attr_file, rs_attr_ln, j_raw, auth_ref))
                             rs_attr_depth, rs_attr_file, rs_attr_ln, rs_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
@@ -880,23 +1111,23 @@ def main():
                             pref_rs = rs_str[:open_pos]
                             if pref_rs.strip():
                                 if not f_is_test and RUST_SKIP_RE.search(pref_rs):
-                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                                 hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=pref_rs))
                             rs_attr_depth, rs_attr_file, rs_attr_ln = bal, cur_file, line_no
                             rs_attr_buf = [(code, rs_str[open_pos:])]
                             defer_proof_attr = True
                             defer_suppression = True
                     if not defer_proof_attr and not f_is_test and RUST_SKIP_RE.search(rs_str):
-                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                     if not defer_proof_attr:
                         hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=rs_str))
             elif f_is_dfy:
                 if DAFNY_SPOOF_RE.search(code):
-                    hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {code.strip()[:100]}")
+                    hits.append(f"{cur_file}:{line_no}: Dafny diagnostic spoofing in comment: {_redact_snip(code)}")
                 if active_code and (dfy_attr_depth > 0 or prev_dfy_decreases or "{:" in active_code or "assume" in active_code or "decreases" in active_code or "expect" in active_code):
                     dfy_str = _strip_single_pass(DAFNY_STRIP_RE, active_code)
                     if prev_dfy_decreases and dfy_str.lstrip().startswith("*"):
-                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Dafny 'decreases *' skips termination): {_redact_snip(code)}")
                         prev_dfy_decreases = False
                     if _DFY_DECREASES_END_RE.search(dfy_str):
                         prev_dfy_decreases = True
@@ -910,9 +1141,9 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in dfy_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in dfy_attr_buf))
                             if _DFY_VERIFY_FALSE_RE.search(j_str):
-                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {j_raw.strip()[:100]}")
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: formal proof cheat (Dafny '{{:verify false}}' forbidden): {_redact_snip(j_raw)}")
                             if _DFY_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                                hits.append(f"{dfy_attr_file}:{dfy_attr_ln}: Dafny '{{:axiom}}'/{{:extern}} requires owner ADR D-nnn: {_redact_snip(j_raw)}")
                             dfy_attr_depth, dfy_attr_file, dfy_attr_ln, dfy_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_dfy = dfy_str[close_pos + 1 :]
@@ -954,7 +1185,7 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in lean_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in lean_attr_buf))
                             if _LEAN_ATTR_AXIOM_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {j_raw.strip()[:100]}")
+                                hits.append(f"{lean_attr_file}:{lean_attr_ln}: Lean axiom/implemented_by/extern/native_decide requires owner ADR D-nnn: {_redact_snip(j_raw)}")
                             lean_attr_depth, lean_attr_file, lean_attr_ln, lean_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_lean = lean_str[close_pos + 1 :]
@@ -980,7 +1211,7 @@ def main():
                 if active_code and (prev_coq_admit or "Admitted" in active_code or "admit" in active_code or "give_up" in active_code or "Axiom" in active_code or "Parameter" in active_code or "Conjecture" in active_code):
                     coq_str = _strip_single_pass(COQ_STRIP_RE, active_code)
                     if prev_coq_admit and coq_str.lstrip().startswith((".", ";")):
-                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: formal proof cheat (Coq 'Admitted'/'admit'/'give_up' forbidden): {_redact_snip(code)}")
                         prev_coq_admit = False
                     if _COQ_ADMIT_END_RE.search(coq_str):
                         prev_coq_admit = True
@@ -1010,7 +1241,7 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_call_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_call_buf))
                             if "assume" in j_str and C_ASSUME_CHEAT_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                                hits.append(f"{c_call_file}:{c_call_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
                             c_call_depth, c_call_file, c_call_ln, c_call_buf = 0, "", 0, []
                     elif "assume" in c_str:
                         for m_cb in _C_BUILTIN_ASSUME_OPEN_RE.finditer(c_str):
@@ -1027,7 +1258,7 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in c_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in c_attr_buf))
                             if "assume" in j_str and C_ASSUME_CHEAT_RE.search(j_str) and not has_accepted_adr(j_raw, auth_ref):
-                                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {j_raw.strip()[:100]}")
+                                hits.append(f"{c_attr_file}:{c_attr_ln}: C23/C++23 vacuous assumption cheat ('[[assume(false/0)]]' requires owner ADR D-nnn): {_redact_snip(j_raw)}")
                             c_attr_depth, c_attr_file, c_attr_ln, c_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_c = c_str[close_pos + 1 :]
@@ -1050,7 +1281,7 @@ def main():
                     if not defer_proof_attr and c_str.strip():
                         hits.extend(scan_formal_proof_line(cur_file, line_no, code, auth_ref=auth_ref, _stripped=c_str))
                     if f_is_test and "assert" in c_str and C_TAUT_ASSERT_RE.search(c_str):
-                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {_redact_snip(code)}")
                         taut_hit = True
                 rules_code = c_str
             elif f_is_blood:
@@ -1077,14 +1308,14 @@ def main():
                             j_raw = _WS_RE.sub(" ", " ".join(r for r, _ in blood_attr_buf))
                             j_str = _WS_RE.sub(" ", " ".join(s for _, s in blood_attr_buf))
                             if BLOOD_SKIP_RE.search(j_str):
-                                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {j_raw.strip()[:100]}")
+                                hits.append(f"{blood_attr_file}:{blood_attr_ln}: skipped/focused test: {_redact_snip(j_raw)}")
                                 blood_skip_hit = True
                             hits.extend(_check_suppression_text(blood_attr_file, blood_attr_ln, j_raw, auth_ref))
                             blood_attr_depth, blood_attr_file, blood_attr_ln, blood_attr_buf = 0, "", 0, []
                             if close_pos >= 0:
                                 rem_bl = blood_str[close_pos + 1 :]
                                 if rem_bl.strip() and BLOOD_SKIP_RE.search(rem_bl):
-                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                    hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                                     blood_skip_hit = True
                     elif "#" in blood_str and "[" in blood_str:
                         bal, open_pos = 0, -1
@@ -1096,17 +1327,17 @@ def main():
                         if bal > 0:
                             pref_bl = blood_str[:open_pos]
                             if pref_bl.strip() and BLOOD_SKIP_RE.search(pref_bl):
-                                hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                                hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                                 blood_skip_hit = True
                             blood_attr_depth, blood_attr_file, blood_attr_ln = bal, cur_file, line_no
                             blood_attr_buf = [(code, blood_str[open_pos:])]
                             defer_proof_attr = True
                             defer_suppression = True
                     if not defer_proof_attr and BLOOD_SKIP_RE.search(blood_str):
-                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: skipped/focused test: {_redact_snip(code)}")
                         blood_skip_hit = True
                     if f_is_test and "assert" in blood_str and BLOOD_TAUT_ASSERT_RE.search(blood_str):
-                        hits.append(f"{cur_file}:{line_no}: tautological assert: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: tautological assert: {_redact_snip(code)}")
                         taut_hit = True
                 rules_code = blood_str
 
@@ -1119,11 +1350,11 @@ def main():
                     if label == "tautological assert" and taut_hit:
                         continue
                     if rx.search(rules_code):
-                        hits.append(f"{cur_file}:{line_no}: {label}: {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: {label}: {_redact_snip(code)}")
             if f_is_py:
                 if prev_py_except or "except" in code:
                     if PY_EXCEPT_INLINE_RE.match(code) and not has_valid_tracking(code, auth_ref):
-                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {code.strip()[:100]}")
+                        hits.append(f"{cur_file}:{line_no}: silent Python except/pass (handle error or cite T-nnn/D-nnn): {_redact_snip(code)}")
                         prev_py_except = False
                     elif prev_py_except and PY_PASS_ONLY_RE.match(code):
                         if not prev_py_except_tracked and not has_valid_tracking(code, auth_ref):
@@ -1148,7 +1379,7 @@ def main():
                         prev_catch_open = False
             if f_is_ts and active_code and "any" in active_code and not has_valid_tracking(code, auth_ref):
                 if TS_ANY_RE.search(_strip_single_pass(TS_STRIP_RE, active_code)):
-                    hits.append(f"{cur_file}:{line_no}: untyped 'any' (fix type or cite T-nnn/D-nnn): {code.strip()[:100]}")
+                    hits.append(f"{cur_file}:{line_no}: untyped 'any' (fix type or cite T-nnn/D-nnn): {_redact_snip(code)}")
             if not defer_suppression and low_hit:
                 hits.extend(_check_suppression_text(cur_file, line_no, code_for_single_sup, auth_ref))
             if lstripped[0] in _TEST_DEF_FIRST_CHARS and is_test_def_line(low_f, code):
@@ -1185,6 +1416,10 @@ def main():
             print(f"ERROR: history secret scan failed: {h_err}", file=sys.stderr)
             sys.exit(2)
         hits.extend(h_hits)
+
+    if sarif_path is not None:
+        sarif_doc = build_sarif_report(hits)
+        S.atomic_write_text(sarif_path, json.dumps(sarif_doc, indent=2) + "\n")
 
     if hits:
         print("Fake-work scan findings:\n  " + "\n  ".join(hits))
