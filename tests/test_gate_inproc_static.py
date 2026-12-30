@@ -792,6 +792,126 @@ def test_gate_static_invariants_and_ast_stdlib_only() -> None:
             assert top in allowed, f"Non-stdlib from-import {node.module} at line {node.lineno}"
 
 
+def test_gate_sarif_aggregation_and_path_safety() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _, work = _setup_realistic_repo(root)
+        clean_sha = _git(["rev-parse", "HEAD"], work).stdout.strip()
+
+        # 1. Passing gate --fast --sarif (both in-process & --subprocess-checks) emits valid empty SARIF 2.1.0
+        for extra, fname in (([], "gate-pass-inproc.sarif"), (["--subprocess-checks"], "gate-pass-sub.sarif")):
+            r_ok = _run(
+                [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001", "--sarif", f"verify/logs/{fname}", *extra],
+                work,
+                env=ENV_NO_GL,
+            )
+            assert r_ok.returncode == 0, f"gate --sarif pass failed:\n{r_ok.stdout}\n{r_ok.stderr}"
+            sp = work / "verify" / "logs" / fname
+            assert sp.is_file()
+            doc = json.loads(sp.read_text(encoding="utf-8"))
+            assert doc["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
+            assert doc["version"] == "2.1.0"
+            run0 = doc["runs"][0]
+            assert run0["tool"]["driver"]["name"] == "smort-gate"
+            assert run0["invocations"][0]["executionSuccessful"] is True
+            assert run0["invocations"][0]["exitCode"] == 0
+            assert run0["results"] == []
+            assert not list((work / "verify" / "logs").glob(".fws-sarif-*")), "Temp fake-work-scan SARIF leaked!"
+
+        # 2. Failing gate with fake-work-scan secret + cheat + touch-set violation -> redacted SARIF with exact findings
+        fake_gh = "ghp_" + "M1n2B3v4C5x6" * 3
+        fake_slack = "https://hooks.slack.com/services/" + "T99887766/B55443322/ZyXwVuTsRqPoNmLkJiHgFeDc"
+        taut_stmt = "assert " + "True"
+        todo_tok = "TO" + "DO"
+        (work / "src" / "core" / "domain" / "widget.py").write_text(
+            "def compute(x: int) -> int:\n"
+            f"    {taut_stmt}\n"
+            f'    tok = "{fake_gh}"\n'
+            f'    # {todo_tok} notify {fake_slack}\n'
+            "    return x + 2\n",
+            encoding="utf-8",
+        )
+        (work / "out_of_scope.txt").write_text("oops\n", encoding="utf-8")
+        _commit_all(work, "feat(T-001): secret + cheat + out-of-scope")
+        r_fail = _run(
+            [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001", "--sarif", "verify/logs/gate-fail.sarif"],
+            work,
+            env=ENV_NO_GL,
+        )
+        assert r_fail.returncode == 1, f"Expected rc=1:\n{r_fail.stdout}"
+        fail_raw = (work / "verify" / "logs" / "gate-fail.sarif").read_text(encoding="utf-8")
+        assert fake_gh not in fail_raw, "Raw ghp token leaked into gate SARIF!"
+        assert fake_slack not in fail_raw, "Raw Slack webhook leaked into gate SARIF!"
+        fail_doc = json.loads(fail_raw)
+        run_f = fail_doc["runs"][0]
+        assert run_f["invocations"][0]["executionSuccessful"] is False
+        assert run_f["invocations"][0]["exitCode"] == 1
+        r_ids = {r["ruleId"] for r in run_f["results"]}
+        drv_ids = {r["id"] for r in run_f["tool"]["driver"]["rules"]}
+        assert r_ids <= drv_ids, f"Unregistered ruleIds in gate SARIF: {r_ids - drv_ids}"
+        assert "smort/tautological-assert" in r_ids, r_ids
+        assert "smort/secret-literal" in r_ids, r_ids
+        assert "smort-gate/touch-set-check" in r_ids, r_ids
+        _git(["reset", "--hard", clean_sha], work)
+
+        # 3. Failing AC-1 + failing project-checks.sh emits smort-gate/acceptance-check & smort-gate/project-checks
+        (work / "tests" / "test_widget.py").write_text(
+            "from src.core.domain.widget import compute\nassert compute(2) == 999\n",
+            encoding="utf-8",
+        )
+        _commit_all(work, "test(T-001): break widget test")
+        r_ac = _run(
+            [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001", "--sarif", "verify/logs/gate-ac.sarif"],
+            work,
+            env=ENV_NO_GL,
+        )
+        assert r_ac.returncode == 1
+        ac_doc = json.loads((work / "verify" / "logs" / "gate-ac.sarif").read_text(encoding="utf-8"))
+        ac_rids = {r["ruleId"] for r in ac_doc["runs"][0]["results"]}
+        assert "smort-gate/acceptance-check" in ac_rids, ac_rids
+        assert "smort-gate/project-checks" in ac_rids, ac_rids
+        _git(["reset", "--hard", clean_sha], work)
+
+        # 4. Immutable tamper early abort still atomically writes SARIF with smort-gate/immutable-tamper
+        (work / "verify" / "ratchet.json").write_text('{"test_count": 0, "coverage_pct": 0.0, "mutation_pct": 0.0}\n', encoding="utf-8")
+        _commit_all(work, "evil(T-001): tamper ratchet")
+        r_imm = _run(
+            [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001", "--sarif", "verify/logs/gate-imm.sarif"],
+            work,
+            env=ENV_NO_GL,
+        )
+        assert r_imm.returncode == 1
+        imm_doc = json.loads((work / "verify" / "logs" / "gate-imm.sarif").read_text(encoding="utf-8"))
+        imm_res = imm_doc["runs"][0]["results"]
+        assert any(
+            r["ruleId"] == "smort-gate/immutable-tamper"
+            and r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "verify/ratchet.json"
+            for r in imm_res
+        ), imm_res
+        _git(["reset", "--hard", clean_sha], work)
+
+        # 5. Path-escape, absolute, secret, .git/, symlink, and directory --sarif targets rejected upfront with rc=2
+        outside_sarif = root / "outside.sarif"
+        sym_sarif = work / "verify" / "logs" / "sym.sarif"
+        sym_sarif.parent.mkdir(parents=True, exist_ok=True)
+        sym_sarif.symlink_to(work / "README.md" if (work / "README.md").exists() else work / "AGENTS.md")
+        for bad_path in (
+            "../outside.sarif",
+            str(outside_sarif),
+            ".env",
+            ".git/evil.sarif",
+            "verify/logs/sym.sarif",
+            "verify/logs",
+        ):
+            r_bad = _run(
+                [sys.executable, "-B", "scripts/verify/gate", "--fast", "--task", "T-001", "--sarif", bad_path],
+                work,
+                env=ENV_NO_GL,
+            )
+            assert r_bad.returncode == 2, f"Expected rc=2 for bad --sarif '{bad_path}', got {r_bad.returncode}:\n{r_bad.stderr}"
+        assert not outside_sarif.exists()
+
+
 def main() -> None:
     tests = [
         ("preflight_git_subprocess_count_and_edge_cases", test_preflight_git_subprocess_count_and_edge_cases),
@@ -799,6 +919,7 @@ def main() -> None:
         ("isolated_script_dir_never_imports_target_repo", test_isolated_script_dir_never_imports_target_repo),
         ("gate_metrics_path_safety_and_red_worktree_cleanup", test_gate_metrics_path_safety_and_red_worktree_cleanup),
         ("touch_set_ratchet_install_hooks_regressions", test_touch_set_ratchet_install_hooks_regressions),
+        ("gate_sarif_aggregation_and_path_safety", test_gate_sarif_aggregation_and_path_safety),
         ("benchmark_inproc_vs_subprocess", test_benchmark_inproc_vs_subprocess),
         ("gate_static_invariants_and_ast_stdlib_only", test_gate_static_invariants_and_ast_stdlib_only),
     ]

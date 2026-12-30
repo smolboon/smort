@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -36,9 +37,38 @@ import _smort_lib as S
 USAGE_TEXT = (
     "Usage: scripts/verify/gate [--fast|--full] [--task T-nnn|--no-task] [--base REF] [--lane builder|integration]\n"
     "                           [--red-sha SHA [--verify-red-cmd CMD]] [--max-lines N] [--allow-large] [--allow-dirty]\n"
-    "                           [--skip-ac] [--record-event] [--emit-pow] [--emit-pr] [--dry-run] [--sequential]\n"
-    "                           [--fail-fast] [--require-gitleaks] [--subprocess-checks] [-h|--help]"
+    "                           [--skip-ac] [--record-event] [--emit-pow] [--emit-pr] [--sarif PATH] [--dry-run]\n"
+    "                           [--sequential] [--fail-fast] [--require-gitleaks] [--subprocess-checks] [-h|--help]"
 )
+
+_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+_SARIF_TOOL_NAME = "smort-gate"
+_SARIF_TOOL_VERSION = "13"
+_GATE_SARIF_CORE_RULES: tuple[tuple[str, str, str], ...] = (
+    ("smort-gate/immutable-tamper", "error", "Immutable control-plane file modified outside integration lane"),
+    ("smort-gate/dirty-tree", "error", "Dirty working tree detected without --allow-dirty"),
+    ("smort-gate/symlink-escape", "error", "Symlink escape on verification directory"),
+    ("smort-gate/ident-guard", "error", "Author or committer identity not allowed by SMORT_ALLOWED_IDENT"),
+    ("smort-gate/code-size", "error", "Changed code lines exceed configured --max-lines cap"),
+    ("smort-gate/red-green", "error", "Red-SHA ancestry or detached red->green verification failed"),
+    ("smort-gate/fake-work-scan", "error", "Fake-work scan failed or could not be verified"),
+    ("smort-gate/touch-set-check", "error", "Task touch_set, policy, dependency, or boundary violation"),
+    ("smort-gate/ci-guard", "error", "CI workflow hardening or anti-weakening violation"),
+    ("smort-gate/claim-check", "error", "Documentation or architecture claim verification error"),
+    ("smort-gate/ratchet-check", "error", "Metric ratchet, budget, or hot-set regression"),
+    ("smort-gate/tasks-index", "error", "Task metadata or TASKS.md index validation failure"),
+    ("smort-gate/project-map", "error", "PROJECT-MAP.md structure or boundary validation failure"),
+    ("smort-gate/code-index", "error", "Code-index map, cycle, or doc verification failure"),
+    ("smort-gate/lessons-reflect", "error", "Lessons ledger validation failure"),
+    ("smort-gate/acceptance-check", "error", "Executable acceptance check (AC-*) failed"),
+    ("smort-gate/secret-scan", "error", "External secret scanner failure or configuration violation"),
+    ("smort-gate/flaky-quarantine", "error", "Flaky test quarantine ledger invalid or expired"),
+    ("smort-gate/project-checks", "error", "Project build/lint/test checks failed or unwired"),
+    ("smort-gate/gate-policy", "error", "Gate policy resolution failed"),
+    ("smort-gate/missing-tool", "error", "Required verifier script missing or non-executable"),
+)
+_SARIF_FILE_LINE_RE = re.compile(r"^([A-Za-z0-9_./@+-][^\s:]*):(\d+):\s*(.+)$")
+_SARIF_FILE_ONLY_RE = re.compile(r"^([A-Za-z0-9_./@+-][^\s:]*\.[A-Za-z0-9_-]+):\s*(.+)$")
 
 INTEGRATION_BRANCHES = frozenset({"main", "master", "smort/dev", "smort/install", "smort/ops-audit"})
 INTEGRATION_REFS = INTEGRATION_BRANCHES | {f"origin/{b}" for b in INTEGRATION_BRANCHES}
@@ -82,6 +112,7 @@ def _parse_args(argv: list[str]) -> dict:
         "allow_dirty": False,
         "emit_pow": False,
         "emit_pr": False,
+        "sarif": "",
         "dry_run": False,
         "sequential": False,
         "fail_fast": False,
@@ -132,6 +163,8 @@ def _parse_args(argv: list[str]) -> dict:
             cfg["emit_pow"] = True
         elif a == "--emit-pr":
             cfg["emit_pr"] = True
+        elif a == "--sarif":
+            cfg["sarif"] = need_val(a)
         elif a == "--dry-run":
             cfg["dry_run"] = True
         elif a == "--sequential":
@@ -861,9 +894,293 @@ def _is_tool_ready(tool_path: Path) -> bool:
     return os.access(tool_path, os.X_OK)
 
 
+def _resolve_safe_sarif_path(raw: str, repo_root: Path) -> tuple[Path | None, str]:
+    """Validate --sarif output path via S.safe_repo_path(..., allow_secret=False) plus strict symlink/type checks."""
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return None, "path must be a non-empty repo-relative path"
+    p = Path(s)
+    if p.is_absolute():
+        return None, "absolute paths are forbidden"
+    base = repo_root.resolve()
+    cur = base
+    for seg in p.parts:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            cur = cur.parent
+            if not cur.is_relative_to(base):
+                return None, "path escapes repository root"
+            continue
+        cur = cur / seg
+        if cur.is_symlink():
+            return None, f"symlink rejected: {seg}"
+    try:
+        resolved = S.safe_repo_path(s, root=base, allow_secret=False)
+    except (OSError, RuntimeError) as exc:
+        return None, f"path resolution failed ({exc})"
+    if resolved is None or resolved == base:
+        return None, "path escapes repository root, targets .git/, or matches a secret path"
+    try:
+        rel_parts = resolved.relative_to(base).parts
+    except ValueError:
+        return None, "path escapes repository root"
+    walk = base
+    for seg in rel_parts[:-1]:
+        walk = walk / seg
+        if walk.is_symlink():
+            return None, f"symlinked parent rejected: {seg}"
+        if walk.exists() and not walk.is_dir():
+            return None, f"non-directory parent: {seg}"
+    if resolved.is_symlink():
+        return None, "symlink target rejected"
+    if resolved.exists():
+        try:
+            st = os.lstat(resolved)
+        except OSError as exc:
+            return None, f"cannot stat target ({exc})"
+        if stat.S_ISLNK(st.st_mode):
+            return None, "symlink target rejected"
+        if stat.S_ISDIR(st.st_mode):
+            return None, "target must not be a directory"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "target must be a regular file"
+    return resolved, ""
+
+
+def _sarif_uri(path: str) -> str:
+    norm = S.norm_rel_path(path)
+    return urllib.parse.quote(norm, safe="/-_.~") if norm else ""
+
+
+def _redact_sarif_tree(obj):
+    if isinstance(obj, str):
+        return S.redact_secrets(obj)
+    if isinstance(obj, list):
+        return [_redact_sarif_tree(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: (v if k == "$schema" else _redact_sarif_tree(v)) for k, v in obj.items()}
+    return obj
+
+
+class _GateSarifCollector:
+    """Zero-dependency SARIF 2.1.0 aggregator across all gate checks with mandatory secret redaction."""
+
+    def __init__(self) -> None:
+        self.rules: dict[str, dict] = {}
+        self.results: list[dict] = []
+        for rid, lvl, desc in _GATE_SARIF_CORE_RULES:
+            self.add_rule(rid, desc, lvl)
+
+    def add_rule(self, rule_id: str, short_desc: str, default_level: str = "error") -> None:
+        if rule_id not in self.rules:
+            self.rules[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": S.redact_secrets(short_desc or rule_id)},
+                "defaultConfiguration": {"level": default_level if default_level in ("error", "warning", "note") else "error"},
+            }
+
+    def add_result(
+        self,
+        rule_id: str,
+        level: str,
+        message: str,
+        *,
+        uri: str = "",
+        start_line: int | None = None,
+    ) -> None:
+        lvl = level if level in ("error", "warning", "note") else "error"
+        self.add_rule(rule_id, rule_id, lvl)
+        res: dict = {
+            "ruleId": rule_id,
+            "level": lvl,
+            "message": {"text": S.redact_secrets((message or rule_id).strip() or rule_id)},
+        }
+        norm_uri = _sarif_uri(uri) if uri else ""
+        if norm_uri:
+            phys: dict = {"artifactLocation": {"uri": norm_uri}}
+            if isinstance(start_line, int) and start_line >= 1:
+                phys["region"] = {"startLine": start_line}
+            res["locations"] = [{"physicalLocation": phys}]
+        self.results.append(res)
+
+    def merge_sarif_file(self, path: Path) -> bool:
+        if not path.is_file() or path.is_symlink():
+            return False
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(doc, dict) or not isinstance(doc.get("runs"), list) or not doc["runs"]:
+            return False
+        run0 = doc["runs"][0]
+        if not isinstance(run0, dict):
+            return False
+        driver = (run0.get("tool") or {}).get("driver") if isinstance(run0.get("tool"), dict) else None
+        if isinstance(driver, dict) and isinstance(driver.get("rules"), list):
+            for rule in driver["rules"]:
+                if isinstance(rule, dict) and isinstance(rule.get("id"), str) and rule["id"]:
+                    rid = rule["id"]
+                    if rid not in self.rules:
+                        self.rules[rid] = _redact_sarif_tree(rule)
+        if isinstance(run0.get("results"), list):
+            for item in run0["results"]:
+                if not isinstance(item, dict):
+                    continue
+                rid = str(item.get("ruleId") or "smort-gate/fake-work-scan")
+                lvl = str(item.get("level") or "error")
+                self.add_rule(rid, rid, lvl)
+                self.results.append(_redact_sarif_tree(item))
+        return True
+
+    def add_step_failure(
+        self,
+        name: str,
+        rc: int,
+        output: str,
+        *,
+        ac_results_data: dict | None = None,
+        task_rel: str = "",
+    ) -> None:
+        clean_out = S.redact_secrets(output or "")
+        lines = [ln.rstrip() for ln in clean_out.splitlines() if ln.strip()]
+        if name.startswith("acceptance-checks ("):
+            if isinstance(ac_results_data, dict) and isinstance(ac_results_data.get("results"), list):
+                emitted = 0
+                for row in ac_results_data["results"]:
+                    if not isinstance(row, dict) or row.get("passed") is True or row.get("skipped") is True:
+                        continue
+                    aid = str(row.get("id") or "AC")
+                    chk = str(row.get("check") or "").strip()
+                    arc = row.get("rc")
+                    snip = str(row.get("output") or row.get("error") or "").strip()[:240]
+                    msg = f"{aid} failed (rc={arc}): {chk}" + (f" — {snip}" if snip else "")
+                    self.add_result("smort-gate/acceptance-check", "error", msg, uri=task_rel)
+                    emitted += 1
+                if emitted:
+                    return
+            tail = " | ".join(lines[-5:]) if lines else f"{name} exited {rc}"
+            self.add_result("smort-gate/acceptance-check", "error", tail, uri=task_rel)
+            return
+
+        if name.startswith("project-checks"):
+            is_boot = rc == 2 and S.PROJECT_CHECKS_BOOTSTRAP_MARKER in clean_out
+            lvl = "warning" if is_boot else "error"
+            tail = " | ".join(lines[-8:]) if lines else f"{name} exited {rc}"
+            self.add_result("smort-gate/project-checks", lvl, f"{name} (rc={rc}): {tail}", uri="scripts/verify/project-checks.sh")
+            return
+
+        if name.startswith("secret-scan"):
+            tail = " | ".join(lines[-8:]) if lines else f"{name} exited {rc}"
+            self.add_result("smort-gate/secret-scan", "error", f"{name} (rc={rc}): {tail}")
+            return
+
+        rule_map = {
+            "fake-work-scan": "smort-gate/fake-work-scan",
+            "touch-set-check": "smort-gate/touch-set-check",
+            "ci-guard": "smort-gate/ci-guard",
+            "claim-check": "smort-gate/claim-check",
+            "ratchet-and-budgets": "smort-gate/ratchet-check",
+            "ratchet-metrics": "smort-gate/ratchet-check",
+            "tasks-index": "smort-gate/tasks-index",
+            "project-map": "smort-gate/project-map",
+            "code-index": "smort-gate/code-index",
+            "code-index-docs": "smort-gate/code-index",
+            "lessons-reflect": "smort-gate/lessons-reflect",
+        }
+        rule_id = rule_map.get(name, f"smort-gate/{_safe_token(name, 'check')}")
+        default_uri_map = {
+            "tasks-index": "TASKS.md",
+            "project-map": "PROJECT-MAP.md",
+            "ratchet-and-budgets": "verify/ratchet.json",
+            "ratchet-metrics": "verify/ratchet.json",
+            "claim-check": "verify/claims.json",
+        }
+        default_uri = default_uri_map.get(name, "")
+        lvl = "error" if (rc != 2 or name in ("fake-work-scan", "touch-set-check")) else "warning"
+
+        # Parse structured indented / path:line / path: findings from tool output
+        emitted = 0
+        cur_header = ""
+        for raw_ln in clean_out.splitlines():
+            if not raw_ln.strip():
+                continue
+            if raw_ln.startswith(("  ", "\t")) or _SARIF_FILE_LINE_RE.match(raw_ln.strip()):
+                item = raw_ln.strip()
+                if item.lower().startswith(("fix:", "hint:", "see ")):
+                    continue
+                m_fl = _SARIF_FILE_LINE_RE.match(item)
+                if m_fl:
+                    fp, ln_s, msg = m_fl.groups()
+                    ln_n = int(ln_s)
+                    full_msg = f"{cur_header}: {msg}" if cur_header and cur_header not in msg else msg
+                    self.add_result(rule_id, lvl, full_msg, uri=fp, start_line=ln_n if ln_n >= 1 else None)
+                    emitted += 1
+                    continue
+                m_fo = _SARIF_FILE_ONLY_RE.match(item)
+                if m_fo:
+                    fp, msg = m_fo.groups()
+                    full_msg = f"{cur_header}: {msg}" if cur_header and cur_header not in msg else msg
+                    self.add_result(rule_id, lvl, full_msg, uri=fp)
+                    emitted += 1
+                    continue
+                # Indented bullet under a violation header (e.g. touch-set-check path or ratchet error)
+                if raw_ln.startswith(("  ", "\t")):
+                    tok0 = item.split(" ", 1)[0].rstrip(":")
+                    cand_uri = tok0 if ("/" in tok0 or "." in tok0) and not tok0.startswith(("-", "http")) else default_uri
+                    full_msg = f"{cur_header}: {item}" if cur_header else item
+                    self.add_result(rule_id, lvl, full_msg, uri=cand_uri)
+                    emitted += 1
+            elif raw_ln.strip().endswith(":"):
+                cur_header = raw_ln.strip().rstrip(":")
+
+        if emitted == 0:
+            tail = " | ".join(lines[-8:]) if lines else f"{name} exited {rc}"
+            self.add_result(rule_id, lvl, f"{name} (rc={rc}): {tail}", uri=default_uri)
+
+    def build_document(self, rc_exit: int) -> dict:
+        doc = {
+            "$schema": _SARIF_SCHEMA,
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": _SARIF_TOOL_NAME,
+                            "version": _SARIF_TOOL_VERSION,
+                            "rules": list(self.rules.values()),
+                        }
+                    },
+                    "invocations": [
+                        {
+                            "executionSuccessful": rc_exit == 0,
+                            "exitCode": int(rc_exit),
+                        }
+                    ],
+                    "results": self.results,
+                }
+            ],
+        }
+        return _redact_sarif_tree(doc)
+
+
 def main() -> int:
     cfg = _parse_args(sys.argv[1:])
     _chdir_repo_root()
+
+    sarif_path: Path | None = None
+    sarif_col: _GateSarifCollector | None = None
+    if cfg["sarif"]:
+        sarif_path, sarif_err = _resolve_safe_sarif_path(cfg["sarif"], Path.cwd().resolve())
+        if sarif_err or sarif_path is None:
+            print(f"ERROR: invalid --sarif path '{cfg['sarif']}': {sarif_err}", file=sys.stderr)
+            return 2
+        sarif_col = _GateSarifCollector()
+
+    def write_sarif_if_enabled(rc_exit: int) -> None:
+        if sarif_path is not None and sarif_col is not None:
+            doc = sarif_col.build_document(rc_exit)
+            S.atomic_write_text(sarif_path, json.dumps(doc, indent=2) + "\n")
 
     mode: str = cfg["mode"]
     task: str = cfg["task"]
@@ -961,6 +1278,9 @@ def main() -> int:
 
     if Path("verify").is_symlink() or Path("verify/logs").is_symlink():
         print("[FAIL] symlink-escape: verify or verify/logs must not be a symlink", file=sys.stderr)
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/symlink-escape", "error", "verify or verify/logs must not be a symlink", uri="verify/logs")
+            write_sarif_if_enabled(1)
         emit_done(1, "symlink-escape", 1, 0)
         return 1
     try:
@@ -990,6 +1310,16 @@ def main() -> int:
     log_path.write_text(hdr_line + "\n", encoding="utf-8")
     print(hdr_line)
 
+    fws_sarif_rel = ""
+    if sarif_path is not None:
+        cand_fws = f"verify/logs/.fws-sarif-{ts}-{sha}-{os.getpid()}.json"
+        if (Path.cwd() / cand_fws).resolve() != sarif_path:
+            fws_sarif_rel = cand_fws
+        else:
+            fws_sarif_rel = f"verify/logs/.fws-sarif-{ts}-{sha}-{os.getpid()}-sub.json"
+    ac_results_data: dict | None = None
+    task_rel_sarif = ""
+
     def record_step_result(name: str, cmd_str: str, rc: int, output: str) -> None:
         nonlocal fails, unverifiable, security_guard_failed
         log_append(f"\n=== [{name}] {cmd_str} ===\n")
@@ -997,6 +1327,14 @@ def main() -> int:
             log_append(output if output.endswith("\n") else output + "\n")
         log_append(f"EXIT_CODE={rc}\n")
         steps_summary.append(f"`{cmd_str}` → {rc}")
+        fws_merged = False
+        if sarif_col is not None and name == "fake-work-scan" and fws_sarif_rel:
+            fws_p = Path(fws_sarif_rel)
+            try:
+                fws_merged = sarif_col.merge_sarif_file(fws_p)
+            finally:
+                with contextlib.suppress(OSError):
+                    fws_p.unlink(missing_ok=True)
         if rc == 0:
             print(f"[PASS] {name}")
         elif rc == 2:
@@ -1007,6 +1345,8 @@ def main() -> int:
             unverifiable += 1
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
+            if sarif_col is not None and not fws_merged:
+                sarif_col.add_step_failure(name, rc, output, ac_results_data=ac_results_data, task_rel=task_rel_sarif)
         else:
             print(f"[FAIL rc={rc}] {name}")
             if output.strip():
@@ -1015,6 +1355,8 @@ def main() -> int:
             fails += 1
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
+            if sarif_col is not None and not fws_merged:
+                sarif_col.add_step_failure(name, rc, output, ac_results_data=ac_results_data, task_rel=task_rel_sarif)
 
     def _invoke_static_or_subproc(tool_path: Path, args: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str]:
         if not subprocess_checks and _can_run_inproc(tool_path):
@@ -1033,6 +1375,13 @@ def main() -> int:
             tee_print("[FAIL] dirty working tree (commit or .gitignore files before running gate, or pass --allow-dirty for WIP)")
             log_append(dirty_pre + "\n")
             fails += 1
+            if sarif_col is not None:
+                dirty_items = [ln[3:].strip() for ln in dirty_pre.splitlines() if len(ln) > 3 and ln[3:].strip()]
+                if dirty_items:
+                    for df in dirty_items:
+                        sarif_col.add_result("smort-gate/dirty-tree", "error", f"dirty working tree file: {df}", uri=df)
+                else:
+                    sarif_col.add_result("smort-gate/dirty-tree", "error", "dirty working tree (commit or .gitignore files, or pass --allow-dirty)")
         else:
             print("[PASS] clean-tree")
 
@@ -1041,7 +1390,15 @@ def main() -> int:
         tee_print("[FAIL] immutable-verify: control-plane files modified outside integration lane:")
         for ih in immut_hits:
             tee_print(ih)
+            if sarif_col is not None:
+                sarif_col.add_result(
+                    "smort-gate/immutable-tamper",
+                    "error",
+                    f"immutable control-plane file modified outside integration lane: {ih}",
+                    uri=ih,
+                )
         fails += 1
+        write_sarif_if_enabled(1)
         print(f"Log saved: {log_path.as_posix()} (fails={fails} unverifiable={unverifiable})")
         emit_done(1, "immutable-tamper", fails, unverifiable, log_path)
         return 1
@@ -1076,11 +1433,16 @@ def main() -> int:
             print(f"[PASS] ident-guard ({author_id})")
         else:
             tee_print(f"[FAIL] ident-guard: identity '{bad_ident}' not in SMORT_ALLOWED_IDENT")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/ident-guard", "error", f"identity '{bad_ident}' not in SMORT_ALLOWED_IDENT")
             fails += 1
 
     # 2. Code diff size telemetry
     if max_lines > 0 and not allow_large and code_lines > max_lines:
-        tee_print(f"[FAIL] code-size: {code_lines} changed code lines > opt-in cap {max_lines} (split PR or pass --allow-large)")
+        msg_cs = f"code-size: {code_lines} changed code lines > opt-in cap {max_lines} (split PR or pass --allow-large)"
+        tee_print(f"[FAIL] {msg_cs}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/code-size", "error", msg_cs)
         fails += 1
     elif max_lines > 0:
         print(f"[PASS] code-size ({code_lines}/{max_lines} lines)")
@@ -1092,26 +1454,29 @@ def main() -> int:
     red_full = ""
     if verify_red_cmd and not red_sha:
         tee_print("[FAIL] verify-red-cmd requires --red-sha <sha>")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/red-green", "error", "verify-red-cmd requires --red-sha <sha>")
         fails += 1
     elif red_sha:
         r_rf = subprocess.run(["git", "rev-parse", "--verify", f"{red_sha}^{{commit}}"], capture_output=True, text=True)
         red_full = r_rf.stdout.strip() if r_rf.returncode == 0 else ""
         r_mb = subprocess.run(["git", "merge-base", base, "HEAD"], capture_output=True, text=True)
         merge_base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+        red_err_msg = ""
         if not red_full:
-            tee_print(f"[FAIL] red-sha: '{red_sha}' is not a valid commit")
-            fails += 1
+            red_err_msg = f"red-sha: '{red_sha}' is not a valid commit"
         elif not merge_base:
-            tee_print(f"[FAIL] red-sha: unable to compute merge-base({base}, HEAD)")
-            fails += 1
+            red_err_msg = f"red-sha: unable to compute merge-base({base}, HEAD)"
         elif red_full == full_sha:
-            tee_print(f"[FAIL] red-sha: {red_sha} equals HEAD ({sha}); red failing-test commit must strictly precede green fix")
-            fails += 1
+            red_err_msg = f"red-sha: {red_sha} equals HEAD ({sha}); red failing-test commit must strictly precede green fix"
         elif subprocess.run(["git", "merge-base", "--is-ancestor", red_full, "HEAD"], capture_output=True).returncode != 0:
-            tee_print(f"[FAIL] red-sha: {red_sha} is not an ancestor of HEAD ({sha})")
-            fails += 1
+            red_err_msg = f"red-sha: {red_sha} is not an ancestor of HEAD ({sha})"
         elif red_full == merge_base or subprocess.run(["git", "merge-base", "--is-ancestor", red_full, base], capture_output=True).returncode == 0:
-            tee_print(f"[FAIL] red-sha: {red_sha} is not strictly after {base} (merge-base {merge_base[:7]}); commit failing check on task branch")
+            red_err_msg = f"red-sha: {red_sha} is not strictly after {base} (merge-base {merge_base[:7]}); commit failing check on task branch"
+        if red_err_msg:
+            tee_print(f"[FAIL] {red_err_msg}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/red-green", "error", red_err_msg)
             fails += 1
         else:
             print(f"[PASS] red-sha ({red_full[:7]} in {base}..HEAD)")
@@ -1129,6 +1494,8 @@ def main() -> int:
         tp = SCRIPT_DIR / tool_name
         if not _is_tool_ready(tp):
             tee_print(f"[FAIL] missing or non-executable verifier script: {tp}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/missing-tool", "error", f"missing or non-executable verifier script: {tool_name}", uri=f"scripts/verify/{tool_name}")
             fails += 1
             if name in ("fake-work-scan", "touch-set-check"):
                 security_guard_failed = True
@@ -1141,6 +1508,8 @@ def main() -> int:
     if task:
         queue_static("touch-set-check", "touch-set-check", [task, "--base", base])
     fws_args = ["--base", base, "--lane", lane] + (["--task", task] if task else [])
+    if fws_sarif_rel:
+        fws_args += ["--sarif", fws_sarif_rel]
     queue_static("fake-work-scan", "fake-work-scan", fws_args)
     if Path("tasks").is_dir():
         queue_static("tasks-index", "tasks-index", ["--check"] if lane == "integration" else ["--validate"])
@@ -1156,21 +1525,26 @@ def main() -> int:
         queue_static("lessons-reflect", "lessons-reflect", ["--check"])
 
     if not subprocess_checks:
-        _prewarm_gate_git_blobs(base, task)
+        task_rel_sarif = _prewarm_gate_git_blobs(base, task) or task_rel_sarif
 
-    if static_jobs:
-        if subprocess_checks:
-            with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
-                futs = [
-                    (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
-                    for name, tp, t_args in static_jobs
-                ]
-                for name, cmd_str, fut in futs:
-                    rc_j, out_j = fut.result()
+    try:
+        if static_jobs:
+            if subprocess_checks:
+                with ThreadPoolExecutor(max_workers=min(8, len(static_jobs))) as ex:
+                    futs = [
+                        (name, " ".join([str(tp)] + t_args), ex.submit(_invoke_tool, tp, t_args))
+                        for name, tp, t_args in static_jobs
+                    ]
+                    for name, cmd_str, fut in futs:
+                        rc_j, out_j = fut.result()
+                        record_step_result(name, cmd_str, rc_j, out_j)
+            else:
+                for name, cmd_str, rc_j, out_j in _run_static_jobs_inproc(static_jobs):
                     record_step_result(name, cmd_str, rc_j, out_j)
-        else:
-            for name, cmd_str, rc_j, out_j in _run_static_jobs_inproc(static_jobs):
-                record_step_result(name, cmd_str, rc_j, out_j)
+    finally:
+        if fws_sarif_rel:
+            with contextlib.suppress(OSError):
+                Path(fws_sarif_rel).unlink(missing_ok=True)
 
     # 4a. Detached-worktree red->green mechanical proof
     try:
@@ -1195,11 +1569,16 @@ def main() -> int:
                 if h_err:
                     tee_print("[FAIL] verify-red-cmd: immutable check failed for HEAD; refusing to execute red command")
                     log_append(h_err + "\n")
+                    if sarif_col is not None:
+                        sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable check failed for HEAD: {h_err}")
                     fails += 1
                     red_imm_ok = False
                 elif h_imm:
                     tee_print("[FAIL] verify-red-cmd: immutable files touched at HEAD; refusing to execute red command")
                     log_append("\n".join(h_imm) + "\n")
+                    if sarif_col is not None:
+                        for ih in h_imm:
+                            sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable file touched at HEAD: {ih}", uri=ih)
                     fails += 1
                     red_imm_ok = False
                 if red_imm_ok:
@@ -1207,6 +1586,8 @@ def main() -> int:
                     if r_err:
                         tee_print(f"[FAIL] verify-red-cmd: immutable/symlink check failed at red commit {red_full[:7]}; refusing to execute red command")
                         log_append(r_err + "\n")
+                        if sarif_col is not None:
+                            sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable check failed at {red_full[:7]}: {r_err}")
                         fails += 1
                         red_imm_ok = False
                     else:
@@ -1221,6 +1602,8 @@ def main() -> int:
                             tee_print(f"[FAIL] verify-red-cmd: immutable/policy/symlink files touched at red commit {red_full[:7]}; refusing to execute red command")
                             for rh in r_hits:
                                 tee_print(rh)
+                                if sarif_col is not None:
+                                    sarif_col.add_result("smort-gate/immutable-tamper", "error", f"verify-red-cmd: immutable/symlink touched at {red_full[:7]}: {rh}", uri=rh.split(" -> ", 1)[0].split(" (", 1)[0])
                             fails += 1
                             red_imm_ok = False
             if red_imm_ok:
@@ -1234,6 +1617,8 @@ def main() -> int:
                     if wt_add.returncode != 0:
                         wt_registered = True  # prune in case partial admin entry was created
                         tee_print(f"[FAIL] verify-red-cmd: unable to create detached git worktree at {red_full[:7]}")
+                        if sarif_col is not None:
+                            sarif_col.add_result("smort-gate/red-green", "error", f"verify-red-cmd: unable to create detached git worktree at {red_full[:7]}")
                         fails += 1
                     else:
                         wt_registered = True
@@ -1243,15 +1628,24 @@ def main() -> int:
                         _cleanup_red_worktree(wt_dir, wt_base, wt_registered)
                         wt_cleaned = True
                         if red_rc == 0:
-                            tee_print(f"[FAIL] verify-red-cmd: command exited 0 at {red_full[:7]} (check did NOT fail before fix!)")
+                            msg_rc = f"verify-red-cmd: command exited 0 at {red_full[:7]} (check did NOT fail before fix!)"
+                            tee_print(f"[FAIL] {msg_rc}")
+                            if sarif_col is not None:
+                                sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                             fails += 1
                             steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → 0 (FAIL: must fail red)")
                         elif red_rc == 124:
-                            tee_print(f"[FAIL] verify-red-cmd: command timed out ({red_timeout}s) at {red_full[:7]}")
+                            msg_rc = f"verify-red-cmd: command timed out ({red_timeout}s) at {red_full[:7]}"
+                            tee_print(f"[FAIL] {msg_rc}")
+                            if sarif_col is not None:
+                                sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                             fails += 1
                             steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → 124 (FAIL: timeout)")
                         elif red_rc in (125, 126, 127):
-                            tee_print(f"[FAIL] verify-red-cmd: command not executable/found or workdir failed (rc={red_rc}) at {red_full[:7]}")
+                            msg_rc = f"verify-red-cmd: command not executable/found or workdir failed (rc={red_rc}) at {red_full[:7]}"
+                            tee_print(f"[FAIL] {msg_rc}")
+                            if sarif_col is not None:
+                                sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                             fails += 1
                             steps_summary.append(f"`verify-red-cmd @ {red_full[:7]}` → {red_rc} (FAIL: missing/non-exec/workdir)")
                         else:
@@ -1263,7 +1657,10 @@ def main() -> int:
                                 red_verified_note = f"mechanically-proved-failing (red rc={red_rc} @ {red_full[:7]} -> green rc=0 @ {sha})"
                                 steps_summary.append(f"`verify-red-cmd` → red:{red_rc} green:0")
                             else:
-                                tee_print(f"[FAIL] verify-red-cmd: failed at HEAD ({sha}) with rc={head_rc} (must pass green after fix!)")
+                                msg_rc = f"verify-red-cmd: failed at HEAD ({sha}) with rc={head_rc} (must pass green after fix!)"
+                                tee_print(f"[FAIL] {msg_rc}")
+                                if sarif_col is not None:
+                                    sarif_col.add_result("smort-gate/red-green", "error", msg_rc)
                                 fails += 1
                                 steps_summary.append(f"`verify-red-cmd @ HEAD` → {head_rc} (FAIL: must pass green)")
                 finally:
@@ -1280,11 +1677,15 @@ def main() -> int:
     try:
         fm_p, txt_p = {}, ""
         if task:
-            _, fm_p, base_task_txt = S.read_task_on_ref(base, task) if base else ("", {}, "")
+            t_rel_base, fm_p, base_task_txt = S.read_task_on_ref(base, task) if base else ("", {}, "")
+            if t_rel_base and not task_rel_sarif:
+                task_rel_sarif = t_rel_base
             txt_p = base_task_txt
             if not txt_p:
                 tf = S.find_task_file(task)
                 if tf and tf.is_file():
+                    if not task_rel_sarif:
+                        task_rel_sarif = S.norm_rel_path(tf.as_posix())
                     txt_p = tf.read_text(encoding="utf-8", errors="replace")
                     if not fm_p:
                         fm_p = S.parse_fm(txt_p)
@@ -1300,6 +1701,8 @@ def main() -> int:
         policy_auto_ac = int(pol.get("auto_ac_count", 0))
     except Exception as exc:
         tee_print(f"[FAIL] gate-policy: policy resolution failed (refusing silent T1 downgrade): {exc}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/gate-policy", "error", f"gate-policy resolution failed: {exc}")
         fails += 1
 
     if policy_ext_secret:
@@ -1314,10 +1717,11 @@ def main() -> int:
                 run_step("code-index-docs", ci_tool, ["verify-docs"])
         else:
             tee_print(f"[FAIL] missing or non-executable verifier script: {ci_tool}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/missing-tool", "error", "missing or non-executable verifier script: code-index", uri="scripts/verify/code-index")
             fails += 1
 
     # 4c. Executable Acceptance Checks (authoritative base Type=auto AC-* rows)
-    ac_results_data: dict | None = None
     if not security_guard_failed and not skip_ac and task and policy_auto_ac > 0 and (not fail_fast or (fails == 0 and unverifiable == 0)):
         cmd_str = f"{SCRIPT_DIR / '_smort_lib.py'} --run-ac {task} --base {base}"
         if not S.ref_exists(base):
@@ -1348,14 +1752,23 @@ def main() -> int:
         secret_allowed = secret_base in ALLOWED_SCANNERS
         allowlist_bad = secret_allowed and not _validate_secret_scanner_args(secret_base, secret_arr[1:])
         if secret_base in ("true", ":", "echo") or allowlist_bad:
-            tee_print(f"[FAIL] secret-scan: no-op SECRET_SCANNER_CMD '{secret_cmd_raw}' is forbidden (violates per-scanner allowlist)")
+            msg_sc = f"secret-scan: no-op SECRET_SCANNER_CMD '{secret_cmd_raw}' is forbidden (violates per-scanner allowlist)"
+            tee_print(f"[FAIL] {msg_sc}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/secret-scan", "error", msg_sc)
             fails += 1
         elif "/" in secret_bin or "\\" in secret_bin:
-            tee_print(f"[FAIL] secret-scan: explicit path SECRET_SCANNER_CMD '{secret_bin}' is forbidden (use allowlisted binary name on PATH)")
+            msg_sc = f"secret-scan: explicit path SECRET_SCANNER_CMD '{secret_bin}' is forbidden (use allowlisted binary name on PATH)"
+            tee_print(f"[FAIL] {msg_sc}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/secret-scan", "error", msg_sc)
             fails += 1
         elif shutil.which(secret_bin):
             if not secret_allowed:
-                tee_print(f"[FAIL] secret-scan: untrusted/no-op SECRET_SCANNER_CMD '{secret_bin}' (allowed: gitleaks, trufflehog, detect-secrets, ggshield, semgrep, trivy)")
+                msg_sc = f"secret-scan: untrusted/no-op SECRET_SCANNER_CMD '{secret_bin}' (allowed: gitleaks, trufflehog, detect-secrets, ggshield, semgrep, trivy)"
+                tee_print(f"[FAIL] {msg_sc}")
+                if sarif_col is not None:
+                    sarif_col.add_result("smort-gate/secret-scan", "error", msg_sc)
                 fails += 1
             elif secret_base == "detect-secrets":
                 rc_ds, out_ds = _run_detect_secrets_checked(secret_arr)
@@ -1364,7 +1777,10 @@ def main() -> int:
                 p_sc = subprocess.run(secret_arr, stdin=subprocess.DEVNULL, capture_output=True, text=True)
                 record_step_result(f"secret-scan ({secret_base})", " ".join(secret_arr), p_sc.returncode, (p_sc.stdout or "") + (p_sc.stderr or ""))
         elif mode == "full" or require_gitleaks:
-            tee_print(f"[UNVERIFIABLE] {secret_bin} missing — install gitleaks or set SECRET_SCANNER_CMD (required in --full / --require-gitleaks)")
+            msg_sc = f"{secret_bin} missing — install gitleaks or set SECRET_SCANNER_CMD (required in --full / --require-gitleaks)"
+            tee_print(f"[UNVERIFIABLE] {msg_sc}")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/secret-scan", "warning", msg_sc)
             unverifiable += 1
         else:
             tee_print(f"[INFO] {secret_bin} not installed — covered by built-in fake-work-scan BASE..HEAD history+entropy scan (--full or --require-gitleaks enforces external scanner)")
@@ -1375,6 +1791,8 @@ def main() -> int:
     if flaky_p.exists() or flaky_p.is_symlink():
         if flaky_p.is_symlink():
             tee_print("[FAIL] flaky-quarantine: verify/flaky.json must not be a symlink")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/flaky-quarantine", "error", "verify/flaky.json must not be a symlink", uri="verify/flaky.json")
             fails += 1
             steps_summary.append("`flaky-quarantine` → 1 (symlink)")
         else:
@@ -1386,6 +1804,9 @@ def main() -> int:
                 tee_print("[FAIL] flaky-quarantine: expired or invalid entries in verify/flaky.json")
                 for ln in flaky_out.splitlines()[-15:]:
                     print(f"  | {ln}")
+                if sarif_col is not None:
+                    for qe in q_errs:
+                        sarif_col.add_result("smort-gate/flaky-quarantine", "error", str(qe), uri="verify/flaky.json")
                 fails += 1
                 steps_summary.append(f"`flaky-quarantine` → {flaky_rc}")
             else:
@@ -1402,6 +1823,8 @@ def main() -> int:
     mf_err = _check_metrics_path_safety(metrics_file, repo_root_res)
     if mf_err:
         tee_print(f"[FAIL] ratchet-metrics: {mf_err}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {mf_err}")
         fails += 1
         metrics_path_err = True
     dm_err = _check_metrics_path_safety(default_metrics, repo_root_res)
@@ -1413,6 +1836,8 @@ def main() -> int:
             same_metrics_target = False
     if dm_err and not (mf_err and os.path.abspath(str(metrics_file)) == os.path.abspath(str(default_metrics))):
         tee_print(f"[FAIL] ratchet-metrics: {dm_err}")
+        if sarif_col is not None:
+            sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {dm_err}")
         fails += 1
         metrics_path_err = True
 
@@ -1449,6 +1874,8 @@ def main() -> int:
             record_step_result(f"project-checks ({mode})", f"{pc_tool} --{mode}", pc_rc, pc_out)
         else:
             tee_print(f"[UNVERIFIABLE] {pc_tool} missing (wire repo build/lint/test)")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/project-checks", "warning", "scripts/verify/project-checks.sh missing (wire repo build/lint/test)", uri="scripts/verify/project-checks.sh")
             unverifiable += 1
 
     # 7. Metric-fed ratchet & perf-budget enforcement
@@ -1457,6 +1884,8 @@ def main() -> int:
         post_mf_err = _check_metrics_path_safety(metrics_file, repo_root_res)
         if post_mf_err:
             tee_print(f"[FAIL] ratchet-metrics: {post_mf_err} (forbidden)")
+            if sarif_col is not None:
+                sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {post_mf_err} (forbidden)")
             fails += 1
         elif metrics_file.exists():
             active_metrics = metrics_file
@@ -1464,6 +1893,8 @@ def main() -> int:
             post_dm_err = _check_metrics_path_safety(default_metrics, repo_root_res)
             if post_dm_err:
                 tee_print(f"[FAIL] ratchet-metrics: {post_dm_err} (forbidden)")
+                if sarif_col is not None:
+                    sarif_col.add_result("smort-gate/ratchet-check", "error", f"ratchet-metrics: {post_dm_err} (forbidden)")
                 fails += 1
             elif default_metrics.exists():
                 active_metrics = default_metrics
@@ -1604,6 +2035,7 @@ def main() -> int:
         print("\n## Needs the owner (for next availability slot)")
         print(owner_choice)
 
+    write_sarif_if_enabled(rc_final)
     emit_done(rc_final, reason, fails, unverifiable, log_path)
     return rc_final
 

@@ -7,8 +7,8 @@ and live suite count + `TPL_VER` from `tests/verify_smort.py`, then enforces:
   2. Live manifest & suite count parity across all three files (+ extractor parity).
   3. Execution Runtime & Optional Native Accelerators documentation in `README.md`.
   4. Suite-1 static preamble & template invariants on `src/preamble.md` and `src/files/TASKS.md`.
-  5. `.github/workflows/ci.yml` live suite count, `focused-tests` job, and `ci-guard` compliance.
-  6. `README.md` drift checks (7 triggers, 5-tab dashboard, C23 accel/healing CLI) & `claim-check` compliance.
+  5. `.github/workflows/ci.yml` live suite count, `focused-tests` (`needs: [verify]`), and `ci-guard` (+ `--diff-base origin/main`) compliance.
+  6. `README.md` drift checks (7 triggers, 5-tab dashboard, C23 accel/healing/status/impact/SARIF/signers/fix-safe/MCP CLI) & `claim-check` compliance.
   7. `accel/README.md` parity (no stale `44-Artifact` or `30/30 CI` drift).
 """
 from __future__ import annotations
@@ -312,6 +312,23 @@ def test_ci_workflow_parity_and_ci_guard() -> None:
             f".github/workflows/ci.yml missing required token {required!r}"
         )
 
+    # Ensure focused-tests serializes after verify to cap peak concurrent macos-latest runners at 1
+    m_focused = re.search(
+        r"^  focused-tests:[ \t]*(?:#[^\n]*)?\n(.*?)(?=^  [A-Za-z_][A-Za-z0-9_.-]*:[ \t]*(?:#[^\n]*)?$|\Z)",
+        ci_yml,
+        re.M | re.S,
+    )
+    assert m_focused, ".github/workflows/ci.yml missing `focused-tests:` job block"
+    focused_block = m_focused.group(1)
+    assert re.search(
+        r"^[ \t]+needs:[ \t]*\[[ \t]*verify[ \t]*\][ \t]*(?:#[^\n]*)?$",
+        focused_block,
+        re.M,
+    ), (
+        ".github/workflows/ci.yml `focused-tests` job must declare `needs: [verify]` "
+        "to prevent macOS concurrent-runner queue starvation"
+    )
+
     res = subprocess.run(
         [
             sys.executable,
@@ -330,6 +347,38 @@ def test_ci_workflow_parity_and_ci_guard() -> None:
     assert res.returncode == 0, (
         f"ci-guard failed on .github/workflows (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
     )
+
+    # Anti-weakening diff guard against origin/main when the remote-tracking ref exists
+    has_origin_main = (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "origin/main"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        ).returncode
+        == 0
+    )
+    if has_origin_main:
+        res_diff = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(CI_GUARD_PATH),
+                "--dir",
+                ".github/workflows",
+                "--diff-base",
+                "origin/main",
+                "--max-timeout",
+                "20",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        assert res_diff.returncode == 0, (
+            f"ci-guard --diff-base origin/main failed (rc={res_diff.returncode}):\n"
+            f"{res_diff.stdout}\n{res_diff.stderr}"
+        )
 
 
 def test_readme_drift_and_claim_check() -> None:
@@ -350,6 +399,14 @@ def test_readme_drift_and_claim_check() -> None:
         "init-workflow",
         "drill",
         "focused-tests",
+        "smort status",
+        "smort impact",
+        "--sarif",
+        "--init-signers",
+        "--inspect-note",
+        "--fix-safe",
+        "--write-mcp",
+        "batch-strip",
     ):
         assert required in readme, f"README.md missing expected token {required!r}"
 
